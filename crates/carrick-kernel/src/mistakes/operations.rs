@@ -38,12 +38,6 @@ carrick_wire::mistakes! {
     EachProgramClosesForItself => [
         "carrick-kernel model::operations::many::one_side_in_two_programs" says "bytes come after the end",
         "carrick-kernel model::operations::ships::one_side_in_two_programs" says "bytes come after the end"];
-    /// The hidden thread counts like any other. So the last thread of the program is never the last one that stays.
-    TheThreadIsAmongThoseThatStay => [
-        "carrick-kernel model::operations::many::the_program_ends_beside_the_copy" says "a thread sleeps for ever",
-        "carrick-kernel model::operations::ships::the_program_ends_beside_the_copy" says "a thread sleeps for ever",
-        "carrick-kernel model::operations::many::the_program_ends_as_a_page_is_awaited" says "a thread sleeps for ever",
-        "carrick-kernel model::operations::ships::the_program_ends_as_a_page_is_awaited" says "a thread sleeps for ever"];
     /// The program goes, and its hidden thread tells the ends of all that is left.
     ItTellsAfterTheEnd => [
         "carrick-kernel model::operations::many::the_program_ends_beside_the_copy" says "a program that has ended hears of an operation",
@@ -54,10 +48,6 @@ carrick_wire::mistakes! {
     ThePlaceIsLetGoTooSoon => [
         "carrick-kernel model::operations::many::the_place_goes_first" says "so many ends has the place heard",
         "carrick-kernel model::operations::ships::the_place_goes_first" says "so many ends has the place heard"];
-    /// Two threads have the first operation at once. Neither looks again in the hold that puts its hidden thread there.
-    BothMakeAThread => [
-        "carrick-kernel model::operations::many::two_first_ones_at_once" says "so many hidden threads has one program",
-        "carrick-kernel model::operations::ships::two_first_ones_at_once" says "so many hidden threads has one program"];
     /// A write goes on after its first page, and gets in the line of the pipe for that. Whoever is first there sleeps for long.
     TheThreadGetsInLine => [
         "carrick-kernel model::operations::many::a_blocked_writer_and_a_second_pipe" says "a thread sleeps for ever",
@@ -66,24 +56,6 @@ carrick_wire::mistakes! {
     TheFirstTryHasNoPlace => [
         "carrick-kernel model::operations::many::a_long_write_and_another_one" says "one write is in the middle of another",
         "carrick-kernel model::operations::ships::a_long_write_and_another_one" says "one write is in the middle of another"];
-    /// The last thread of the program goes, and its hidden one sleeps on.
-    NobodyTellsTheHiddenOne => [
-        "carrick-kernel model::operations::many::the_last_thread_goes_as_it_sleeps" says "a thread sleeps for ever",
-        "carrick-kernel model::operations::ships::the_last_thread_goes_as_it_sleeps" says "a thread sleeps for ever"];
-    /// The hidden thread ends the process as it leaves. Its program only becomes another one.
-    TheHiddenOneCallsEnd => [
-        "carrick-kernel model::operations::many::an_exec_and_a_new_first_one" says "it wants to be alone, and nobody ends it",
-        "carrick-kernel model::operations::ships::an_exec_and_a_new_first_one" says "it wants to be alone, and nobody ends it"];
-    /// The hidden thread says that it goes, as a thread of the program does.
-    TheHiddenOneGoesLikeAnyThread => [
-        "carrick-kernel model::operations::many::the_last_thread_goes_as_it_sleeps" says "LEAVE: more threads go than have come",
-        "carrick-kernel model::operations::ships::the_last_thread_goes_as_it_sleeps" says "LEAVE: more threads go than have come",
-        "carrick-kernel model::operations::many::the_last_thread_goes_and_a_kill_comes" says "LEAVE: more threads go than have come",
-        "carrick-kernel model::operations::ships::the_last_thread_goes_and_a_kill_comes" says "LEAVE: more threads go than have come"];
-    /// The hidden thread leaves, and its place in the record of the process still names it. The next program finds it there.
-    TheOldPlaceStays => [
-        "carrick-kernel model::operations::many::an_exec_and_a_new_first_one" says "the place names a thread that has gone",
-        "carrick-kernel model::operations::ships::an_exec_and_a_new_first_one" says "the place names a thread that has gone"];
     /// Somebody else has been faster, so the thread has found nothing. It asks for nothing more.
     TheFasterOneIsForgotten => [
         "carrick-kernel model::operations::many::a_blocked_reader_at_the_same_pipe" says "a thread sleeps for ever",

@@ -101,4 +101,7 @@ carrick_wire::mistakes! {
     AReadyDescriptionIsntCounted => ["carrick-ladder a_description_counts_for_the_container" says "with 1 bytes that it had"];
     /// Whoever waits hears that the program has loaded, and what it was loaded from still counts for a moment.
     ADescriptionCountsTooLong => ["carrick-kernel model::inside::ships::nobody_is_killed" says "the description still counts"];
+    /// A child's process names the hidden thread of its parent, and has none.
+    AChildNamesItsParentsHiddenOne => ["carrick-ladder a_child_has_no_hidden_thread"
+        says "LEAVE: a process names a hidden thread that has gone"];
 }

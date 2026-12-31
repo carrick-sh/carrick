@@ -1,7 +1,7 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
     Begin, ClockPage, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program,
-    Roles, Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
+    Role, Roles, Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
     container::Places,
     drain::{drain_here, drain_quietly, finishes},
     worked::Account,
@@ -120,6 +120,7 @@ impl<S: Sys> Process<S> {
                 all: Map::new(),
                 stacks: Held::nothing(container.tally().clone()),
                 stay: 0,
+                hidden: None,
                 own: None,
                 told: ThreadId::NONE,
                 memory,
@@ -201,6 +202,32 @@ impl<S: Sys> Process<S> {
             Ok(())
         })
     }
+    /// The [hidden thread](crate::HiddenRole), if there is one.
+    pub(crate) fn hidden(&self, at: &mut At<'_, Top>) -> Option<Ref<Thread<S>>> {
+        self.members
+            .with(at, |members, _| members.hidden().cloned())
+    }
+    /// As [`joins`](Self::joins), but this is the hidden thread. Two threads may each have made one, and this hold decides: what comes back
+    /// is the one that there is, and `thread` never was if that's another.
+    pub(crate) fn gets_a_hidden_one(
+        &self,
+        at: &mut At<'_, Top>,
+        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+        maker: &Thread<S>,
+        thread: &Ref<Thread<S>>,
+    ) -> Result<Ref<Thread<S>>, Killed> {
+        self.members.with(at, |members, at| {
+            members.goes_on_with(at, maker)?;
+            if let Some(its) = members.hidden()
+                && !wrong!(BothMakeAThread)
+            {
+                return Ok(its.clone());
+            }
+            members.adds_the_hidden_one(place, thread);
+            Thread::start(thread, at);
+            Ok(thread.clone())
+        })
+    }
     /// For a thread of this process that is about to have a child.
     pub(crate) fn goes_on_with(
         &self,
@@ -219,7 +246,7 @@ impl<S: Sys> Process<S> {
     /// The very last thing that a thread does in its process. It has let go of the memory, and its CPU has too.
     ///
     /// Exactly one of them hears that it is the last. It needn't be the one that was the last to say that it [goes](Self::goes).
-    pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId) -> Goes {
+    pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId, who: Retires) -> Goes {
         // Another thread may close the process right after this, and this one's stack is still on its way.
         if !wrong!(OnlyTheLastOneSaysThatItGives) {
             gives_soon::<S>()
@@ -228,7 +255,7 @@ impl<S: Sys> Process<S> {
         let sees_another =
             wrong!(NobodyIsTheLast) && (self.members).with(at, |members, _| !members.has_only(me));
         let (its, goes, stays) = self.members.with(at, |members, at| {
-            let (its, goes) = members.retires(at, me);
+            let (its, goes) = members.retires(at, me, who);
             // One of each process, or there would be no memory left before anybody counts.
             let only_one_is_left = || {
                 let first = members.all.starting_at(&ThreadId::NONE);
@@ -250,7 +277,7 @@ impl<S: Sys> Process<S> {
         }
         goes
     }
-    /// Whether it has another thread than this one.
+    /// Whether it has another thread than this one. The hidden one counts too.
     pub(crate) fn has_another(&self, at: &mut At<'_, Drain>, me: ThreadId) -> bool {
         self.members.with(at, |members, _| !members.has_only(me))
     }
@@ -364,6 +391,12 @@ impl<S: Sys> Process<S> {
     /// The most pages that it had at one time, in the memory that it has now or in one before that. It may have ended.
     pub fn most_pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
         self.space.with(at, |now, _| now.most())
+    }
+    /// Under a mistake.
+    #[cfg(carrick_planted)]
+    pub(crate) fn names_the_hidden_one_of(&self, at: &mut At<'_, Top>, other: &Process<S>) {
+        let its = other.members.with(at, |members, _| members.hidden);
+        self.members.with(at, |members, _| members.hidden = its)
     }
     /// Under a mistake. The next thread of this process gets the loan of `thread`, which is about to retire.
     #[cfg(carrick_planted)]
@@ -720,7 +753,7 @@ impl<S: Sys> Kernel<S> {
         let id = process.id().first_thread();
         let program = Program {
             process: Ref::new(at, self.processes, process)?,
-            role,
+            role: Role::Runs(role),
         };
         let places = Places::new(at)?;
         let thread = self.new_thread(at, id, Some(program), begin)?;
@@ -829,12 +862,14 @@ pub(crate) struct Members<S: Sys> {
     load: Option<Result<(), StartError>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
-    /// The stacks of all those.
+    /// The stacks of all those, and so of the hidden one too.
     stacks: Held<S>,
-    /// So many of them haven't said yet that they go.
+    /// So many of them haven't said yet that they go. The hidden one isn't among them, or a program that has one would never end by itself.
     ///
     /// Bare: a count of threads.
     stay: u32,
+    /// The [hidden thread](crate::HiddenRole), until it retires. It's in `all`, so whatever ends the others ends it too.
+    hidden: Option<ThreadId>,
     /// How the last one that stayed says that the process has ended. Whoever ends it after that changes nothing, but still tells the
     /// others, who may wait for something on their way out.
     own: Option<End>,
@@ -845,6 +880,13 @@ pub(crate) struct Members<S: Sys> {
     pub(crate) memory: Option<Ref<Owners<S>>>,
     /// The memory has heard that this process has to go.
     has_to_go: bool,
+}
+/// Which kind of thread retires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retires {
+    OfTheProgram,
+    /// It empties its place in the hold in which it goes, or the next program would find a thread that has gone.
+    Hidden,
 }
 /// Whether whoever has retired was the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -870,6 +912,31 @@ impl<S: Sys> Members<S> {
     }
     fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
         self.stay += 1;
+        self.has_one_more(place, thread)
+    }
+    fn adds_the_hidden_one(
+        &mut self,
+        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+        thread: &Ref<Thread<S>>,
+    ) {
+        if wrong!(TheThreadIsAmongThoseThatStay) {
+            self.stay += 1
+        }
+        self.hidden = Some(thread.id());
+        self.has_one_more(place, thread)
+    }
+    fn hidden(&self) -> Option<&Ref<Thread<S>>> {
+        let its = self.all.get(&self.hidden?);
+        Some(must(
+            its,
+            "LEAVE: a process names a hidden thread that has gone",
+        ))
+    }
+    fn has_one_more(
+        &mut self,
+        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+        thread: &Ref<Thread<S>>,
+    ) {
         self.stacks.more(Pages(KernelStack::PAGES));
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")
@@ -979,7 +1046,16 @@ impl<S: Sys> Members<S> {
         self.stay = must(left, "LEAVE: more threads go than have come");
         if self.stay == 0 {
             self.own = own;
-            self.tells_its_memory(at)
+            self.tells_its_memory(at);
+            // Nobody else would. This is no end: the phase stays, and `own` counts.
+            if wrong!(TheLastOneLooksForAHiddenOne) {
+                let _nobody = self.all.starting_at(&ThreadId::NONE);
+            }
+            if let Some(hidden) = self.hidden()
+                && !wrong!(NobodyTellsTheHiddenOne)
+            {
+                hidden.hears(at);
+            }
         }
     }
     /// The process ends, and its memory counts it among those that have to go, once.
@@ -1009,7 +1085,15 @@ impl<S: Sys> Members<S> {
     }
     /// It isn't in here any more. The first of the two is dropped once the lock is open.
     #[must_use = "the thread is dropped once the lock is open"]
-    fn retires(&mut self, at: &mut At<'_, MembersL>, me: ThreadId) -> (Ref<Thread<S>>, Goes) {
+    fn retires(
+        &mut self,
+        at: &mut At<'_, MembersL>,
+        me: ThreadId,
+        who: Retires,
+    ) -> (Ref<Thread<S>>, Goes) {
+        if who == Retires::Hidden && !wrong!(TheOldPlaceStays) {
+            self.hidden = None
+        }
         let was_alone = self.has_only(me);
         let its = must(
             self.all.remove(&me),
@@ -1087,6 +1171,11 @@ impl<S: Sys> Members<S> {
                 Some(one),
                 "a thread wants to be alone, and another hasn't heard of it",
             ),
+            Phase::Open if self.stay == 0 => {
+                let hidden = self.hidden().filter(|its| its.word().alive().is_ok());
+                let why = "a program's last thread has gone, and the hidden one hasn't heard of it";
+                return hidden.map(|its| (its.id(), Finding(why)));
+            }
             Phase::Open | Phase::Closed(_) => return None,
         };
         let mut last = ThreadId::NONE;

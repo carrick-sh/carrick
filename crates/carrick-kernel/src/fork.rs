@@ -9,7 +9,7 @@
 //! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{
-    Begin, Copied, Cx, Description, Process, Program, Roles, Thread, ThreadId, ThreadRole,
+    Begin, Copied, Cx, Description, Process, Program, Role, Roles, Thread, ThreadId, ThreadRole,
     container::Places, process::ProcessId,
 };
 use carrick_arch::{Arch, Pages};
@@ -231,6 +231,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             loaded,
             has,
         );
+        #[cfg(carrick_planted)]
+        if wrong!(AChildNamesItsParentsHiddenOne) {
+            process.names_the_hidden_one_of(&mut self.at, self.process())
+        }
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
             let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
         }
@@ -257,13 +261,26 @@ impl<'a, S: Sys> Cx<'a, S> {
         let kernel = self.kernel();
         let mut regs = self.regs().clone();
         let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
+        let (thread, place) = self.one_more(Role::Runs(role), Begin::Copy(regs, copied))?;
+        Ok(SiblingReady {
+            maker: self.thread(),
+            thread,
+            place,
+        })
+    }
+    /// A thread for this process that nobody can see yet, and its place there.
+    pub(crate) fn one_more(
+        &mut self,
+        role: Role<S>,
+        begin: Begin<S>,
+    ) -> Result<(Ref<Thread<S>>, Vacant<ThreadId, Ref<Thread<S>>, S>), TakeError> {
+        let kernel = self.kernel();
         let place = Vacant::new(&mut self.at)?;
         let program = Program {
             process: self.process().clone(),
             role,
         };
         let id = kernel.next_id(&mut self.at);
-        let begin = Begin::Copy(regs, copied);
         let thread = match kernel.new_thread(&mut self.at, id, Some(program), begin) {
             Ok(thread) => thread,
             Err(why) => {
@@ -279,11 +296,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         if !wrong!(ASiblingIsAChilds) {
             thread.errand.is_beside(&self.thread().errand)
         }
-        Ok(SiblingReady {
-            maker: self.thread(),
-            thread,
-            place,
-        })
+        Ok((thread, place))
     }
 }
 /// A second thread for a process, that nobody can see, and all the memory that its commit needs.

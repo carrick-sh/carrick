@@ -1,8 +1,8 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
 use crate::{
-    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
-    Stream, random::Random, shown::Rests,
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, Hidden, LastOut, Secret,
+    StallReport, Stream, random::Random, shown::Rests,
 };
 use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
@@ -10,7 +10,7 @@ use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{
     Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
 };
-use core::num::NonZeroU64;
+use core::{any::Any, num::NonZeroU64};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -60,8 +60,25 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     fn repost_signals(&self, _at: &mut At<'_, carrick_sync::Drain>, _thread: &crate::Thread<S>) {}
 }
 
+/// What a process's **hidden thread** does. Each process has one at most, from the moment that [`Cx::hidden_one`] first asks for it. It goes on with
+/// something for the program after a call has returned.
+///
+/// No program sees it: it has no number of a personality's, never runs the program, and isn't in [`Kernel::threads_now`](crate::Kernel::threads_now).
+/// But it's a thread of its process. It has the memory, its stack and its time count there, and a kill reaches it like any other. The process ends
+/// once the last thread of the *program* has gone, and this one goes then too. An `exec` ends it, and the child of a fork has none.
+///
+/// **Nobody ends one thread of a program alone.** Only its process ends a thread: all of them, or all but the one that wants to be alone. Each time
+/// the hidden one goes too. So a call that has to go needn't ask whether the hidden thread goes on without it. Whoever changes that rule has to say
+/// what then becomes of what such a call has begun here.
+pub trait HiddenRole<S: Sys>: Any + Send + Sync {
+    /// All that it ever does. It comes back once the thread has been killed, and not before. By then it has let go of all that it had for the
+    /// program, a part at a time if that is much. The role itself goes later, with the thread's record. It tells the program nothing more: that may have ended.
+    fn lives(&self, cx: &mut Hidden<'_, S>);
+}
+
 pub trait ProcessRole<S: Sys>: Send + Sync {
-    /// Runs once, on the last thread out.
+    /// Runs once, on the last thread out. That may be the [hidden one](HiddenRole), which no other role has ever seen. So this asks nothing about
+    /// the thread that it runs on.
     ///
     /// The process's streams go here. The object may stay for a while, and as long as it has an input, that looks as if a program outside
     /// of the job read from it. So the job would be over without a word of the host about its last `Recv`.

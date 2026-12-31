@@ -290,4 +290,29 @@ carrick_wire::mistakes! {
     /// long after both sleep.
     TheFirstBeginsBesideThePicker => ["carrick-ladder a_slice_ends_each_three_ms_and_never_alone"
         says "alone on its CPU arms no slice alarm"];
+    /// Two threads have the first operation at once. Neither looks again in the hold that puts its hidden thread there.
+    BothMakeAThread => [
+        "carrick-kernel model::operations::many::two_first_ones_at_once" says "so many hidden threads has one program",
+        "carrick-kernel model::operations::ships::two_first_ones_at_once" says "so many hidden threads has one program",
+        "carrick-ladder two_threads_want_the_first_hidden_one" says "a process has two hidden threads"];
+    /// The hidden thread counts like any other. So the last thread of the program is never the last one that stays.
+    TheThreadIsAmongThoseThatStay => [
+        "carrick-kernel model::operations::many::the_program_ends_beside_the_copy" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_program_ends_beside_the_copy" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::many::the_program_ends_as_a_page_is_awaited" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_program_ends_as_a_page_is_awaited" says "a thread sleeps for ever",
+        "carrick-ladder a_hidden_thread_goes_after_the_last_one" says "every thread sleeps, and the row isn't over"];
+    /// The last thread of the program goes, and its hidden one sleeps on.
+    NobodyTellsTheHiddenOne => [
+        "carrick-kernel model::operations::many::the_last_thread_goes_as_it_sleeps" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_last_thread_goes_as_it_sleeps" says "a thread sleeps for ever",
+        "carrick-ladder a_hidden_thread_goes_after_the_last_one" says "a program's last thread has gone, and the hidden one hasn't heard of it"];
+    /// The hidden thread leaves, and its place in the record of the process still names it. The next program finds it there.
+    TheOldPlaceStays => [
+        "carrick-kernel model::operations::many::an_exec_and_a_new_first_one" says "LEAVE: a process names a hidden thread that has gone",
+        "carrick-kernel model::operations::ships::an_exec_and_a_new_first_one" says "LEAVE: a process names a hidden thread that has gone",
+        "carrick-ladder an_exec_ends_a_hidden_thread" says "LEAVE: a process names a hidden thread that has gone"];
+    /// A program's last thread goes over the list of threads to find a hidden one, also where there is none.
+    TheLastOneLooksForAHiddenOne => ["carrick-kernel model::hidden::ships::a_program_without_one_pays_nothing"
+        says "steps as the last thread goes"];
 }
