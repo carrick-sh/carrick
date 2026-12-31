@@ -63,11 +63,24 @@ pub unsafe trait Platform: Sized + 'static {
     /// # Safety
     /// `f` doesn't sleep, or the thread could go on with another CPU's list.
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
-    /// So many that are due go in one [tick](Timers::tick) at most. Each is a look, which counts as 6 steps, and what it is granted. A hold may
-    /// take 6,000. A model has 1, so that something can come between any two.
+    /// So many that are due go in one [tick](Timers::tick) at most. Each is a look, which counts as 6 steps, so this is a quarter of what a hold
+    /// may take. A model has 1, so that something can come between any two.
+    ///
+    /// Measured with 10,000 timers of a program that are due at once, on KVM inside a virtual machine, with two CPUs and a program on each. Behind it is
+    /// the pause between two portions, for which the time that a portion takes counts too:
+    ///
+    /// | | the last one comes after | longest time without the CPU | the program has of the time until then |
+    /// |---|---|---|---|
+    /// | 64, 50 us | 16.4 ms | 106 us | 19% |
+    /// | 256, 50 us | 5.8 ms | 145 us | 15% |
+    /// | 256, 100 us | 8.5 ms | 121 us | 56% |
+    ///
+    /// In the last row the pause comes on top of the time that the portion took, and in the others it's the longer one of both. A portion costs about
+    /// 60 us there however small it is, because its alarm leaves the guest twice, and each timer costs well under 1 us. What would change these
+    /// numbers: a cheaper alarm makes smaller portions as good, and a dearer look, or more steps in what is granted, needs them.
     ///
     /// Bare: a count.
-    const TIMES_IN_ONE_HOLD: usize = 64;
+    const TIMES_IN_ONE_HOLD: usize = 256;
     /// This CPU's clock. A thread that moves to another CPU while it waits leaves the one it joined.
     /// An object's timer must remember which CPU's clock it joined, because `withdraw` or `check`
     /// on another CPU's clock names the wrong gate and stops the kernel.

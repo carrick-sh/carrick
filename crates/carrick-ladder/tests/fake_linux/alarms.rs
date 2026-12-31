@@ -306,8 +306,8 @@ fn an_alarm_goes_with_its_process() {
     })
 }
 
-/// Many timers of others are due at the same tick, and this program's own behind them. Up to 64 of them come at once, and nobody is interrupted again. With
-/// more there is a rest: the program has 50 us for itself between two portions. In a rest it never sees that nothing is left of its timer, and no signal
+/// Many timers of others are due at the same tick, and this program's own behind them. Up to 256 of them come at once, and nobody is interrupted again. With
+/// more there is a rest: the program has 100 us for itself between two portions. In a rest it never sees that nothing is left of its timer, and no signal
 /// either. If it sets it anew then, it comes in its turn.
 fn at_one_time(others: u64, portions: usize) {
     const THIRD: u64 = SECOND + 8;
@@ -315,9 +315,11 @@ fn at_one_time(others: u64, portions: usize) {
     const FIFTH: u64 = FOURTH + 8;
     const READY: u64 = FIFTH + 8;
     const PENDING: u64 = 127;
+    /// `CLONE_VM`: another process all the same, with a timer of its own.
+    const IN_ONE_MEMORY: u64 = 0x100;
     const SCHED_YIELD: u64 = 24;
-    /// 50 us.
-    const PAUSE: u64 = HZ / 20_000;
+    /// 100 us. A portion takes no time here.
+    const PAUSE: u64 = HZ / 10_000;
     const PLACES: [u64; 5] = [FIRST, SECOND, THIRD, FOURTH, FIFTH];
     let mut all = Family::new();
     let its_own = |all: &mut Family, is_over: bool| {
@@ -331,7 +333,7 @@ fn at_one_time(others: u64, portions: usize) {
     all.pipes(OWN, 0, [5, 6]);
     all.puts(&[0, 0, 1, 0]);
     let round = all.here();
-    all.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+    all.0.push(Step::Call([CLONE, IN_ONE_MEMORY | SIGCHLD, 0]));
     let is_it_the_child = all.here();
     all.0.push(Step::Until { back: 0, n: 0 });
     all.does([SETITIMER, REAL, TAKES.into()]);
@@ -396,14 +398,15 @@ fn an_alarm_beside_another_comes_at_once() {
     })
 }
 #[test]
-fn sixty_four_alarms_come_at_once() {
-    alone("alarms::sixty_four_alarms_come_at_once", || {
-        at_one_time(63, 1)
-    })
+fn as_many_alarms_as_a_portion_has_come_at_once() {
+    alone(
+        "alarms::as_many_alarms_as_a_portion_has_come_at_once",
+        || at_one_time(255, 1),
+    )
 }
 #[test]
 fn more_alarms_come_in_portions() {
     alone("alarms::more_alarms_come_in_portions", || {
-        at_one_time(130, 3)
+        at_one_time(600, 3)
     })
 }

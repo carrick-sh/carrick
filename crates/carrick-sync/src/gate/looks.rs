@@ -1039,13 +1039,13 @@ fn many_that_are_due_go_in_portions() {
         assert_eq!(RUNG.get(), many + 1 + holds - 1, "how many have rung")
     })
 }
-/// Up to 64 that are due at once are no rest. One tick lets them all go, and looks at each once and at the one behind them.
+/// Up to 256 that are due at once are no rest. One tick lets them all go, and looks at each once and at the one behind them.
 #[test]
 fn a_few_that_are_due_go_at_once() {
     for (due, next, looked) in [
         (1, NextTime::At(Ticks(9)), 2),
-        (64, NextTime::At(Ticks(9)), 65),
-        (65, NextTime::ARest, 65),
+        (256, NextTime::At(Ticks(9)), 257),
+        (257, NextTime::ARest, 257),
     ] {
         let clock = Kept::new(Timers::<Alone>::new(Clock::new(Ticks(0))));
         let new = |_| CountedBell(Arc::new(Bell(Node::new())));

@@ -47,8 +47,9 @@ pub(crate) const SLICE: Duration = Duration::from_millis(3);
 /// How long a CPU may put off a wake at most, while a program computes: a tenth of a slice. So a wrong guess costs no more than that, and
 /// a program whose guesses are right pays for one alarm in this time.
 const BRAKES_IN_A_SLICE: u64 = 10;
-/// If many times are due at once, programs have at least so much of a slice between two portions: 50 us.
-const PAUSES_IN_A_SLICE: u64 = 60;
+/// If many times are due at once, programs have at least so much of a slice between two portions: 100 us. The way out to set the alarm and the one
+/// back in come out of that. [`TIMES_IN_ONE_HOLD`](Platform::TIMES_IN_ONE_HOLD) says what was measured.
+const PAUSES_IN_A_SLICE: u64 = 30;
 /// A thread may lose a twentieth of its time by waiting for a CPU that owes its wake. So 20 times what it has lost has to go by.
 const WHAT_IS_LOST_COUNTS: u64 = 20;
 /// It saves up so many whole brakes at most, and is kept only while it has one. The second is there so that nothing changes if the host
@@ -315,7 +316,7 @@ impl<S: Sys> ThisCpu<S> {
     /// The next time at which this CPU has to look at its clock.
     ///
     /// If more are due than one hold lets go, there is a *rest*, and this CPU owes it, whatever becomes of the thread that runs here. Programs have
-    /// the CPU before the next portion for as long as this one took, with all that it has set going, and for [50 us](PAUSES_IN_A_SLICE) at least.
+    /// the CPU before the next portion for as long as this one took, with all that it has set going, and for [100 us](PAUSES_IN_A_SLICE) more.
     /// So a long row of times leaves them half of the CPU, however slow it is. Whoever is in the rest hears that much later, and is never forgotten: a
     /// CPU with a rest doesn't sleep ([`rests`](Self::rests)), and one with a program has its alarm set.
     fn looks_at_the_clock(&self, at: &mut At<'_, Drain>, now: Ticks) -> Option<Ticks> {
@@ -332,7 +333,8 @@ impl<S: Sys> ThisCpu<S> {
                 drain_here::<S>(at);
                 let done = S::A::now();
                 let took = done.0.saturating_sub(now.0);
-                let then = Ticks(done.0.saturating_add(took.max(self.pauses_for.0)));
+                let pause = took.saturating_add(self.pauses_for.0);
+                let then = Ticks(done.0.saturating_add(pause));
                 self.rest_at.set(Some(then));
                 return (!wrong!(ARestSetsNoAlarm)).then_some(then);
             }
