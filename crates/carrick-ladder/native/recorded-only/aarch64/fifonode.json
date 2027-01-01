@@ -1,0 +1,46 @@
+{
+  "program": "fifonode",
+  "arch": "aarch64",
+  "program_sha256": "b77642b87f2818501ecde65db9cdb44f0b39804ac48d292a2cd947086bee2c22",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 240,
+  "stdout_sha256": "5563ff655fed7e5b27b66de23b5a198e0d82c809cd48fdc3b29a8f2f42db2292",
+  "stdout": "mode=10644 size=0 links=1\nempty: 1 read=false write=true\nwith_bytes: 2 read=true write=true\nwith_bytes_to_read: 1 read=true write=false\nwaiting=2 size=0\nread=2\nread_after_all_have_closed=0\nmknod_of_no_kind_einval=true\nnothing_is_there=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b79b2b285feff67160f340c8284cd5e13d400f9a70a2e8f9951c7ab76e1adc05",
+    "noticed": [
+      29,
+      33,
+      35,
+      56,
+      57,
+      63,
+      64,
+      72,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      166,
+      214,
+      215
+    ]
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "program": "lutimesym",
+  "arch": "x86_64",
+  "program_sha256": "b8dd254653ddcdce703d2bd97423414fec398e5da86a63de43e234cc0f9df63b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 162,
+  "stdout_sha256": "46974b4dd1c4336a46df3d6a2c7117bba0e11d0dd9da2ad922071c5dd0600f84",
+  "stdout": "of the link itself:\nlink: atime=0.5 mtime=0.5\ntarget: atime=now mtime=now\nthrough the link:\nlink: atime=now mtime=0.5\ntarget: atime=1.999999999 mtime=1.999999999\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7032803740cb44d68238082ce7d3e72edfe0de9d46a8342f052eb477dc0cb207",
+    "noticed": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      7,
+      9,
+      10,
+      13,
+      87,
+      88,
+      158,
+      280
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

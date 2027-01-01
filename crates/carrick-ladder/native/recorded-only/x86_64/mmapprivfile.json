@@ -1,0 +1,45 @@
+{
+  "program": "mmapprivfile",
+  "arch": "x86_64",
+  "program_sha256": "cb50fcbab5394232ec05d9a03360d7ecb6635d3634de1d1753023e4cdb281937",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 354,
+  "stdout_sha256": "21074580ef98287d85f8599e9ca63bdfe81915d3fc3990bb2937255f9abbf40e",
+  "stdout": "content=true\nzeros_after_the_end=true\na_page_behind_the_end=SIGBUS\nstore_in_the_map=0x5a\nstore_not_in_the_file=true\nbytes_left=1\nown_page_with_the_end_in_it=0x77\nown_page_behind_it=SIGBUS\nanother_page_behind_it=SIGBUS\ngrown_own_page_with_the_end_in_it=0x77\ngrown_own_page_behind_it=exit:0\ngrown_another_page_behind_it=exit:0\nsecond_page_after_close=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7fdda8a8a1264fb3110d61d6e0f7b99d29f513c06f4b13d44e6031c78ffde8cc",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      57,
+      61,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

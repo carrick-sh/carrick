@@ -1,0 +1,58 @@
+{
+  "program": "archiveflagmatrix",
+  "arch": "x86_64",
+  "program_sha256": "045a14a6e4bc8787bdc43bf3428534ff0ddb6197dd93eeeb89e0624bf13c0199",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1003,
+  "stdout_sha256": "51f37101a75fc5903685200d5f50d8f29e40f14d1b0301898db3a05204992562",
+  "stdout": "statfs kind=0x1021994 block=4096 name=255\nstatfs has_blocks=true frsize=4096\nstatfs_empty=errno 2\nstatfs_nothing=errno 2\nfstatfs same=true\nfstatfs_bad_file=errno 9\nlist=..:4 .:4 fifo:1 file:8 folder:4 link:10\nlist_at_its_end=Ok(0)\nlist_goes_on_from_each=true\nlist_from_0_again=true\nlist_without_room=Err(22)\nlist_of_a_file=Err(20)\nlist_of_a_bad_file=Err(9)\nset=0\nset_create=errno 17\nset_replace_none=errno 61\nset_replace=0\nset_both=errno 17\nset_bad_flag=errno 22\nset_no_such_space=errno 95\nset_no_name=errno 22\nset_bad_file=errno 9\nget_how_long=11\nget_without_room=errno 34\nget=11\nget_none=errno 61\nlist_has_it=true how_long=true\nlist_without_room=errno 34\nremove_none=errno 61\nremove=0\nget_after_it=errno 61\nlink_a_folder=errno 1\nchmod_the_link=errno 95\nchmod_no_link=0\nmodes=120777 100600\ntimes=11 22\ntimes_read_now=now 22\ntimes_written_now=33 now\ntimes_as_they_are=33 now\ntimes=11 22\ntimes_read_now=now 22\ntimes_written_now=33 now\ntimes_as_they_are=33 now\ntimes_bad=errno 22\ntimes_of_nothing=errno 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "744692f5871171268c02e324a5a6bb3e59b4ef602f12db3d77d009b733d78598",
+    "noticed": [
+      1,
+      2,
+      3,
+      6,
+      7,
+      8,
+      9,
+      10,
+      13,
+      83,
+      84,
+      86,
+      87,
+      88,
+      133,
+      137,
+      138,
+      158,
+      190,
+      193,
+      196,
+      199,
+      217,
+      280,
+      452
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      95,
+      131,
+      218
+    ]
+  }
+}

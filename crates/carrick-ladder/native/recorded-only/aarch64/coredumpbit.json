@@ -1,0 +1,41 @@
+{
+  "program": "coredumpbit",
+  "arch": "aarch64",
+  "program_sha256": "c872681c659d2e46901fbaa2d433eb35a170ce1525500dc8e5db6a89a95eafd9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 168,
+  "stdout_sha256": "94f5fbfc439f4cbf903a8735c27713e6592c3db561650cb8ed92299d3a641dbe",
+  "stdout": "SIGABRT=true exited=false\nSIGSEGV=true exited=false\nSIGQUIT=true exited=false\nSIGTERM=true exited=false\nSIGTERM_dump=false\nSIGKILL=true exited=false\nSIGKILL_dump=false\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "212107f153c5b2ff84a6b5219ab6b8d22b9cecae294a62d0bf8dee49355826c8",
+    "noticed": [
+      64,
+      73,
+      96,
+      130,
+      134,
+      167,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

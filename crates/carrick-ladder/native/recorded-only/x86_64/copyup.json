@@ -1,0 +1,38 @@
+{
+  "program": "copyup",
+  "arch": "x86_64",
+  "program_sha256": "55597d121e11114c63d7c295885da5aad7c96b19ed830d34a6d3e59936cd5210",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1261,
+  "stdout_sha256": "e0a6256f7d98d72a0802affb9969a2cd4e572233ed5b81c832d8fbf10c6104ff",
+  "stdout": "a file of the image, open for reading and mapped:\n  it begins with 114\n  in memory 114\n  in memory for this program alone 114\nsomebody opens it for writing:\n  it's the same file 1\nand writes one byte 1\n  it's the same file 1\n  whoever had it open reads 78\n  and finds in memory 114\n  in memory for this program alone 114\n  where nobody had touched it 114\n  whoever writes maps 78\nit gets two bytes 0\n  whoever had it open hears of so many 2\n  reads behind the end -1000\n  and finds in memory 114\n  its name goes 0\n  and whoever had it open reads 78\n  and a new one is made 1\n  it has so many bytes 0\na folder of the image:\n  gets a new folder 0\n  it's the same one 1\n  another name, for one with something in it and for an empty one:\n    it gets one, or EXDEV\n    it gets one, or EXDEV\n  another name for a new one 0\n  for a file of the image 0\n  that's the same file 1\n  a folder with something in it goes -39\n  what is in it goes 0\n  now the folder goes 0\n  it's made again 0\n  what was in it is there -2\n  it's empty, so it goes again 0\na new file, mapped twice, once for this program alone:\n  it gets 200 bytes 0\n  its own byte behind the end 77\n  the file's there 0\n  one is written there, and the file gets 1000 bytes 0\n  its own byte 77\n  the file has 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a54faf51f99a6c3339330eaecba3a5a1c957ce258724f98f78cd59ed2eff9728",
+    "noticed": [
+      1,
+      3,
+      5,
+      9,
+      17,
+      18,
+      77,
+      257,
+      258,
+      262,
+      263,
+      316
+    ],
+    "unnoticed": []
+  }
+}
