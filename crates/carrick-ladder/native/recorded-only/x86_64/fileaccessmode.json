@@ -1,0 +1,47 @@
+{
+  "program": "fileaccessmode",
+  "arch": "x86_64",
+  "program_sha256": "8ffa59577e7f80eadfec114cd4591a91ab8d9f6d48acdfe28b1b946d5aa99675",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 402,
+  "stdout_sha256": "dfefe674443c678b3ec959da5b2b5189493ed672c82760fb10830dd07909d373",
+  "stdout": "rdonly=0 append=0 nonblock=0\nwronly=1 append=0 nonblock=0\nrdwr_append=2 append=1 nonblock=0\nexplicit_nonblock=0 append=0 nonblock=1\nafter_clear=0 append=0 nonblock=0\nchild=exit:0\nchild_setfl_visible=0 append=0 nonblock=1\nread_before_map=hello\nshared_map_content=hello\nread_after_map= world\nshared_map_sees_write=HELLO\nmprotect_write_eacces=true\nshared_write_map_eacces=true\nprivate_store_not_in_file=H\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a655f38af64a15d9c20a2250694775bcfc31765b912a65dacc75aacd74b6e454",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      18,
+      57,
+      61,
+      72,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
