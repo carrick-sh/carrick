@@ -1,0 +1,38 @@
+{
+  "program": "copyup",
+  "arch": "x86_64",
+  "program_sha256": "0e788954bb0f799b8beb551b2b85e69fc0e6ab22c2e77a885bc40f5ae344a26e",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1284,
+  "stdout_sha256": "ffbbc2664f6a248df7c92f2cb35ff7c707dcbf2331b4a969bacaf56c26555e0a",
+  "stdout": "a file of the image, open for reading and mapped:\n  it begins with 114\n  in memory 114\n  in memory for this program alone 114\nsomebody opens it for writing:\n  it's the same file 1\nand writes one byte 1\n  it's the same file 1\n  whoever had it open reads 78\n  and finds in memory 114\n  in memory for this program alone 114\n  where nobody had touched it 114\n  in a new mapping 114\n  whoever writes maps 78\nit gets two bytes 0\n  whoever had it open hears of so many 2\n  reads behind the end -1000\n  and finds in memory 114\n  its name goes 0\n  and whoever had it open reads 78\n  and a new one is made 1\n  it has so many bytes 0\na folder of the image:\n  gets a new folder 0\n  it's the same one 1\n  another name, for one with something in it and for an empty one:\n    it gets one, or EXDEV\n    it gets one, or EXDEV\n  another name for a new one 0\n  for a file of the image 0\n  that's the same file 1\n  a folder with something in it goes -39\n  what is in it goes 0\n  now the folder goes 0\n  it's made again 0\n  what was in it is there -2\n  it's empty, so it goes again 0\na new file, mapped twice, once for this program alone:\n  it gets 200 bytes 0\n  its own byte behind the end 77\n  the file's there 0\n  one is written there, and the file gets 1000 bytes 0\n  its own byte 77\n  the file has 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "56605c4de074f12b2f5dc79b1d2616c31822c627645f937ebd26a23ef81ad373",
+    "noticed": [
+      1,
+      3,
+      5,
+      9,
+      17,
+      18,
+      77,
+      257,
+      258,
+      262,
+      263,
+      316
+    ],
+    "unnoticed": []
+  }
+}

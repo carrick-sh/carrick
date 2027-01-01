@@ -1,8 +1,8 @@
 //! From a 64-bit number to a shorter one, where the rest is meant to go or can't be there. And from a
 //! number to what it stands for.
-use crate::check;
+use crate::builds_if;
 
-const _: () = check(usize::BITS == 64, "both sides are 64-bit");
+const _: () = builds_if(usize::BITS == 64, "both sides are 64-bit");
 
 /// A length or a place, to use as an index. Nothing is lost.
 #[expect(clippy::cast_possible_truncation, reason = "the check above")]
@@ -51,7 +51,7 @@ macro_rules! numbered {
                 }
             }
         }
-        const _: () = $crate::check($name::numbered(0).is_none(), "0 is no case");
+        const _: () = $crate::builds_if($name::numbered(0).is_none(), "0 is no case");
     };
 }
 pub(crate) use numbered;

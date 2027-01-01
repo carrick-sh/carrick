@@ -115,6 +115,9 @@ commit.
     An embedder can mount a memory tree over any path. It always says the tree's limit,
     or that there is none. A container's own writable layer has no limit unless
     somebody sets one, and it counts for the container. (Owner, 2026-12-29)
+    All files in memory together take at most 7/8 of the machine's memory, and a write
+    past that hears that there is no space left. Ending a program frees none of its
+    files, so the rest stays for programs. (Owner, 2026-12-31)
 
 ## How it is built
 

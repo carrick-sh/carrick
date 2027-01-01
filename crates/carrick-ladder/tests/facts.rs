@@ -363,6 +363,10 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
+            container: Some(facts::Container::WithARootToWrite("")),
+            ..PLAIN
+        },
+        Facts {
             otherwise_on_arm64: nothing,
             ..PLAIN
         },

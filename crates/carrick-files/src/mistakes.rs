@@ -52,4 +52,28 @@ carrick_wire::mistakes! {
     AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
     /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
     MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
+    // From here on they are in the sketch of a tree in memory: `tests/model/names.rs`.
+    /// A rename takes the name out of one folder in one hold, and puts it into the other in the next. Somebody who looks into both finds it nowhere.
+    ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
+    /// Two folders move into each other at once. Neither is below the top any more.
+    FoldersMoveWithoutATurn => ["carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself"];
+    /// A folder that gets another name in its own folder takes no turn. Another one is on its way into the folder that had the name before, and gets below
+    /// itself.
+    ARenameInsideTakesNoTurn => ["carrick-files trees::many::the_name_is_another_folder_by_then" says "a folder is below itself"];
+    /// Somebody looks whether a file may go, and it goes in the next hold. Meanwhile somebody has opened it.
+    TheLookComesBeforeTheHold => ["carrick-files trees::many::an_open_beside_a_remove" says "a file goes that somebody has opened"];
+    /// Somebody removes a folder, and a file still moves into it. Nobody finds that file again.
+    ARemovedFolderTakesAName => [
+        "carrick-files trees::many::a_file_moves_into_a_folder_that_goes" says "a folder is there, and has no name",
+        "carrick-files trees::many::a_folder_moves_into_one_that_goes" says "a folder is there, and has no name"];
+    /// Whoever wants to open a file or make it hears that it isn't there.
+    ItsThereAndTheOpenAreTwoHolds => ["carrick-files trees::many::open_it_or_make_it" says "it's neither opened nor made"];
+    /// A name that is given to another file comes to the end of the list. Whoever goes through that finds it twice.
+    AReplacedNameIsListedAnew => ["carrick-files trees::many::a_list_beside_a_replaced_name" says "how often a name comes"];
+    /// Somebody removes a file by what they have opened, and it has got another name meanwhile. It stays.
+    ARenameForgetsWhereItHasPutIt => ["carrick-files trees::many::an_open_file_goes_wherever_it_is" says "it's still there"];
+    /// The end of one folder ends the next one, and so on. However many there are, it's one part.
+    AFolderEndsInsideAnother => ["carrick-files trees::many::a_tree_ends_in_parts" says "how many folders go in one part"];
+    /// No hash comes before the bytes of a name. So a look-up in a large folder compares twenty long names, or more.
+    NamesAreOrderedByTheirBytes => ["carrick-ladder no_change_of_a_name_is_a_long_hold" says "too many steps in one hold: a folder"];
 }
