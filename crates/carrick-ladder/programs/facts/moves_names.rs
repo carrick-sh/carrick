@@ -13,6 +13,11 @@ pub const PROGRAM: Program = Program::manual(
             "it says what each call has answered, and goes on",
         ),
         otherwise_on_arm64: Some("it also asks by the oldest call, which only x86-64 has"),
+        otherwise_on_linux: &[OlderLinux {
+            version: OlderLinuxVersion::new(6, 12),
+            archs: &[TargetArch::X86_64],
+            why: "a slash behind the folder that a file is in comes before that it isn't empty",
+        }],
         ..Facts::of(Case::plain("moves_names"))
     }],
 );
