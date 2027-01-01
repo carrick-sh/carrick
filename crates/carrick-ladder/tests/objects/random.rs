@@ -38,6 +38,17 @@ struct Objects {
     /// Those that are files in memory, with their numbers.
     files: Vec<(usize, file_tests::File)>,
 }
+impl Objects {
+    /// A new file in memory, and nobody has written to it.
+    fn a_file(&mut self, cx: &mut Cx, pages: usize) -> file_tests::File {
+        let room = file_tests::room(cx, None);
+        let file = file_tests::file(cx, &room, None);
+        file_tests::cut(cx, &file, (pages * PAGE) as u64);
+        self.files.push((self.bytes.len(), file.clone()));
+        self.bytes.push(vec![0; pages]);
+        file
+    }
+}
 impl What {
     /// What comes so many pages behind it.
     fn behind(self, pages: usize) -> What {
@@ -108,18 +119,25 @@ enum Gets {
     All,
     WhatItMayWrite,
     WhatIsPrivate,
+    /// Some of its mappings and some not: the one that begins at place `n` goes if bit `n` is set.
+    Some(u64),
 }
 impl Gets {
     fn part(self, part: &Part) -> bool {
         match self {
             Gets::All => true,
+            Gets::Some(bits) => {
+                bits >> ((part.range.start.get() - at(0).get()) / PAGE as u64) & 1 == 1
+            }
             Gets::WhatItMayWrite => part.rights.is_some_and(|rights| rights.write),
             Gets::WhatIsPrivate => part.shows != Shows::Shared,
         }
     }
-    fn page(self, page: &Page) -> bool {
+    /// `went` says of the page whether its mapping has.
+    fn page(self, page: &Page, went: bool) -> bool {
         match self {
             Gets::All => true,
+            Gets::Some(_) => went,
             Gets::WhatItMayWrite => page.rights.is_some_and(|rights| rights.write),
             Gets::WhatIsPrivate => !page.is_shared(),
         }
@@ -148,6 +166,9 @@ struct Met {
     kept_back: usize,
     /// A page of a program's own has gone, because its file is shorter.
     cut: usize,
+    /// A program forks and has copies of a file's pages. And how often the child has others than the parent.
+    copies_at_a_fork: usize,
+    copies_differ: usize,
 }
 
 /// Up to four programs of one family do anything: they map zeros, files and shared memory over each other, unmap, move, change rights,
@@ -157,7 +178,7 @@ struct Met {
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn random_programs() {
-    const PROGRAMS: u32 = 240;
+    const PROGRAMS: u32 = 480;
     const STEPS: u32 = 60;
     alone_with_files("objects::random::random_programs", |cx| {
         let files = FILES.map(|(name, len)| (name, text(name, (len - 1) * PAGE + 100)));
@@ -167,6 +188,7 @@ fn random_programs() {
             cx.always_as(program);
             Fake::brings(Pages(1 << cx.below(7)));
             let mut objects = Objects::default();
+            objects.a_file(cx, 14);
             let space = Active::own(cx).leave();
             let mut all = vec![Program {
                 space,
@@ -220,6 +242,8 @@ fn random_programs() {
             forgotten,
             kept_back,
             cut,
+            copies_at_a_fork,
+            copies_differ,
         } = met;
         for n in [
             forks,
@@ -236,6 +260,8 @@ fn random_programs() {
             forgotten,
             kept_back,
             cut,
+            copies_at_a_fork,
+            copies_differ,
         ] {
             assert!(n > 20, "some of that has hardly happened")
         }
@@ -257,7 +283,7 @@ fn a_step(
         0 => Refuse::Only(cx.below(2) as u32),
         _ => Refuse::Only(u32::MAX),
     };
-    let kind = cx.below(25);
+    let kind = cx.below(28);
     let name = format!("{name}, kind {kind}, {len} pages from {from} on, {refuse:?}");
     let count = all.len();
     let Program { space, has } = &mut all[who];
@@ -313,9 +339,29 @@ fn a_step(
             assert_eq!(was, want, "{name}")
         }
         6 | 7 if count < SPACES => {
-            let gets = [Gets::WhatItMayWrite, Gets::WhatIsPrivate, Gets::All][cx.below(6).min(2)];
+            for _ in 0..8 {
+                a_touch(
+                    cx,
+                    &mut all[who],
+                    objects,
+                    Refuse::Only(u32::MAX),
+                    met,
+                    &name,
+                )
+            }
+            let Program { space, has } = &mut all[who];
+            let gets = [
+                Gets::WhatItMayWrite,
+                Gets::WhatIsPrivate,
+                Gets::Some(cx.below(1 << PLACES) as u64),
+                Gets::All,
+            ][cx.below(6).min(3)];
+            let mut went = Vec::new();
             let goes = |part: &Part| match gets.part(part) {
-                true => Goes::Too,
+                true => {
+                    went.push(part.range);
+                    Goes::Too
+                }
                 false => Goes::StaysHere,
             };
             let (new, no) = refuse.during(|| space.duplicate(&mut cx.at, &cx.me, goes));
@@ -324,9 +370,19 @@ fn a_step(
             if let Ok(new) = new {
                 met.forks += 1;
                 let was = *has;
-                let has = was.map(|page| page.filter(|page| gets.page(page)));
+                let has = array::from_fn(|n| {
+                    let went = went
+                        .iter()
+                        .any(|range| (range.start.get()..range.end()).contains(&at(n).get()));
+                    was[n].filter(|page| gets.page(page, went))
+                });
                 let count = |has: &[Option<Page>]| has.iter().flatten().count();
                 met.kept_back += usize::from(count(&has) < count(&was));
+                let is_copy =
+                    |page: &&Page| matches!(page.what, What::Copy(..)) && page.own.is_some();
+                let copies = |has: &[Option<Page>]| has.iter().flatten().filter(is_copy).count();
+                met.copies_at_a_fork += usize::from(copies(&was) > 0);
+                met.copies_differ += usize::from(copies(&has) < copies(&was));
                 all.push(Program { space: new, has });
                 // Now both have the same lists. So this one needs lists of its own, or finds no memory for them.
                 if cx.below(2) == 0 {
@@ -350,8 +406,8 @@ fn a_step(
                 met.forgotten += usize::from(page.own.take().is_some())
             }
         }
-        22 | 23 if !objects.files.is_empty() => a_cut(cx, all, objects, refuse, met, &name),
-        24 if !objects.files.is_empty() => a_write_to_a_file(cx, objects, refuse, met, &name),
+        22..27 if !objects.files.is_empty() => a_cut(cx, all, objects, refuse, met, &name),
+        27 if !objects.files.is_empty() => a_write_to_a_file(cx, objects, refuse, met, &name),
         _ => {
             for _ in 0..1 + cx.below(6) {
                 a_touch(cx, &mut all[who], objects, refuse, met, &name)
@@ -603,20 +659,16 @@ fn something(
             // Shared memory and a file in memory look the same to whoever has them mapped.
             let nr = objects.bytes.len();
             let object = if cx.below(2) == 0 {
+                objects.bytes.push(vec![0; pages]);
                 MemObject::zeros(&mut cx.at, Pages(pages), None).expect("room")
             } else {
-                let room = file_tests::room(cx, None);
-                let file = file_tests::file(cx, &room, None);
-                file_tests::cut(cx, &file, (pages * PAGE) as u64);
-                objects.files.push((nr, file.clone()));
-                file
+                objects.a_file(cx, pages)
             };
             let what = Mapped::Shared(Source {
                 object,
                 first: PageNr(0),
                 most: ALL,
             });
-            objects.bytes.push(vec![0; pages]);
             (what, true, (0..len).map(|n| What::Shared(nr, n)).collect())
         }
         // A file in memory that is there already.

@@ -329,6 +329,10 @@ fn a_childs_copies_stay() {
     passes("a_childs_copies_stay", 1);
 }
 #[test]
+fn a_fork_looks_at_the_parents_mappings() {
+    passes("a_fork_looks_at_the_parents_mappings", 1);
+}
+#[test]
 fn a_fork_beside_a_cut_of_copies() {
     passes("a_fork_beside_a_cut_of_copies", 200);
 }

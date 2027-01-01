@@ -410,7 +410,8 @@ pub(crate) struct Copied {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Writes {
     Nobody,
-    /// It's a file's own. The copy has some of the old bytes then, and some of the new ones, as if its program had read them.
+    /// It's a file's own. The copy has some of the old bytes then, and some of the new ones, but each word is whole: as if its program had read them
+    /// one word after the other.
     Others,
 }
 impl Copied {

@@ -15,8 +15,8 @@ use carrick_arch::{PAGE, Pages, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Cut, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Source, TouchError,
-    Transfer, TreeRoom, WriteAt,
+    AccessError, Cut, Goes, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Source,
+    TouchError, Transfer, TreeRoom, WriteAt,
 };
 use carrick_sync::{Until, finishes};
 use carrick_wire::Count;
@@ -27,6 +27,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_private_write_is_a_copy" => alone(cx, a_private_write_is_a_copy),
         "a_cut_takes_copies_too" => alone(cx, a_cut_takes_copies_too),
         "a_childs_copies_stay" => alone(cx, a_childs_copies_stay),
+        "a_fork_looks_at_the_parents_mappings" => alone(cx, a_fork_looks_at_the_parents_mappings),
         "a_fork_beside_a_cut_of_copies" => a_fork_beside_a_cut_of_copies(cx),
         "a_mapping_ends_with_its_file" => alone(cx, a_mapping_ends_with_its_file),
         "a_hole_needs_room" => alone(cx, a_hole_needs_room),
@@ -85,7 +86,7 @@ fn cut_and_ask(cx: &mut Cx, file: &File, to: usize) -> Maps {
     maps
 }
 /// What a program finds there. `None` behind the end.
-fn finds(cx: &mut Cx, space: &Space, at: UserVa) -> Option<u8> {
+pub fn finds(cx: &mut Cx, space: &Space, at: UserVa) -> Option<u8> {
     match read(cx, space, at) {
         Ok((byte, _)) => Some(byte),
         Err(TouchError::PastTheEnd) => None,
@@ -94,7 +95,7 @@ fn finds(cx: &mut Cx, space: &Space, at: UserVa) -> Option<u8> {
 }
 
 /// A private mapping of all its pages, from the first one on.
-fn private(cx: &mut Cx, space: &Space, at: UserVa, file: &File, pages: usize) {
+pub fn private(cx: &mut Cx, space: &Space, at: UserVa, file: &File, pages: usize) {
     let source = Source {
         object: file.clone(),
         first: PageNr(0),
@@ -223,6 +224,52 @@ fn a_cut_takes_copies_too(cx: &mut Cx) {
     assert_eq!(frames_out() - before, 0, "something stayed behind")
 }
 
+/// A fork looks at each of the parent's own mappings. Three lie in one block here, and the one with the copies is in the middle. Whatever the child
+/// has of them, a cut takes the copies behind the end, and the pages of the other two stay.
+fn a_fork_looks_at_the_parents_mappings(cx: &mut Cx) {
+    const PAGES: usize = 8;
+    /// Where the file is, and the two others.
+    const FILE: usize = 4;
+    const OTHERS: [usize; 2] = [0, 20];
+    cx.drain();
+    let before = frames_out();
+    for childs in [Goes::Too, Goes::StaysHere] {
+        let room = room(cx, None);
+        let file = file_of(cx, &room, PAGES);
+        let one = Active::own(cx).leave();
+        Active::with(cx, &one, |cx, space| {
+            private(cx, space, place(FILE), &file, PAGES);
+            write(cx, space, place(FILE + 5), 9).expect("it may be written");
+            for page in OTHERS {
+                map(cx, space, Some(place(page)), 1, WRITE).expect("room");
+                write(cx, space, place(page), 7).expect("it may be written");
+            }
+        });
+        let child = one.duplicate(&mut cx.at, &cx.me, |part| {
+            if part.range.start == place(FILE) {
+                childs
+            } else {
+                Goes::Too
+            }
+        });
+        let child = child.expect("there is enough");
+        cut(cx, &file, PAGE as u64);
+        Active::with(cx, &one, |cx, space| {
+            let found = [0, 5].map(|page| finds(cx, space, place(FILE + page)));
+            assert_eq!(found, [Some(0), None], "a copy behind the end")
+        });
+        for space in [&one, &child] {
+            Active::with(cx, space, |cx, space| {
+                let found = OTHERS.map(|page| finds(cx, space, place(page)));
+                assert_eq!(found, [Some(7); 2], "pages of its own")
+            })
+        }
+        drop((one, child, file, room));
+        cx.drain();
+        assert_eq!(frames_out() - before, 0, "something stayed behind")
+    }
+}
+
 /// A child has the copies of its parent, each page for itself as soon as one of the two writes. And a page of the file that comes along with another one
 /// doesn't cover them.
 fn a_childs_copies_stay(cx: &mut Cx) {
@@ -233,33 +280,33 @@ fn a_childs_copies_stay(cx: &mut Cx) {
     let one = Active::own(cx).leave();
     Active::with(cx, &one, |cx, space| {
         private(cx, space, place(0), &file, PAGES);
-        for page in (1..PAGES).step_by(2) {
+        for page in (0..PAGES).step_by(2) {
             write(cx, space, place(page), 9).expect("it may be written");
         }
     });
     let child = fork(cx, &one);
     Active::with(cx, &one, |cx, space| {
-        write(cx, space, place(1), 5).expect("it may be written")
+        write(cx, space, place(0), 5).expect("it may be written")
     });
     Active::with(cx, &child, |cx, space| {
-        // First only pages of the file, and then all.
-        for page in (0..PAGES).step_by(2).chain(0..PAGES) {
-            let want = if page % 2 == 0 { 3 } else { 9 };
+        // First only pages of the file, and then all. The very first page is a copy.
+        for page in (1..PAGES).step_by(2).chain(0..PAGES) {
+            let want = if page % 2 == 0 { 9 } else { 3 };
             assert_eq!(
                 finds(cx, space, place(page)),
                 Some(want),
                 "the child's own byte: page {page}"
             )
         }
-        write(cx, space, place(3), 6).expect("it may be written");
+        write(cx, space, place(2), 6).expect("it may be written");
     });
     Active::with(cx, &one, |cx, space| {
         assert_eq!(
-            [1, 3].map(|page| finds(cx, space, place(page))),
+            [0, 2].map(|page| finds(cx, space, place(page))),
             [Some(5), Some(9)]
         )
     });
-    assert_eq!(has(cx, &file, 1), 3, "the file has its own bytes");
+    assert_eq!(has(cx, &file, 0), 3, "the file has its own bytes");
     // Without a copy the two share a list, for a page beside the mapping. The first write there makes one.
     let one = Active::own(cx).leave();
     Active::with(cx, &one, |cx, space| {
@@ -285,8 +332,10 @@ fn a_childs_copies_stay(cx: &mut Cx) {
 }
 
 /// While the first CPU forks a program with copies of a file, the second one cuts that. It waits for the parent, and by then it has been at the child,
-/// which had nothing yet. Neither has a copy afterwards, also not when the file is longer again.
+/// which had nothing yet. Neither has a copy afterwards, near the first one or in the next block, also not when the file is longer again.
 fn a_fork_beside_a_cut_of_copies(cx: &mut Cx) {
+    const PAGES: usize = 514;
+    const COPIES: [usize; 3] = [1, 200, PAGES - 1];
     static FORKS: Meeting = Meeting::new("a file is cut while a program forks");
     let rounds = cx.rounds();
     file_tests::with_one_file(cx, |cx, file| {
@@ -294,20 +343,23 @@ fn a_fork_beside_a_cut_of_copies(cx: &mut Cx) {
         let mut comes = (cx.cpu.0 == 1).then(|| FORKS.comes(rounds));
         for _ in 0..rounds {
             if let Some(forks) = &mut stays {
-                cut(cx, file, 2 * PAGE as u64);
+                cut(cx, file, (PAGES * PAGE) as u64);
                 let one = Active::own(cx).leave();
                 Active::with(cx, &one, |cx, space| {
-                    private(cx, space, place(0), file, 2);
-                    write(cx, space, place(1), 9).expect("it may be written")
+                    private(cx, space, place(0), file, PAGES);
+                    for page in COPIES {
+                        write(cx, space, place(page), 9).expect("it may be written");
+                    }
                 });
                 cx.meet();
                 let copied = Place::Counts(Count::ListCopied);
                 let child = OneEach::during(copied, || forks.stay(), || fork(cx, &one));
                 cx.meet();
-                cut(cx, file, 2 * PAGE as u64);
+                cut(cx, file, (PAGES * PAGE) as u64);
                 for space in [&one, &child] {
                     Active::with(cx, space, |cx, space| {
-                        assert_eq!(finds(cx, space, place(1)), Some(0), "a copy has come back")
+                        let found = COPIES.map(|page| finds(cx, space, place(page)));
+                        assert_eq!(found, [Some(0); 3], "a copy has come back")
                     })
                 }
             } else {

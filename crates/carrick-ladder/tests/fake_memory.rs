@@ -248,6 +248,7 @@ mod rows {
         a_private_write_is_a_copy: 1;
         a_cut_takes_copies_too: 1;
         a_childs_copies_stay: 1;
+        a_fork_looks_at_the_parents_mappings: 1;
         a_fork_beside_a_cut_of_copies: 100;
         a_mapping_ends_with_its_file: 10;
         a_hole_needs_room: 10;

@@ -64,6 +64,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_private_write_is_a_copy"),
     each_cpu("a_cut_takes_copies_too"),
     each_cpu("a_childs_copies_stay"),
+    each_cpu("a_fork_looks_at_the_parents_mappings"),
     each_cpu("a_fork_beside_a_cut_of_copies"),
     each_cpu("a_mapping_ends_with_its_file"),
     each_cpu("a_hole_needs_room"),

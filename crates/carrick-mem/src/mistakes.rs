@@ -60,8 +60,19 @@ carrick_wire::mistakes! {
     ACopyIsNeverMade => ["carrick-ladder rows::a_private_write_is_a_copy" says "the file has its own bytes"];
     /// A child and its parent share a list with copies of a file, and a cut can't take them out of it.
     AChildSharesCopiesOfAFile => ["carrick-ladder rows::a_cut_takes_copies_too" says "two programs have one list with copies of a file"];
+    /// A fork doesn't look at the parent's own mappings.
+    AForkPassesOverItsOwn => [
+        "carrick-ladder rows::a_fork_looks_at_the_parents_mappings" says "two programs have one list with copies of a file",
+        "carrick-ladder objects::random::random_programs" says "two programs have one list with copies of a file"];
+    /// Of several mappings in one block it looks at the first one only.
+    AForkLooksAtOneMapping => [
+        "carrick-ladder rows::a_fork_looks_at_the_parents_mappings" says "two programs have one list with copies of a file"];
+    /// There is no memory at once for a child's own list, and the fork fails, though some would come.
+    AForksOwnListIsRefused => ["carrick-ladder unused::a_childs_own_list_waits_for_memory" says "a fork was refused, with"];
     /// A file is cut while a program forks, and the child gets copies that the cut has just missed.
     AChildAsksNoFile => ["carrick-ladder rows::a_fork_beside_a_cut_of_copies" says "a copy has come back"];
+    /// The same, but the child asks only for what goes in one hold.
+    AChildAsksOnce => ["carrick-ladder rows::a_fork_beside_a_cut_of_copies" says "a copy has come back"];
     /// A page of the file comes along with another one, and covers a copy that a child has and hasn't touched.
     ANeighbourHidesACopy => ["carrick-ladder rows::a_childs_copies_stay" says "the child's own byte"];
     /// A cut takes only as many pages as go in one hold, and those behind them stay.
