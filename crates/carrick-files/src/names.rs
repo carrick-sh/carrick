@@ -282,6 +282,8 @@ type Place<N> = (FileNr, N);
 struct Entry<S: Sys> {
     mark: Mark,
     is: Opened<S>,
+    /// What it takes, if it's not the first name of its file. That one counts with the file.
+    _share: Option<Share<S>>,
 }
 struct Folder<N: Called, S: Sys> {
     /// Only its number: a folder never keeps the one above it. The root's is the root.
@@ -392,6 +394,16 @@ pub struct Moves<'a, N: Called> {
     pub folder: FileNr,
     pub name: N,
     pub there: IfThere,
+    pub stamps: Stamps,
+    pub whose: Whose,
+}
+/// One more name for a file that has one, as a tree gets it.
+pub struct Another<N: Called, S: Sys> {
+    pub file: Ref<File<S>>,
+    pub folder: FileNr,
+    pub name: N,
+    /// What the name takes.
+    pub share: Option<Share<S>>,
     pub stamps: Stamps,
     pub whose: Whose,
 }
@@ -892,6 +904,62 @@ impl<N: Called, S: Sys> Names<N, S> {
         Ok(())
     }
 
+    /// Bare: about how many bytes one more name takes in the maps. Its own count for themselves.
+    pub fn each_name() -> usize {
+        size_of::<(N, Entry<S>)>()
+            .saturating_add(size_of::<(Mark, N)>())
+            .saturating_add(size_of::<(EntryNr, Place<N>)>())
+    }
+    /// The file gets one more name, if it still has one.
+    pub fn link<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        what: Another<N, S>,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let room = Room {
+            name: Vacant::new(at)?,
+            list: Vacant::new(at)?,
+        };
+        let place = Vacant::new(at)?;
+        // What isn't used goes back after the hold.
+        let mut needs = Some((what, room, place));
+        self.all.with(at, |all, at| {
+            const UNUSED: &str = "nobody has used it";
+            let (what, _, _) = must(needs.as_ref(), UNUSED);
+            let (file, whose) = (&what.file, what.whose);
+            let links = file.kept.with(at, |kept, _| kept.links);
+            if links == 0 && !wrong!(WhatHasGoneGetsAName) {
+                return Err(ChangeEnd::Missing);
+            }
+            let to = all.folders.get(&what.folder);
+            let to = to.ok_or(ChangeEnd::FolderGone)?;
+            if to.names.get(&what.name).is_some() {
+                return Err(ChangeEnd::Taken);
+            }
+            if file.kind == Kind::Folder {
+                return Err(ChangeEnd::NotThisKind);
+            }
+            let attr = to.itself.file.attr(at, self.id, whose);
+            let its = (NO_ENTRY, &**file, HasNames::No);
+            self.sees(at, its, whose, |at, node| {
+                let (from, to, there) = (None, &attr, None);
+                look(
+                    at,
+                    SeenMove {
+                        from,
+                        to,
+                        node,
+                        there,
+                    },
+                )
+            })?;
+            let (what, room, place) = must(needs.take(), UNUSED);
+            all.links(at, what, (room, place));
+            Ok(())
+        })
+    }
+
     /// The file gets another name, and what has that one goes. In one hold, so nobody finds neither name, or a folder below itself. If it's
     /// its own name already, nothing happens after the look.
     pub fn rename<H: MayWaitForever>(
@@ -1226,9 +1294,48 @@ impl<N: Called, S: Sys> All<N, S> {
         self.gets(at, folder, is.file.kind, stamps.folder);
         // Its mark comes as it goes in.
         let (mark, is_new) = (Mark::FIRST, is.clone());
-        let none = self.puts(room, (folder, name), Entry { mark, is: is_new });
+        let first = Entry {
+            mark,
+            is: is_new,
+            _share: None,
+        };
+        let none = self.puts(room, (folder, name), first);
         drop(none);
         is
+    }
+    /// A file that has a name gets one more.
+    fn links(
+        &mut self,
+        at: &mut At<'_, TreeL>,
+        what: Another<N, S>,
+        (room, place): (Room<N, S>, Vacant<EntryNr, Place<N>, S>),
+    ) {
+        let Another {
+            file,
+            folder,
+            name,
+            share,
+            stamps,
+            whose: _,
+        } = what;
+        let entry = self.next_entry;
+        self.next_entry = EntryNr(entry.0.wrapping_add(1));
+        self.places.insert(place, entry, (folder, name.clone()));
+        let more = if wrong!(ASecondNameIsNoLink) {
+            Links::Same
+        } else {
+            Links::OneMore
+        };
+        file.links(at, more, stamps.node);
+        self.gets(at, folder, file.kind, stamps.folder);
+        let another = Entry {
+            // Its mark comes as it goes in.
+            mark: Mark::FIRST,
+            is: Opened { entry, file },
+            _share: share,
+        };
+        let none = self.puts(room, (folder, name), another);
+        drop(none)
     }
     /// What has been taken out comes in under its new name. What had that goes.
     fn comes(

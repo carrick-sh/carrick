@@ -7,8 +7,8 @@ use crate::{
     SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteAt,
     WriteEnd, WriteTo, Written,
     names::{
-        Aim, Begins, Called, Few, File, FileNr, Files, Full, Inside, Lists, Moves, NO_ENTRY, Names,
-        Opened, Was, Way,
+        Aim, Another, Begins, Called, Few, File, FileNr, Files, Full, Inside, Lists, Moves,
+        NO_ENTRY, Names, Opened, Was, Way,
     },
 };
 use carrick_arch::{PAGE, Pages};
@@ -310,6 +310,10 @@ fn which<S: Sys>(of: Opened<S>) -> Which {
 fn file<S: Sys>(of: &Which) -> &File<S> {
     let held: &dyn Any = &**of.held().1;
     must(held.downcast_ref(), "a file of this tree")
+}
+/// The same for who keeps it.
+fn kept<S: Sys>(of: &Which) -> Option<Ref<File<S>>> {
+    Ref::back(of.held().1)
 }
 fn folder<S: Sys>(of: &Which) -> Result<&File<S>, FileEnd> {
     let file = file::<S>(of);
@@ -679,16 +683,24 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         };
         self.names.rename(at, by.me, &moves, until, look)
     }
-    /// A second name for a file isn't built yet.
     fn link(
         &self,
-        _: &mut At<'_, PositionL>,
-        _: &Asker<'_, S>,
-        _: crate::Link<'_>,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: crate::Link<'_>,
         _: Until,
-        _: &mut LookAtMove<'_>,
+        look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
-        Err(ChangeEnd::NotThisKind)
+        let each = ItsNames::<S>::each_name();
+        let another = Another {
+            file: must(kept(what.file), "a file of this tree"),
+            folder: folder_to_change::<S>(what.folder)?.nr,
+            name: self.name(at, what.name)?,
+            share: (!wrong!(ASecondNameCountsNothing)).then(|| Purse::also(&self.purse, each)),
+            stamps: what.stamps,
+            whose: by.whose,
+        };
+        self.names.link(at, another, look)
     }
     fn change(
         &self,

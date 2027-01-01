@@ -442,6 +442,8 @@ carrick_wire::mistakes! {
     /// There is no memory for an object, and what should have been in it is never dropped.
     WhatHasNoRoomIsForgotten => ["carrick-ladder memory_runs_out_at_each_allocation"
         says "something stayed behind"];
+    /// Whoever knows an object by its trait takes it for another type, and nobody checks that.
+    AnyWayBackIsRight => ["carrick-ladder the_way_back_is_checked" says "a `Ref` says that it's another type"];
     /// An object ends where its last `Ref` is dropped, whatever lock is held there.
     ADropEndsItAtOnce => ["carrick-ladder a_ref_dropped_under_a_lock" says "it ended under the lock"];
     /// An entry of a map doesn't look again at what is below it, once that has changed.

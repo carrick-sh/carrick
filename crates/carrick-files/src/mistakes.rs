@@ -108,6 +108,14 @@ carrick_wire::mistakes! {
     ANewLinkHasNoSize => ["carrick-ladder memory::a_link_leads_somewhere" says "a link's size"];
     /// A link may lead to nothing at all, and its way may be longer than any program can read.
     ALinkLeadsAnywhere => ["carrick-ladder memory::a_link_leads_somewhere" says "no link leads there"];
+    /// A file gets one more name, and says that it has as many as before. Its first name that goes takes it away.
+    ASecondNameIsNoLink => ["carrick-ladder memory::a_file_has_more_than_one_name" says "how many names it has"];
+    /// Somebody still has a file whose last name has gone, and gives it a new one.
+    WhatHasGoneGetsAName => [
+        "carrick-ladder memory::a_file_has_more_than_one_name" says "a file without a name gets one",
+        "carrick-files trees::many::one_more_name_beside_a_remove" says "a file without a name gets one"];
+    /// A file has a great many names, and nobody pays for what they take.
+    ASecondNameCountsNothing => ["carrick-ladder memory::a_file_has_more_than_one_name" says "what more names take"];
     /// Nobody pays for where a link leads, and that may be as much as a page.
     AWayCountsNothing => ["carrick-ladder memory::a_link_leads_somewhere" says "whose memory a link's way is"];
     /// Nobody asks how many files a tree may have.
