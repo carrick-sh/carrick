@@ -252,7 +252,11 @@ impl Seen {
             (Ends(0), Found::Nobody(came))
                 if came == self.came || wrong!(AnOpenSeesOnlyWhoStays) =>
             {
-                Others::NotYet
+                if wrong!(NotYetIsGone) {
+                    Others::Gone
+                } else {
+                    Others::NotYet
+                }
             }
             (Ends(0), _) => Others::Gone,
             (Ends(_), _) => Others::There,
@@ -265,7 +269,7 @@ impl Seen {
     }
     fn finds(&self) -> Found {
         match self.others {
-            Ends(0) if !wrong!(NotYetIsGone) => Found::Nobody(self.came),
+            Ends(0) => Found::Nobody(self.came),
             Ends(_) => Found::Somebody,
         }
     }
