@@ -12,8 +12,8 @@ use crate::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AcceptFlags, Access, AnotherFamily, Backlog, EndIpv4, Errno, Fd, Feature, OptionLevel,
-    OptionNumber, Peer, Protocol, SockaddrIn, SocketFamily, SocketKind, SocketOption,
+    AcceptFlags, Access, AnotherFamily, Backlog, Errno, Fd, Feature, OptionLevel, OptionNumber,
+    Peer, Protocol, SockaddrIn, SocketFamily, SocketKind, SocketOption,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_wire::wrong;
@@ -233,7 +233,7 @@ pub(crate) fn getsockname<S: Sys>(
     me: &LinuxThread<S>,
     args: GetsocknameArgs,
 ) -> Result<(), Early> {
-    tells(cx, me, (args.fd.read(), args.to.read()), Socket::name)
+    tells(cx, me, (args.fd.read(), args.to.read()), Whose::ItsOwn)
 }
 /// getpeername(2). ENOTCONN comes before the places for the name.
 pub(crate) fn getpeername<S: Sys>(
@@ -241,16 +241,26 @@ pub(crate) fn getpeername<S: Sys>(
     me: &LinuxThread<S>,
     args: GetpeernameArgs,
 ) -> Result<(), Early> {
-    tells(cx, me, (args.fd.read(), args.to.read()), Socket::peer)
+    tells(cx, me, (args.fd.read(), args.to.read()), Whose::ThePeers)
+}
+/// Whose name somebody asks for.
+#[derive(Clone, Copy)]
+enum Whose {
+    ItsOwn,
+    ThePeers,
 }
 fn tells<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (fd, to): (Result<Fd, Errno>, RoomThatIsSaid),
-    which: fn(&Socket<S>, &mut Cx<'_, S>, &LinuxThread<S>) -> Result<EndIpv4, Early>,
+    whose: Whose,
 ) -> Result<(), Early> {
     let file = open_at(cx, me, fd)?;
-    let end = which(socket_of(&file)?, cx, me)?;
+    let socket = socket_of(&file)?;
+    let end = match whose {
+        Whose::ItsOwn => socket.name(cx, me)?,
+        Whose::ThePeers => socket.peer(cx, me)?,
+    };
     to.looks(cx)?.puts_address(cx, SockaddrIn::of(end))
 }
 

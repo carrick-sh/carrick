@@ -269,7 +269,7 @@ impl RoomFor {
     ///
     /// Bare: a count of bytes.
     pub fn so_many(bytes: usize) -> RoomFor {
-        RoomFor(bytes as u32)
+        RoomFor(u32::try_from(bytes).unwrap_or(u32::MAX))
     }
     /// How many bytes of something so long fit. `None` if the room is negative, which is EINVAL.
     ///

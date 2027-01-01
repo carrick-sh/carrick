@@ -307,6 +307,9 @@ impl From<NoPort> for Early {
     }
 }
 
+/// A port, or why there is none.
+type Claimed<S> = Result<Result<ItsClaim<S>, NoPort>, TakeError>;
+
 impl<S: Sys> Socket<S> {
     /// socket(2)
     pub(crate) fn new(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Ref<Self>, TakeError> {
@@ -354,11 +357,7 @@ impl<S: Sys> Socket<S> {
         })
     }
     /// A port, by this one's rules.
-    fn claims(
-        &self,
-        at: &mut At<'_, NameL>,
-        (host, which): (Host, Which),
-    ) -> Result<Result<ItsClaim<S>, NoPort>, TakeError> {
+    fn claims(&self, at: &mut At<'_, NameL>, (host, which): (Host, Which)) -> Claimed<S> {
         let room = Room::new(at, &self.belongs.itself)?;
         let lets = self.options_now(at).lets();
         let wants = Wants { host, which, lets };
