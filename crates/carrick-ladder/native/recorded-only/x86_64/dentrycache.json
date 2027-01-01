@@ -1,7 +1,7 @@
 {
   "program": "dentrycache",
   "arch": "x86_64",
-  "program_sha256": "d384ab388feada49fbe6e3831c93ffdccf90b8d263d02c80eb9f32e1b26cbb59",
+  "program_sha256": "2729da4fe4884fd700e71b8a4fc46cb52f943bb610e452b43cbb60d1d9ff6c2e",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "adf45d5d1b73dc4922e9bc75b1dadd94f69f88572ddf68f82317af985b3369d2",
+    "by_sha256": "1a2aca41ad22499b87757b454877ed9ef9a299f88b14c39046c70c88d5df6794",
     "noticed": [
       1,
       2,
