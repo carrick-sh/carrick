@@ -154,7 +154,10 @@ impl Execution {
         let curr_thread = self.threads.active_id();
         let limited = self.path.is_limited();
 
-        for (th_id, th) in self.threads.iter() {
+        // Until the last branch, this order goes the same way as the one before it. What the others may have to do earlier is
+        // noted there already.
+        let is_new = self.path.is_traversed() && !wrong!(ANewStepIsTakenForAnOldOne);
+        for (th_id, th) in self.threads.iter().filter(|_| is_new) {
             let operation = match th.operation {
                 Some(operation) => operation,
                 None => continue,
