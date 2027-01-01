@@ -44,10 +44,10 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
-    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, Pinned,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Itself, Leaves, Lone, Loose,
+    Map, MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, Pinned,
     PocketCpus, PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError,
-    TouchError, Transfer, Vacant,
+    TouchError, Transfer, Vacant, as_dyn,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -912,6 +912,42 @@ fn a_ref_dropped_under_a_lock() {
             cx.drain();
             let ended = SHELF.with(&mut cx.at, |shelf, _| shelf.ended);
             assert_eq!((ended, LATE.live()), (1, 0));
+            nothing_is_out(cx, "it")
+        })
+    })
+}
+
+/// A `Ref` to a trait leads back to the object itself, and never to another type.
+#[test]
+fn the_way_back_is_checked() {
+    trait Seen: Itself + Send + Sync {}
+    struct One(u64);
+    struct Two(u64);
+    impl Pooled for One {
+        fn last(&mut self, _: &mut At<'_, Drain>) {
+            ENDED.fetch_add(1, SeqCst);
+        }
+    }
+    impl Pooled for Two {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Seen for One {}
+    static ONES: LazyLock<Pool<One>> = LazyLock::new(Pool::new::<Fake>);
+    alone("the_way_back_is_checked", || {
+        once(SMALL, |cx| {
+            let one = Ref::new(&mut cx.at, &ONES, One(1)).expect("room");
+            let one = as_dyn!(one, dyn Seen);
+            let back = Ref::<One>::back(&one).expect("it's one");
+            drop(one);
+            cx.drain();
+            assert_eq!(ENDED.load(SeqCst), 0, "the way back keeps it");
+            assert_eq!(back.0, 1, "the same object");
+            let wrong = Ref::<Two>::back(&as_dyn!(back.clone(), dyn Seen));
+            let wrong = wrong.map(|it| it.0);
+            assert_eq!(wrong, None, "a `Ref` says that it's another type");
+            drop(back);
+            cx.drain();
+            assert_eq!((ENDED.load(SeqCst), ONES.live()), (1, 0));
             nothing_is_out(cx, "it")
         })
     })

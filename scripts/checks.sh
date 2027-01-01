@@ -11,7 +11,7 @@
 # How long the models take differs a lot from one of GitHub's machines to the next: `models` reached its 15-minute limit on slower
 # machines (#5872), so `operations` (`model::operations::`) has a part of its own beside `pages` and `turns`.
 # And then it has three, because their models try more orders now: `long-operations` has those of the mode that ships, and `ends-of-operations` takes
-# those of them whose names begin with `the_`. In `pages` and `turns` there was no more room for `model::pieces::` and `model::sleeps::`.
+# those of them whose names begin with `the_`. In `turns` there was no more room for `model::sleeps::`.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -19,13 +19,14 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel waits pages turns operations long-operations ends-of-operations models long-models guests guest-models net others"
+parts="memory native programs kernels ladder kernel waits pages pieces turns operations long-operations ends-of-operations models long-models guests guest-models net others"
 memory="fake_linux fake_memory habits beside slice3"
 native="linux native stumble frames stacks space only_builds"
 programs="children embedder forms jobs ladder line streams"
+kernels="any_calls d_scripts elsewhere kernel reasons tiers whole_stacks"
 kernel="carrick-kernel"
 models="::ships::"
-split="pages=model::memory:: waits=model::pieces:: pages=model::pockets:: long-models=model::sleeps:: turns=::turns::
+split="pages=model::memory:: pieces=model::pieces:: pieces=model::pockets:: long-models=model::sleeps:: turns=::turns::
     ends-of-operations=model::operations::ships::the_ long-operations=model::operations::ships:: operations=model::operations::
     long-models=model::exits::ships:: long-models=model::by_key::ships:: models=$models
     waits=model::exits:: waits=model::by_key::"
@@ -50,6 +51,7 @@ part_of() {
     case " $memory " in *" $1 "*) echo memory; return ;; esac
     case " $native " in *" $1 "*) echo native; return ;; esac
     case " $programs " in *" $1 "*) echo programs; return ;; esac
+    case " $kernels " in *" $1 "*) echo kernels; return ;; esac
     echo ladder
 }
 # Checks that the kernel has such a test. The first argument says which, and the others are for cargo.
@@ -83,9 +85,9 @@ parts)
     # ["one", "two"]
     printf '"%s"\n' $parts | paste -sd, - | sed 's/.*/[&]/'
     ;;
-memory | native | programs | ladder)
+memory | native | programs | kernels | ladder)
     all=$(files)
-    for name in $memory $native $programs; do
+    for name in $memory $native $programs $kernels; do
         echo "$all" | grep -qx "$name" || { echo "checks.sh has \"$name\", and the ladder has no such file of tests" >&2; exit 1; }
     done
     set -- -p carrick-ladder
@@ -95,7 +97,7 @@ memory | native | programs | ladder)
     done
     tests "$@"
     ;;
-kernel | waits | pages | turns | operations | long-operations | ends-of-operations | models | long-models)
+kernel | waits | pages | pieces | turns | operations | long-operations | ends-of-operations | models | long-models)
     of_the_kernel
     ;;
 guests | guest-models)

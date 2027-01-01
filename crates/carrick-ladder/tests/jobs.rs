@@ -941,8 +941,9 @@ struct Leaver {
 }
 type Machine = Real<FakeCpu>;
 const LEAVER: PersonalityName = PersonalityName::of(b"leaver");
-const CPUS: u32 = 4;
-/// Where the fifth program is held, before it takes back what the others have left.
+/// One of them takes back what the others have left, and the stop wakes three at most. So two sleep on.
+const CPUS: u32 = 6;
+/// Where the last program is held, before it takes back what the others have left.
 const TAKES_BACK: u64 = Host::A_TESTS_OWN;
 struct Waits(Node<Clock, TimerL, Machine>);
 impl Pooled for Waits {
@@ -1038,8 +1039,9 @@ impl Personality<Machine> for Leaver {
 /// the sleepers. Then the host stops the machine, and that is over at once. It doesn't wait for alarms that no longer mean
 /// anything.
 ///
-/// The stop wakes one CPU for the host's answer, and one more at most for the control thread. So at least one of the other three
-/// sleeps on, whoever has been where. With two CPUs the stop itself would wake the only sleeper.
+/// The stop wakes one CPU for the host's answer, one for the control thread, and one for the thread that looks at the rests. A CPU that
+/// wakes looks at its clock again, and then no old alarm is left there. So there are more sleepers than that, and the test makes sure of
+/// it: with four CPUs the three were all that slept, now and then.
 #[test]
 fn a_machine_stops_before_an_old_alarm() {
     alone("a_machine_stops_before_an_old_alarm", || {
@@ -1064,11 +1066,25 @@ fn a_machine_stops_before_an_old_alarm() {
         launch_as(&mut host, LEAVER, 2, [0; 3], &code(&[LEAVE]));
         serve(&mut host, &mut slow);
         only_one_is_at(&host, TAKES_BACK);
+        let mut old = host.naps();
+        assert_eq!(old.len(), CPUS as usize - 1, "the others sleep: {old:?}");
         host.let_go(TAKES_BACK);
         serve(&mut host, &mut slow);
         let both = [1, 2].map(|job| [(job, News::Loaded), (job, EXITED)]);
         assert_eq!(slow.news, both.concat());
-        stop(host)
+        let now = host.naps();
+        old.retain(|nap| now.contains(nap));
+        let wakes = |host: &Host| host.counts()[Count::Wake as usize];
+        let before = wakes(&host);
+        stop_beside(&mut host);
+        host.waits_until_it_rests();
+        // And the one that has the host's answer.
+        let woken = wakes(&host) - before + 1;
+        assert!(
+            woken < old.len() as u64,
+            "the stop wakes {woken} CPUs, and may have woken all that slept with an old alarm: {old:?}"
+        );
+        host.wait_for_the_end()
     })
 }
 /// An answer interrupts the program that computes, and wakes no thread. The program goes on, and its CPU never
@@ -1208,6 +1224,21 @@ fn a_command_of_another_length_stops_the_kernel() {
 fn a_command_that_says_too_much_stops_the_kernel() {
     let name = "a_command_that_says_too_much_stops_the_kernel";
     stops(name, SENSELESS, || senseless(&short(Verb::Stop, 1), &[]))
+}
+/// Nobody uses this word yet, so it's 0, also in a launch.
+#[test]
+fn a_launch_with_a_spare_word_stops_the_kernel() {
+    let name = "a_launch_with_a_spare_word_stops_the_kernel";
+    stops(name, SENSELESS, || {
+        let code = code(&[LEAVE]);
+        let command = Command {
+            personality: TOY,
+            payload: code.len() as u32,
+            _spare: 1,
+            ..short(Verb::Launch, 1)
+        };
+        senseless(&command, &code)
+    })
 }
 /// Two programs wait for the host at once, and then both end. There is one slot to say so, and the host doesn't
 /// answer the first report until the kernel has nothing else to do.

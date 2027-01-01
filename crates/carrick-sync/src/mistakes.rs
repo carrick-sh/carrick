@@ -778,6 +778,13 @@ carrick_wire::mistakes! {
     ATurnLosesASide => ["carrick-sync tree::tests::it_does_what_a_plain_list_does" says "one after the other"];
     /// Whoever leaves a clock's queue is still in its tree. So the next one who comes looks at somebody who may have gone.
     WhoLeavesStaysInTheTree => ["carrick-sync gate::looks::clocks_do_as_a_list_does" says "I17: a queue's tree isn't its queue"];
+    /// A process has used so much, and whoever waited for that has just taken it back. The ring finds nobody, and doesn't say that somebody else waits for
+    /// a later time. So nobody rings for that one.
+    ARingForNobodyNamesNoNext => ["carrick-kernel model::bells::many::a_new_time_beside_a_ring" says "the goal is later than the first time",
+        "carrick-kernel model::bells::ships::a_new_time_beside_a_ring" says "the goal is later than the first time"];
+    /// A CPU rings for a time that nobody waits for any more. It takes that for a ring that came too early, and sets the same goal again, for ever.
+    ARingForNobodyIsRungAgain => ["carrick-kernel model::bells::many::the_next_time_goes_beside_a_ring" says "the CPUs ring again and again",
+        "carrick-kernel model::bells::ships::the_next_time_goes_beside_a_ring" says "the CPUs ring again and again"];
     /// A thread drains while it has something to finish, and nobody notices that at its next long sleep.
     ADrainForgetsTheRest => ["carrick-sync model::rest::many::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever"];
