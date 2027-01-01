@@ -7,9 +7,9 @@ use carrick_files::{
     Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
     Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused,
-    Removes, RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes,
-    TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt,
-    WriteEnd, WriteTo, Written,
+    Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel,
+    Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose,
+    WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -337,6 +337,8 @@ impl Tree<Fake> for Shelf {
     ) -> Result<Bytes<Fake>, FileEnd> {
         Err(FileEnd::OtherKind)
     }
+    /// Its bytes are there.
+    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(
         &self,
         at: &mut At<'_, SizeL>,
@@ -645,7 +647,7 @@ impl Tree<Fake> for Shelf {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
-        to: WriteTo,
+        to: WriteTo<'_>,
         from: &mut dyn Gives<Fake>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
@@ -682,7 +684,7 @@ impl Tree<Fake> for Shelf {
                     Ok(()) => {}
                 }
             }
-            self.names.with(at, |_, _| it.stamps(to.times));
+            self.names.with(at, |_, _| it.stamps((to.times)()));
             Ok(Written {
                 end: (first + done) as u64,
                 count: done,
@@ -695,7 +697,7 @@ impl Tree<Fake> for Shelf {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
-        (to, times): (u64, NewTimes),
+        (to, times): (u64, &SaysTimes<'_>),
         until: Until,
         look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {
@@ -709,7 +711,7 @@ impl Tree<Fake> for Shelf {
                 it.len.store(to, Relaxed);
                 Ok::<_, Refused>(())
             })?;
-            self.names.with(at, |_, _| it.stamps(times));
+            self.names.with(at, |_, _| it.stamps(times()));
             Ok(())
         });
         end.map_err(FileEnd::Ended)?
@@ -1254,7 +1256,7 @@ fn a_write_has_a_turn_and_a_cut_has_a_look() {
             let to = WriteTo {
                 at: to,
                 most: 240,
-                times: time,
+                times: &|| time,
             };
             one.write(at, by, to, &mut from, until)
         };
@@ -1290,12 +1292,13 @@ fn a_write_has_a_turn_and_a_cut_has_a_look() {
             assert_eq!((seen.from, seen.to), (240, 3));
             Err(Refused)
         };
-        let end = one.cut(cx.at, by, (3, none), until, refuses);
+        let end = one.cut(cx.at, by, (3, &|| none), until, refuses);
         assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
         holds(cx.at, &should);
         let may = &mut |_: &mut At<'_, PagesL>, _: SeenCut| Ok(());
         for (to, should) in [(3, &text[..3]), (5, &[1, 2, 3, 0, 0])] {
-            one.cut(cx.at, by, (to, none), until, may).expect("it may");
+            one.cut(cx.at, by, (to, &|| none), until, may)
+                .expect("it may");
             holds(cx.at, should);
         }
         one.sync(cx.at, by, SyncLevel::Data, until)

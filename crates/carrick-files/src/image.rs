@@ -365,7 +365,11 @@ impl<S: Sys> Tree<S> for Image {
             return;
         };
         let left = file.piece().len().saturating_sub(from);
-        let len = usize::try_from(left).map_or(len, |left| left.min(len));
+        let len = if wrong!(AReadWantsTheNextFileToo) {
+            len
+        } else {
+            usize::try_from(left).map_or(len, |left| left.min(len))
+        };
         self.0.wanted_soon::<S>(at, file, from, len)
     }
     /// Straight from where they are in the image.

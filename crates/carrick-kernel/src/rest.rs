@@ -54,6 +54,8 @@ impl<S: Sys> Rest<S> {
         // SAFETY: `into_raw` has kept the count, so the object is there until `goes_on` takes that. The whole object's pointer, moved to the
         // field.
         let errand = unsafe { raw.byte_add(place::<Which, T, S>()).cast() };
+        let its = NonNull::from(&this.rest().next).cast();
+        check(errand == its, "a rest is somewhere else than it says");
         // SAFETY: it was nobody's, so it's on no list. It's valid until it runs, as above.
         unsafe { S::drain_list(|list| list.push_rest(errand)) }
     }
