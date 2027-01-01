@@ -1069,6 +1069,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **Trees in memory over an image.**
   An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
 
+- **When something was last read.**
+  `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
+
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
 
