@@ -1,0 +1,46 @@
+{
+  "program": "vfs_mount_rw",
+  "arch": "aarch64",
+  "program_sha256": "e5277c5b57f89b05bf45dd494fef0b5777b972ed63213fef53379a645201758e",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 151,
+  "stdout_sha256": "89548ae8c34af8d65efd6c2df7310500ed2f461b6ed12444c569fb76a0a5aa18",
+  "stdout": "reread=true\nparent_readdir_has_mount=true\nanother_device=true\ncross_mount=rename 18 link 18\ncross_mount_taken=rename 18 link 17\nsame_mount_rename=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9ce3856e2223a541747dcb82afad4b0d85ed783a7515435ad7482c94ae143b48",
+    "noticed": [
+      35,
+      37,
+      38,
+      56,
+      57,
+      61,
+      63,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      25,
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

@@ -5,7 +5,7 @@
 //! the one that needs two has the stack to itself by then.
 use super::*;
 use carrick_arch::UserVa;
-use carrick_kernel::{Hidden, HiddenRole, SiblingReady, ThreadId};
+use carrick_kernel::{Hidden, HiddenRole, NoThread, SiblingReady, ThreadId};
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
@@ -415,7 +415,7 @@ impl CrewThread {
         &self,
         cx: &mut Cx<'a, Machine>,
         does: Crews,
-    ) -> Result<SiblingReady<'a, Machine>, TakeError> {
+    ) -> Result<SiblingReady<'a, Machine>, NoThread> {
         let role = self.crew.thread(&mut cx.at, does, self.how)?;
         cx.sibling(role, |_, extra| *thread_pointer(extra) = THREAD_POINTERS[1])
     }
@@ -596,8 +596,9 @@ impl CrewThread {
                 drop(ready);
                 None
             }
-            Err(TakeError::NoMemory) => Some(got() - before),
-            Err(TakeError::Killed(_)) => unreachable!("nobody kills it"),
+            Err(NoThread::NoMemory) => Some(got() - before),
+            Err(NoThread::TooMany) => unreachable!("there is no limit"),
+            Err(NoThread::Killed(_)) => unreachable!("nobody kills it"),
         }
     }
     /// Three children, and 16 threads for each of the four processes.
@@ -757,6 +758,7 @@ impl CrewThread {
                 nobody_is_hidden();
                 Some(got() - before)
             }
+            Err(NoFork::TooMany) => unreachable!("there is no limit"),
             Err(NoFork::Killed(_)) => unreachable!("nobody kills it"),
         }
     }

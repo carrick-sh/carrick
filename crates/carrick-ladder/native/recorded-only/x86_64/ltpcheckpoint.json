@@ -1,0 +1,52 @@
+{
+  "program": "ltpcheckpoint",
+  "arch": "x86_64",
+  "program_sha256": "ee9395f338b22178f1752ba015aafb2fab9c92ade61f712769b060a7fc2f2bc8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 75,
+  "stdout_sha256": "97c0ab431642b13de7f2e4577b43d40d29dc7fac8882df8abd09c23e4bfc3135",
+  "stdout": "word_after_close=0xabcd1234\nparent_wakes=1\nchild=exit:0\nchild_wakes=exit:1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0e03e44726b280ddcc1bf69ad489c42e0f9d5e33903b5727b221990ffd146129",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      21,
+      39,
+      57,
+      61,
+      77,
+      87,
+      90,
+      158,
+      202
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ],
+    "sometimes": [
+      24
+    ]
+  }
+}

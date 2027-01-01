@@ -4,7 +4,7 @@ use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
 use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
 use carrick_wire::{check, index, must, wrong};
-use core::sync::atomic::Ordering::Relaxed;
+use core::{num::NonZeroU32, sync::atomic::Ordering::Relaxed};
 
 /// One for each container. Whoever holds frames for it has a [`Held`], and that alone changes how many are held beside the memories.
 /// Nothing else is found by a number here, so nobody needs a lock or an order.
@@ -17,6 +17,29 @@ pub struct Tally<S: Sys> {
     sum: S::U64,
     /// So many small things it has of which a container may have only so many.
     ones: S::U64,
+    /// So many threads and processes have a place ([`OneThread`]).
+    threads: S::U64,
+}
+/// So many threads and processes may a container have together, and never none at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MostThreads(NonZeroU32);
+impl MostThreads {
+    /// Bare: a count of both.
+    pub const fn of(many: NonZeroU32) -> MostThreads {
+        MostThreads(many)
+    }
+}
+/// The place of one thread or process in its container. It counts until it goes, and may do so under any lock.
+#[must_use = "a place counts only for as long as somebody has it"]
+pub struct OneThread<S: Sys>(Ref<Tally<S>>);
+impl<S: Sys> Drop for OneThread<S> {
+    fn drop(&mut self) {
+        self.0.threads.sub(1, Relaxed);
+        #[cfg(carrick_planted)]
+        if wrong!(AllContainersCountAsOne) {
+            S::memory().threads.sub(1, Relaxed);
+        }
+    }
 }
 /// One of them. It counts until it goes.
 pub struct OneOf<S: Sys>(Ref<Tally<S>>);
@@ -51,14 +74,27 @@ impl<S: Sys> Tally<S> {
     pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
         takes::<S>(&this.ones, 1, most).then(|| OneOf(this.clone()))
     }
+    /// A place for one more thread or process. `None` if the container has `most` of them already. Without a limit they count all the same.
+    pub fn one_more_thread(this: &Ref<Self>, most: Option<MostThreads>) -> Option<OneThread<S>> {
+        let most = most.map_or(usize::MAX, |most| index(most.0.get().into()));
+        #[cfg(carrick_planted)]
+        if wrong!(AllContainersCountAsOne) {
+            return takes::<S>(&S::memory().threads, 1, most).then(|| {
+                this.threads.add(1, Relaxed);
+                OneThread(this.clone())
+            });
+        }
+        takes::<S>(&this.threads, 1, most).then(|| OneThread(this.clone()))
+    }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
-        let [held, walk, sum, ones] = [0, none_yet.0, 0, 0].map(S::U64::new);
+        let [held, walk, sum, ones, threads] = [0, none_yet.0, 0, 0, 0].map(S::U64::new);
         let tally = Tally {
             held,
             walk,
             sum,
             ones,
+            threads,
         };
         Ref::new(at, &S::memory().tallies, tally)
     }
@@ -189,6 +225,10 @@ impl<S: Sys> Pooled for Tally<S> {
         check(
             self.ones.load(Relaxed) == 0,
             "a container has gone, and something still counts for it",
+        );
+        check(
+            self.threads.load(Relaxed) == 0,
+            "a container has gone, and a thread still has a place there",
         )
     }
 }

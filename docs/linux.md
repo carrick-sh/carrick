@@ -96,7 +96,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. `/dev/null` works. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -550,15 +550,15 @@ the list above.
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
 maps, and `carrick-oci` does the same with the images that it has pulled. Each program starts from
-such a file. Docker mounts several files over each image, and carrick mounts only `/proc`, and what an embedder asks for. So it puts these into the packed file, in place of what the image has there:
+such a file. Docker mounts several files over each image, and carrick mounts only `/proc`, `/dev`, `/dev/shm`, and what an embedder asks for. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
 |---|---|---|
-| `/dev/null` | The null device. Nothing else is in `/dev`, unless the image has it | More devices, such as `/dev/zero` and `/dev/tty` |
+| `/dev/null` | The null device. No program sees it there, because `/dev` is mounted over it | The same |
 | `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
 | `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
 | `/etc/resolv.conf` | Nothing | The host's name servers |
-| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` is then mounted over it at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` and `/dev` are then mounted over theirs at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
 
 An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
 is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
@@ -702,9 +702,16 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A child stops, or goes on after that, and its parent ends without having asked. A thread of whoever gets the child sleeps in `wait4` with `WUNTRACED` or `WCONTINUED` already. Here it wakes and has the news. On Linux it sleeps on until something else happens, such as the end of another child, although a second call made at that moment would find the news at once *(record: `stop_heir-sleeps`, Linux 7.0)*. Without a sleeper both say the same.
   *Why:* The kernel checks itself that nobody sleeps beside what they wait for. To do as Linux does it would need an exception there, and a sleeper that really was forgotten could hide behind that. wait(2) doesn't promise the longer sleep.
 
-- **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
-  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
+- **A signal with a handler, while a thread waits for a file and only a kill cuts that short.**
+  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux the signal waits for the thread that was
+  to take it *(inferred: a parent in `vfork` waits the same way, and its signal waits for it, record: `vfork_signal_sibling`; here too)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
+
+- **A thread begins `rt_sigsuspend` while a signal with a handler waits for its process,** and another thread is to take that one, but can't run a handler
+  yet, such as a parent in `vfork`. If the thread lets the signal through, it runs the handler at once. On Linux it does so only if the call changes what
+  it holds back *(records: `vfork_signal_sibling-late-changes` and `-late-opens`)*. If that stays the same, it sleeps on, and the parent runs the handler after
+  its `vfork` *(record: `vfork_signal_sibling-late`)*. Whoever sleeps already as the signal comes sleeps on here too *(record: `vfork_signal_sibling`)*.
+  *Why:* A thread that can take the signal takes it, sooner than on Linux. kill(2) promises no program which thread it will be.
 
 - **Which thread gets a signal for the process,** if several could.
   Here it's always the one that was made first. On Linux it's so only at first, and later it begins with the thread that got the process's last signal *(record: `waits_for_signals-last`)*.
@@ -805,6 +812,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The order of the names in a folder.**
   `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
   *Why:* It's the same on every host, and in each run.
+
+- **A list of a folder in memory in which names change,** as soon as programs can write files (#5819).
+  Each file that nobody touches meanwhile will come exactly once. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+  *Why:* Nobody can want the other.
+
+- **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
+  A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
+  *Why:* A file has one content.
 
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
@@ -1041,8 +1056,14 @@ Nobody has chosen these for good. Don't rely on them.
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
 
+- **What is in `/dev`.**
+  `null`, `zero`, `full`, `random`, `urandom`, and `shm`, which is a tree in memory of 64 MiB as in Docker. Docker also has `tty`, `pts` with `ptmx`, `mqueue`, and the links `fd`, `stdin`, `stdout`, `stderr` and `core`. `/dev` belongs to the container and hides what the image has there, as in Docker. An embedder's own mount on `/dev` hides these too. Docker puts them into it.
+
+- **The devices in `/dev` that are only memory.**
+  `mmap` of `/dev/zero` is ENODEV. Linux has pages of zeros for it. `/dev/random` can't be put into an `epoll` set, which is ENOSYS, and all its own commands for `ioctl` are EINVAL, such as the one that says how good its numbers are. What a program writes there is read and dropped. Linux mixes it into its random numbers.
+
 - **Almost all files are on one file system.**
-  Only `/proc`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
+  Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
 
 - **Trees in memory over an image.**
   An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. But no program can make a file there yet, and `open` with `O_CREAT` is ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
@@ -1103,7 +1124,7 @@ Nobody has chosen these for good. Don't rely on them.
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
-  `memfd_create`, no `/dev/shm`, and no System V shared memory.
+  `memfd_create` and no System V shared memory. `/dev/shm` is there, and no program can make a file in it yet, so `shm_open` fails.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

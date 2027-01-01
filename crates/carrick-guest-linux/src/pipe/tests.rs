@@ -740,7 +740,7 @@ fn what_comes_as_a_poller_falls_asleep() {
                     let watch = match its.what() {
                         What::Reading(end) => end.watch(program.me, counts),
                         What::Writing(end) => end.watch(program.me, counts),
-                        What::Null(_)
+                        What::Device(..)
                         | What::Input(_)
                         | What::Output(_)
                         | What::File(..)

@@ -1,0 +1,48 @@
+{
+  "program": "fifoopenmatrix",
+  "arch": "x86_64",
+  "program_sha256": "7733bf92d80b22101886363f15da3d83fc2624ce79c31ced75769bd935b7e902",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 372,
+  "stdout_sha256": "b3d4f78077b6c1058212da51683e9834c9c57aa2591c1596b2cbfda844da6d7a",
+  "stdout": "reader_nonblock=true cloexec=1\nwriter_with_a_reader=true\nwriter_without_one_enxio=true\nboth_ends=true\nexcl_eexist=true\na reader waits for a writer:\nsleeps=true\nchild=exit:1\na writer waits for a reader:\nsleeps=true\nbytes=1\nchild=exit:7\na signal ends it (4 is EINTR):\nchild=exit:4 signals=1\na signal, and it goes on waiting:\nsleeps_again=true\nbytes=1\nchild=exit:0 signals=1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7e72e80d9ae44e90cb05b5fef10df13ad1cdf37abf7c56268cbc11a0b01dcc0b",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      62,
+      72,
+      87,
+      133,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      24,
+      131,
+      218
+    ]
+  }
+}

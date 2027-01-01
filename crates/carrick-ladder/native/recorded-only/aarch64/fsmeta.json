@@ -1,0 +1,50 @@
+{
+  "program": "fsmeta",
+  "arch": "aarch64",
+  "program_sha256": "5b7eb412df414970cc844fe75d397a871d658894ef89b1f4d94c0759f5290c7e",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 279,
+  "stdout_sha256": "337b930c98ab235f6375b61d6201de802b921eb4a8e57bf6d8c5b83030f9e3db",
+  "stdout": "getcwd=true\npasswd mode=100755 empty=false\naccess_passwd_r=0\naccess_missing=2\nnew mode=100644 r=0 w=0\nchmod mode=100640 r=0 w=0\nchmod mode=100000 r=0 w=0\nlstat_link=true size=1\nstat_follows=true\nsymlink_again_eexist=true\nreadlink_cut=2 /e\nrename src_enoent=true\nrename same=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7be922d527979c61687687d14a37a2b29664b89c58037a91cc3b01ce6de9dc7a",
+    "noticed": [
+      17,
+      34,
+      35,
+      36,
+      38,
+      48,
+      49,
+      53,
+      56,
+      57,
+      64,
+      73,
+      78,
+      79,
+      134,
+      166,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

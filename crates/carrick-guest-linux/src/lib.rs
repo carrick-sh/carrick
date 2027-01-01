@@ -43,6 +43,7 @@ mod chain;
 mod clock;
 mod counter;
 mod descriptors;
+mod devices;
 mod door;
 mod epoll;
 mod eventfd;
@@ -51,6 +52,8 @@ mod family;
 mod farewell;
 #[expect(dead_code, reason = "its calls come next (#5819, 6.7)")]
 mod fifo;
+#[expect(dead_code, reason = "its calls come with 6.7 (#5819)")]
+mod file_locks;
 mod file_systems;
 mod files;
 mod folders;

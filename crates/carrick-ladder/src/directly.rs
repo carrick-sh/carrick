@@ -17,7 +17,7 @@
 //!
 //! `src/bin/on-linux.rs` does the part that needs root.
 use crate::{
-    facts::{self, Container, Facts, Files, Form, Image, Mounted},
+    facts::{self, Container, Facts, Files, Form, Image, Mounted, Tasks},
     folder::Folder,
     programs::{self, Case, TargetArch},
 };
@@ -75,10 +75,10 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         return Some(Container::Otherwise(NO_FACTS));
     };
     match its.case.files {
-        Files::Of(Image::Official(_)) => {
+        Files::Of(Image::Official(_)) if its.container.is_none() => {
             return Some(Container::Official);
         }
-        Files::NotAsked | Files::Of(Image::Small | Image::Yardstick) => {}
+        Files::NotAsked | Files::Of(Image::Small | Image::Yardstick | Image::Official(_)) => {}
     }
     if case.form == Form::Child
         && its.container.is_none()
@@ -103,6 +103,7 @@ pub fn may_write_its_root(case: &Case) -> bool {
             Container::Never(_)
             | Container::Otherwise(_)
             | Container::WithMounts(..)
+            | Container::WithAtMost(..)
             | Container::Official,
         )
         | None => false,
@@ -116,9 +117,24 @@ pub fn its_mounts(case: &Case) -> &'static [Mounted] {
             Container::Never(_)
             | Container::Otherwise(_)
             | Container::WithARootToWrite(_)
+            | Container::WithAtMost(..)
             | Container::Official,
         )
         | None => &[],
+    }
+}
+/// How many threads and processes this case's container may have, if that is for it alone.
+pub fn its_limit(case: &Case) -> Option<Tasks> {
+    match needs_a_container(case) {
+        Some(Container::WithAtMost(most, _)) => Some(most),
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithMounts(..)
+            | Container::Official,
+        )
+        | None => None,
     }
 }
 /// Every case that has a container on every machine, and why. This is the whole list, wherever each of them stands in the facts.
@@ -137,6 +153,7 @@ pub fn shows_whether_it_needs_one(case: &Case) -> bool {
             Container::Never(_)
             | Container::WithARootToWrite(_)
             | Container::WithMounts(..)
+            | Container::WithAtMost(..)
             | Container::Official,
         ) => false,
         Some(Container::Otherwise(_)) => match its.otherwise_in_a_child {

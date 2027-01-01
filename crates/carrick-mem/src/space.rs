@@ -7,7 +7,7 @@ use crate::{
     frames::{Marked, Need, NotAtOnce, Nr},
     gives_soon,
     list::{List, PageSlot, SLOTS, Turn},
-    object::{Below, Brings, Copied, NewBlock, NoPage, Within},
+    object::{Below, Brings, Copied, NewBlock, NoPage, Within, Writes},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
 };
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
@@ -385,6 +385,10 @@ impl<S: Sys> Mapping<S> {
                         ..*needs
                     }),
                 })?;
+                if copies && self.what.has_copies() && !wrong!(ACopyIsNeverMade) {
+                    // No cut takes that page away before it has been here, and that waits for the list.
+                    return Ok(Does::Fill(Some(Copied::of_a_file(frame))));
+                }
                 Does::Enter(frame, came)
             }
             Below::Everybodys(its) => {
@@ -552,6 +556,43 @@ const IN_ONE_LOOK: usize = 256;
 struct Theirs<S: Sys> {
     mappings: AllMapped<S>,
     front: Front<S>,
+    /// A mapping of the parent [does](Mapped::has_copies).
+    has_copies: bool,
+}
+impl<S: Sys> Theirs<S> {
+    /// The child gets a list of its own, with the same pages. If one of them has as many owners as it may, there is no child.
+    fn owns(
+        &mut self,
+        block: &Block<S>,
+        nr: BlockNr,
+        room: BlockRoom<S>,
+        mut list: List<S>,
+    ) -> Result<(), NoMemory> {
+        let old = must(block.settled(), TWO_OWNERS);
+        let mut names = Names::NOTHING;
+        for (part, _) in parts_in(&self.mappings, nr) {
+            let first = place(part.start);
+            names = names.and(list.names(&old, first..first + part.pages.0)?)
+        }
+        S::count(Count::ListCopied);
+        self.front.add(nr, room, Block::with(list, names));
+        Ok(())
+    }
+}
+/// What is mapped in this block.
+fn parts_in<S: Sys>(
+    all: &AllMapped<S>,
+    nr: BlockNr,
+) -> impl Iterator<Item = (VaRange, &Mapping<S>)> {
+    let end = end_of(nr.start(), Pages(SLOTS));
+    let mut next = Some(nr.start());
+    iter::from_fn(move || {
+        let from = next.take().filter(|from| from.get() < end)?;
+        let (at, mapping) = first_mapped(all, VaRange::up_to(from, end))?;
+        let part = VaRange::up_to(at.max(from), end_of(at, mapping.pages).min(end));
+        next = UserVa::new(part.end());
+        Some((part, mapping))
+    })
 }
 /// A fork that isn't over.
 struct Half<S: Sys, F> {
@@ -564,12 +605,17 @@ struct Half<S: Sys, F> {
     /// A step found no memory for one of these at once, and now it's there. So the same step comes again, and goes on.
     room: Option<Room<S>>,
     block_room: Option<BlockRoom<S>>,
+    list: Option<List<S>>,
 }
 impl<S: Sys, F> Half<S, F> {
     fn takes(&mut self, at: &mut At<'_, ChangeL>, lacks: Lacks) -> Result<(), TakeError> {
         match lacks {
             Lacks::Mapping(why) => self.room = Some(Vacant::after(at, why)?),
             Lacks::List(why) => self.block_room = Some(Vacant::after(at, why)?),
+            Lacks::Copies(_) if wrong!(AForksOwnListIsRefused) => return Err(TakeError::NoMemory),
+            Lacks::Copies(why) => {
+                self.list = Some(List::new(S::memory().frames.take_after(at, why)?))
+            }
         }
         Ok(())
     }
@@ -578,6 +624,8 @@ impl<S: Sys, F> Half<S, F> {
 enum Lacks {
     Mapping(NotAtOnce),
     List(NotAtOnce),
+    /// A child's own list for a block that has copies of a file.
+    Copies(NotAtOnce),
 }
 /// Why a hold of the list ends before all is done.
 enum Stops<E> {
@@ -695,6 +743,20 @@ impl<S: Sys> Layout<S> {
         let rights = mapping.rights.filter(|rights| may(*rights, access))?;
         Some((start, mapping, rights))
     }
+    /// A cut of a file may have to take a page out of this block, and can't wait for memory then. So nobody shares its list with a child.
+    /// This goes by each of our own mappings there. What lies in a list without a mapping is no copy.
+    fn has_copies_in(&self, block: &Block<S>, nr: BlockNr) -> bool {
+        let looks_at = if wrong!(AForkLooksAtOneMapping) {
+            1
+        } else {
+            SLOTS
+        };
+        let mut parts = parts_in(&self.mappings, nr).take(looks_at);
+        parts.any(|(part, mapping)| {
+            let mut pages = slots_of(&block.list, part).iter();
+            mapping.what.has_copies() && pages.any(|page| page.frame().is_some())
+        })
+    }
     /// What it takes to put a page there, but for how many pages.
     #[inline(never)]
     fn needs(
@@ -708,7 +770,10 @@ impl<S: Sys> Layout<S> {
         let nr = BlockNr::of(page);
         // Whoever puts a page there changes the list, also if it's an image's or everybody's and takes no memory.
         let changes = match found {
-            Found::NoBlock | Found::Nothing => what.file().is_none(),
+            Found::NoBlock | Found::Nothing => {
+                let is_a_files = what.file().is_some();
+                !is_a_files || what.has_copies() && matches!(access, Access::Write)
+            }
             Found::Shared(_) => matches!(access, Access::Write),
             Found::Own => false,
         };
@@ -812,13 +877,12 @@ impl<S: Sys> Layout<S> {
             ..mapping.part(start)
         })
     }
-    /// The first mapping from `from` on that shows pages of `file` from `first` on, and where those are. Or none among so many mappings, and
-    /// where to go on, if there is more.
-    fn shows_behind(
+    /// The first mapping from `from` on that shows pages which its file loses, and where those are. Or none among so many mappings, and
+    /// where to go on, if there is more. `loses` says for a mapping from which page on its file loses them.
+    fn shows_lost(
         &self,
         from: UserVa,
-        file: &Data<S>,
-        first: PageNr,
+        mut loses: impl FnMut(&Mapped<S>, &Data<S>) -> Option<PageNr>,
     ) -> (Option<VaRange>, Option<UserVa>) {
         let start = self.at(from).map_or(from, |(start, _)| start);
         for (looked, (start, mapping)) in self.each_from(start).enumerate() {
@@ -831,8 +895,12 @@ impl<S: Sys> Layout<S> {
                 return (None, next.filter(|_| !wrong!(ACutLooksOnce)));
             }
             S::step();
-            let its = mapping.what.file().filter(|(its, _)| ptr::eq(*its, file));
-            let Some((_, shows)) = its else { continue };
+            let Some((file, shows)) = mapping.what.file() else {
+                continue;
+            };
+            let Some(first) = loses(&mapping.what, file) else {
+                continue;
+            };
             let end = end_of(start, mapping.pages);
             let before = Pages(index(first.0.saturating_sub(shows.0)));
             let pages = VaRange {
@@ -1247,7 +1315,7 @@ impl<S: Sys> Rooms<S> {
     ) -> Result<(), TakeError> {
         match lacks {
             Lacks::Mapping(why) => self.put(Vacant::after(at, why)?),
-            Lacks::List(why) => match S::memory().frames.take_after(at, why) {
+            Lacks::List(why) | Lacks::Copies(why) => match S::memory().frames.take_after(at, why) {
                 Ok(frame) => {
                     if let Some(place) = self.lists.iter_mut().find(|place| place.is_none()) {
                         *place = Some(List::new(frame))
@@ -1375,8 +1443,14 @@ impl BlockNr {
         (BlockNr(index(nr) / SLOTS), index(nr) % SLOTS)
     }
 }
-/// Nobody can write to the `old` one meanwhile, because more than one has it.
+/// Nobody can write to the `old` one meanwhile, because more than one has it. Or it's a file's, and then somebody may.
 fn copy_page<S: Sys>(old: Copied, new: &Counted<S>) {
+    if old.writes == Writes::Others {
+        // SAFETY: a whole page that the file keeps. Whoever else writes there does it word by word too, or is a program.
+        unsafe { Racy::new(S::A::window(old.from), PAGE) }.move_to(&new.bytes());
+        S::count(Count::PageCopied);
+        return;
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "pages, and nobody writes to either"
@@ -1422,6 +1496,14 @@ impl<S: Sys> Front<S> {
     /// The first block that is there, from this one on.
     fn block_from(&self, nr: BlockNr) -> Option<BlockNr> {
         self.blocks.starting_at(&nr).map(|(nr, _)| *nr)
+    }
+    /// A file's pages don't come to places where the space has one of its own. A child has copies that have no entry yet.
+    fn covers(&self, turn: VaRange, files: &mut [Option<Frame>]) {
+        for (file, own) in files.iter_mut().zip(self.slots(turn)) {
+            if own.frame().is_some() && !wrong!(ANeighbourHidesACopy) {
+                *file = None
+            }
+        }
     }
     /// The first page that is there, from the start of this range on.
     fn lowest(&self, range: VaRange) -> Option<UserVa> {
@@ -1807,7 +1889,8 @@ impl<S: Sys> Layout<S> {
                 }
                 let mut turns = Turns::of(start, mapping);
                 while let Some(turn) = turns.next(&self.front) {
-                    self.change_turn(turn, to.map_or(To::Gone, To::With), out)
+                    let to = to.map_or(To::Gone, |to| To::With(to, mapping.what.of_the_files(to)));
+                    self.change_turn(turn, to, out)
                 }
             }
         }
@@ -2928,13 +3011,20 @@ impl<S: Sys> Space<S> {
             self.gives_back_unused(at, me, &mut Pages(0))?
         }
         let theirs = self.share_all(at, me, goes)?;
-        let Theirs { mappings, front } = theirs;
+        let Theirs {
+            mappings,
+            front,
+            has_copies,
+        } = theirs;
         new.layout.write(at, me, |layout, _| {
             (layout.mappings, layout.front) = (mappings, front);
             if wrong!(AChildHoldsNothing) {
                 layout.front.named = Named::NOTHING
             }
         });
+        if has_copies && !wrong!(AChildAsksNoFile) {
+            new.asks_its_files(at, me)
+        }
         Ok(new)
     }
     /// The mappings for a new space, which has all our pages too.
@@ -2949,11 +3039,13 @@ impl<S: Sys> Space<S> {
             theirs: Theirs {
                 mappings: Map::new(),
                 front: Front::new(),
+                has_copies: false,
             },
             next: Some(Next::FIRST),
             goes,
             room: None,
             block_room: None,
+            list: None,
         };
         // The list is let go while the CPUs still flush.
         let flushes_alone = [wrong!(AForkFlushesAlone), wrong!(ForksGoTogether)].contains(&true);
@@ -3085,6 +3177,8 @@ impl<S: Sys> Space<S> {
                                 Goes::Too => true,
                                 Goes::StaysHere => wrong!(ACopyHasEveryMapping),
                             };
+                            let counts = goes || !wrong!(AForkPassesOverItsOwn);
+                            theirs.has_copies |= counts && mapping.what.has_copies();
                             if goes {
                                 theirs.mappings.insert(place, start, mapping.clone());
                             }
@@ -3099,8 +3193,10 @@ impl<S: Sys> Space<S> {
                         let goes = first_mapped(&theirs.mappings, nr.range()).is_some();
                         let mut next = nr.next();
                         if goes || wrong!(ACopyHasEveryBlock) {
-                            let (more, then) =
-                                self.copy_block(at, ours, theirs, &mut half.block_room, nr)?;
+                            let (more, then) = {
+                                let rooms = (&mut half.block_room, &mut half.list);
+                                self.copy_block(at, ours, theirs, rooms, nr)?
+                            };
                             steps += more;
                             next = then;
                         } else {
@@ -3146,7 +3242,7 @@ impl<S: Sys> Space<S> {
         at: &mut At<'_, LayoutL>,
         ours: &mut Layout<S>,
         theirs: &mut Theirs<S>,
-        block_room: &mut Option<BlockRoom<S>>,
+        (block_room, list): (&mut Option<BlockRoom<S>>, &mut Option<List<S>>),
         nr: BlockNr,
     ) -> Result<(usize, BlockNr), Stops<NoFork>> {
         let block = must(ours.front.blocks.get(&nr), NO_SLOT);
@@ -3156,6 +3252,30 @@ impl<S: Sys> Space<S> {
         } else {
             SLOTS / AT_ONCE
         };
+        let has_copies = theirs.has_copies && ours.has_copies_in(block, nr);
+        if has_copies && !wrong!(AChildSharesCopiesOfAFile) {
+            if block.settled().is_none() {
+                return Ok((self.settles_one(at, ours, nr), nr));
+            }
+            let place = match block_room.take() {
+                Some(place) => place,
+                None => Vacant::at_once(at).map_err(Lacks::List)?,
+            };
+            let new = match list.take() {
+                Some(list) => list,
+                None => match S::memory().frames.take_at_once(at) {
+                    Ok(frame) => List::new(frame),
+                    Err(why) => {
+                        *block_room = Some(place);
+                        return Err(Lacks::Copies(why).into());
+                    }
+                },
+            };
+            theirs
+                .owns(block, nr, place, new)
+                .map_err(|why| Stops::Ends(why.into()))?;
+            return Ok((steps + SLOTS / AT_ONCE, nr.next()));
+        }
         let ready = block.settled().is_some()
             && (!block.has_any_left_behind()
                 || block.list.is_shared()
@@ -3822,6 +3942,7 @@ impl<S: Sys> Space<S> {
             return Err(NotYet::Lacks(needs));
         }
         let is_first = !mapping.is_touched;
+        let may_be = mapping.what.of_the_files(rights);
         self.put_list(layout, page, &needs, has)
             .map_err(NotYet::has_enough_owners::<S>)?;
         // Nothing can fail from here on.
@@ -3829,6 +3950,7 @@ impl<S: Sys> Space<S> {
             layout.first_touch(start, access)
         }
         if let Does::Enter(frame, came) = does {
+            let rights = may_be;
             Self::enters(at, me, layout, (page, nearby, rights), (frame, came), has);
             return Ok(frame);
         }
@@ -3884,6 +4006,7 @@ impl<S: Sys> Space<S> {
             let before = Pages(index((turn.start.get() - start.get()) / PAGE as u64));
             file.those_there(at, first.behind(before), frames);
             let Layout { front, tables, .. } = layout;
+            front.covers(turn, frames);
             let block = must(front.blocks.get_mut(&BlockNr::of(turn.start)), NO_SLOT);
             tables.fill_files(turn, frames, rights, &mut block.names);
             tables.publish()
@@ -3904,7 +4027,9 @@ impl<S: Sys> Space<S> {
             let mut next = UserVa::new(0);
             while let Some(from) = next {
                 next = self.layout.write(at, me, |layout, at| {
-                    self.loses_some(at, layout, from, file, first)
+                    self.loses_some(at, layout, from, |_, _, its| {
+                        ptr::eq(its, file).then_some(first)
+                    })
                 });
                 if next.is_some() {
                     S::pauses(at)
@@ -3914,17 +4039,38 @@ impl<S: Sys> Space<S> {
         });
         must(done.ok(), "no kill ends this")
     }
-    /// The same for what lies in one block, or for so many mappings of other things. Says where it goes on.
+    /// This is a new child, which nobody else has yet. It may have got copies from its parent after a cut of their file had been here. So it asks
+    /// each such file how long it is, before the parent's `change` is free.
+    ///
+    /// A cut sets the length before it looks for memories, and this one is among them already. So either the cut finds the copies, or this does.
+    fn asks_its_files(&self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>) {
+        let mut next = UserVa::new(0);
+        while let Some(from) = next {
+            next = self.layout.write(at, me, |layout, at| {
+                self.loses_some(at, layout, from, |at, what, its| {
+                    what.has_copies().then(|| its.end(at))
+                })
+            });
+            if wrong!(AChildAsksOnce) {
+                break;
+            }
+            if next.is_some() {
+                S::pauses(at)
+            }
+        }
+    }
+    /// The same for what lies in one block, or for so many mappings of other things. Where a program has copies it's only so many pages, because
+    /// those go too, and wait for the flush. Says where it goes on.
     fn loses_some(
         &self,
         at: &mut At<'_, LayoutL>,
         layout: &mut Layout<S>,
         from: UserVa,
-        file: &Data<S>,
-        first: PageNr,
+        mut loses: impl FnMut(&mut At<'_, LayoutL>, &Mapped<S>, &Data<S>) -> Option<PageNr>,
     ) -> Option<UserVa> {
-        let (shown, next) = layout.shows_behind(from, file, first);
+        let (shown, next) = layout.shows_lost(from, |what, file| loses(at, what, file));
         let Some(shown) = shown else { return next };
+        let has_copies = (layout.at(shown.start)).is_some_and(|(_, its)| its.what.has_copies());
         let mut turns = Turns(Some(shown), AT_ONCE);
         let Some(turn) = turns.next(&layout.front) else {
             return UserVa::new(shown.end());
@@ -3932,8 +4078,25 @@ impl<S: Sys> Space<S> {
         let block = BlockNr::of(turn.start);
         let mut old = Shootdown::new(self);
         let mut next = Some(turn);
+        // Another mapping may begin in the same block, behind this one.
+        let mut ends = if wrong!(ACutSeesOneMappingInABlock) {
+            block.range().end()
+        } else {
+            shown.end().min(block.range().end())
+        };
         while let Some(turn) = next {
             layout.change_turn(turn, To::Gone, &mut old);
+            if has_copies {
+                let took = layout.front.take_out(turn, &mut old);
+                let has_all = matches!(took, Taken::Took | Taken::Nothing);
+                check(
+                    has_all,
+                    "PAGE: two programs have one list with copies of a file",
+                );
+                next = None;
+                ends = end_of(turn.start, turn.pages);
+                continue;
+            }
             next = turns
                 .next(&layout.front)
                 .filter(|next| BlockNr::of(next.start) == block)
@@ -3943,12 +4106,6 @@ impl<S: Sys> Space<S> {
             old.pretend()
         }
         old.release(at);
-        // Another mapping may begin in the same block, behind this one.
-        let ends = if wrong!(ACutSeesOneMappingInABlock) {
-            block.range().end()
-        } else {
-            shown.end().min(block.range().end())
-        };
         UserVa::new(ends)
     }
     /// Commits a prepared repair once `has` holds everything in `plan.needs`, and the page has a list of the space's own if it needs one.
@@ -4640,6 +4797,8 @@ impl From<NoMemory> for MapError {
 #[derive(Debug)]
 pub enum NoFork {
     NoMemory,
+    /// The container has [as many](crate::MostThreads) threads and processes as it may.
+    TooMany,
     Killed(Killed),
 }
 

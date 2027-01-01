@@ -1,0 +1,42 @@
+{
+  "program": "splice_into",
+  "arch": "aarch64",
+  "program_sha256": "3ec8b3e216d20eaf6449a9785338624835257b8e3f0d786516838ba565290b07",
+  "args": [
+    "sockets"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 215,
+  "stdout_sha256": "ba964d1991568dc0cb8843d026986a324aedc4db4ce604e9fe649e86a489c818",
+  "stdout": "into a stream of two sockets:\n  a line of six bytes 6\n    still in the pipe 0\n    at the other side come 6\ninto one of TCP over loopback:\n  a line of six bytes 6\n    still in the pipe 0\n    at the other side come 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "081d330c5906327f5f1994c1a0cd431937e2845707de926d5bdae2c97598f1c9",
+    "noticed": [
+      29,
+      57,
+      59,
+      63,
+      64,
+      76,
+      198,
+      199,
+      200,
+      201,
+      203,
+      204,
+      242
+    ],
+    "unnoticed": []
+  }
+}

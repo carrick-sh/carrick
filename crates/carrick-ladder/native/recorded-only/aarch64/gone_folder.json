@@ -1,0 +1,44 @@
+{
+  "program": "gone_folder",
+  "arch": "aarch64",
+  "program_sha256": "f69aa5169fac37acc90fe6b3298e74078272eed83a8539308236e4850186ccd8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1014,
+  "stdout_sha256": "27495d83fe4b23e162e9412fb5b513334e64a30394ed7d66554e238e52344c27",
+  "stdout": "its working folder is removed:\n  rmdir 0\n  getcwd -2\n  stat of . 0\n  stat of .. 2\n  open . 1\n  open .. 1\n  open a name -2\n  open a name from the descriptor -2\n  names in it -2\n  may one read . 0\n  make a file -2\n  make a file by .. 1\n  mkdir -2\n  mknod -2\n  symlink -2\n  link -2\n  rename into it -2\n  rename out of it -2\n  unlink -2\n  rmdir of . -22\n  rmdir of ../here -2\n  execve -2\n  chmod of . 0\n  utimensat of . 0\n  chdir to . 0\n  fchdir 0\nanother one gets its name:\n  make a file -2\n  make one in ../here 1\nthe folder above is removed too:\n  rmdir 0\n  getcwd -2\n  stat of . 0\n  stat of .. 0\n  open . 1\n  open .. 1\n  open a name -2\n  open a name from the descriptor -2\n  names in it -2\n  may one read . 0\n  make a file -2\n  make a file by .. -2\n  mkdir -2\n  mknod -2\n  symlink -2\n  link -2\n  rename into it -2\n  rename out of it -2\n  unlink -2\n  rmdir of . -22\n  rmdir of ../here -2\n  execve -2\n  chmod of . 0\n  utimensat of . 0\n  chdir to . 0\n  fchdir 0\n  chdir to .. 0\n  getcwd -2\n  chdir to .. 0\n  getcwd 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1bdf0b07cb88cf0ab9f8d52b63708df8d26a014307d1b9516fd02f9f67b34b92",
+    "noticed": [
+      17,
+      33,
+      34,
+      35,
+      36,
+      37,
+      48,
+      49,
+      50,
+      53,
+      56,
+      57,
+      61,
+      64,
+      79,
+      88,
+      221,
+      276
+    ],
+    "unnoticed": []
+  }
+}

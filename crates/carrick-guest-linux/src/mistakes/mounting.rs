@@ -10,4 +10,6 @@ carrick_wire::mistakes! {
     AFolderForAMountIsPrivate => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the folder on the way"];
     /// A mount without a place ends the launch as if there were no program.
     AMountThatIsNowhereIsNoProgram => ["carrick-guest-linux mounting::tests::a_mount_needs_a_folder" says "a mount on \"/nowhere\""];
+    /// There is no `/dev/shm`, so its folder in `/dev` has no end of its own and no device of its own.
+    NothingIsSharedInMemory => ["carrick-guest-linux devices::tests::each_is_in_dev" says "/dev/shm is a device of its own"];
 }

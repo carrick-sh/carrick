@@ -1,0 +1,45 @@
+{
+  "program": "siglongjmpaltstack",
+  "arch": "x86_64",
+  "program_sha256": "005288daa05b8770bbe4dc8d0031e7dac71dd324364df66c2baf17effa0629d5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 247,
+  "stdout_sha256": "8dbb23ad6daaf599c07704fc3f06f3fd38a5184a9e65b4ce50c9190b6b419304",
+  "stdout": "nobodys_page_jumped=true signal=11 code=1 its_address=true\nplain=SIGSEGV\nblocked=SIGSEGV\nbehind_the_end_jumped=true signal=7 code=2 its_address=true\njumped=true was_on=true\nstill_on_it=false\nanother_stack=0\nwas_on_the_other=true still_on_it=false\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "56ef4926a2bdb1c11920692dfdc35f9349aa4fa34230ddfcace468f1c6fe9607",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      14,
+      57,
+      61,
+      77,
+      87,
+      131,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      12
+    ]
+  }
+}

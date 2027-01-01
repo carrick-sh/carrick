@@ -381,7 +381,7 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
     match file.what() {
         What::Reading(reading) => Ok(reading.end.pipe()),
         What::Writing(writing) => Ok(writing.end.pipe()),
-        What::Null(_)
+        What::Device(..)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)

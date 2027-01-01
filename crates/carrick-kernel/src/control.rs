@@ -50,9 +50,7 @@ pub(crate) fn control<S: Sys>(
         let (verb, command, payload) = read(at, &buffer, len);
         if verb == Verb::Stop {
             kernel.end_all(at);
-            // Whoever still leaves may leave something for that thread.
-            let have_left = kernel.waits_for_the_last(at, me);
-            return kernel.rests.is_over(at, have_left);
+            return kernel.ends_the_rests(at, me);
         }
         if verb == Verb::Kill {
             // Before the next question: that tells the host that it's done.
@@ -214,6 +212,8 @@ fn try_to_launch<S: Sys>(
         payload,
         stdio: stdio.clone(),
         image,
+        // The host has no word for it yet.
+        most_threads: None,
     };
     kernel.launch(at, command.personality, what)
 }

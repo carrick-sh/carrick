@@ -1,0 +1,43 @@
+{
+  "program": "memfdcreate",
+  "arch": "x86_64",
+  "program_sha256": "196bec26ee526156f58c44e68fd03b181c3c4583927a9a2daa25db9884fb7d89",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 373,
+  "stdout_sha256": "ae23a837dcce9db4520191b0b8984c9c4695d7ec7fdb64287996dc18af0e20d9",
+  "stdout": "plain_closes_at_an_exec=false\nplain_len=0 names=0\nplain_kind=100000\nplain_has_them=true\ncloexec_closes_at_an_exec=true\ncloexec_len=0 names=0\ncloexec_kind=100000\ncloexec_has_them=true\nsealing_closes_at_an_exec=false\nsealing_len=0 names=0\nsealing_kind=100000\nsealing_has_them=true\nbad_flag_einval=true\nnull_name_efault=true\nname_of_250_einval=true\nname_of_249_goes_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "501bdd35f0a9fad1257c98960d6993f68631ae0407cfb61f6355bf41ffc74b31",
+    "noticed": [
+      1,
+      3,
+      5,
+      7,
+      9,
+      10,
+      13,
+      17,
+      72,
+      158,
+      319
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

@@ -1454,6 +1454,11 @@ pub enum BuildError {
         arch: TargetArch,
         reason: String,
     },
+    /// It names a file of whoever has built it, so nobody else gets the same bytes.
+    NamesItsBuilder {
+        program: &'static str,
+        arch: TargetArch,
+    },
 }
 
 impl From<io::Error> for BuildError {
@@ -1628,9 +1633,14 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
                     stderr: String::from_utf8_lossy(&ran.stderr).into_owned(),
                 });
             }
-            Ok(fs::read(
-                target.join(arch.musl()).join("release").join(spec.name),
-            )?)
+            let built = fs::read(target.join(arch.musl()).join("release").join(spec.name))?;
+            if names_its_builder(&built) {
+                return Err(BuildError::NamesItsBuilder {
+                    program: spec.name,
+                    arch,
+                });
+            }
+            Ok(built)
         }
         ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => {
             let file_name = format!("{}.rs", spec.name);
@@ -1655,6 +1665,13 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
             Ok(at_4m)
         }
     }
+}
+
+/// A function of a crate that we depend on, such as `libc::FD_SET`, has its own file in its words for a panic, and that stands in Cargo's folder of whoever
+/// builds. The standard library's files have the same names everywhere.
+fn names_its_builder(program: &[u8]) -> bool {
+    const IN_CARGOS_FOLDER: &[u8] = b"/registry/src/";
+    (program.windows(IN_CARGOS_FOLDER.len())).any(|part| part == IN_CARGOS_FOLDER)
 }
 
 const TOOLCHAIN_TOML: &str = include_str!("../../../rust-toolchain.toml");
@@ -1797,6 +1814,14 @@ mod tests {
     use super::*;
     use crate::facts::Due;
     use std::ffi::OsStr;
+
+    #[test]
+    fn a_program_that_names_its_builder_is_noticed() {
+        let name = |path: &str| names_its_builder(format!("ELF {path} index").as_bytes());
+        assert!(name("/a/cargo/registry/src/index/libc-0.2/src/lib.rs"));
+        assert!(!name("/rustc/0123/library/core/src/fmt/mod.rs"));
+        assert!(!names_its_builder(b"/registry"))
+    }
 
     /// Those that no case has on a CPU where they should lack something, and those that are there twice.
     fn for_nothing(list: &[(&'static str, Lacks)]) -> Vec<&'static str> {
