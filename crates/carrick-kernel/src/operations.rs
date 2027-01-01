@@ -145,7 +145,7 @@ impl<S: Sys, E: OpEnd<S>> Thing<Ops<E>, S> for Watches<S, E> {
             }
             Watches::Side(row) => {
                 let awaits = row.awaits(at, awaits);
-                row.side.end.enrols(at, entry, awaits)
+                (row.side.end).enrols::<_, _, ToTheEnd>(at, entry, awaits)
             }
         }
     }
@@ -798,14 +798,22 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
 /// operation is next, and what has ended it, is the row's to say.
 ///
 /// It's a type and no `dyn`: an entry has its [`Places`](Self::Places) inside, and those know the gate that they are for. A program has one hidden
-/// thread, so its personality has one such type, whatever its programs have operations at.
+/// thread, so its personality has one such type, whatever its programs have operations at. If that is more than pipes, it's an enum of them, and
+/// hands each call on.
+/// **All this is for moving bytes:** an operation has memory and a count. To accept or to connect is no such move, and stays out.
 pub trait OpEnd<S: Sys>: Sized + Send + Sync + 'static {
     /// Where an entry waits for this end.
     type Places: Default + Send + Sync;
     /// Is there something to be had? The end of the other side counts too.
     fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight;
-    /// The entry waits here from now on, in its [`Places::end`]. It looks in the same hold, and goes by what [`looks`](Self::looks) says.
-    fn enrols<H: Level>(&self, at: &mut At<'_, H>, entry: &Ref<One<S, Self>>, awaits: Awaits);
+    /// The entry waits here from now on, in the place to which `W` leads. It looks in the same hold, and goes by what [`looks`](Self::looks) says.
+    /// Whose entry it is says `K`, and that may be one for more ends than this.
+    fn enrols<H: Level, K: Kind<S>, W: Way<K, S, Self::Places>>(
+        &self,
+        at: &mut At<'_, H>,
+        entry: &Ref<Entry<K, S>>,
+        awaits: Awaits,
+    );
     /// It doesn't any more, if it did.
     fn withdraws<H: Level>(&self, at: &mut At<'_, H>, places: &Self::Places);
     /// Shows [the idle check](AllIdle::look) the entry's place.
@@ -816,6 +824,18 @@ pub trait OpEnd<S: Sys>: Sized + Send + Sync + 'static {
     fn tries(&self, here: &mut Here<'_, '_, S>, what: What<'_, S>) -> Tried;
     /// The last handle has gone, nobody tries, and nobody will. It's said once.
     fn closes(&self, at: &mut At<'_, Drain>);
+}
+/// The way from an entry to the place that one end has in it. An enum of several ends has a place for each, and gives each the way to its own. It's a
+/// type, because a gate keeps a plain `fn`, and that can't remember which way it was made of.
+pub trait Way<K: Kind<S>, S: Sys, P> {
+    fn place(entry: &Entry<K, S>) -> &P;
+}
+/// To [`Places::end`].
+struct ToTheEnd;
+impl<S: Sys, E: OpEnd<S>> Way<Ops<E>, S, E::Places> for ToTheEnd {
+    fn place(entry: &One<S, E>) -> &E::Places {
+        &entry.places.end
+    }
 }
 /// What it's worth if only a part of an operation is done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

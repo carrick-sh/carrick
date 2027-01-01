@@ -1,10 +1,10 @@
 //! An end of a pipe as one that programs have operations at. The pipe has learnt nothing new for it.
-use super::{APart, AllOperations, Failed, Here, One, OpEnd, Side, SoFar, Tried, What};
+use super::{APart, AllOperations, Failed, Here, OpEnd, Side, SoFar, Tried, Way, What};
 #[cfg(carrick_planted)]
 use crate::operations::By;
 use crate::{
     AllIdle, Finding, StreamEnd,
-    lookout::{Awaits, Sight, There},
+    lookout::{Awaits, Entry, Kind, Sight, There},
     pipe::{self, Begins, Counts, End, Moved, Reader, Seen, Sees, Writer},
 };
 use carrick_mem::{Ref, Sys, TakeError};
@@ -23,17 +23,24 @@ impl<S: Sys> Side<S> {
         from: &'static AllOperations<S>,
         end: &Reader<S>,
     ) -> Result<Ref<Side<S>>, TakeError> {
-        Side::new(at, from, PipeEnd::Reads(end.for_its_side()))
+        Side::new(at, from, PipeEnd::reads(end))
     }
     pub fn writes<H: MayAllocate>(
         at: &mut At<'_, H>,
         from: &'static AllOperations<S>,
         end: &Writer<S>,
     ) -> Result<Ref<Side<S>>, TakeError> {
-        Side::new(at, from, PipeEnd::Writes(end.for_its_side()))
+        Side::new(at, from, PipeEnd::writes(end))
     }
 }
 impl<S: Sys> PipeEnd<S> {
+    /// For a [`Side`]. That closes the end from now on, and its open file never does. So it is with [`writes`](Self::writes).
+    pub fn reads(end: &Reader<S>) -> Self {
+        PipeEnd::Reads(end.for_its_side())
+    }
+    pub fn writes(end: &Writer<S>) -> Self {
+        PipeEnd::Writes(end.for_its_side())
+    }
     fn sees(&self) -> Sees<S> {
         match self {
             PipeEnd::Reads(end) => end.sees(),
@@ -46,9 +53,14 @@ impl<S: Sys> OpEnd<S> for PipeEnd<S> {
     fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight {
         self.sees().look(at).sight(Counts::All)
     }
-    fn enrols<H: Level>(&self, at: &mut At<'_, H>, entry: &Ref<One<S, Self>>, awaits: Awaits) {
+    fn enrols<H: Level, K: Kind<S>, W: Way<K, S, Self::Places>>(
+        &self,
+        at: &mut At<'_, H>,
+        entry: &Ref<Entry<K, S>>,
+        awaits: Awaits,
+    ) {
         let awaits = pipe::Awaits::new(Counts::All, awaits);
-        (self.sees()).enrol(at, entry, |one: &One<S, Self>| &one.places.end, awaits)
+        self.sees().enrol(at, entry, W::place, awaits)
     }
     fn withdraws<H: Level>(&self, at: &mut At<'_, H>, places: &Self::Places) {
         self.sees().withdraw(at, places)

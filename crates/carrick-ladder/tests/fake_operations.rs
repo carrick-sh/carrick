@@ -4,10 +4,11 @@
 //! Where two CPUs meet, `model/operations.rs` of the kernel tries all orders. `kernel_operations.rs` has them on real CPUs.
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
-    finishes,
+    AllIdle, Finding, finishes,
+    lookout::{Awaits, Entry, Kind, Sight},
     operations::{
-        AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun, OpNr, Operations, Pieces,
-        Side, Why,
+        APart, AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun, OpEnd, OpNr,
+        Operations, Pieces, PipeEnd, Side, Tried, Way, What, Why,
     },
     pipe::{Begins, Moved, Pipes, Reader, Writer},
     shown::Rests,
@@ -20,8 +21,9 @@ use carrick_ladder::{
 use carrick_mem::{
     Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Tally, Transfer, UserRange, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, Top};
+use carrick_sync::{At, Current, Drain, Level, Top};
 use carrick_wire::{Count, Racy};
+use std::marker::PhantomData;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// At so many sides may the programs of a container have operations here.
@@ -142,13 +144,13 @@ impl<'b> Program<'_, 'b> {
         let put = its.put(self.at, self.me, &Racy::of(bytes));
         put.expect("there is memory")
     }
-    fn goes(&mut self, side: Ref<Side<Fake>>) {
+    fn goes<E: OpEnd<Fake>>(&mut self, side: Ref<Side<Fake, E>>) {
         Side::the_last_handle_goes(side, &mut self.at.lend());
         finishes::<Fake>(&mut self.at.lend());
         self.drains()
     }
     /// The program ends, or whoever stands for it.
-    fn ends(&mut self, all: Ref<Operations<Fake>>) {
+    fn ends<E: OpEnd<Fake>>(&mut self, all: Ref<Operations<Fake, E>>) {
         all.lets_go(self.at);
         drop(all);
         self.drains()
@@ -609,4 +611,106 @@ fn makes_one(
     program.goes(side);
     other.close(&mut program.at.lend());
     None
+}
+
+/// What a personality has whose programs have operations at more than pipes: one type for all of them, with a place for each. Here there is only the
+/// pipe.
+enum AnyEnd {
+    OfAPipe(PipeEnd<Fake>),
+}
+type OfThePipe = <PipeEnd<Fake> as OpEnd<Fake>>::Places;
+#[derive(Default)]
+struct AnyPlaces {
+    /// Whatever another end would have.
+    _another: u64,
+    pipe: OfThePipe,
+}
+struct ToThePipe<W>(PhantomData<W>);
+impl<K: Kind<Fake>, W: Way<K, Fake, AnyPlaces>> Way<K, Fake, OfThePipe> for ToThePipe<W> {
+    fn place(entry: &Entry<K, Fake>) -> &OfThePipe {
+        &W::place(entry).pipe
+    }
+}
+impl OpEnd<Fake> for AnyEnd {
+    type Places = AnyPlaces;
+    fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight {
+        let AnyEnd::OfAPipe(end) = self;
+        end.looks(at)
+    }
+    fn enrols<H: Level, K: Kind<Fake>, W: Way<K, Fake, AnyPlaces>>(
+        &self,
+        at: &mut At<'_, H>,
+        entry: &Ref<Entry<K, Fake>>,
+        awaits: Awaits,
+    ) {
+        let AnyEnd::OfAPipe(end) = self;
+        end.enrols::<_, _, ToThePipe<W>>(at, entry, awaits)
+    }
+    fn withdraws<H: Level>(&self, at: &mut At<'_, H>, places: &AnyPlaces) {
+        let AnyEnd::OfAPipe(end) = self;
+        end.withdraws(at, &places.pipe)
+    }
+    fn audits(&self, idle: &mut AllIdle<'_, Fake>, places: &AnyPlaces) -> Result<(), Finding> {
+        let AnyEnd::OfAPipe(end) = self;
+        end.audits(idle, &places.pipe)
+    }
+    fn a_part(&self) -> APart {
+        let AnyEnd::OfAPipe(end) = self;
+        end.a_part()
+    }
+    fn tries(&self, here: &mut Here<'_, '_, Fake>, what: What<'_, Fake>) -> Tried {
+        let AnyEnd::OfAPipe(end) = self;
+        end.tries(here, what)
+    }
+    fn closes(&self, at: &mut At<'_, Drain>) {
+        let AnyEnd::OfAPipe(end) = self;
+        end.closes(at)
+    }
+}
+/// A personality can put the pipe into a type of its own, from outside of the kernel's crate. A read waits there, a write at the same kind of side
+/// ends it, and a second one hears that nobody writes any more.
+#[test]
+fn a_pipe_may_be_one_of_several_kinds_of_end() {
+    once(
+        "a_pipe_may_be_one_of_several_kinds_of_end",
+        8 << 20,
+        |program| {
+            static FROM: OnceLock<AllOperations<Fake, AnyEnd>> = OnceLock::new();
+            static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
+            let (reader, writer) = program.pipe();
+            let Program { at, me, by, .. } = program;
+            let from =
+                FROM.get_or_init(|| AllOperations::new(at, &RESTS, 8).expect("there is memory"));
+            let all = Operations::new(at, me, from, by.clone()).expect("there is memory");
+            let ends = [PipeEnd::reads(&reader), PipeEnd::writes(&writer)];
+            let [reads, writes] = ends.map(|end| {
+                let side = Side::new(program.at, from, AnyEnd::OfAPipe(end));
+                side.expect("there is memory")
+            });
+            let begins = |program: &mut Program, name, side| {
+                let name = program.hears(name);
+                let piece = program.range(0, 1);
+                let memory = Pieces::one(program.at, piece).expect("there is memory");
+                let new = all
+                    .operation(program.at, memory, name)
+                    .expect("there is room");
+                all.begins(&mut program.here(), side, new)
+                    .expect("one operation")
+            };
+            begins(program, 1, &reads);
+            begins(program, 2, &reads);
+            assert_eq!(heard(), [], "nothing is there");
+            begins(program, 3, &writes);
+            let done = |bytes, why| HowItEnds { bytes, why };
+            assert_eq!(heard(), [(3, done(1, Why::Done))]);
+            program.drains();
+            assert!(all.a_round(&mut program.here()));
+            assert_eq!(heard(), [(1, done(1, Why::Done))]);
+            program.goes(writes);
+            assert!(all.a_round(&mut program.here()));
+            assert_eq!(heard(), [(2, done(0, Why::NobodyIsThere))]);
+            program.goes(reads);
+            program.ends(all)
+        },
+    )
 }
