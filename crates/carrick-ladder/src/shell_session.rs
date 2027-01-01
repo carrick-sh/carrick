@@ -508,14 +508,27 @@ pub fn encrypt_stopped_line(line: &LineId, key: &Path) -> io::Result<String> {
     Ok(format!("{STOPPED_ENCRYPTED_PREFIX}{}", base64.trim_end()))
 }
 
+/// Classifies a line that exceeded its hang limit based on whether the kernel answered `kill`.
+pub fn timeout_status(kill_answered: bool) -> RunStatus {
+    if kill_answered || wrong!(ShellUnansweredKillIsTimeout) {
+        RunStatus::Timeout
+    } else {
+        RunStatus::KernelStop
+    }
+}
+
+/// Whether the kept file for the next night may be written.
+pub fn should_write_kept(stopped_lines: &[LineId]) -> bool {
+    stopped_lines.is_empty() || wrong!(ShellKeptWrittenWithHiddenLines)
+}
+
 /// Renders the public nightly log:
-/// 1. `NEW` and `GONE` first (or a note when there is no previous list yet).
-/// 2. Full sorted list of missing calls / error messages.
-/// 3. Non-failure section: `works, but asked for something that is missing`.
-/// 4. Kernel stops: ONLY `N lines aren't shown here` plus encrypted identifiers (never plaintext).
+/// - If any line is left out, prints ONLY `N lines aren't shown here` and the encrypted lines.
+/// - Otherwise prints `NEW` and `GONE` first, then the sorted missing-items list, then
+///   `Works, but asked for something that is missing`.
 ///
 /// # Errors
-/// Returns an error if a kernel stop occurred and encryption fails (or no public key was provided).
+/// Returns an error if a line is left out and encryption fails (or no public key was provided).
 pub fn format_public_log(
     diff: &NightDiff,
     tonight: &NightReport,
@@ -524,6 +537,26 @@ pub fn format_public_log(
 ) -> io::Result<String> {
     use std::fmt::Write as _;
     let mut out = String::new();
+
+    if !stopped_lines.is_empty() && !wrong!(ShellListShownWithHiddenLines) {
+        let _ = writeln!(out, "{} lines aren't shown here", stopped_lines.len());
+        if wrong!(ShellStopShownInPublicLog) {
+            for line in stopped_lines {
+                let _ = writeln!(out, "  stopped: {line}");
+            }
+        } else {
+            let key_path = key.ok_or_else(|| {
+                io::Error::other(
+                    "a line is left out, and no --key public key was given to encrypt it",
+                )
+            })?;
+            for line in stopped_lines {
+                let encrypted = encrypt_stopped_line(line, key_path)?;
+                let _ = writeln!(out, "{encrypted}");
+            }
+        }
+        return Ok(out);
+    }
 
     if !diff.has_previous {
         let _ = writeln!(

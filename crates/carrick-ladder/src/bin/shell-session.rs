@@ -8,13 +8,14 @@
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use carrick::{LaunchSpec, Machine, Stdin, Stdio, System};
-    use carrick_bare::build_kernel;
+    use carrick_bare::{GUEST_PROFILE, build_kernel_as};
     use carrick_ladder::{
         images::Official,
         programs::TargetArch,
         shell_session::{
             ImageName, LineId, LineRun, NightReport, RunStatus, SessionLine,
-            check_docker_consistency, diff_nights, format_public_log, lines_for, summarize,
+            check_docker_consistency, diff_nights, format_public_log, lines_for, should_write_kept,
+            summarize, timeout_status,
         },
     };
     use carrick_linux::Container;
@@ -417,7 +418,7 @@ fn main() -> std::process::ExitCode {
     }
 
     // 2. Build kernel once and run each image's session on carrick (unmodified packed image).
-    let kernel_bytes = build_kernel("carrick-ladder", "kernel-test");
+    let kernel_bytes = build_kernel_as(GUEST_PROFILE, "carrick-ladder", "kernel-test");
     let start_machine = || -> Result<Machine, String> {
         let kernel = System::from_kernel_file(kernel_bytes.clone());
         Machine::builder(kernel)
@@ -531,16 +532,15 @@ fn main() -> std::process::ExitCode {
                 Err(RunStatus::Timeout) => {
                     let (running, stdin, _, out_buf, err_buf) = sh_state.take().expect("sh state");
                     drop(stdin);
-                    let killed =
+                    let kill_answered =
                         running.kill(Duration::from_secs(10)).is_ok() && running.wait().is_ok();
-                    if !killed {
-                        // Machine stopped answering; restart it cleanly for the next line.
+                    if !kill_answered {
                         machine = None;
                     }
                     carrick_results.insert(
                         LineId::new(img, line.id),
                         LineRun {
-                            status: RunStatus::Timeout,
+                            status: timeout_status(kill_answered),
                             stdout: out_buf,
                             stderr: err_buf,
                             unknown_calls,
@@ -587,7 +587,9 @@ fn main() -> std::process::ExitCode {
     };
     print!("{log}");
 
-    if let Some(path) = &write_path {
+    if let Some(path) = &write_path
+        && should_write_kept(&stopped_lines)
+    {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {

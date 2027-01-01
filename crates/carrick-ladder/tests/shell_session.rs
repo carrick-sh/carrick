@@ -5,9 +5,9 @@
 use carrick_ladder::{
     folder::Folder,
     shell_session::{
-        ImageName, LineId, LineRun, NightReport, OAEP_PADDING, RunStatus, SESSION,
+        GapEntry, ImageName, LineId, LineRun, NightReport, OAEP_PADDING, RunStatus, SESSION,
         STOPPED_ENCRYPTED_PREFIX, check_docker_consistency, diff_nights, format_public_log,
-        lines_for, run_openssl, summarize,
+        lines_for, run_openssl, should_write_kept, summarize, timeout_status,
     },
 };
 use std::{
@@ -116,7 +116,7 @@ fn kernel_stop_is_never_shown_in_public_log() {
     );
     assert!(
         !log.contains("secret_crash_trigger"),
-        "stopped line id must not appear in public log:\n{log}"
+        "the log tells which line is left out:\n{log}"
     );
 
     // Decrypt the encrypted line with the private key to verify round-trip.
@@ -250,6 +250,104 @@ fn night_diff_puts_new_and_gone_first_and_sorts_gaps_by_count() {
     assert!(
         new_pos < list_pos && gone_pos < list_pos,
         "NEW and GONE must come before the long list:\n{log}"
+    );
+}
+
+#[test]
+fn hidden_line_leaves_nothing_else_in_log() {
+    let room = Folder::new("shell-hidden-only").expect("folder");
+    let priv_key = room.join("priv.pem");
+    let pub_key = room.join("pub.pem");
+    assert!(
+        Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+            ])
+            .arg(&priv_key)
+            .status()
+            .expect("openssl genpkey")
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args(["pkey", "-in"])
+            .arg(&priv_key)
+            .args(["-pubout", "-out"])
+            .arg(&pub_key)
+            .status()
+            .expect("openssl pubout")
+            .success()
+    );
+
+    let line_a = LineId::new(ImageName::Debian, "line_a");
+    let line_b = LineId::new(ImageName::Alpine, "line_b");
+    let mut docker = BTreeMap::new();
+    let mut carrick = BTreeMap::new();
+    docker.insert(line_a.clone(), ok_run("ok\n"));
+    docker.insert(line_b.clone(), ok_run("ok\n"));
+    carrick.insert(
+        line_a.clone(),
+        LineRun {
+            status: RunStatus::KernelStop,
+            stdout: String::new(),
+            stderr: String::new(),
+            unknown_calls: 0,
+        },
+    );
+    carrick.insert(
+        line_b.clone(),
+        LineRun {
+            status: RunStatus::Exited(1),
+            stdout: String::new(),
+            stderr: "err: Read-only file system\n".to_owned(),
+            unknown_calls: 0,
+        },
+    );
+
+    let previous = NightReport {
+        gaps: vec![GapEntry {
+            key: "Read-only file system".to_owned(),
+            stopped: vec![line_a.clone(), line_b.clone()],
+            unknown_calls: 0,
+        }],
+        works_with_unknown: Vec::new(),
+        stopped_count: 0,
+    };
+
+    let (tonight, hidden) = summarize(&docker, &carrick);
+    let diff = diff_nights(Some(&previous), &tonight);
+    let log = format_public_log(&diff, &tonight, &hidden, Some(&pub_key)).expect("log");
+
+    assert!(log.contains("1 lines aren't shown here"), "{log}");
+    for forbidden in ["NEW:", "GONE:", "Missing calls", "line_a", "line_b"] {
+        assert!(
+            !log.contains(forbidden),
+            "the log tells which line is left out (found `{forbidden}`):\n{log}"
+        );
+    }
+}
+
+#[test]
+fn unanswered_kill_counts_as_hidden() {
+    assert_eq!(timeout_status(true), RunStatus::Timeout);
+    assert_eq!(
+        timeout_status(false),
+        RunStatus::KernelStop,
+        "the log tells which line is left out"
+    );
+}
+
+#[test]
+fn kept_file_is_not_written_with_hidden_lines() {
+    assert!(should_write_kept(&[]));
+    assert!(
+        !should_write_kept(&[LineId::new(ImageName::Debian, "line_a")]),
+        "the log tells which line is left out"
     );
 }
 
