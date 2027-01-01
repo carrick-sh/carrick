@@ -31,12 +31,12 @@ use std::{
 
 const START: u64 = 1 << 21;
 /// A program's memory, from which bytes come.
-struct Program {
+pub struct Program {
     space: Ref<Space<Fake>>,
-    pages: Pages,
+    pub pages: Pages,
 }
 impl Program {
-    fn new(cx: &mut Cx<'_, '_, '_>, pages: Pages) -> Program {
+    pub fn new(cx: &mut Cx<'_, '_, '_>, pages: Pages) -> Program {
         let space = Space::new(cx.at).expect("there is memory");
         let all = VaRange {
             start: UserVa::new(START).expect("an address of a program"),
@@ -49,7 +49,7 @@ impl Program {
         map_pages(&space, cx.at, cx.me, all, rights).expect("there is memory");
         Program { space, pages }
     }
-    fn writes(
+    pub fn writes(
         &self,
         cx: &mut Cx<'_, '_, '_>,
         file: &Node,
@@ -81,13 +81,13 @@ impl Program {
     }
 }
 /// A new time for what is written.
-fn written(n: i64) -> NewTimes {
+pub fn written(n: i64) -> NewTimes {
     NewTimes {
         written: Some(WallTime(n)),
         ..NewTimes::default()
     }
 }
-const END: (WriteAt, NewTimes) = (
+pub const END: (WriteAt, NewTimes) = (
     WriteAt::End,
     NewTimes {
         made: None,
@@ -97,10 +97,10 @@ const END: (WriteAt, NewTimes) = (
     },
 );
 impl Cx<'_, '_, '_> {
-    fn cuts(&mut self, file: &Node, to: u64, times: NewTimes) -> (Option<SeenCut>, bool) {
+    pub fn cuts(&mut self, file: &Node, to: u64, times: NewTimes) -> (Option<SeenCut>, bool) {
         self.cuts_if(file, (to, times), Ok(()))
     }
-    fn cuts_if(
+    pub fn cuts_if(
         &mut self,
         file: &Node,
         to: (u64, NewTimes),
@@ -123,7 +123,7 @@ impl Cx<'_, '_, '_> {
     fn when_written(&mut self, file: &Node) -> WallTime {
         self.attr(file).expect("it's there").times.written
     }
-    fn space(&mut self, tree: &Node) -> TreeSize {
+    pub fn space(&mut self, tree: &Node) -> TreeSize {
         let by = &Asker::nobody(self.me);
         tree.whole_tree(self.at, by, Until::default())
             .expect("it's there")

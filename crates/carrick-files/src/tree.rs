@@ -13,7 +13,7 @@ use crate::{
 };
 use carrick_mem::{AccessError, Array, Bytes, MemObject, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
+    At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
 };
 use carrick_wire::{Racy, stop};
 use core::{any::Any, ops::ControlFlow};
@@ -496,6 +496,11 @@ impl From<FileEnd> for ChangeEnd {
         ChangeEnd::File(why)
     }
 }
+impl From<Ended> for ChangeEnd {
+    fn from(why: Ended) -> ChangeEnd {
+        ChangeEnd::File(FileEnd::Ended(why))
+    }
+}
 impl From<TakeError> for ChangeEnd {
     fn from(why: TakeError) -> ChangeEnd {
         ChangeEnd::File(why.into())
@@ -910,6 +915,21 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
+    /// Somebody opens a [kept](Self::ask) file for writing. **From here on it has bytes that may change:** only then may anybody [write](Self::write) to it, or
+    /// ask for an [object](Self::object) that may be written. Whoever [cuts](Self::cut) it has the same.
+    ///
+    /// A layer copies the file here, and only the first time. That may find no room, a damaged image or a kill, and then nothing has changed. So it comes
+    /// once nothing else can go wrong. `times` are for that first time: on Linux a file has changed by it.
+    ///
+    /// Nobody may leave it out, or a tree over another one would lose a write.
+    fn for_writing(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        times: &SaysTimes<'_>,
+        until: Until,
+    ) -> Result<(), ChangeEnd>;
     /// Writes what `from` has, one after the other, and says how much is in. That is less only if something came in the way, and an error only if
     /// nothing is in.
     ///

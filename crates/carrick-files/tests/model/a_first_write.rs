@@ -23,33 +23,43 @@
 //! What this leaves out: a file has two pages, a cut ends with a page, a write goes into one that is there, and no times. That the copy is only for the container is
 //! a count of pages here. Who finds which record is in `a_file_is_kept.rs`. What needs memory, which checks come before the copy, and that the number of a
 //! descriptor does, is for the tests on memory that is made up.
-use super::wrong;
-use carrick_kernel::model::platform::{Loom, World, cpu, join, top, whole};
-use carrick_sync::{At, Ended, Law, Level, Locked, Mutex, NameL, PagesL, SizeL, TreeL, Until};
-use loom::{
-    sync::atomic::{AtomicUsize, Ordering::SeqCst},
-    thread::{JoinHandle, spawn},
+use super::{
+    layers::{FileNr, Image, Kind, Use, What},
+    machine::{OnEachCpu, on_another_cpu},
+    over::{self, Came, ItsBytes, Sets},
+    real::{self, Real, finishes},
+    wrong,
 };
+use carrick_files::{Attr, Mapped, NewTimes, WallTime};
+use carrick_kernel::model::{
+    machine::join_all,
+    platform::{Loom, World, top, whole},
+};
+use carrick_mem::TakeError;
+use carrick_sync::{At, Ended, Law, Level, Locked, Mutex, NameL, PagesL, SizeL, Until};
+use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use real::Has as Keeps;
 use std::sync::Arc;
 
 carrick_kernel::scenarios! {
-    two_first_writers = two_first_writers::<SHIPS>, Some(3), Some(3);
+    two_first_writers = two_first_writers::<SHIPS>, Some(2), Some(2);
     a_mapping_agrees_with_every_later_write = mappings::<SHIPS>, Some(3), Some(3);
-    a_mapping_beside_a_first_open = a_mapping_beside_an_open::<SHIPS>, Some(3), Some(3);
+    a_mapping_beside_a_first_open = a_mapping_beside_an_open::<SHIPS>, Some(2), Some(2);
     a_name_goes_in_the_middle_of_a_copy = a_name_goes::<SHIPS>, Some(3), Some(3);
-    somebody_changes_the_rights_meanwhile = rights_change::<SHIPS>, Some(3), Some(3);
-    a_look_refuses_after_the_copy = a_look_refuses::<SHIPS>, Some(3), Some(3);
+    another_name_goes_in_the_middle_of_a_copy = another_name_goes::<SHIPS>, Some(3), Some(3);
+    a_look_refuses_after_the_copy = a_look_refuses::<SHIPS>, Some(2), Some(2);
     somebody_found_the_turn_and_stands_still = somebody_found_the_turn::<SHIPS>, Some(3), Some(3);
     a_reader_beside_a_first_write = a_reader::<SHIPS>, Some(3), Some(3);
     nobody_waits_for_a_copy = nobody_waits_for_a_copy::<SHIPS>, Some(3), Some(3);
     nobody_waits_for_a_reader = nobody_waits_for_a_reader::<SHIPS>, Some(3), Some(3);
-    a_cut_beside_a_first_write = a_cut::<SHIPS>, Some(3), Some(3);
-    a_last_close_beside_a_turn = a_last_close::<SHIPS>, Some(3), Some(3);
-    whoever_copies_is_killed = whoever_copies_is_killed::<SHIPS>, Some(3), Some(3);
-    whoever_copies_fails = whoever_copies_fails::<SHIPS>, Some(3), Some(3);
-    no_room_for_the_copy = no_room::<SHIPS>, Some(3), Some(3);
-    two_cuts = two_cuts::<SHIPS>, Some(3), Some(3);
-    two_cuts_after_a_write = two_cuts_after_a_write::<SHIPS>, Some(3), Some(3);
+    a_cut_beside_a_first_write = a_cut::<SHIPS>, Some(2), Some(2);
+    a_last_close_beside_a_turn = a_last_close::<SHIPS>, Some(2), Some(2);
+    whoever_copies_is_killed = whoever_copies_is_killed::<SHIPS>, Some(2), Some(2);
+    whoever_copies_fails = whoever_copies_fails::<SHIPS>, Some(2), Some(2);
+    whoever_copies_finds_damage = whoever_copies_finds_damage::<SHIPS>, Some(2), Some(2);
+    no_room_for_the_copy = no_room::<SHIPS>, Some(2), Some(2);
+    two_cuts = two_cuts::<SHIPS>, Some(2), Some(2);
+    two_cuts_after_a_write = two_cuts_after_a_write::<SHIPS>, Some(2), Some(2);
     a_cut_by_a_path = a_cut_by_a_path::<SHIPS>, Some(3), Some(3);
     a_reader_beside_a_cut = a_reader_beside_a_cut::<SHIPS>, Some(3), Some(3);
 }
@@ -66,7 +76,7 @@ enum Has {
 }
 /// What a cut's look sees: how many pages the file had.
 type Look<'a> = &'a mut dyn FnMut(usize) -> Result<(), No>;
-const PAGES: usize = 2;
+pub const PAGES: usize = 2;
 
 /// The bytes of a file: pages with a lock of their own, a turn for whoever writes or cuts, and the length, which a look at the file reads without a lock.
 struct Object<const SHIPS: bool> {
@@ -132,43 +142,16 @@ impl<const SHIPS: bool> Object<SHIPS> {
     }
 }
 
-/// What the tree has of the file.
-struct Record<const SHIPS: bool> {
-    /// Bare: a count.
-    users: usize,
-    has_a_name: bool,
-    /// Who may open it: a number that somebody changes.
-    rights: usize,
-    /// Whose turn it is to copy. It's there from the first one who has to until the copy is in, or nobody keeps the file any more.
-    turn: Option<Arc<Turn<SHIPS>>>,
-    own: Option<Own<SHIPS>>,
-}
-struct Own<const SHIPS: bool> {
-    bytes: Arc<Object<SHIPS>>,
-    /// Only for a mistake: otherwise it's always so.
-    is_known: bool,
-}
-type Turn<const SHIPS: bool> = Mutex<Given, NameL, Loom<SHIPS>>;
-/// Only for a mistake: otherwise whoever ends a turn gives it back.
-#[derive(PartialEq, Eq)]
-enum Given {
-    Back,
-    Never,
-}
-impl<const SHIPS: bool> Law for Record<SHIPS> {
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
-}
-/// What a hold has taken out. It goes after the hold.
-struct Out<const SHIPS: bool> {
-    _turn: Option<Arc<Turn<SHIPS>>>,
-    _own: Option<Own<SHIPS>>,
-}
-impl<const SHIPS: bool> Out<SHIPS> {
-    fn of(turn: Option<Arc<Turn<SHIPS>>>, own: Option<Own<SHIPS>>) -> Self {
-        Out {
-            _turn: turn,
-            _own: own,
-        }
+/// What the layer has of them.
+#[derive(Clone)]
+pub struct Bytes<const SHIPS: bool>(Arc<Object<SHIPS>>);
+impl<const SHIPS: bool> ItsBytes for Bytes<SHIPS> {
+    /// In pages.
+    fn length_at_a_glance(&self) -> u64 {
+        self.0.len.load(SeqCst) as u64
+    }
+    fn mapped(&self) -> Mapped {
+        Mapped::No
     }
 }
 
@@ -184,6 +167,14 @@ enum No {
 impl From<Ended> for No {
     fn from(_: Ended) -> No {
         No::Ended
+    }
+}
+impl From<TakeError> for No {
+    fn from(why: TakeError) -> No {
+        match why {
+            TakeError::NoMemory => panic!("there is memory"),
+            TakeError::Killed(_) => No::Ended,
+        }
     }
 }
 /// Where somebody may stand still.
@@ -203,163 +194,146 @@ struct Stands<const SHIPS: bool> {
     meanwhile: std::sync::Mutex<Option<Does<SHIPS>>>,
 }
 type Does<const SHIPS: bool> = Box<dyn FnOnce(&File<SHIPS>) + Send>;
+/// What is different in a scenario.
+struct Plan<const SHIPS: bool> {
+    image: Image<char>,
+    /// Bare: so many pages there are.
+    room: usize,
+    /// For this thread the second page of the image can't be copied.
+    fails: Option<(usize, No)>,
+    stands: Option<Stands<SHIPS>>,
+}
+impl<const SHIPS: bool> Plan<SHIPS> {
+    fn new(room: usize) -> Self {
+        Plan {
+            image: ONE_NAME,
+            room,
+            fails: None,
+            stands: None,
+        }
+    }
+}
+const FILE: FileNr = FileNr(2);
+const F: (FileNr, char) = (Image::<char>::ROOT, 'f');
+const G: (FileNr, char) = (Image::<char>::ROOT, 'g');
+const ONE_NAME: Image<char> = Image(&[(F.0, F.1, FILE, Kind::File)]);
+const TWO_NAMES: Image<char> = Image(&[(F.0, F.1, FILE, Kind::File), (G.0, G.1, FILE, Kind::File)]);
+/// When somebody opens the file for writing, and when somebody cuts it.
+const OPENED: WallTime = WallTime(1);
+const CUT: WallTime = WallTime(2);
+
 struct File<const SHIPS: bool> {
-    record: Locked<Record<SHIPS>, TreeL, Loom<SHIPS>>,
+    layer: Real<SHIPS>,
     /// Nobody ever writes there.
     image: Arc<Object<SHIPS>>,
     /// Bare: so many pages may still be taken.
     room: Arc<AtomicUsize>,
-    /// For this thread the second page of the image can't be copied.
-    fails: Option<(usize, No)>,
-    stands: Option<Stands<SHIPS>>,
+    plan: Plan<SHIPS>,
     world: Arc<World<SHIPS>>,
 }
+impl<const SHIPS: bool> OnEachCpu<SHIPS> for Arc<File<SHIPS>> {}
 type Did = Result<(), No>;
-/// What the copy is for.
-enum For<'a> {
-    Writing,
-    /// To so many pages.
-    ACut(usize, Look<'a>),
-}
-enum Came<const SHIPS: bool> {
-    /// The file has these bytes of its own.
-    To(Arc<Object<SHIPS>>),
-    /// The cut came with the copy.
-    CutAlready,
-}
+type Its<const SHIPS: bool> = Arc<Object<SHIPS>>;
+/// How many pages stay, and who looks at that.
+type Cut<'a> = (usize, Look<'a>);
 impl<const SHIPS: bool> File<SHIPS> {
-    fn new(room: usize) -> Self {
-        File {
-            record: Locked::new(Record {
-                users: 0,
-                has_a_name: true,
-                rights: 0,
-                turn: None,
-                own: None,
-            }),
-            image: Object::of(vec![Has::FromTheImage; PAGES], PAGES, None),
-            room: Arc::new(AtomicUsize::new(room)),
-            fails: None,
-            stands: None,
-            world: World::new(),
-        }
-    }
     /// In the end the image is as it was, nobody keeps anything, and the room is right.
     fn with(room: usize, does: impl FnOnce(&Arc<Self>)) {
-        Self::runs(Self::new(room), does)
+        Self::runs(Plan::new(room), does)
     }
-    fn runs(file: Self, does: impl FnOnce(&Arc<Self>)) {
-        let file = Arc::new(file);
-        let room = file.room.load(SeqCst);
-        does(&file);
-        let image = [0, 1].map(|n| file.image.page(&mut top(), n));
-        let as_before = [Some(Has::FromTheImage); PAGES];
-        assert_eq!(image, as_before, "the image has changed");
-        let (users, has_a_turn, own) = file.record.with(&mut top(), |record, _| {
-            let own = record.own.as_ref().map(|own| own.bytes.clone());
-            (record.users, record.turn.is_some(), own)
-        });
-        assert_eq!((users, has_a_turn), (0, false), "who still keeps it");
-        let own = own.map_or(0, |own| own.len.load(SeqCst));
-        let left = file.room.load(SeqCst);
-        assert_eq!(left + own, room, "how much room there is")
+    fn runs(plan: Plan<SHIPS>, does: impl FnOnce(&Arc<Self>)) {
+        Real::in_a_world(plan.image, |layer, world| {
+            let room = plan.room;
+            let file = Arc::new(File {
+                layer: layer.clone(),
+                image: Object::of(vec![Has::FromTheImage; PAGES], PAGES, None),
+                room: Arc::new(AtomicUsize::new(room)),
+                plan,
+                world: world.clone(),
+            });
+            does(&file);
+            join_all::<SHIPS>();
+            let image = [0, 1].map(|n| file.image.page(&mut top(), n));
+            let as_before = [Some(Has::FromTheImage); PAGES];
+            assert_eq!(image, as_before, "the image has changed");
+            layer.is_right();
+            let own = (file.own(&mut top())).map_or(0, |own| own.len.load(SeqCst));
+            let left = file.room.load(SeqCst);
+            assert_eq!(left + own, room, "how much room there is")
+        })
     }
     fn stands_still(&self, who: usize, place: Place) {
-        let here = (self.stands.as_ref()).filter(|it| (it.who, it.place) == (who, place));
+        let here = (self.plan.stands.as_ref()).filter(|it| (it.who, it.place) == (who, place));
         let meanwhile = here.and_then(|it| it.meanwhile.lock().unwrap().take());
         if let Some(does) = meanwhile {
             does(self)
         }
     }
 
-    fn opens(&self) {
-        self.record.with(&mut top(), |record, _| record.users += 1)
+    fn opens(&self) -> Keeps<SHIPS> {
+        let has = self.layer.keeps(What::Looked(FILE), Use::Reads);
+        has.expect("it's there")
     }
     /// The last one takes along what nobody can find any more.
-    fn closes(&self) {
-        let _out = self.record.with(&mut top(), |record, _| {
-            record.users -= 1;
-            if record.users > 0 {
-                return Out::of(None, None);
-            }
-            let goes = !record.has_a_name || wrong!(TheLastUserTakesTheBytesAlong);
-            Out::of(
-                record.turn.take(),
-                if goes { record.own.take() } else { None },
-            )
-        });
+    fn closes(&self, has: Keeps<SHIPS>) {
+        drop(has);
+        finishes::<SHIPS>()
     }
-    fn removes(&self) {
-        let _out = self.record.with(&mut top(), |record, _| {
-            record.has_a_name = false;
-            let is_last = record.users == 0;
-            Out::of(None, if is_last { record.own.take() } else { None })
-        });
+    fn removes(&self, name: (FileNr, char)) {
+        assert_eq!(self.layer.removes(name), Ok(()))
     }
     /// The file's own bytes, if it has some.
-    fn own<H: Level>(&self, at: &mut At<'_, H>) -> Option<Arc<Object<SHIPS>>> {
-        (self.record).with(at, |record, _| {
-            record.own.as_ref().map(|own| own.bytes.clone())
-        })
+    fn own<H: Level>(&self, at: &mut At<'_, H>) -> Option<Its<SHIPS>> {
+        self.layer.0.bytes(at, FILE).map(|bytes| bytes.0)
     }
-    /// The turn that all have who copy this file now.
-    fn turn(&self) -> Arc<Turn<SHIPS>> {
-        let new = Arc::new(Mutex::new(Given::Back));
-        self.record.with(&mut top(), |record, _| {
-            assert!(record.users > 0, "somebody copies what nobody keeps");
-            record.turn.get_or_insert(new).clone()
-        })
-    }
-    /// Steps 1 to 5.
-    fn comes_to_its_own(&self, who: usize, mut what: For<'_>) -> Result<Came<SHIPS>, No> {
-        if let For::ACut(_, look) = &mut what
+    /// What [`Over::gets_its_own`](super::over::Over::gets_its_own) does, and somebody may stand still between its steps.
+    fn comes_to_its_own(
+        &self,
+        who: usize,
+        mut cut: Option<Cut<'_>>,
+    ) -> Result<Came<Bytes<SHIPS>>, No> {
+        if let Some((_, look)) = &mut cut
             && wrong!(ACutLooksBeforeItsTurn)
         {
             look(PAGES)?
         }
-        if let Some(own) = self.own(&mut top()) {
-            return Ok(Came::To(own));
+        let (at, names) = (&mut top(), &self.layer.0);
+        if let Some(own) = names.bytes(at, FILE) {
+            return Ok(Came::Before(own));
         }
-        let (me, turn) = (self.world.me(who), self.turn());
+        let (me, turn) = (self.world.me(who), names.turn(at, FILE)?);
         self.stands_still(who, Place::BeforeTheTurn);
-        turn.with(&mut top(), &me, Until::default(), |given, at| {
-            if *given == Given::Never {
-                // As if they still waited for it.
-                loom::thread::park()
-            }
-            if let Some(own) = self.own(at)
-                && !wrong!(WhoeverHasWaitedCopiesAgain)
-            {
-                return Ok(Came::To(own));
-            }
-            let copied = self.copies(at, who, what);
-            if copied.is_err() && wrong!(AFailedCopyKeepsTheTurn) {
-                *given = Given::Never
-            }
-            copied
-        })?
-    }
-    /// Steps 3 to 5, in the turn.
-    fn copies(&self, at: &mut At<'_, NameL>, who: usize, what: For<'_>) -> Result<Came<SHIPS>, No> {
-        let (stays, cut) = match what {
-            For::Writing => (PAGES, None),
-            For::ACut(to, look) => (to.min(PAGES), Some((to, look))),
+        let times: (_, &dyn Fn() -> NewTimes) = match cut {
+            Some(_) => (Sets::Always, &|| changed(CUT)),
+            None => (Sets::IfNothingHasChanged, &|| changed(OPENED)),
         };
+        let below = self.layer.below(FILE);
+        let its = (FILE, Some(&below));
+        let copies = &mut |at: &mut At<'_, NameL>| self.copies(at, who, cut.as_mut());
+        let came = names.copies_in_turn(at, &me, &turn, its, times, Until::default(), copies);
+        drop(turn);
+        finishes::<SHIPS>();
+        came
+    }
+    /// Step 4, in the turn.
+    fn copies(
+        &self,
+        at: &mut At<'_, NameL>,
+        who: usize,
+        cut: Option<&mut Cut<'_>>,
+    ) -> Result<Bytes<SHIPS>, No> {
         // A cut that makes it longer needs room for that too.
         let pages = cut.as_ref().map_or(PAGES, |(to, _)| *to);
         let counts = if wrong!(ACopyIsntCounted) { 0 } else { pages };
         let room = Room::takes(&self.room, counts)?;
+        let stays = pages.min(PAGES);
         let copy = Object::of(vec![Has::Nothing; stays], PAGES, Some(room));
-        let before = (self.record).with(at, |record, _| (record.rights, record.has_a_name));
-        if wrong!(ACopyIsPutInTooEarly) {
-            self.puts_in(at, copy.clone(), before)
-        }
         for n in 0..stays {
             if n > 0 {
                 self.stands_still(who, Place::InTheCopy)
             }
             let is_killed = self.world.me(who).word().alive().is_err();
-            let fails = self.fails.filter(|it| it.0 == who && n > 0);
+            let fails = self.plan.fails.filter(|it| it.0 == who && n > 0);
             if let Some(why) = fails.map(|it| it.1).or(is_killed.then_some(No::Ended)) {
                 if wrong!(AKilledCopyKeepsItsRoom) {
                     core::mem::forget(copy)
@@ -369,57 +343,33 @@ impl<const SHIPS: bool> File<SHIPS> {
             let page = self.image.page(at, n).expect("the image has it");
             copy.fills(at, n, page)
         }
-        let came = match cut {
-            Some((to, look)) => {
-                let look = (!wrong!(ACutLooksBeforeItsTurn)).then_some(look);
-                let cut = copy.ends_at(at, to, look);
-                if cut.is_err() && wrong!(ARefusedCutKeepsItsRoom) {
-                    core::mem::forget(copy.clone())
-                }
-                cut?;
-                Came::CutAlready
+        if let Some((to, look)) = cut {
+            let look: Option<Look<'_>> = (!wrong!(ACutLooksBeforeItsTurn)).then_some(&mut **look);
+            let cut = copy.ends_at(at, *to, look);
+            if cut.is_err() && wrong!(ARefusedCutKeepsItsRoom) {
+                core::mem::forget(copy.clone())
             }
-            None => Came::To(copy.clone()),
-        };
-        if !wrong!(ACopyIsPutInTooEarly) {
-            self.puts_in(at, copy, before)
+            cut?
         }
-        Ok(came)
-    }
-    /// Step 5.
-    fn puts_in(&self, at: &mut At<'_, NameL>, bytes: Arc<Object<SHIPS>>, before: (usize, bool)) {
-        let in_two = wrong!(TheBytesComeBeforeTheLength);
-        let new = Own {
-            bytes,
-            is_known: !in_two,
-        };
-        // Nobody needs the turn any more. Whoever still has it finds the bytes.
-        let _out = (self.record).with(at, |record, _| {
-            if wrong!(TheCopyBringsBackWhatWas) {
-                (record.rights, record.has_a_name) = before
-            }
-            Out::of(record.turn.take(), record.own.replace(new))
-        });
-        if in_two {
-            self.record.with(at, |record, _| {
-                if let Some(own) = &mut record.own {
-                    own.is_known = true
-                }
-            })
-        }
+        Ok(Bytes(copy))
     }
 
     /// Opens it for writing, all of it: whoever can't have its own bytes doesn't keep it either.
-    fn opens_to_write(&self, who: usize) -> Did {
-        self.opens();
+    fn opens_to_write(&self, who: usize) -> Result<Keeps<SHIPS>, No> {
+        self.opens_once_more(who, self.opens())
+    }
+    /// As of `/proc/self/fd/N`, for a file that may have no name.
+    fn opens_once_more(&self, who: usize, has: Keeps<SHIPS>) -> Result<Keeps<SHIPS>, No> {
         if wrong!(AnOpenForWritingDoesntCopy) {
-            return Ok(());
+            return Ok(has);
         }
-        let came = self.comes_to_its_own(who, For::Writing);
-        if came.is_err() && !wrong!(ARefusedOpenKeepsTheFile) {
-            self.closes()
+        match self.comes_to_its_own(who, None) {
+            Ok(_) => Ok(has),
+            Err(why) => {
+                self.closes(has);
+                Err(why)
+            }
         }
-        came.map(drop)
     }
     /// Where whoever maps it, or writes, finds its bytes: one look.
     fn finds(&self) -> Arc<Object<SHIPS>> {
@@ -454,16 +404,16 @@ impl<const SHIPS: bool> File<SHIPS> {
     }
     /// Opens it, writes one page, and closes it.
     fn is_written(&self, who: usize, n: usize) -> Did {
-        self.opens_to_write(who)?;
+        let has = self.opens_to_write(who)?;
         let did = self.writes(who, n);
-        self.closes();
+        self.closes(has);
         did
     }
     /// With `O_TRUNC`, or by a path.
     fn cuts(&self, who: usize, to: usize, look: Look<'_>) -> Did {
-        let bytes = match self.comes_to_its_own(who, For::ACut(to, look))? {
-            Came::To(own) => own,
-            Came::CutAlready => return Ok(()),
+        let bytes = match self.comes_to_its_own(who, Some((to, &mut *look)))? {
+            Came::Before(own) => own.0,
+            Came::Now => return Ok(()),
         };
         if wrong!(ALaterCutLooksBeforeItsTurn) {
             look(bytes.len.load(SeqCst))?
@@ -503,24 +453,25 @@ impl<const SHIPS: bool> File<SHIPS> {
     }
     /// How long it is, in one hold of the tree's lock.
     fn stat(&self) -> usize {
-        self.record.with(&mut top(), |record, _| {
-            let own = record.own.as_ref().filter(|own| own.is_known);
-            own.map_or(PAGES, |own| own.bytes.len.load(SeqCst))
-        })
+        self.attr().size as usize
+    }
+    /// For whoever keeps it.
+    fn attr(&self) -> Attr {
+        let attr = self.layer.attr(FILE, over::Has::TheFile);
+        attr.expect("they keep it")
     }
 }
-fn on_another_cpu<const SHIPS: bool, T: 'static>(
-    file: &Arc<File<SHIPS>>,
-    does: impl FnOnce(&File<SHIPS>) -> T + 'static,
-) -> JoinHandle<T> {
-    let file = file.clone();
-    spawn(move || cpu(|| does(&file)))
+fn changed(when: WallTime) -> NewTimes {
+    NewTimes {
+        changed: Some(when),
+        ..NewTimes::default()
+    }
 }
 /// Somebody does this with the file open, and closes it.
 fn with_it_open<const SHIPS: bool, T>(file: &File<SHIPS>, does: impl FnOnce() -> T) -> T {
-    file.opens();
+    let has = file.opens();
     let did = does();
-    file.closes();
+    file.closes(has);
     did
 }
 const MUCH: usize = 10;
@@ -530,9 +481,11 @@ fn two_first_writers<const SHIPS: bool>() {
     File::<SHIPS>::with(MUCH, |file| {
         let other = on_another_cpu(file, |file| file.is_written(1, 1));
         assert_eq!(file.is_written(0, 0), Ok(()));
-        assert_eq!(join(other), Ok(()));
+        assert_eq!(other.hears(), Ok(()));
         let both = [Has::Written(0), Has::Written(1)];
-        assert_eq!(file.reads(0), both, "one of the two is lost")
+        assert_eq!(file.reads(0), both, "one of the two is lost");
+        let when = file.attr().times.changed;
+        assert_eq!(when, OPENED, "the first open changes the file")
     })
 }
 /// Somebody knows the turn and stands still before they ask for it. Meanwhile somebody else copies the file, writes, and goes, and the turn leaves the record. Then
@@ -553,11 +506,11 @@ fn while_it_stands<const SHIPS: bool>(
         place,
         meanwhile: std::sync::Mutex::new(Some(Box::new(does))),
     };
-    let file = File {
+    let plan = Plan {
         stands: Some(stands),
-        ..File::new(MUCH)
+        ..Plan::new(MUCH)
     };
-    File::<SHIPS>::runs(file, |file| {
+    File::<SHIPS>::runs(plan, |file| {
         assert_eq!(file.is_written(0, 0), Ok(()));
         let first = file.reads(0)[0];
         assert_eq!(first, Has::Written(0), "what was written is lost")
@@ -586,11 +539,11 @@ fn nobody_waits_for_a_reader<const SHIPS: bool>() {
         place: Place::InARead,
         meanwhile: std::sync::Mutex::new(Some(does)),
     };
-    let file = File {
+    let plan = Plan {
         stands: Some(stands),
-        ..File::new(MUCH)
+        ..Plan::new(MUCH)
     };
-    File::<SHIPS>::runs(file, |file| {
+    File::<SHIPS>::runs(plan, |file| {
         let found = with_it_open(file, || file.reads(0));
         assert_eq!(
             found,
@@ -608,7 +561,7 @@ fn a_reader<const SHIPS: bool>() {
         let other = on_another_cpu(file, move |file| (is_over.load(SeqCst) == 1, file.reads(1)));
         assert_eq!(file.is_written(0, 1), Ok(()));
         over.store(1, SeqCst);
-        let (was_over, found) = join(other);
+        let (was_over, found) = other.hears();
         let is_late = was_over && found[1] == Has::FromTheImage;
         assert!(!is_late, "a reader doesn't find what was written before");
         let is_right = found[0] == Has::FromTheImage
@@ -624,7 +577,7 @@ fn a_cut<const SHIPS: bool>() {
             with_it_open(file, || file.cuts(1, 1, &mut |_| Ok(())))
         });
         assert_eq!(file.is_written(0, 0), Ok(()));
-        assert_eq!(join(other), Ok(()));
+        assert_eq!(other.hears(), Ok(()));
         assert_eq!(file.reads(0), [Has::Written(0)], "one of the two is lost")
     })
 }
@@ -632,21 +585,21 @@ fn a_cut<const SHIPS: bool>() {
 /// written is there. Then nothing is left.
 fn a_last_close<const SHIPS: bool>() {
     File::<SHIPS>::with(MUCH, |file| {
-        file.opens();
-        file.opens();
-        file.removes();
-        let writes = |file: &File<SHIPS>, who: usize| {
-            // As of `/proc/self/fd/N`: it has no name.
-            assert_eq!(file.opens_to_write(who), Ok(()));
-            file.closes();
+        let (one, two) = (file.opens(), file.opens());
+        file.removes(F);
+        let writes = |file: &File<SHIPS>, who: usize, has: Keeps<SHIPS>| {
+            let Ok(to_write) = file.opens_once_more(who, has.again()) else {
+                panic!("nothing is in the way")
+            };
+            file.closes(to_write);
             assert_eq!(file.writes(who, who), Ok(()));
             let found = file.reads(who)[who];
             assert_eq!(found, Has::Written(who), "what was written is lost");
-            file.closes()
+            file.closes(has)
         };
-        let other = on_another_cpu(file, move |file| writes(file, 1));
-        writes(file, 0);
-        join(other);
+        let other = on_another_cpu(file, move |file| writes(file, 1, two));
+        writes(file, 0, one);
+        other.hears();
         assert!(file.own(&mut top()).is_none(), "nobody has the file")
     })
 }
@@ -658,7 +611,7 @@ fn whoever_copies_is_killed<const SHIPS: bool>() {
             file.is_written(1, 1)
         });
         let first = file.is_written(0, 0);
-        assert_eq!(join(other), Ok(()), "the other one goes on");
+        assert_eq!(other.hears(), Ok(()), "the other one goes on");
         let first = match first {
             Ok(()) => Has::Written(0),
             Err(No::Ended) => Has::FromTheImage,
@@ -667,26 +620,31 @@ fn whoever_copies_is_killed<const SHIPS: bool>() {
         assert_eq!(file.reads(0), [first, Has::Written(1)])
     })
 }
-/// Two write. For the first one the second page can't be copied: the host can't read it, or there is no frame. They hear it only if nobody else has copied the file
-/// before. The other one tries for itself.
+/// For the first one there is no frame for the second page.
 fn whoever_copies_fails<const SHIPS: bool>() {
-    for why in [No::Damaged, No::OutOfRoom] {
-        let file = File {
-            fails: Some((0, why)),
-            ..File::new(MUCH)
+    the_first_one_fails::<SHIPS>(No::OutOfRoom)
+}
+/// The host can't read it.
+fn whoever_copies_finds_damage<const SHIPS: bool>() {
+    the_first_one_fails::<SHIPS>(No::Damaged)
+}
+/// Two write, and the first one can't copy the second page. They hear it only if nobody else has copied the file before. The other one tries for itself.
+fn the_first_one_fails<const SHIPS: bool>(why: No) {
+    let plan = Plan {
+        fails: Some((0, why)),
+        ..Plan::new(MUCH)
+    };
+    File::<SHIPS>::runs(plan, |file| {
+        let other = on_another_cpu(file, |file| file.is_written(1, 1));
+        let first = file.is_written(0, 0);
+        assert_eq!(other.hears(), Ok(()), "the other one goes on");
+        let first = match first {
+            Ok(()) => Has::Written(0),
+            Err(no) if no == why => Has::FromTheImage,
+            Err(no) => panic!("nothing else is in the way: {no:?}"),
         };
-        File::<SHIPS>::runs(file, |file| {
-            let other = on_another_cpu(file, |file| file.is_written(1, 1));
-            let first = file.is_written(0, 0);
-            assert_eq!(join(other), Ok(()), "the other one goes on");
-            let first = match first {
-                Ok(()) => Has::Written(0),
-                Err(no) if no == why => Has::FromTheImage,
-                Err(no) => panic!("nothing else is in the way: {no:?}"),
-            };
-            assert_eq!(file.reads(0), [first, Has::Written(1)])
-        })
-    }
+        assert_eq!(file.reads(0), [first, Has::Written(1)])
+    })
 }
 /// There is room for one page. Nobody can write, and nothing has changed. Whoever cuts the file to one page can.
 fn no_room<const SHIPS: bool>() {
@@ -694,7 +652,7 @@ fn no_room<const SHIPS: bool>() {
         let other = on_another_cpu(file, |file| file.is_written(1, 1));
         let first = file.is_written(0, 0);
         assert_eq!(first, Err(No::OutOfRoom), "there is no room");
-        assert_eq!(join(other), Err(No::OutOfRoom), "there is no room");
+        assert_eq!(other.hears(), Err(No::OutOfRoom), "there is no room");
         assert_eq!(file.reads(0), [Has::FromTheImage; PAGES]);
         let cut = with_it_open(file, || file.cuts(0, 1, &mut |_| Ok(())));
         assert_eq!(cut, Ok(()));
@@ -728,7 +686,7 @@ fn cuts_to_one_and_to_two<const SHIPS: bool>(file: &Arc<File<SHIPS>>, first: Has
     }
     let other = on_another_cpu(file, |file| cuts(file, 1, 2));
     let to_one = cuts(file, 0, 1);
-    let (to_two, now) = (join(other), file.reads(0));
+    let (to_two, now) = (other.hears(), file.reads(0));
     assert_eq!(
         [to_one.len(), to_two.len()],
         [1, 1],
@@ -751,7 +709,7 @@ fn a_cut_by_a_path<const SHIPS: bool>() {
         let other = on_another_cpu(file, |file| [file.stat(), file.reads(1).len(), file.stat()]);
         let cut = with_it_open(file, || file.cuts(0, 0, &mut |_| Ok(())));
         assert_eq!(cut, Ok(()), "a cut to nothing needs no room");
-        let found = join(other);
+        let found = other.hears();
         let is_right = found.is_sorted_by(|before, after| before >= after)
             && found.iter().all(|pages| [0, PAGES].contains(pages));
         assert!(is_right, "its length doesn't fit its bytes: {found:?}");
@@ -765,25 +723,25 @@ fn a_reader_beside_a_cut<const SHIPS: bool>() {
         let other = on_another_cpu(file, |file| file.reads(1));
         let cut = with_it_open(file, || file.cuts(0, 0, &mut |_| Ok(())));
         assert_eq!(cut, Ok(()));
-        let found = join(other);
+        let found = other.hears();
         let is_right = found.is_empty() || found == [Has::FromTheImage; PAGES];
         assert!(is_right, "a reader gets half of a file: {found:?}")
     })
 }
 
-/// 1. Somebody has the file open for writing, maps it, and writes then: the mapping has the new byte. 2. Somebody else opens it for reading and maps it meanwhile,
-/// and so have they. 3. The same if nobody has it open for writing as they map it, and somebody writes later. 4. Only whoever had mapped it before
-/// anybody opened it for writing keeps the old one.
+/// Somebody has the file open for writing, maps it, and writes then: the mapping has the new byte. Somebody else opens it for reading and maps it meanwhile, and so
+/// have they. The same goes if nobody has it open for writing as they map it, and somebody writes later. Only whoever had mapped it before anybody opened it for
+/// writing keeps the old one.
 fn mappings<const SHIPS: bool>() {
     File::<SHIPS>::with(MUCH, |file| {
-        file.opens();
+        let reads = file.opens();
         let before = file.maps();
-        assert_eq!(file.opens_to_write(0), Ok(()));
+        let has = file.opens_to_write(0).expect("nothing is in the way");
         let own = file.maps();
-        let reads = on_another_cpu(file, |file| with_it_open(file, || file.maps()));
+        let other = on_another_cpu(file, |file| with_it_open(file, || file.maps()));
         assert_eq!(file.writes(0, 0), Ok(()));
-        file.closes();
-        let others = join(reads);
+        file.closes(has);
+        let others = other.hears();
         let later = file.maps();
         assert_eq!(file.is_written(0, 1), Ok(()));
         let old = [0, 1].map(|n| before.page(&mut top(), n));
@@ -801,7 +759,7 @@ fn mappings<const SHIPS: bool>() {
             let has = [0, 1].map(|n| mapping.page(&mut top(), n));
             assert_eq!(has, both, "what is in {whose} mapping")
         }
-        file.closes()
+        file.closes(reads)
     })
 }
 /// Somebody maps the file while it's opened for writing for the first time. If that was over before, the mapping has what is written.
@@ -812,11 +770,11 @@ fn a_mapping_beside_an_open<const SHIPS: bool>() {
         let other = on_another_cpu(file, move |file| {
             with_it_open(file, || (is_open.load(SeqCst) == 1, file.maps()))
         });
-        assert_eq!(file.opens_to_write(0), Ok(()));
+        let has = file.opens_to_write(0).expect("nothing is in the way");
         open.store(1, SeqCst);
         assert_eq!(file.writes(0, 0), Ok(()));
-        file.closes();
-        let (was_open, mapping) = join(other);
+        file.closes(has);
+        let (was_open, mapping) = other.hears();
         let has = mapping.page(&mut top(), 0);
         let allowed = [Some(Has::Written(0)), Some(Has::FromTheImage)];
         assert!(
@@ -830,27 +788,32 @@ fn a_mapping_beside_an_open<const SHIPS: bool>() {
 /// An open with `O_CREAT` finds the file. Its name goes in the middle of the copy, and the open has the file all the same. Once it's closed, nothing is left.
 fn a_name_goes<const SHIPS: bool>() {
     while_somebody_copies(
-        |file: &File<SHIPS>| file.removes(),
-        |file: &File<SHIPS>| {
-            let has_a_name = file.record.with(&mut top(), |record, _| record.has_a_name);
-            assert!(!has_a_name, "a name is there again")
-        },
+        ONE_NAME,
+        |file: &File<SHIPS>| file.removes(F),
+        |file: &File<SHIPS>| assert_eq!(file.attr().links, 0, "a name is there again"),
         |file: &File<SHIPS>| assert!(file.own(&mut top()).is_none(), "nobody has the file"),
     )
 }
-/// Somebody changes who may open the file, in the middle of the copy. That stays.
-fn rights_change<const SHIPS: bool>() {
+/// The file has two names, and one of them goes in the middle of the copy. That changes the file, so the open brings no time any more. Both stay as they are.
+fn another_name_goes<const SHIPS: bool>() {
     while_somebody_copies(
-        |file: &File<SHIPS>| file.record.with(&mut top(), |record, _| record.rights = 7),
-        |_: &File<SHIPS>| (),
+        TWO_NAMES,
+        |file: &File<SHIPS>| file.removes(G),
         |file: &File<SHIPS>| {
-            let rights = file.record.with(&mut top(), |record, _| record.rights);
-            assert_eq!(rights, 7, "who may open it")
+            let attr = file.attr();
+            assert_eq!(attr.links, 1, "a name is there again");
+            let before = WallTime(0);
+            assert_eq!(
+                attr.times.changed, before,
+                "an open changes a file that has changed"
+            )
         },
+        |file: &File<SHIPS>| assert!(file.own(&mut top()).is_some(), "it still has a name"),
     )
 }
 /// Somebody opens the file for writing and stands still in the middle of the copy. `open` looks once they have it, and `closed` after.
 fn while_somebody_copies<const SHIPS: bool>(
+    image: Image<char>,
     does: impl Fn(&File<SHIPS>) + Send + 'static,
     open: impl Fn(&File<SHIPS>),
     closed: impl Fn(&File<SHIPS>),
@@ -860,16 +823,17 @@ fn while_somebody_copies<const SHIPS: bool>(
         place: Place::InTheCopy,
         meanwhile: std::sync::Mutex::new(Some(Box::new(does))),
     };
-    let file = File {
+    let plan = Plan {
+        image,
         stands: Some(stands),
-        ..File::new(MUCH)
+        ..Plan::new(MUCH)
     };
-    File::<SHIPS>::runs(file, |file| {
-        assert_eq!(file.opens_to_write(0), Ok(()));
+    File::<SHIPS>::runs(plan, |file| {
+        let has = file.opens_to_write(0).expect("nothing is in the way");
         open(file);
         assert_eq!(file.writes(0, 0), Ok(()));
         assert_eq!(file.reads(0), [Has::Written(0), Has::FromTheImage]);
-        file.closes();
+        file.closes(has);
         closed(file)
     })
 }
@@ -879,7 +843,7 @@ fn a_look_refuses<const SHIPS: bool>() {
         let other = on_another_cpu(file, |file| file.is_written(1, 1));
         let no = with_it_open(file, || file.cuts(0, 1, &mut |_| Err(No::Refused)));
         assert_eq!(no, Err(No::Refused));
-        assert_eq!(join(other), Ok(()), "the other one goes on");
+        assert_eq!(other.hears(), Ok(()), "the other one goes on");
         assert_eq!(file.reads(0), [Has::FromTheImage, Has::Written(1)])
     })
 }

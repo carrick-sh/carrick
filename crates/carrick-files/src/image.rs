@@ -2,7 +2,7 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr,
-    Takes, Times, Tree, TreeId, TreeSize, Which,
+    SaysTimes, Takes, Times, Tree, TreeId, TreeSize, Which,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
@@ -402,6 +402,17 @@ impl<S: Sys> Tree<S> for Image {
             return Ok(wanted);
         }
         Ok(some.len())
+    }
+    /// Nobody ever does.
+    fn for_writing(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: &SaysTimes<'_>,
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
     }
     fn object(
         &self,

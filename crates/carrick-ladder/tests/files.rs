@@ -1032,11 +1032,8 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
         }
         let bytes = image.file().metadata().expect("its length").len();
         let files = all.len() as u64;
-        let want = TreeSize {
-            bytes,
-            files,
-            free: 0,
-        };
+        // Nobody can write to an image, and a layer over it has what all files in memory may still have.
+        let may_grow = cx.through != Through::Nothing;
         for path in ["", "folder", "folder/program", "link", "null"] {
             let there = match path {
                 "" => root.clone(),
@@ -1047,9 +1044,14 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
                 &carrick_files::Asker::nobody(cx.me),
                 Until::default(),
             );
+            let TreeSize {
+                bytes: has,
+                files: many,
+                free,
+            } = size.expect("it's whole");
             assert_eq!(
-                size.expect("it's whole"),
-                want,
+                (has, many, free > 0),
+                (bytes, files, may_grow),
                 "how much there is around /{path}"
             );
         }

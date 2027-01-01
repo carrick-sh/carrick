@@ -170,7 +170,7 @@ A tree of its own kind: memory above, any tree below. It holds only what differs
 
 **Done when** the programs of 6.4 and 6.5 agree with their records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
 
-**How a file of the image gets bytes of its own.** This comes before its code. The model in `carrick-files/tests/model/a_first_write.rs` is a sketch of it.
+**How a file of the image gets bytes of its own.** This comes before its code. The code is in `carrick-files/src/first_open.rs`, and the model in `carrick-files/tests/model/a_first_write.rs` runs it.
 
 **The copy comes with the open for writing,** as on Linux, and not with the first write. So whoever has a descriptor that may write has the file's own bytes. A write, `ftruncate`, `fallocate` and a mapping through it never take the turn and never copy. A mapping finds the right bytes by one look.
 
@@ -190,7 +190,7 @@ So the order of an open is: its flags and the path's text, the descriptor's numb
 1. *Kept first.* The open keeps the file, and has nobody's turn then. If `O_CREAT` finds the file, the folder's turn has ended before. The folder's turn and the copy's are at one level (`NameL`), so nobody can have both: that doesn't compile. From here on the file's name may go. The open still has the file, and copies it.
 2. *A short look.* Whoever finds that the file has bytes of its own is done, and never takes the turn.
 3. *The turn.* It's a lock of a kind that we have (`Mutex`, at `NameL`): in order, and a kill ends the wait. Whoever has to copy brings one, and a hold puts it into the file's record or finds the one that is there. In the turn they look once more. So whoever has waited copies nothing again.
-4. *The copy.* They take room for all pages at once, and **all that step 5 needs memory for**. Then they copy page by page into an object that nobody else knows. No short lock is held for that. After each page they pause and look for a kill. A page of the image may have to come from the host, and a kill ends that wait too.
+4. *The copy.* First comes **all that step 5 needs memory for**. Then they copy page by page into an object that nobody else knows, and take the room of each page as it comes. So a copy that fails in the middle has had some room for a moment, and somebody else may hear meanwhile that there is none. A write does the same. No short lock is held for that. After each page they pause and look for a kill. A page of the image may have to come from the host, and a kill ends that wait too.
 5. *One hold of the tree's lock (`TreeL`) puts the finished object in.* With that the file has its bytes and its length. Nobody can see one without the other. The turn leaves the record in the same hold: whoever still has it finds the bytes in step 3. **The hold writes back nothing that somebody has read before it.** Who may open the file, its times and its names may have changed during the copy, and they stay as they are then.
 6. *The turn is over.* Only then does anybody ask for the turn at the length (`SizeL`), which belongs to the new object. From there on all is as in a tree in memory.
 
@@ -205,7 +205,12 @@ So the order of an open is: its flags and the path's text, the descriptor's numb
 - **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
 - **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and stops it. So every way to a descriptor that may write goes through one place in the code. A test takes each line of the table above, and writes then or hears EBADF.
 
-*Planted:* an open for writing that doesn't copy; a refused open that copies; the open file's record comes last, and there is no memory for it; step 5 sets the time though a `chmod` has come during the copy; a mapping that takes the image's pages though the file has its own bytes; two holds in step 5; step 5 writes back what was read before; whoever has waited copies again; a half copy stays with its room; a failed copy keeps the turn; the last user takes the bytes along; and those of the sketch from before.
+*Planted:* an open for writing that doesn't copy; a refused open that copies; the open file's record comes last, and there is no memory for it; step 5 sets the time though a `chmod` has come during the copy; a mapping that takes the image's pages though the file has its own bytes; the turn goes before the bytes come; step 5 writes back what was read before; whoever has waited copies again; a half copy stays with its room; the last user takes the bytes along; and those of the sketch from before.
+
+*Three mistakes of the sketch can't happen in the code,* so nobody plants them:
+- A failed copy keeps the turn. The turn is a lock that only a closure has, and it's back when that ends, however it ends.
+- The copy is put in too early. Whoever copies gives the finished object back, and only then does step 5 have something to put in.
+- The bytes come before the length. The file's length is asked of its bytes, and the record has none of its own beside them.
 
 ### 6.7 Files that are more than bytes
 

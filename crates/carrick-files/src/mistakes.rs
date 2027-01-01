@@ -352,26 +352,12 @@ carrick_wire::mistakes! {
         "carrick-files a_first_write::ships::two_first_writers" says "one of the two is lost",
         "carrick-files a_first_write::many::a_cut_beside_a_first_write" says "one of the two is lost",
         "carrick-files a_first_write::ships::a_cut_beside_a_first_write" says "one of the two is lost"];
-    /// The copy is there for all before its pages are.
-    ACopyIsPutInTooEarly => [
-        "carrick-files a_first_write::many::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet",
-        "carrick-files a_first_write::ships::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet"];
-    /// The copy comes in one hold, and that the file has changed in the next. In between somebody reads the new bytes and hears the old length.
-    TheBytesComeBeforeTheLength => [
-        "carrick-files a_first_write::many::a_cut_by_a_path" says "its length doesn't fit its bytes",
-        "carrick-files a_first_write::ships::a_cut_by_a_path" says "its length doesn't fit its bytes"];
     /// The last one who has a changed file open closes it, and it is as in the image again.
     TheLastUserTakesTheBytesAlong => [
         "carrick-files a_first_write::many::two_first_writers" says "one of the two is lost",
         "carrick-files a_first_write::ships::two_first_writers" says "one of the two is lost",
         "carrick-files a_first_write::many::a_cut_by_a_path" says "what was cut off is there again",
         "carrick-files a_first_write::ships::a_cut_by_a_path" says "what was cut off is there again"];
-    /// A copy fails, and whoever made it goes without giving the turn back. The next one who wants to write waits for ever.
-    AFailedCopyKeepsTheTurn => [
-        "carrick-files a_first_write::many::whoever_copies_fails" says "a thread sleeps for ever",
-        "carrick-files a_first_write::ships::whoever_copies_fails" says "a thread sleeps for ever",
-        "carrick-files a_first_write::many::whoever_copies_is_killed" says "a thread sleeps for ever",
-        "carrick-files a_first_write::ships::whoever_copies_is_killed" says "a thread sleeps for ever"];
     /// Whoever copies is killed or can't go on, and the half copy stays with its room.
     AKilledCopyKeepsItsRoom => [
         "carrick-files a_first_write::many::whoever_copies_is_killed" says "how much room there is",
@@ -425,29 +411,41 @@ carrick_wire::mistakes! {
     /// Whoever opens a file of the image for writing gets no bytes of its own, and hears that later.
     AnOpenForWritingDoesntCopy => [
         "carrick-files a_first_write::many::two_first_writers" says "whoever may write has no bytes to write to",
-        "carrick-files a_first_write::ships::two_first_writers" says "whoever may write has no bytes to write to"];
-    /// An open that fails in the copy still counts as one who has the file.
-    ARefusedOpenKeepsTheFile => [
-        "carrick-files a_first_write::many::whoever_copies_fails" says "who still keeps it",
-        "carrick-files a_first_write::ships::whoever_copies_fails" says "who still keeps it",
-        "carrick-files a_first_write::many::no_room_for_the_copy" says "who still keeps it",
-        "carrick-files a_first_write::ships::no_room_for_the_copy" says "who still keeps it"];
+        "carrick-files a_first_write::ships::two_first_writers" says "whoever may write has no bytes to write to",
+        "carrick-ladder layer::first_open::an_open_for_writing_copies_once" says "an open changes the file"];
     /// A mapping only ever asks the image, though the file has bytes of its own.
     AMappingTakesTheImagesPages => [
         "carrick-files a_first_write::many::a_mapping_agrees_with_every_later_write" says "what is in the writer's mapping",
         "carrick-files a_first_write::ships::a_mapping_agrees_with_every_later_write" says "what is in the writer's mapping",
         "carrick-files a_first_write::many::a_mapping_beside_a_first_open" says "a mapping misses what is written",
-        "carrick-files a_first_write::ships::a_mapping_beside_a_first_open" says "a mapping misses what is written"];
+        "carrick-files a_first_write::ships::a_mapping_beside_a_first_open" says "a mapping misses what is written",
+        "carrick-ladder layer::first_open::a_mapping_agrees_with_whoever_writes" says "what the mapping has"];
     /// The hold that puts the copy in also writes what somebody had read before the copy.
     TheCopyBringsBackWhatWas => [
         "carrick-files a_first_write::many::a_name_goes_in_the_middle_of_a_copy" says "a name is there again",
         "carrick-files a_first_write::ships::a_name_goes_in_the_middle_of_a_copy" says "a name is there again",
-        "carrick-files a_first_write::many::somebody_changes_the_rights_meanwhile" says "who may open it",
-        "carrick-files a_first_write::ships::somebody_changes_the_rights_meanwhile" says "who may open it"];
+        "carrick-files a_first_write::many::another_name_goes_in_the_middle_of_a_copy" says "a name is there again",
+        "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "a name is there again"];
     /// The look at a cut refuses after the copy, and nobody gives the room back.
     ARefusedCutKeepsItsRoom => [
         "carrick-files a_first_write::many::a_look_refuses_after_the_copy" says "how much room there is",
         "carrick-files a_first_write::ships::a_look_refuses_after_the_copy" says "how much room there is"];
+    /// Whoever copies a file gives the turn back first, and puts the bytes in then. In between somebody else gets a new turn and copies it too.
+    TheTurnGoesBeforeTheBytes => [
+        "carrick-files a_first_write::many::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::ships::two_first_writers" says "one of the two is lost"];
+    /// Whether a file had changed before is asked before the copy. Somebody takes one of its names away meanwhile.
+    AChangeDuringTheCopyIsMissed => [
+        "carrick-files a_first_write::many::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
+        "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed"];
+    /// Many want to write to files for the first time, and nobody pays for their turns.
+    ATurnCountsForNobody => ["carrick-ladder layer::first_open::a_copy_counts_for_the_container" says "a turn counts"];
+    /// A container writes to the files of its image, and the pages are the machine's.
+    ALayersBytesCountForNobody => ["carrick-ladder layer::first_open::a_copy_counts_for_the_container" says "the copy counts"];
+    /// Somebody cuts a file to a few bytes, and all of it is copied first.
+    ACutCopiesAll => ["carrick-ladder layer::first_open::a_cut_copies_what_stays" says "a cut needs room for what stays"];
+    /// The room ends in the middle of a copy, and what is there by then is the file.
+    AShortCopyIsACopy => ["carrick-ladder layer::first_open::a_copy_that_fails_changes_nothing" says "there is no room"];
     /// Somebody gives a name to a file in a folder that has gone. The file has gone too, and is there again.
     ARenameDoesntAskTheSource => [
         "carrick-files a_folder_over_another::many::nobody_moves_out_of_a_folder_that_has_gone" says "it has a name",

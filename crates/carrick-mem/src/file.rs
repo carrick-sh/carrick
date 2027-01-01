@@ -34,8 +34,8 @@ use crate::{
 };
 use carrick_arch::{Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, Mutex, PagesL,
-    PositionL, SizeL, Until,
+    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, MayWaitForever,
+    Mutex, PagesL, PositionL, SizeL, Until,
 };
 use carrick_wire::{Racy, check, index, must, stop, wrong};
 use core::{
@@ -625,9 +625,9 @@ impl<S: Sys> Data<S> {
     /// See [`MemObject::write`].
     ///
     /// Bare: a place in the file that is the longest that it may be, and a count of bytes.
-    fn write(
+    fn write<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         (to, most, len): (WriteAt, u64, usize),
         until: Until,
@@ -896,9 +896,9 @@ impl<S: Sys> Data<S> {
     /// See [`MemObject::cut`].
     ///
     /// Bare: a file's length in bytes.
-    fn cut<R>(
+    fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
@@ -1011,9 +1011,9 @@ impl<S: Sys> MemObject<S> {
     /// gets in then: so a tree sets a file's times there, as Linux does.
     ///
     /// Bare: a place in the file that is the longest that it may be, and a count of bytes.
-    pub fn writes_after(
+    pub fn writes_after<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         (to, most, len): (WriteAt, u64, usize),
         until: Until,
@@ -1034,9 +1034,9 @@ impl<S: Sys> MemObject<S> {
     /// changed the cut has happened, and the pages behind the end have to go, whoever is killed. It gives way between two blocks of them.
     ///
     /// Bare: a file's length in bytes.
-    pub fn cut<R>(
+    pub fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
