@@ -138,7 +138,27 @@ impl Shows {
                 is_another || has_an_answer && self.as_of > change
             }
             Waits::News { came, room_came } => self.came > came || self.room_came > room_came,
+            Waits::AnyOf(asked) => self.has_any_of(asked),
         }
+    }
+    /// No more bytes come, or this end wants none.
+    pub fn reads_to_an_end(&self) -> bool {
+        self.comes != Direction::Open || self.reads_no_more
+    }
+    /// Nothing more can be sent.
+    pub fn sends_no_more(&self) -> bool {
+        self.goes != Direction::Open
+    }
+    /// What there is without anybody asking for it: one direction is broken, both are over, or nobody has listened.
+    pub fn is_over(&self) -> bool {
+        let is_broken = self.comes == Direction::Broken || self.goes == Direction::Broken;
+        is_broken || self.reads_to_an_end() && self.sends_no_more() || self.phase.is_over()
+    }
+    fn has_any_of(&self, asked: Signs) -> bool {
+        asked.bytes && self.has(Waits::ToRead)
+            || asked.no_more_bytes && self.reads_to_an_end()
+            || asked.room && self.has(Waits::ToWrite)
+            || self.is_over() && !wrong!(WhoeverAsksForNothingSleepsOn)
     }
     pub(crate) fn hears_of_what_comes(&mut self, what: Direction) {
         if self.comes == Direction::Open || wrong!(ABreakTakesThePlaceOfAnEnd) {
@@ -230,6 +250,18 @@ pub enum Waits {
     SomebodySince(Change),
     /// One of the two kinds of news came more often than so.
     News { came: Times, room_came: Times },
+    /// One of these signs is there, or it's over.
+    AnyOf(Signs),
+}
+/// What somebody asks for who waits for several things at once. That it's over counts without asking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Signs {
+    /// Something to read, or somebody to accept, or that none can come any more.
+    pub bytes: bool,
+    /// Only that none can come any more.
+    pub no_more_bytes: bool,
+    /// Room, or that nobody wants any more.
+    pub room: bool,
 }
 impl State for Shows {
     type Shared = Rounds;
@@ -383,6 +415,14 @@ impl<S: Sys> Face<S> {
             began = Ok(counts)
         });
         began
+    }
+    /// Somebody has heard that nobody listened. So it's as good as new. Whoever has the socket says this, before it connects anew.
+    pub fn is_new_again<H: MayAllocate>(&self, at: &mut At<'_, H>) {
+        self.0.changes(at, |face| {
+            if face.phase == Phase::Refused {
+                face.phase = Phase::New
+            }
+        })
     }
     /// Its `listen` has come to nothing, and it may try again.
     pub(crate) fn listens_nowhere<H: MayAllocate>(&self, at: &mut At<'_, H>) {

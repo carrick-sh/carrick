@@ -24,6 +24,8 @@ carrick_wire::mistakes! {
     AnAcceptedOneIsForgotten => ["carrick-ladder a_connection_has_its_port" says "a living connection has lost its port"];
     /// A port that had somebody once is never found again.
     APortStaysInTheTable => ["carrick-ladder nothing_is_left_behind" says "a port that nobody has is taken"];
+    /// A program changes what it lets pass beside its port, and the table goes by what it said at first.
+    NewRulesCountForTheNextClaim => ["carrick-ladder a_claim_gets_other_rules" says "it lets everything pass now"];
     /// A server listens and wants the port for itself from now on, and others still get it, as before it listened.
     AListenerKeepsItsOldRules => ["carrick-ladder a_listener_has_rules_of_its_own" says "a claim beside a listener"];
     /// A program has all ports, and its container seems to use no memory for that.

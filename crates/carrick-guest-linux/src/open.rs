@@ -463,6 +463,7 @@ fn itself<S: Sys>(
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }

@@ -83,6 +83,7 @@ mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod streams;
 mod timers;
 mod turns;
 mod usage;

@@ -645,7 +645,10 @@ fn watch<'a, S: Sys>(
             .then(|| Either::That(Either::That(Either::That(Either::This(bell.watch(me)))))),
         What::Somebody(one) => one
             .watch(me, counts)
-            .map(|its| Either::That(Either::That(Either::That(Either::That(its))))),
+            .map(|its| Either::That(Either::That(Either::That(Either::That(Either::This(its)))))),
+        What::Socket(one) => Some(Either::That(Either::That(Either::That(Either::That(
+            Either::That(one.watch(me, counts)),
+        ))))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {

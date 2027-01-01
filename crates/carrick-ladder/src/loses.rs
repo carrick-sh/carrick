@@ -80,7 +80,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_shmat, "shmat"),
     (libc::SYS_shmget, "shmget"),
     (libc::SYS_signalfd4, "signalfd4"),
-    (libc::SYS_socket, "socket"),
     (libc::SYS_splice, "splice"),
     (libc::SYS_statfs, "statfs"),
     (libc::SYS_symlinkat, "symlinkat"),

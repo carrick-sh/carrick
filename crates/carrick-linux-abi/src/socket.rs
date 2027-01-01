@@ -231,7 +231,9 @@ impl SockaddrIn {
 pub struct AddressLen(u32);
 impl AddressLen {
     /// `struct sockaddr_storage` of sockaddr(3type).
-    const MOST: u32 = 128;
+    ///
+    /// Bare: a count of bytes.
+    pub const MOST: usize = 128;
     /// So many bytes have to be there, also those behind the address. EFAULT if they aren't.
     ///
     /// Bare: a count of bytes.
@@ -247,7 +249,7 @@ impl OnlyHere for AddressLen {}
 impl FromArg for AddressLen {
     fn from_arg(raw: u64) -> Option<AddressLen> {
         let len = low_half(raw);
-        (len <= Self::MOST || wrong!(AnAddressHasAnyLength)).then_some(AddressLen(len))
+        (len as usize <= Self::MOST || wrong!(AnAddressHasAnyLength)).then_some(AddressLen(len))
     }
 }
 record! {
@@ -258,6 +260,12 @@ record! {
 impl RoomFor {
     /// Of an address of IPv4. An address says its whole length, also if only some of it fitted: accept(2).
     pub const AN_ADDRESS: RoomFor = RoomFor(16);
+    /// A value of an option says how much of it has come: getsockopt(2).
+    ///
+    /// Bare: a count of bytes.
+    pub fn so_many(bytes: usize) -> RoomFor {
+        RoomFor(bytes as u32)
+    }
     /// How many bytes of something so long fit. `None` if the room is negative, which is EINVAL.
     ///
     /// Bare: counts of bytes.
@@ -454,6 +462,12 @@ record! {
     pub struct OptionNumber(u32);
 }
 impl OptionNumber {
+    /// `SOCK_STREAM`, for `SO_TYPE`.
+    pub const A_STREAM: OptionNumber = OptionNumber(1);
+    /// `IPPROTO_TCP`, for `SO_PROTOCOL`.
+    pub const TCP: OptionNumber = OptionNumber(6);
+    /// `AF_INET`, for `SO_DOMAIN`.
+    pub const IPV4: OptionNumber = OptionNumber(SocketFamily::INET as u32);
     /// Any number but 0 switches an option on.
     pub fn is_on(self) -> bool {
         self.0 != 0

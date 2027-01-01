@@ -317,7 +317,8 @@ pub(crate) fn pread64<S: Sys>(
     | What::Reading(_)
     | What::Writing(_)
     | What::Counter(_)
-    | What::Signals(_) = open.what()
+    | What::Signals(_)
+    | What::Socket(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }
@@ -347,6 +348,7 @@ pub(crate) fn pread64<S: Sys>(
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::Place(_) => {
             return Err(Early::Unwritten);
         }
@@ -447,6 +449,7 @@ pub(crate) fn lseek<S: Sys>(
         What::Set(_) => Err(Early::Unwritten),
         // ESPIPE on Linux 6.12, and there is no record of it yet.
         What::Somebody(_) => Err(Early::Unwritten),
+        What::Socket(_) => Err(Errno::ESPIPE.into()),
         What::File(file, reads) => match reads {
             Reads::InPlace(next) => {
                 let end = Position::new(attr(cx, me, &open, file)?.size);
