@@ -305,7 +305,8 @@ pub fn until_it_sleeps_in(process: u64, thread: u64, wanted: u64) {
 }
 /// Whether a thread that sleeps may still be at its call's door, with somebody who listens there: seccomp_unotify(2). Then the call hasn't begun,
 /// and has no file yet. `/proc` names the call already, and says that the thread sleeps. Only proc_pid_wchan(5) says where: at the door that
-/// has `seccomp` in its name. 0 is a thread that doesn't sleep any more, so it may just have come through.
+/// has `seccomp` in its name. 0 is a thread that doesn't sleep any more, so it may just have come through. Linux also says 0 to somebody who may not
+/// know it, and then this waits for good. So whoever gives carrick such a file has to let it say where a thread sleeps.
 fn may_be_at_the_door(process: u64, thread: u64) -> bool {
     if IS_HEARD.load(SeqCst) == 0 {
         return false;

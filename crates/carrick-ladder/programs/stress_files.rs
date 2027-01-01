@@ -21,6 +21,10 @@
 //! **Each scenario knows all that Linux may answer,** as in `stress`. After each round the group's folder is empty, and is removed. With the
 //! word `alone`, nobody else uses the file system, and it has as much room after each round as before the first one.
 //!
+//! `disk` is for a folder on a disk of real Linux. There Linux 7.0 sometimes lets a mapping keep its page for good if somebody writes to it
+//! beside the cut: later writes go in behind the file's end, and are no SIGBUS. The page is all zeros, and the file has its new length. Without
+//! the word that is wrong, and carrick goes without it.
+//!
 //! `broken` leaves one record of `F6` out, so that a test sees that somebody hears of it.
 
 use core::{
@@ -140,6 +144,7 @@ static ALL: [Scenario; 9] = [
             b"a touch finds nothing before the cut has returned",
             b"a touch comes after the cut",
             b"a read beside the cut finds a zero",
+            b"on a disk, a write still goes in behind the cut",
         ],
     },
     Scenario {
@@ -174,6 +179,8 @@ static FOLDER: AtomicU64 = AtomicU64::new(0);
 static PATH: AtomicU64 = AtomicU64::new(0);
 /// 1 if a record is to be left out: `broken`.
 static IS_BROKEN: AtomicU32 = AtomicU32::new(0);
+/// 1 if a write may still go in behind a cut: `disk`.
+static IS_A_DISK: AtomicU32 = AtomicU32::new(0);
 /// 1 if nobody else uses the file system: `alone`.
 static IS_ALONE: AtomicU32 = AtomicU32::new(0);
 
@@ -312,11 +319,18 @@ fn at_rest(is_first: bool) {
             was.store(now, SeqCst)
         }
         let lost = was.load(SeqCst) as i64 - now as i64;
-        is_right(
-            lost == 0,
-            b"so many blocks or files haven't come back: ",
-            lost,
-        )
+        if lost != 0 {
+            // It may have been any of the groups, so this names none.
+            Line::new()
+                .words(b"seed ")
+                .number(SEED.load(SeqCst) as i64)
+                .words(b", after round ")
+                .number(ROUND.load(SeqCst) as i64)
+                .words(b": so many blocks or files haven't come back: ")
+                .number(lost)
+                .write();
+            exit(1)
+        }
     }
 }
 
@@ -1001,6 +1015,18 @@ mod f7 {
                         );
                         result(0)
                     }
+                    Some(_) if self == Looks::Writes && IS_A_DISK.load(SeqCst) == 1 => {
+                        // The page is there still. But what was in it isn't, but for this very write.
+                        for other in (0..P).filter(|other| *other != place) {
+                            let byte = look(at + PAGE_BEHIND + other).unwrap_or(0);
+                            is_right(
+                                byte == 0,
+                                b"behind the cut there is still an old byte, ",
+                                byte.into(),
+                            )
+                        }
+                        result(4)
+                    }
                     Some(byte) => wrong(b"behind the cut there is still ", byte.into()),
                 }
                 if is_cut {
@@ -1482,6 +1508,7 @@ fn main(start: Start) {
             let switch = match word.to_bytes() {
                 b"broken" => &IS_BROKEN,
                 b"alone" => &IS_ALONE,
+                b"disk" => &IS_A_DISK,
                 [b'/', ..] => return true,
                 _ => return false,
             };
