@@ -1,0 +1,41 @@
+{
+  "program": "fsetfl",
+  "arch": "aarch64",
+  "program_sha256": "3f52a86a13a95fb7f332726beb0fa08da2ca51139241b11bfc8423a22a40e526",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 158,
+  "stdout_sha256": "524e2e7489ca2c50a0d13df188a719e4f982ec1fb610520bdb99cbd7c29f4368",
+  "stdout": "setfl_rc_zero=true\naccmode_before_wronly=true\naccmode_after_still_wronly=true\ncreat_bit_ignored=true\ntrunc_bit_ignored=true\nappend_set=true\nnonblock_set=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d8be132756b476daecb7735e7f108688ad72de387133e75cb959b97165b139ff",
+    "noticed": [
+      25,
+      35,
+      56,
+      57,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

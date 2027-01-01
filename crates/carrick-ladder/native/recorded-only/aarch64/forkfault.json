@@ -1,0 +1,43 @@
+{
+  "program": "forkfault",
+  "arch": "aarch64",
+  "program_sha256": "7e6c790e7d1709144ef57714c47e336f2533e7e86e7c0138c75855701fc27219",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 26,
+  "stdout_sha256": "f4c3f8fc77fbbddcb6eb00146ae3262b75ee4fcec456f015a6fbba682168e1d7",
+  "stdout": "memory=exit:0\nfile=exit:0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ee9112b8300f5b4adddb3c794414269b94e5abf2149a6110791c1aad76658981",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

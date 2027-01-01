@@ -1,0 +1,43 @@
+{
+  "program": "aliassize",
+  "arch": "aarch64",
+  "program_sha256": "5a7fa29c4f270ec3ee71debe0649f9091f83c5229dc76658810952218d10cd19",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 300,
+  "stdout_sha256": "81ef215c8a7391c427447b8c4dba64f46750102e0cae5799beea37e43beb986a",
+  "stdout": "hi512g_fixed_ok=true\nhi4g_fixed_ok=true\nro16k_mmap_ok=true\nro16k_zeros_ok=true\nrw16k_mmap_ok=true\nrw16k_writeback_ok=true\nro32k_mmap_ok=true\nro32k_zeros_ok=true\nrw32k_mmap_ok=true\nrw32k_writeback_ok=true\nro27k_mmap_ok=true\nro27k_zeros_ok=true\nro27k_rdonlyfd_mmap_ok=true\nro27k_rdonlyfd_zeros_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7978b4cb2ebceea65e0e9ce5ef36605ffc2a8d02db64f6f1cff2b61565495f03",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      64,
+      67,
+      73,
+      134,
+      215,
+      222,
+      226,
+      227
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

@@ -101,6 +101,15 @@ Slice 5's `itimer` program (from `old`) lives in `../std-slice5-itimer.x86_64.ta
 
 - **No wall-clock timeout in the spin loop:** `itimer` spins until the expected signals arrive instead of giving up after 10 s, so a lost signal hangs rather than failing on a slow machine, and checks every syscall return value with `must`.
 
+Slice 6's first programs (`aliassize`, `cluster10errno`, `fallocatebig`, `fchmoddir`, `fdio`, `fdstat`, `fgetflcreate`, `fileaccessmode`, `forkfault`, `forkfiletable`, `forkreadexitcow`, `forkshared`, `fsetfl`, `fstatatflags`, `iovecedge`, `memmap`, `mmapfile`, `mmapprivfile`, `oappendroundtrip`, `preadvwronly`, from `old`) live in `../std-slice6-files.x86_64.tar.xz` and `../std-slice6-files.aarch64.tar.xz`, using `src/slice6/`. What we changed:
+
+- **They work in a folder that their first argument names, or in `/dev/shm`.** That is a tmpfs, new and empty for each run. The old ones used `/tmp`. Each file must be new, and has to go at the end.
+- **A call that fails is seen.** A `close`, `write`, `ftruncate`, `munmap` or `unlink` that nobody looked at now ends the program.
+- **No limit of time.** `forkshared` and `forkfiletable` waited for some seconds and then went on. Now each step waits for the one before, and somebody who has gone is an end of a pipe.
+- **They print what they found and not only whether it was right,** where that is always the same: a length, the rights, the place in a file.
+- **More is asked where it cost nothing:** `cluster10errno` also asks for an advice that is good, and what a refused cut leaves. `fallocatebig` looks at the length. `iovecedge` writes a good piece before a bad one, and looks into the file. `fdstat` asks for the time of the last read, parts of a second, and an empty name without `AT_EMPTY_PATH`. `mmapfile` looks into the file. `mmapprivfile` compares whole pages.
+- **`fdstat` gave `statx` a record of 240 bytes, and Linux writes 256.** So the last 16 went over whatever came behind it.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
