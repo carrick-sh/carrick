@@ -470,12 +470,17 @@ impl<S: Sys> Listening<S> {
             Err(Already(phase)) => return Err((CantListen::Already(phase), claim)),
         };
         // Nobody finds it yet.
-        self.its.queue.with(at, |it, _| it.counts = counts);
+        if !wrong!(AListenerIsFoundTooEarly) {
+            self.its.queue.with(at, |it, _| it.counts = counts)
+        }
         if claim.listens(at, self.its.clone(), lets).is_err() {
             if !wrong!(ATakenPortLeavesItListening) {
                 face.isnt_connected(at, Phase::New)
             }
             return Err((CantListen::Taken, claim));
+        }
+        if wrong!(AListenerIsFoundTooEarly) {
+            self.its.queue.with(at, |it, _| it.counts = counts)
         }
         self.claim.with(at, |its, _| its.0 = Some(claim));
         Ok(())

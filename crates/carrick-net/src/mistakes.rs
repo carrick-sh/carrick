@@ -164,6 +164,10 @@ carrick_wire::mistakes! {
     ANewQueueForgetsOlderNews => [
         "carrick-net a_listener_begins_again::many::a_listener_after_a_refused_connect" says "a thread sleeps for ever",
         "carrick-net a_listener_begins_again::ships::a_listener_after_a_refused_connect" says "a thread sleeps for ever"];
+    /// A socket begins to listen, and clients find it before its queue knows from where to count. One that comes at that very moment is no news.
+    AListenerIsFoundTooEarly => [
+        "carrick-net a_listener_begins_again::many::a_client_beside_the_first_listen" says "a listener's face says something else than its queue",
+        "carrick-net a_listener_begins_again::ships::a_client_beside_the_first_listen" says "a listener's face says something else than its queue"];
     /// A server stops listening. Whoever was in its queue is never told.
     AStopForgetsItsQueue => [
         "carrick-net a_listener_begins_again::many::a_client_beside_a_stop_and_a_listen" says "it has stopped, and nobody is told",

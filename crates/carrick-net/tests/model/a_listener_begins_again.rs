@@ -19,6 +19,7 @@ carrick_kernel::scenarios! {
     a_stop_beside_the_last_close = a_stop_beside_the_last_close::<SHIPS>, Some(3), Some(3);
     a_late_word_beside_the_next_listener = a_late_word::<SHIPS>, None, None;
     a_listener_after_a_refused_connect = after_a_refused_connect::<SHIPS>, None, None;
+    a_client_beside_the_first_listen = a_client_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
     a_connect_after_a_stop = a_connect_after_a_stop::<SHIPS>, None, None;
     a_port_stays_with_its_socket = a_port_stays::<SHIPS>, None, None;
     somebody_else_listens_there = somebody_else_listens_there::<SHIPS>, None, None;
@@ -141,6 +142,22 @@ fn after_a_refused_connect<const SHIPS: bool>() {
         let server = here.begins(bound).expect("a refused one may listen");
         let stands = here.connects(client, IfFull::SaysSo);
         goes_back::<SHIPS>(stands.expect("it listens now"));
+        join_all::<SHIPS>();
+        server.says_what_is_there();
+        goes_back::<SHIPS>(face);
+        here.stops(server)
+    })
+}
+/// A socket's connect was refused, and then it listens. A client comes at that very moment, and whoever watches the socket hears of it.
+fn a_client_beside_the_first_listen<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (first, client) = (here.client(), here.client());
+        let face = first.face.clone();
+        let refused = here.connects(first, IfFull::SaysSo);
+        assert!(matches!(refused, Err(No::NobodyListens)), "nobody listens");
+        let bound = here.binds_with(face.clone(), this(), most(1));
+        here.beside(move |here| drop(here.connects(client, IfFull::SaysSo)));
+        let server = here.begins(bound).expect("a refused one may listen");
         join_all::<SHIPS>();
         server.says_what_is_there();
         goes_back::<SHIPS>(face);
