@@ -7,6 +7,7 @@ use crate::{
     chain::{self, Chain, Given, NotRun, Ran, WalkFrom, look_up},
     linux::LinuxThread,
     load::{Loader, Steps},
+    node::Place,
     paths::{Last, Path, WalkEnd, walk},
     signal,
 };
@@ -91,18 +92,27 @@ fn goes_to<S: Sys>(
     if !path.is_absolute() {
         return Err(StartError::BadProgram);
     }
+    let folder = folder_at(by, me, &path)?;
+    if !wrong!(ItBeginsInTheRoot) {
+        me.process.paths.goes_to(&mut by.cx.at, folder)
+    }
+    Ok(())
+}
+#[inline(never)]
+fn folder_at<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    path: &Path<S>,
+) -> Result<Place<S>, StartError> {
     let root = me.process.paths.now(&mut by.cx.at);
-    let there = match walk(by, me.process.paths.mounts(), root, &path, Last::Follow) {
+    let there = match walk(by, me.process.paths.mounts(), root, path, Last::Follow) {
         Ok(found) => found.there().map_err(|why| no_file(why.into()))?,
         Err(why) => return Err(no_file(why)),
     };
     if there.attr.kind != Kind::Folder {
         return Err(StartError::NotFound);
     }
-    if !wrong!(ItBeginsInTheRoot) {
-        me.process.paths.goes_to(&mut by.cx.at, there.place)
-    }
-    Ok(())
+    Ok(there.place)
 }
 /// The program's file, and the path that led there.
 struct Found<S: Sys> {

@@ -11,12 +11,12 @@ use crate::{
     load::Steps,
     node::{NodeEnd, Place},
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, find, may, path_of, place_of, walk_end,
-        way_to, what_is,
+        Found, Last, Path, There, Wanted, Wants, Who, find, find_there, may, path_of, place_of,
+        walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{FileEnd, Kind, Writable};
+use carrick_files::{Data, FileEnd, Kind, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
@@ -168,7 +168,7 @@ fn opened<S: Sys, C: Cpu>(
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
                 Kind::File => {
-                    if there.place.is_made() {
+                    if there.place.data() == Data::AsAText {
                         What::File(
                             there.place,
                             Reads::Text(Mutex::new(TextState {
@@ -302,8 +302,8 @@ pub(crate) fn chdir<S: Sys>(
     args: ChdirArgs,
 ) -> Result<(), Early> {
     let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
-    let found = find(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
-    goes_into(cx, me, found.there()?)
+    let there = find_there(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
+    goes_into(cx, me, there)
 }
 arguments! {
     pub(crate) struct FchdirArgs { fd: Fd | EBADF }

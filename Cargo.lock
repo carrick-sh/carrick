@@ -158,9 +158,12 @@ dependencies = [
 name = "carrick-files"
 version = "0.0.0"
 dependencies = [
+ "carrick-kernel",
  "carrick-mem",
+ "carrick-model",
  "carrick-sync",
  "carrick-wire",
+ "loom",
 ]
 
 [[package]]
