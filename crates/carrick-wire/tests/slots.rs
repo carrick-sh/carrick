@@ -65,7 +65,7 @@ const SPAN: Span = Span {
     len: 5,
 };
 const THE_SPAN: [(usize, May); 3] = [(10, BeAnything), (11, BeAnything), (12, BeALength)];
-const START_ERRORS: May = Be(&[1, 2, 3, 4, 5, 6]);
+const START_ERRORS: May = Be(&[1, 2, 3, 4, 5, 6, 7]);
 const HOWS: May = Be(&[1, 2, 3, 4]);
 /// At least one byte, and at most the ring.
 const ROOMS: May = Be(&[1, 2, 3, 4, 5]);
@@ -245,7 +245,8 @@ fn a_number_is_one_case_or_none() {
             "3 BadProgram",
             "4 Killed",
             "5 SharedPage",
-            "6 NotFound"
+            "6 NotFound",
+            "7 BadMount"
         ]
     );
     assert_eq!(

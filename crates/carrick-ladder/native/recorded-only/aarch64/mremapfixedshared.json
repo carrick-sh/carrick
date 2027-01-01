@@ -1,0 +1,44 @@
+{
+  "program": "mremapfixedshared",
+  "arch": "aarch64",
+  "program_sha256": "94393ffcb1448ef62c2320bd8c14057a06521e5c9a59a30c43ec16e8fea17c8d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 103,
+  "stdout_sha256": "6a3c1c814c4e23ef513e8a399ef7c8ea7ef10b89126f6a6714053f5dce35cb56",
+  "stdout": "moved=true shows=0x11\nleft_behind=SIGSEGV\nfile=[77, 13]\nmoved_back=true shows=0x77\nleft_behind=SIGSEGV\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bdded3b861226e3250df7ce96784f440a081269800871f010612168a207f570c",
+    "noticed": [
+      35,
+      56,
+      57,
+      64,
+      67,
+      73,
+      134,
+      215,
+      216,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

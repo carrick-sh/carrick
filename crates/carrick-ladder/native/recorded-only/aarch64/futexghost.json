@@ -1,0 +1,44 @@
+{
+  "program": "futexghost",
+  "arch": "aarch64",
+  "program_sha256": "ba5e57340499b0d71bae670eb62e529611332ff4bc62c377fe5b68fc3fe1f86d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 54,
+  "stdout_sha256": "dcf881ccc738f644bea8674fab168397ebe882fd031da22e501b6896109ab447",
+  "stdout": "wake_pre_fork=0\nwake_in_child=exit:0\nwake_post_fork=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "94f0e67f4e891d3b7e2d60b0ef865e8f64771be2ad800371ec0c716e7696a5ee",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      64,
+      73,
+      98,
+      134,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "program": "forkfiletable",
+  "arch": "aarch64",
+  "program_sha256": "69a208593e5d949d12b57ac763d4ffe76ea5f45fe1ad504e9c175a8df8ebc682",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 206,
+  "stdout_sha256": "cf6014d03cdc2e03c17136ad250f4449851250f7453a5fa79f28418aed1cfe5a",
+  "stdout": "child_open_isolated_from_parent=true\nchild=read ab\nshared_offset_parent_read_next=true\nappend_before=false\ncloexec_before=false\nparent_open=isolated\nappend_after=true\ncloexec_after=false\nchild_ended=exit:0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4a85dc321705da37c34dad628efd1f8f51a68e2f3bb68c5313d04e571347dd6c",
+    "noticed": [
+      24,
+      25,
+      35,
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

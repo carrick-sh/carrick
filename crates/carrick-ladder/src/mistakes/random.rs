@@ -18,4 +18,6 @@ carrick_wire::mistakes! {
     /// Carrick's kernel stops, and a public log says with which seed and which steps.
     EverybodyReadsOfAStop => ["carrick-ladder nobody_reads_how_the_kernel_stopped"
         says "a public log has"];
+    /// Whoever sleeps in a read of their input is taken for one who waits forever. But its other end is still open somewhere, and goes soon.
+    TheInputNeverEnds => ["carrick-ladder whoever_reads_their_input_doesnt_wait_forever" says "its input can still end"] only_on "x86_64";
 }

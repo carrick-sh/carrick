@@ -3,7 +3,7 @@ use super::*;
 use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_mem::{Leaves, Part, Shows, Whose};
+use carrick_mem::{Leaves, Part, Shows, Whose, WriteAt};
 use carrick_sync::Until;
 use shared_tests::{dares, fork, glances, read, write};
 use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
@@ -837,35 +837,74 @@ fn neighbours_are_what_is_mapped_by_then() {
     })
 }
 
+/// A page that makes a call with this number.
+fn code(n: u64) -> Vec<u8> {
+    let mut page = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+    page.resize(PAGE, 0);
+    page
+}
+/// Runs the page there, whose code says its number. Returns how many faults that took.
+fn runs(cx: &mut Cx, space: &Space, n: usize) -> usize {
+    let at = va(place(n));
+    for faults in 0..3 {
+        let (trap, regs) = space_tests::run(at);
+        match trap {
+            Trap::PageFault { va, access } => {
+                let done = space.resolve(&mut cx.at, &cx.me, va, access);
+                done.expect("it may be run");
+            }
+            Trap::Syscall { .. } => {
+                assert_eq!(regs.call[0], n as u64 + 1, "it runs other code");
+                return faults;
+            }
+            Trap::Fault(_) | Trap::Pending => panic!("it runs other code: {trap:?}"),
+        }
+    }
+    panic!("a fault that never ends")
+}
+/// A program has written code into a file in memory, and runs it from there: a page that it touches first, one that comes along, and those that could
+/// only be read before.
+#[test]
+fn a_files_code_runs() {
+    alone("objects::a_files_code_runs", || {
+        once(16 << 20, |cx| {
+            let room = file_tests::room(cx, None);
+            let file = file_tests::file(cx, &room, None);
+            let bytes = [code(1), code(2), code(3), code(4)].concat();
+            file_tests::write(cx, &file, WriteAt::End, &bytes).expect("there is room");
+            Fake::brings(Pages(2));
+            let space = Active::own(cx);
+            object_tests::show(cx, &space, pages(0, 2), RUN, file.clone());
+            let first = Source {
+                object: file,
+                first: PageNr(2),
+                most: ALL,
+            };
+            let new = NewMapping {
+                rights: Some(READ),
+                mark: Mark::default(),
+                what: Mapped::Shared(first),
+            };
+            map_at(cx, &space, Some(va(place(2))), 2, new).expect("room");
+            assert_eq!(runs(cx, &space, 0), 1, "a fault for a page");
+            runs(cx, &space, 1);
+            for n in [2, 3] {
+                read(cx, &space, va(place(n))).expect("it may be read");
+            }
+            protect(cx, &space, pages(2, 2), Some(RUN)).expect("it's mapped");
+            for n in [2, 3] {
+                assert_eq!(runs(cx, &space, n), 0, "it was there")
+            }
+        })
+    })
+}
+
 /// The CPU runs what is in the image, also after the program was forked, and when the page could only be read before.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn an_images_code_runs() {
     alone_with_files("objects::an_images_code_runs", |cx| {
-        let code = |n: u64| {
-            let mut page = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
-            page.resize(PAGE, 0);
-            page
-        };
         let files = Files::new(&[('a', [code(1), code(2), code(3)].concat())]);
-        let runs = |cx: &mut Cx, space: &Space, n: usize| {
-            let at = va(place(n));
-            for faults in 0..3 {
-                let (trap, regs) = space_tests::run(at);
-                match trap {
-                    Trap::PageFault { va, access } => {
-                        let done = space.resolve(&mut cx.at, &cx.me, va, access);
-                        done.expect("it may be run");
-                    }
-                    Trap::Syscall { .. } => {
-                        assert_eq!(regs.call[0], n as u64 + 1, "it runs other code");
-                        return faults;
-                    }
-                    Trap::Fault(_) | Trap::Pending => panic!("it runs other code: {trap:?}"),
-                }
-            }
-            panic!("a fault that never ends")
-        };
         // A page that comes with another one is code too.
         Fake::brings(Pages(4));
         let space = Active::own(cx);

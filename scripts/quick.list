@@ -38,6 +38,7 @@ not crates/carrick-ladder/tests/native.rs
 not crates/carrick-ladder/tests/only_builds.rs
 not crates/carrick-ladder/tests/plant.rs
 not crates/carrick-ladder/tests/reasons.rs
+not crates/carrick-ladder/tests/run_bg.rs
 not crates/carrick-ladder/tests/soft_arm64.rs
 not crates/carrick-ladder/tests/stumble.rs
 not crates/carrick-ladder/tests/stumble_script.rs

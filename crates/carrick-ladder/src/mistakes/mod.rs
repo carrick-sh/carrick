@@ -30,6 +30,7 @@ mod part;
 mod plant;
 mod programs;
 mod random;
+mod random_night;
 mod reach;
 mod ready;
 mod reasons;
@@ -82,6 +83,7 @@ carrick_wire::mistakes_of!(
     plant,
     programs,
     random,
+    random_night,
     reach,
     ready,
     reasons,

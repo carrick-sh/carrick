@@ -12,8 +12,9 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
+    mounting::Trees,
     news::News,
-    node::{Mounts, Node},
+    node::{Mounts, Node, Place},
     paths,
     pipe::{self, Pipes},
     proc::Proc,
@@ -22,11 +23,9 @@ use crate::{
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::{AsTree, MountError, Name, Writable};
+use carrick_files::AsTree;
 use carrick_kernel::{lookout::Lookouts, *};
-use carrick_linux_abi::{
-    Errno, Features, FileSystemKind, ItsMemory, LINUX, Payload, Signal, Status, ThreadName,
-};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -39,9 +38,11 @@ pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
-    mounts: Pool<Mounts<S>>,
+    pub(crate) mounts: Pool<Mounts<S>>,
+    /// What is mounted over an image.
+    pub(crate) trees: &'static Trees<S>,
     stands: Pool<paths::Stand<S>>,
-    procs: Pool<AsTree<Proc<S>>>,
+    pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
@@ -61,7 +62,7 @@ impl<S: Sys> Linux<S> {
             Pool::listed::<S, _>(at)?,
             epoll::all_sets(kinds, at)?,
             Counters::new(kinds.rests()),
-            Self::keeps_families(kinds, at)?,
+            Self::keeps(kinds, at)?,
         ))
     }
     fn keeps_families(
@@ -70,13 +71,26 @@ impl<S: Sys> Linux<S> {
     ) -> Result<&'static Families<S>, TakeError> {
         S::memory().keep(at, Families::new(kinds.rests()))
     }
+    #[inline(never)]
+    fn keeps(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<(&'static Families<S>, &'static Trees<S>), TakeError> {
+        let families = Self::keeps_families(kinds, at)?;
+        Ok((families, Self::keeps_trees(kinds, at)?))
+    }
+    #[inline(never)]
+    fn keeps_trees(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<&'static Trees<S>, TakeError> {
+        let secret = kinds.random(at);
+        S::memory().keep(at, Trees::new(secret))
+    }
     /// All but these is there without memory.
     fn with(
         futexes: Futexes<S>,
         bells: Pool<Bell<S>>,
         sets: Lookouts<Sets, S>,
         counters: Counters<S>,
-        families: &'static Families<S>,
+        (families, trees): (&'static Families<S>, &'static Trees<S>),
     ) -> Self {
         Linux {
             bells,
@@ -84,6 +98,7 @@ impl<S: Sys> Linux<S> {
             sets,
             counters,
             families,
+            trees,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
@@ -293,39 +308,14 @@ impl<S: Sys> Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    /// A program is a file of an image, and so is all that it can see. The host has written it. If it's no image, that is no
+    /// program either.
     #[inline(never)]
-    fn mount_initial(
-        &'static self,
-        at: &mut At<'_, Top>,
-        root: Node<S>,
-        family: Ref<crate::family::Family<S>>,
-    ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(
-            at,
-            &self.procs,
-            AsTree(Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL)),
-        )?;
-        let mut mounts = Mounts::new(root, Writable::No);
-        let root_place = mounts.root();
-        let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
-        mounts
-            .mount(
-                at,
-                root_place,
-                proc_name,
-                None,
-                Node::from_raw(Proc::root_node(proc_tree)),
-                (Writable::Yes, FileSystemKind::Proc),
-            )
-            .map_err(|why| match why {
-                MountError::Killed(why) => TakeError::Killed(why),
-                MountError::NoMemory | MountError::TooMany | MountError::HasBirth => {
-                    TakeError::NoMemory
-                }
-            })?;
-        Ok(Ref::new(at, &self.mounts, mounts)?)
+    fn root_of(what: &Launch<S>) -> Result<Place<S>, StartError> {
+        let image = what.image.ok_or(StartError::BadProgram)?;
+        let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        Ok(Mounts::only_root(root))
     }
-
     fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
@@ -337,12 +327,8 @@ where
         } else {
             payload.first().features
         };
-        // A program is a file of an image, and so is all that it can see. The host has written it. If it's no image, that is no
-        // program either.
-        let image = what.image.ok_or(StartError::BadProgram)?;
-        let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        let root = Self::root_of(what)?;
         let member = self.families.first(at)?;
-        let mounts = self.mount_initial(at, root, member.family())?;
         let process = LinuxProcess {
             linux: self,
             features,
@@ -351,7 +337,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
+            paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -388,6 +374,7 @@ where
     ) -> Result<Ref<LinuxThread<S>>, StartError> {
         let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let features = payload.first().features;
+        let root = mounts.root();
         let mounts = Ref::new(at, &self.mounts, mounts)?;
         let member = self.families.first(at)?;
         let process = LinuxProcess {
@@ -396,9 +383,10 @@ where
             family: process::OfProcess { member },
             files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
+            paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
         };
+        process.paths.sees(at, mounts);
         let family = process::OfThread::of_the_first(&process.family.member);
         let process = Ref::new(at, &self.processes, process)?;
         let thread = LinuxThread {
