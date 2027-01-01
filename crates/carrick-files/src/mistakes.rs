@@ -348,10 +348,28 @@ carrick_wire::mistakes! {
     ACopyIsPutInTooEarly => [
         "carrick-files a_first_write::many::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet",
         "carrick-files a_first_write::ships::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet"];
-    /// Whoever copies is killed, and the room for the copy never comes back.
+    /// The copy comes in one hold, and that the file has changed in the next. In between somebody reads the new bytes and hears the old length.
+    TheBytesComeBeforeTheLength => [
+        "carrick-files a_first_write::many::a_cut_by_a_path" says "its length doesn't fit its bytes",
+        "carrick-files a_first_write::ships::a_cut_by_a_path" says "its length doesn't fit its bytes"];
+    /// The last one who has a changed file open closes it, and it is as in the image again.
+    TheLastUserTakesTheBytesAlong => [
+        "carrick-files a_first_write::many::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::ships::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::many::a_cut_by_a_path" says "what was cut off is there again",
+        "carrick-files a_first_write::ships::a_cut_by_a_path" says "what was cut off is there again"];
+    /// A copy fails, and whoever made it goes without giving the turn back. The next one who wants to write waits for ever.
+    AFailedCopyKeepsTheTurn => [
+        "carrick-files a_first_write::many::whoever_copies_fails" says "a thread sleeps for ever",
+        "carrick-files a_first_write::ships::whoever_copies_fails" says "a thread sleeps for ever",
+        "carrick-files a_first_write::many::whoever_copies_is_killed" says "a thread sleeps for ever",
+        "carrick-files a_first_write::ships::whoever_copies_is_killed" says "a thread sleeps for ever"];
+    /// Whoever copies is killed or can't go on, and the half copy stays with its room.
     AKilledCopyKeepsItsRoom => [
         "carrick-files a_first_write::many::whoever_copies_is_killed" says "how much room there is",
-        "carrick-files a_first_write::ships::whoever_copies_is_killed" says "how much room there is"];
+        "carrick-files a_first_write::ships::whoever_copies_is_killed" says "how much room there is",
+        "carrick-files a_first_write::many::whoever_copies_fails" says "how much room there is",
+        "carrick-files a_first_write::ships::whoever_copies_fails" says "how much room there is"];
     /// A copy takes no room.
     ACopyIsntCounted => [
         "carrick-files a_first_write::many::no_room_for_the_copy" says "there is no room",

@@ -162,13 +162,33 @@ The length and the pages of a file have one owner, its `MemObject`. Reads, write
 
 A tree of its own kind: memory above, any tree below. It holds only what differs.
 
-- **The first write copies a file up,** one copy at a time for each file, and the others wait. If the limit ends it, nothing has changed.
+- **The first write copies a file up,** one copy at a time for each file, and the others wait. If the limit ends it, nothing has changed. The steps are below.
 - **The file's number stays,** and whoever had it open reads the new bytes *(record, #5813)*.
 - **A folder from the image may get another name.** Docker allows it on some machines and says EXDEV on others *(record, #5813)*.
 - **What earlier slices left for it:** each container has its own name and its own `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`; and a working folder that isn't there is made, as Docker does.
 - **It counts for the container,** and has no limit unless somebody sets one.
 
 **Done when** the programs of 6.4 and 6.5 agree with their records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
+
+**How a file of the image gets bytes of its own.** This comes before its code. The model in `carrick-files/tests/model/a_first_write.rs` is a sketch of it.
+
+*Who goes this way:* whoever changes the bytes for the first time. That is a write, a mapping that may write, and a cut, also `truncate` by a path and `O_TRUNC`. Whoever has nothing open there keeps the file for that long, with a record and one user.
+
+1. *A short look.* Whoever finds that the file has bytes of its own goes straight to them, and never takes the turn.
+2. *The turn.* It's a lock of a kind that we have (`Mutex`, at `NameL`): in order, and a kill ends the wait. Whoever has to copy brings one, and a hold puts it into the file's record or finds the one that is there.
+3. *In the turn they look once more.* So whoever has waited copies nothing again.
+4. *The copy.* They take room for all pages at once, and copy page by page into an object that nobody else knows. No short lock is held for that. After each page they pause and look for a kill. A page of the image may have to come from the host, and a kill ends that wait too.
+5. *One hold of the tree's lock (`TreeL`) puts the finished object in.* With that the file has changed, and has its bytes and its length. Nobody can see one of the three without the others. The turn leaves the record in the same hold: whoever still has it finds the bytes in step 3.
+6. *The turn is over.* Only then does anybody ask for the turn at the length (`SizeL`), which belongs to the new object. From there on all is as in a tree in memory.
+
+- **Who owns the length:** as long as the file has no bytes of its own, nobody changes its length without the turn of step 2. Once it has some, `SizeL` is the owner.
+- **A cut copies only what stays,** and a cut to nothing copies nothing. Its look comes in a hold of the object that is still private, just before step 5. What it sees can't change in between, because of the rule above. It says that nobody has *this object* mapped. Mappings of the image's pages stay the image's, and nobody counts those.
+- **If step 4 fails,** step 5 never comes. That may be for lack of room or of a frame, because the host can't read a page, or by a kill. The half copy and its room go, the file is as in the image, and whoever wanted to write hears why. The next one gets the turn and tries for itself.
+- **Whoever reads, looks or closes waits for nobody here.** A read finds out once where the bytes are. Somebody who has the file mapped from before keeps the image's pages *(record, #5813)*, and a new mapping has the new bytes.
+- **The last one who closes the file** leaves its own bytes there as long as the file has a name. Without a name they go in that same hold.
+- **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
+
+*Planted:* two holds in step 5; whoever has waited copies again; a half copy stays with its room; a failed copy keeps the turn; the last user takes the bytes along; and those of the sketch from before.
 
 ### 6.7 Files that are more than bytes
 
@@ -232,7 +252,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 3. A fork puts the child on the list of all memories before it asks each file for its length, and asks before it lets go of its parent.
 4. Frames go back only when no CPU can still reach them by an old entry.
 5. Whoever has a turn at `SizeL` waits for only two things: memory, and a change of a memory's list that is under way (`ChangeL`), such as a long fork. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
-6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`.
+6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`. In that turn they take only the locks of the new object, which nobody else knows yet, and the short one of the tree.
 7. No memory is asked for in a short hold. It comes before, and what a hold takes out is freed after it.
 
 **Whoever waits, and who wakes:** the next one at `NameL` and `SizeL` is woken by the one who goes. A writer that waits for a file to be copied up is woken when the copy is whole, or has failed. An `open` of a pipe with a name is woken by the other end, or by a signal. Nothing here polls.
