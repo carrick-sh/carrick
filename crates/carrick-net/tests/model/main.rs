@@ -4,9 +4,9 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | ports: two binds, a search, a listen, a close, and a connect that still looks (`NETWORK.md`, section 10) | `who_has_the_port.rs` |
-//! | a connection: closes, ends, breaks, kills, and calls that sleep (`NETWORK.md`, sections 3, 4 and 6) | `way_sketch.rs` |
+//! | a connection: closes, ends, breaks, kills, and calls that sleep (`NETWORK.md`, sections 3, 4 and 6) | `way_sketch.rs`, and with the code itself `ways.rs` |
 //!
-//! **It runs the library's own code:** `ports.rs` is compiled in here by its path. A file called `_sketch` comes before its code, and has
+//! **It runs the library's own code:** `ports.rs` and `way.rs` are compiled in here by their paths. A file called `_sketch` comes before its code, and has
 //! only the protocol.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
@@ -26,7 +26,11 @@ use instead::wrong;
 #[path = "../../src/ports.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod ports;
+#[path = "../../src/way.rs"]
+#[expect(dead_code, reason = "no scenario needs all of it")]
+mod way;
 mod way_sketch;
+mod ways;
 mod who_has_the_port;
 // What that file takes from its crate.
 use carrick_net::{End, Family, Host, Ours, Port, PortRange};
