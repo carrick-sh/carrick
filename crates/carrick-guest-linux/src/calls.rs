@@ -908,6 +908,27 @@ fn locks_go_with_their_feature() {
     })
 }
 
+/// Without it there is no family for it. A type that there isn't is still named first.
+#[test]
+fn the_internet_goes_with_its_feature() {
+    alone("calls::the_internet_goes_with_its_feature", || {
+        let mut host = boot();
+        const INET: u32 = 2;
+        const STREAM: u32 = 1;
+        const NO_TYPE: u32 = 15;
+        let steps = [STREAM, NO_TYPE].map(|kind| call(SYS_SOCKET, [INET, kind, 0]));
+        let without = Features::without([Feature::Internet]).unwrap();
+        for (job, features, socket) in [
+            (1, Features::default(), 3),
+            (2, without, no(Errno::EAFNOSUPPORT)),
+        ] {
+            let (_, answers) = runs(&mut host, job, &program_with(features, &steps, &[]));
+            let want = [socket, no(Errno::EINVAL)];
+            assert_eq!(answers, want, "with the internet, and without it")
+        }
+        stop(host)
+    })
+}
 /// Without them, whatever would give or take such a descriptor doesn't know the flag. That is no gap in carrick.
 #[test]
 fn pidfds_go_with_their_feature() {

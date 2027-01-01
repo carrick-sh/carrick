@@ -156,7 +156,7 @@ impl Shows {
     }
     fn has_any_of(&self, asked: Signs) -> bool {
         asked.bytes && self.has(Waits::ToRead)
-            || asked.no_more_bytes && self.reads_to_an_end()
+            || asked.no_more_bytes && self.reads_to_an_end() && !wrong!(NobodyHearsOfAnEndAlone)
             || asked.room && self.has(Waits::ToWrite)
             || self.is_over() && !wrong!(WhoeverAsksForNothingSleepsOn)
     }

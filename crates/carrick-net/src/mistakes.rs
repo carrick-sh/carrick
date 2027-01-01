@@ -209,6 +209,14 @@ carrick_wire::mistakes! {
     ABreakIsNoNews => [
         "carrick-net a_listener_goes::many::two_wait_at_one_face" says "a break is no news for whoever reads",
         "carrick-net a_listener_goes::ships::two_wait_at_one_face" says "a break is no news for whoever reads"];
+    /// A server asks `poll` only whether its client has ended its sending, and isn't told.
+    NobodyHearsOfAnEndAlone => [
+        "carrick-net ways::many::one_watches_for_an_end_alone" says "a thread sleeps for ever",
+        "carrick-net ways::ships::one_watches_for_an_end_alone" says "a thread sleeps for ever"];
+    /// A program asks `poll` for nothing, which still says that a connection has broken. It sleeps on.
+    WhoeverAsksForNothingSleepsOn => [
+        "carrick-net ways::many::one_watches_for_nothing_beside_a_break" says "a thread sleeps for ever",
+        "carrick-net ways::ships::one_watches_for_nothing_beside_a_break" says "a thread sleeps for ever"];
     /// A longer queue lets somebody in, and whoever waits for clients with `epoll` doesn't hear of it.
     ALongerQueueIsNoNews => [
         "carrick-net a_queue_and_a_door::many::a_longer_queue" says "a listener's face says something else than its queue",

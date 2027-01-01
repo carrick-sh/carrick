@@ -188,9 +188,19 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`signalfd4`:** All of it, for `read`, `readv`, `poll`, `ppoll`, `select`, `dup`, `fcntl` and `close`. Whoever reads or polls there gets the signals of its own thread and process, whoever has made the descriptor. What waits is read lowest number first, as `rt_sigtimedwait` takes it. A signal that is read into a place without memory is gone. A `write` is EINVAL. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`. A child's signal says 0 for its times, as in a handler.
 
-- **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
+- **`socket`:** Streams of IPv4, with both flags. They go from one program of a container to another one, by any address of 127.0.0.0/8. ESOCKTNOSUPPORT for the other types of IPv4, such as datagrams, and EAFNOSUPPORT for every other family, also for IPv6 and Unix sockets. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know. Without the feature `internet` there is no IPv4 either. **No byte goes through a connection yet:** each call that reads from a socket or writes into it is ENOSYS, and counted, and so are `shutdown`, `send`, `recv` and `fstat`. `poll`, `ppoll`, `select` and `pselect6` wait for a socket, and `epoll_ctl` is ENOSYS.
 
-- **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
+- **`bind`:** An address of 127.0.0.0/8, or 0.0.0.0 for all of them, and a port or 0 for a free one. Who may have a port beside whom is as on Linux, also with `SO_REUSEADDR` *(record: `tcp_binds`)*. `connect` looks at the length of the address before it asks whether the descriptor is a socket, and `bind` does so after that.
+
+- **`listen`:** All of it.
+
+- **`accept`, `accept4`:** All of it. An unknown flag comes before the question whether the descriptor is a socket.
+
+- **`connect`:** To any address of 127.0.0.0/8, and to 0.0.0.0, which means 127.0.0.1. Any other address is ENETUNREACH. `AF_UNSPEC` is EAFNOSUPPORT: see "Different on purpose".
+
+- **`getsockname`, `getpeername`:** All of it.
+
+- **`setsockopt`, `getsockopt`:** `SO_REUSEADDR` and `SO_LINGER`, and to read only `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. What a linger does comes with the bytes. `SO_ERROR` is ENOSYS, and counted. Any other option is ENOPROTOOPT, as if Linux didn't know it, and nothing is counted.
 
 - **`brk`:** All of it.
 
@@ -380,6 +390,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `futex` that waits, without a time | It's made once more | EINTR |
 | `futex` that waits, with a time | EINTR | EINTR |
+| `accept`, `accept4`, `connect` *(record: `tcp_cut_short`)* | It's made once more | EINTR. What a `connect` has begun goes on |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `epoll_wait`, `epoll_pwait` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -978,7 +989,18 @@ Nobody has chosen these for good. Don't rely on them.
 - **Every program is only in root's group.**
   Docker also reads the image's `/etc/group`, and puts root into each group that names it. In Debian's image that is none, so `getgroups` says the same. In Alpine's image there are ten more, such as `bin` and `wheel`. A program can't tell by what it may do, because root may do it anyway.
 
-- **No sockets.**
+- **A socket can't forget its peer.**
+  On Linux a `connect` to an address of the family `AF_UNSPEC` takes a stream back to what it was before *(record: `tcp_forgets`)*. Here it's EAFNOSUPPORT, and nothing changes. No program that we know asks for it, and it would end a connection in the middle of other threads' calls.
+
+- **No stream waits at an address of many machines.**
+  Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
+
+- **A linger of less than no seconds** comes back from `getsockopt` as it was set. Linux gives another number then, which depends on how it was built.
+
+- **When the port of a refused client is free.**
+  A client that doesn't wait stands at a full queue, and the listener closes. The client hears that as on Linux. But its port is free only once a call has told the program, or once the socket is closed. If nobody has listened from the beginning, the port is free at once *(record: `tcp_refused`)*.
+
+- **No Unix sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
 
 - **What `getrusage` says of faults, of memory, of switches and of files.**

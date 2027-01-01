@@ -143,6 +143,9 @@ fn after_a_refused_connect<const SHIPS: bool>() {
         let refused = here.connects(first, IfFull::SaysSo);
         assert!(matches!(refused, Err(No::NobodyListens)), "nobody listens");
         let bound = here.binds_with(face.clone(), this(), most(1));
+        // Its next call has told the program.
+        face.is_new_again(&mut top());
+        assert_eq!(looks(&face).phase, Phase::New, "it's as good as new");
         here.watches(&face, |it| it.bytes == There::Something);
         let server = here.begins(bound).expect("a refused one may listen");
         let stands = here.connects(client, IfFull::SaysSo);

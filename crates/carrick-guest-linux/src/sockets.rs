@@ -12,8 +12,8 @@ use crate::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AcceptFlags, Access, AnotherFamily, Backlog, EndIpv4, Errno, Fd, OptionLevel, OptionNumber,
-    Peer, Protocol, SockaddrIn, SocketFamily, SocketKind, SocketOption,
+    AcceptFlags, Access, AnotherFamily, Backlog, EndIpv4, Errno, Fd, Feature, OptionLevel,
+    OptionNumber, Peer, Protocol, SockaddrIn, SocketFamily, SocketKind, SocketOption,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_wire::wrong;
@@ -39,8 +39,9 @@ pub(crate) fn socket<S: Sys>(
         return Err(Errno::EINVAL.into());
     }
     match family {
-        SocketFamily::Ipv4 => {}
-        SocketFamily::Another => return Err(Errno::EAFNOSUPPORT.into()),
+        SocketFamily::Ipv4
+            if me.process.features.has(Feature::Internet) || wrong!(TheInternetStaysReachable) => {}
+        SocketFamily::Ipv4 | SocketFamily::Another => return Err(Errno::EAFNOSUPPORT.into()),
     }
     let protocol: Protocol = args.protocol.read()?;
     if !kind.is_a_stream() {

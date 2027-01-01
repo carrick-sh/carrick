@@ -102,7 +102,7 @@ fn a_call_is_its_features_on_both_cpus() {
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4. The fourth row is
 /// #4698's.
-const SLICE: [&str; 16] = [
+const SLICE: [&str; 17] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
@@ -136,6 +136,8 @@ const SLICE: [&str; 16] = [
     "rt_sigtimedwait rt_sigqueueinfo rt_tgsigqueueinfo select pselect6 eventfd eventfd2 epoll_create epoll_create1 \
      epoll_ctl epoll_wait epoll_pwait epoll_pwait2 alarm setitimer getitimer timerfd_create \
      timerfd_settime timerfd_gettime times signalfd signalfd4 pidfd_open pidfd_send_signal",
+    // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
+    "bind listen accept accept4 connect getsockname setsockopt getsockopt",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 20] = [

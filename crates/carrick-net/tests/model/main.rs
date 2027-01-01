@@ -25,7 +25,8 @@ mod instead {
     pub(crate) use wrong;
 }
 use face::{
-    Already, Change, CountsFrom, Direction, Face, Faces, OneLife, Phase, QueueSays, Shows, Waits,
+    Already, Change, CountsFrom, Direction, Face, Faces, OneLife, Phase, QueueSays, Shows, Signs,
+    Waits,
 };
 use instead::wrong;
 use ports::{Claim, Lets, Network};
