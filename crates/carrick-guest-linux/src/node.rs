@@ -364,6 +364,10 @@ impl<S: Sys> Mounts<S> {
             .all()
             .map(|carrick_files::Mounted { root, on }| (Place(root), on))
     }
+    /// Whether anybody may run a file of this mount. Nobody else decides that: `execve`, `access` and `mmap` ask here.
+    pub(crate) fn programs(&self, place: &Place<S>) -> Programs {
+        self.kind_of(place).programs
+    }
     /// Whoever has mounted it has said so.
     pub(crate) fn kind_of(&self, place: &Place<S>) -> MountKind {
         let MountWord(word) = self.0.word(&place.0);

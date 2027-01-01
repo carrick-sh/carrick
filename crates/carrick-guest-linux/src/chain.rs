@@ -20,7 +20,7 @@ use carrick_arch::Arch;
 use carrick_elf::{FileHeader, FileRange};
 use carrick_files::Kind;
 use carrick_linux_abi::{
-    Errno, FirstStack, Program, Script, ThreadName, Told, Wanted, path_of_interpreter,
+    Errno, FirstStack, Program, Programs, Script, ThreadName, Told, Wanted, path_of_interpreter,
 };
 use carrick_mem::{Array, Ref, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
@@ -57,19 +57,30 @@ pub(crate) fn look_up<S: Sys>(
     path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
     let mut exe = None;
-    let file = may_run(walk_way(by, mounts, from, path, Last::Follow, &mut exe)?)?;
+    let found = walk_way(by, mounts, from, path, Last::Follow, &mut exe)?;
+    // Only a file that may run counts: whoever wants to write to it would hear ETXTBSY of a start that is refused anyway.
+    #[cfg(carrick_planted)]
+    if wrong!(ARefusedStartCounts)
+        && let paths::To::There(there) = &found.to
+    {
+        there.place.node().is_run(by, at_files)?;
+    }
+    let file = may_run(mounts, found)?;
     let runs = file.is_run(by, at_files)?;
     let its = ItsProgram { exe, runs };
     Ok(Ran { file, its })
 }
-/// Whatever isn't a file is EACCES: execve(2).
+/// Whatever isn't a file is EACCES, and so is a file in a mount from which no program may run: execve(2).
 #[inline(never)]
-fn may_run<S: Sys>(found: Found<S>) -> Result<Node<S>, Errno> {
+fn may_run<S: Sys>(mounts: &Mounts<S>, found: Found<S>) -> Result<Node<S>, Errno> {
     let There { place, attr } = found.there()?;
     if attr.kind != Kind::File && !wrong!(AFolderIsRun) {
         return Err(Errno::EACCES);
     }
     paths::may(paths::Who::Root, &attr, Wanted::RUN)?;
+    if mounts.programs(&place) == Programs::NeverRun && !wrong!(AnyMountRunsPrograms) {
+        return Err(Errno::EACCES);
+    }
     Ok(place.into_node())
 }
 /// Where a chain's paths start from: the container's mount table and the caller's root/cwd. And where a file's note comes from.
