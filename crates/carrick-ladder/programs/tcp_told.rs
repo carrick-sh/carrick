@@ -146,7 +146,6 @@ fn no_connect_any_more() {
         [Reads, Connects],
         [Writes, Connects],
         [JustReads, Asks],
-        [EndsReading, Asks],
         [AsksForItsPeer, Asks],
         [Listens, Asks],
         [Binds, Asks],
