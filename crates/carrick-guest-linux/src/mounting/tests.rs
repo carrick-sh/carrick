@@ -36,7 +36,7 @@ const TO_WRITE: u32 = 2;
 /// open(2): `O_CREAT` and `O_RDWR`.
 const TO_MAKE: u32 = 0o102;
 
-fn at(path: &CStr) -> MountAt<'_> {
+pub(crate) fn at(path: &CStr) -> MountAt<'_> {
     MountAt {
         path,
         limit: NonZeroU64::new(MIB).map(TreeLimit),
@@ -44,7 +44,12 @@ fn at(path: &CStr) -> MountAt<'_> {
     }
 }
 /// A program with these mounts, which begins in this folder.
-fn mounted(mounts: &[MountAt<'_>], folder: &CStr, steps: &[Step], texts: &Texts) -> LinuxLaunch {
+pub(crate) fn mounted(
+    mounts: &[MountAt<'_>],
+    folder: &CStr,
+    steps: &[Step],
+    texts: &Texts,
+) -> LinuxLaunch {
     let mut bytes = vec![0; MountList::len(mounts).expect("a few")];
     let first = First {
         path: c"/tmp/it",
@@ -56,7 +61,7 @@ fn mounted(mounts: &[MountAt<'_>], folder: &CStr, steps: &[Step], texts: &Texts)
     linux_first(&first, &[c"it"], &[], &[File::unnamed(&program)])
 }
 /// [`tree`], and links to folders and a folder with names in it.
-fn image() -> Packer<'static> {
+pub(crate) fn image() -> Packer<'static> {
     let mut packer = tree();
     let about = About {
         user: Uid(7),
@@ -161,7 +166,7 @@ fn a_mount_covers_a_folder() {
             &lists(other),
             &says(SYS_STATFS, etc, STATFS),
             &[call(SYS_STAT, [covered, TO])],
-            &[call(SYS_OPEN, [new, TO_MAKE])],
+            &[call(SYS_OPEN, [new, TO_MAKE, 0o644])],
             &[root, one].map(|path| call(SYS_ACCESS, [path, TO_WRITE])),
         ]
         .concat();
@@ -221,10 +226,7 @@ fn a_mount_covers_a_folder() {
             panic!("no answers: {answers:?}")
         };
         assert_eq!(covered, -2, "what is covered");
-        assert_eq!(
-            new, -38,
-            "a new file in a mount, which nobody has written yet"
-        );
+        assert_eq!(new, 3, "a new file in a mount");
         assert_eq!([root, one], [-30, 0], "who may write there");
         stop(host)
     })

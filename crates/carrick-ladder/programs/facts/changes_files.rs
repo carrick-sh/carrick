@@ -3,7 +3,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "changes_files",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         container: Some(Container::WithMounts(
             &[Mounted::new("/a", Mib(1))],
             "it changes files of a tree in memory",

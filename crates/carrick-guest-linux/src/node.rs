@@ -12,8 +12,9 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MayWrite,
-    MountAs, MountWord, Name, New, PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Keeps, Listed, ListedEnd, Look,
+    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, PlaceCalled, ReadEnd, Seen,
+    Stamps, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -90,9 +91,57 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
-    /// Whether programs can make files there.
-    pub(crate) fn makes_files(&self) -> bool {
-        self.0.node().can().makes.files
+    /// What its tree can do.
+    pub(crate) fn can(&self) -> Can {
+        self.0.node().can()
+    }
+    /// Makes something in this folder, or finds what has the name by now.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn make<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        new: New<'_>,
+        look: &mut Look<'_>,
+    ) -> Result<Made<Place<S>>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let made = self.0.make(tok, asker, new, until, look)?;
+            Ok(made.map(Place))
+        })
+    }
+    /// Takes a name out of this folder.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn remove<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (name, stamps): (Name<'_>, Stamps),
+        look: &mut Look<'_>,
+    ) -> Result<(), NodeStays> {
+        let what = (Some(name), stamps);
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.node().remove(tok, asker, what, until, look)
+        })
+    }
+    /// Changes what is known of this file, whatever names it has by now.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn change<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), NodeStays> {
+        // What a walk gives out may be only a number, and only what is kept can be changed.
+        let kept = wait_to_change(at, me, |tok, asker, until| {
+            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
+            (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing)
+        })?;
+        wait_to_change(at, me, |tok, asker, until| {
+            kept.change(tok, asker, until, look)
+        })
     }
     /// How its bytes are read.
     pub(crate) fn data(&self) -> Data {
@@ -327,6 +376,10 @@ impl<S: Sys> Mounts<S> {
     pub(crate) fn writable(&self, place: &Place<S>) -> Writable {
         self.0.writable(&place.0)
     }
+    /// Whether something is mounted on this name. Nobody can take such a name away.
+    pub(crate) fn is_mounted_on(&self, folder: &Place<S>, name: Name<'_>) -> bool {
+        self.0.is_mounted_on(&folder.0, name)
+    }
     pub(crate) fn lookup_by(
         &self,
         by: &mut impl Loader<S>,
@@ -386,6 +439,58 @@ impl NodeEnd {
             NodeEnd::File(FileEnd::TooLong) => Errno::ENAMETOOLONG.into(),
             NodeEnd::File(FileEnd::Ended(_)) => stop("wait_until_fatal handles Ended"),
         }
+    }
+}
+
+/// Why nothing has changed.
+pub(crate) enum NodeStays {
+    Early(Early),
+    Because(ChangeEnd),
+}
+impl NodeStays {
+    /// What that is for a program. `refused` is what [the look](crate::names::looks) has kept for itself.
+    pub(crate) fn into_early(self, refused: Option<Errno>) -> Early {
+        let why = match self {
+            NodeStays::Early(early) => return early,
+            NodeStays::Because(why) => why,
+        };
+        let why = match why {
+            ChangeEnd::File(why) => return NodeEnd::File(why).into_early(Errno::ENOTDIR),
+            ChangeEnd::Refused(_) => must(refused, "a look that refuses says why"),
+            // Such as a file of `/proc`.
+            ChangeEnd::ReadOnly | ChangeEnd::NotThisKind => Errno::EPERM,
+            ChangeEnd::Missing | ChangeEnd::FolderGone => Errno::ENOENT,
+            ChangeEnd::Taken => Errno::EEXIST,
+            ChangeEnd::NoFolder => Errno::ENOTDIR,
+            ChangeEnd::NotEmpty => Errno::ENOTEMPTY,
+            ChangeEnd::IntoItself => Errno::EINVAL,
+            ChangeEnd::OtherTree => Errno::EXDEV,
+            ChangeEnd::NoRoom => Errno::ENOSPC,
+            ChangeEnd::TooLarge => Errno::EFBIG,
+        };
+        why.into()
+    }
+}
+/// As [`wait_file`].
+fn wait_to_change<S: Sys, W: AtWait<S>, T>(
+    at: &mut W,
+    me: &LinuxThread<S>,
+    mut op: impl FnMut(&mut At<'_, W::Level>, &Asker<'_, S>, Until) -> Result<T, ChangeEnd>,
+) -> Result<T, NodeStays> {
+    let mut stays = None;
+    let done = wait_file(at, me, |tok, asker, until| match op(tok, asker, until) {
+        Ok(done) => Ok(Some(done)),
+        Err(ChangeEnd::File(why)) => Err(why),
+        Err(why) => {
+            stays = Some(why);
+            Ok(None)
+        }
+    });
+    match done {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => Err(NodeStays::Because(must(stays, "it has said why"))),
+        Err(NodeEnd::Early(early)) => Err(NodeStays::Early(early)),
+        Err(NodeEnd::File(why)) => Err(NodeStays::Because(why.into())),
     }
 }
 

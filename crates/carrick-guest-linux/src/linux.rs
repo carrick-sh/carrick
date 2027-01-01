@@ -577,7 +577,9 @@ pub(crate) struct LinuxProcess<S: Sys> {
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        Member::never_ran(&self.family.member, at)
+        if Member::never_ran(&self.family.member, at) {
+            self.paths.leaves(at)
+        }
     }
 }
 impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
@@ -611,6 +613,9 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             if !wrong!(AnEndNeverPauses) {
                 last.pauses()
             }
+        }
+        if !wrong!(AnEndKeepsItsFolder) {
+            self.paths.leaves(&mut last.at())
         }
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.

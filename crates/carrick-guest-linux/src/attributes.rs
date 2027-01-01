@@ -4,7 +4,7 @@
 //! Each call asks the file again.
 use crate::descriptors::NoInfo;
 use crate::{
-    CpuOf, LinuxRegs, Place, Text, arguments,
+    CpuOf, LinuxRegs, Place, RoomForNames, Text, arguments,
     linux::{Early, LinuxThread},
     node::Place as NodePlace,
     paths::{Last, Who, find, find_there, may_with, path_of},
@@ -13,8 +13,9 @@ use carrick_arch::Arch;
 use carrick_files::{Attr, FileId, Kind, OwnerBytes, TreeId, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind, Inode, Links,
-    Mode, Owner, PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask, Wanted,
+    AccessFlags, Blocks, ByteCount, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind,
+    Inode, Links, Mode, Owner, PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask,
+    Wanted,
 };
 use carrick_mem::Sys;
 use carrick_wire::wrong;
@@ -392,6 +393,55 @@ fn may_they<S: Sys>(
         return Err(Errno::EROFS.into());
     }
     Ok(())
+}
+
+arguments! {
+    pub(crate) struct ListxattrArgs {
+        path: Text,
+        #[expect(dead_code, reason = "no file has any")]
+        to(at, len): RoomForNames,
+    }
+    pub(crate) struct FlistxattrArgs {
+        fd: Fd | EBADF,
+        #[expect(dead_code, reason = "no file has any")]
+        to(at, len): RoomForNames,
+    }
+}
+/// listxattr(2). No file has such an attribute, so the list is empty: nobody looks where it would go *(asked: a null pointer, and room for 100,000
+/// bytes)*.
+pub(crate) fn listxattr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ListxattrArgs,
+) -> Result<ByteCount, Early> {
+    lists_none(cx, me, args.path.read(), Last::Follow)
+}
+pub(crate) fn llistxattr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ListxattrArgs,
+) -> Result<ByteCount, Early> {
+    lists_none(cx, me, args.path.read(), Last::Itself)
+}
+fn lists_none<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    path: Text,
+    last: Last,
+) -> Result<ByteCount, Early> {
+    let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
+    find_there(cx, me, RelativeTo::WorkingFolder, &path, last)?;
+    Ok(ByteCount::capped(0))
+}
+/// Only a place in the tree is EBADF.
+pub(crate) fn flistxattr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FlistxattrArgs,
+) -> Result<ByteCount, Early> {
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    crate::files::not_a_place(file)?;
+    Ok(ByteCount::capped(0))
 }
 
 #[cfg(test)]

@@ -23,6 +23,7 @@
 mod about;
 mod arm64_cpu;
 mod call;
+mod change;
 mod clock;
 mod clone;
 mod epoll;
@@ -68,6 +69,10 @@ pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, WaitidBounds, X86_64, aarch64,
     x86_64,
+};
+pub use change::{
+    ChangeFlags, NewGroup, NewTime, NewTimesOf, NewUser, Removes, Rights, TwoSeconds, TwoTimeVals,
+    TwoTimes,
 };
 pub use clock::{ClockId, CpuClock, CpuTime, Seconds, SleepTime, TimeVal, TimeZone, Worker};
 pub use clone::{

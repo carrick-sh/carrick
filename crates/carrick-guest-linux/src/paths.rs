@@ -53,6 +53,24 @@ impl<S: Sys> Path<S> {
         let zero = self.0.split_last();
         zero.map_or(&[], |(_, names)| names)
     }
+    /// All before its last name, that name, and whether there's a slash behind it.
+    ///
+    /// Bare: a path.
+    fn last_name(&self) -> (&[u8], LastName<'_>, Wants) {
+        let all = self.names();
+        let Some(left) = Left::<S>::of(Words::Path(all)) else {
+            return (all, LastName::Root, Wants::AFolder);
+        };
+        let (names, wants) = (must(all.get(..left.end), "it ends there"), left.wants());
+        let slash = names.iter().rposition(|byte| *byte == b'/');
+        let (before, name) = names.split_at(slash.map_or(0, |slash| slash.saturating_add(1)));
+        let name = match name {
+            b"." => LastName::Itself,
+            b".." => LastName::Above,
+            name => LastName::Name(name),
+        };
+        (before, name, wants)
+    }
     /// As whoever gave it wrote it.
     pub(crate) fn text(&self) -> &CStr {
         let text = CStr::from_bytes_with_nul(&self.0);
@@ -101,11 +119,22 @@ pub(crate) struct There<S: Sys> {
     pub(crate) place: Place<S>,
     pub(crate) attr: Attr,
 }
-/// Where a path leads. The folder is there, or nobody would have one of these. Slice 6 needs it too, and the last name, to
-/// make something new.
+/// A name that nothing has, and the folder that it would be in. Whoever makes something there may still find that somebody else was faster.
+pub(crate) struct Free<S: Sys> {
+    pub(crate) folder: Place<S>,
+    name: Bytes<S>,
+}
+impl<S: Sys> Free<S> {
+    pub(crate) fn name(&self) -> Name<'_> {
+        must(Name::new(&self.name).ok(), "the walk has asked for it")
+    }
+}
+/// Where a path leads. The folder is there, or nobody would have one of these.
 pub(crate) struct Found<S: Sys> {
     /// What has the last name, if anything has.
     pub(crate) there: Option<There<S>>,
+    /// If nothing has it, and somebody may want to [make](Last::Make) it.
+    pub(crate) free: Option<Free<S>>,
     /// Whether the target mount permits writes.
     pub(crate) writable: Writable,
     /// Whether files can be made in the last folder.
@@ -369,6 +398,52 @@ fn record_last_step<S: Sys>(
     Ok(())
 }
 
+/// The last name of a path that leads to a folder's name, and not to what has it.
+pub(crate) enum LastName<'p> {
+    Name(
+        /// Bare: whoever needs it asks whether it can be a [`Name`]. Linux says at a place of its own, for each call, that it's too long.
+        &'p [u8],
+    ),
+    /// `.`
+    Itself,
+    /// `..`
+    Above,
+    /// There are only slashes.
+    Root,
+}
+/// For a call that makes a name or takes one away. **A link at the end is never followed,** not even with a slash behind it *(asked: `mkdir`, `rmdir`,
+/// `unlink`)*.
+pub(crate) struct ToAName<'p, S: Sys> {
+    pub(crate) folder: Place<S>,
+    pub(crate) name: LastName<'p>,
+    pub(crate) wants: Wants,
+}
+/// Only the folder is walked to. What the name is in there, nobody has asked yet.
+#[inline(never)]
+pub(crate) fn find_name<'p, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: RelativeTo,
+    path: &'p Path<S>,
+) -> Result<ToAName<'p, S>, Early> {
+    let (before, name, wants) = path.last_name();
+    let from = begin(cx, me, to, path)?;
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    let by = &mut Steps::new(cx, me);
+    let walk = Walk::begins(by, (&mounts, from), before, Last::Follow, None);
+    let found = walk.and_then(|walk| walk.ends(by));
+    let There { place, attr } = found.map_err(|why| walk_end(cx, me, why))?.there()?;
+    if attr.kind != Kind::Folder {
+        return Err(Errno::ENOTDIR.into());
+    }
+    may(Who::Root, &attr, Wanted::RUN)?;
+    Ok(ToAName {
+        folder: place,
+        name,
+        wants,
+    })
+}
+
 fn walk_inner<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
@@ -377,7 +452,7 @@ fn walk_inner<S: Sys>(
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    Walk::begins(by, (mounts, from), path, last, step)?.ends(by)
+    Walk::begins(by, (mounts, from), path.names(), last, step)?.ends(by)
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -392,6 +467,8 @@ struct Walk<'p, 'm, S: Sys> {
     /// What is left to go: the path, and on top of it a text for each link that isn't done yet. Each has a name left.
     texts: Array<Left<'p, S>, S>,
     last: Last,
+    /// The last name, if nothing has it and somebody wants to make it.
+    free: Option<Bytes<S>>,
     /// How many have been followed.
     ///
     /// Bare: a count of links.
@@ -401,15 +478,16 @@ struct Walk<'p, 'm, S: Sys> {
     step: Option<&'m mut Option<LastStep<S>>>,
 }
 impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
+    /// Bare: a path, or its beginning. An empty one is where the walk begins.
     #[inline(never)]
     fn begins(
         by: &mut impl Loader<S>,
         (mounts, Location { root, folder }): (&'m Mounts<S>, Location<S>),
-        path: &'p Path<S>,
+        path: &'p [u8],
         last: Last,
         step: Option<&'m mut Option<LastStep<S>>>,
     ) -> Result<Self, WalkEnd> {
-        let place = if path.is_absolute() {
+        let place = if path.starts_with(b"/") {
             root.clone()
         } else {
             folder
@@ -421,6 +499,7 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             here: There { place, attr },
             texts: Array::new(),
             last,
+            free: None,
             links: 0,
             wants: Wants::Anything,
             step,
@@ -438,11 +517,20 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             }
             End::Nothing => false,
         };
+        let writable = self.mounts.writable(&self.here.place);
+        let makes_files = self.here.place.can().makes.files;
+        let (there, free) = if there {
+            (Some(self.here), None)
+        } else {
+            let folder = self.here.place;
+            (None, self.free.map(|name| Free { folder, name }))
+        };
         Ok(Found {
-            writable: self.mounts.writable(&self.here.place),
-            makes_files: self.here.place.makes_files(),
+            there,
+            free,
+            writable,
+            makes_files,
             wants: self.wants,
-            there: there.then_some(self.here),
         })
     }
     /// Only for a mistake: the root of all, out of the process's own.
@@ -465,14 +553,17 @@ struct Left<'p, S: Sys> {
     end: usize,
 }
 enum Words<'p, S: Sys> {
-    Path(&'p Path<S>),
+    Path(
+        /// Bare: a path. [`Name`] makes the type of each part.
+        &'p [u8],
+    ),
     Link(Bytes<S>),
 }
 impl<S: Sys> Words<'_, S> {
     /// Bare: a path. [`Name`] makes the type of each part.
     fn all(&self) -> &[u8] {
         match self {
-            Words::Path(path) => path.names(),
+            Words::Path(path) => path,
             Words::Link(way) => way,
         }
     }
@@ -570,6 +661,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
                     if !is_last {
                         return Err(Errno::ENOENT.into());
                     }
+                    if makes {
+                        self.free = Some(by.with(|at, _| Bytes::new(at, name.bytes()))?)
+                    }
                     self.passes(behind);
                     return Ok(One::End(End::Nothing));
                 }
@@ -653,7 +747,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
     }
 }
 /// A path has no zeros, and neither has a link's way. So a part of it can only be too long.
-fn no_name(why: BadName) -> Errno {
+pub(crate) fn no_name(why: BadName) -> Errno {
     match why {
         BadName::TooLong => Errno::ENAMETOOLONG,
         BadName::Empty | BadName::Dots | BadName::HasSlash | BadName::HasZero => {
@@ -708,9 +802,14 @@ impl<S: Sys> Clone for Location<S> {
 /// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
 pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
 struct Now<S: Sys> {
+    /// So many processes have it: [`OfProcess::leaves`].
+    ///
+    /// Bare: a count of processes.
+    processes: usize,
     /// The container's table, which never changes. `None` until the [first thread has made it](crate::mounting), before its program begins.
     mounts: Option<Ref<Mounts<S>>>,
-    location: Location<S>,
+    /// `None` once the last process has left.
+    location: Option<Location<S>>,
     mask: Umask,
 }
 impl<S: Sys> Law for Now<S> {
@@ -728,6 +827,8 @@ pub(crate) enum Stands {
     /// Its parent's, from now on: `CLONE_FS`.
     WithItsParent,
 }
+/// Nobody asks where a process is once all of its threads have gone.
+const GONE: &str = "a process is somewhere until it ends";
 /// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
     stand: Ref<Stand<S>>,
@@ -741,8 +842,9 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<OfProcess<S>, TakeError> {
         let folder = root.clone();
         let now = Now {
+            processes: 1,
             mounts: None,
-            location: Location { root, folder },
+            location: Some(Location { root, folder }),
             mask: Umask::USUAL,
         };
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
@@ -761,11 +863,18 @@ impl<S: Sys> OfProcess<S> {
         pool: &'static Pool<Stand<S>>,
         stands: Stands,
     ) -> Result<OfProcess<S>, TakeError> {
-        let stand = match stands {
-            Stands::WithItsParent if !wrong!(CloneFsIsForgotten) => self.stand.clone(),
-            Stands::ByItself if wrong!(EveryChildStandsWithItsParent) => self.stand.clone(),
-            Stands::WithItsParent | Stands::ByItself => {
+        let shares = match stands {
+            Stands::WithItsParent => !wrong!(CloneFsIsForgotten),
+            Stands::ByItself => wrong!(EveryChildStandsWithItsParent),
+        };
+        let stand = match shares {
+            true => {
+                (self.stand.0).with(at, |now, _| now.processes = now.processes.saturating_add(1));
+                self.stand.clone()
+            }
+            false => {
                 let mut now = self.stand.0.with(at, |now, _| Now {
+                    processes: 1,
                     mounts: now.mounts.clone(),
                     location: now.location.clone(),
                     mask: now.mask,
@@ -784,11 +893,28 @@ impl<S: Sys> OfProcess<S> {
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
     pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {
-        self.stand.0.with(at, |now, _| now.location.clone())
+        let location = self.stand.0.with(at, |now, _| now.location.clone());
+        must(location, GONE)
+    }
+    /// What it takes off the rights of a new file now.
+    pub(crate) fn mask<H: Level>(&self, at: &mut At<'_, H>) -> Umask {
+        self.stand.0.with(at, |now, _| now.mask)
     }
     pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Place<S>) {
         // The old one goes once the lock is open.
-        let _old = (self.stand.0).with(at, |now, _| replace(&mut now.location.folder, folder));
+        let _old = (self.stand.0).with(at, |now, _| {
+            let location = must(now.location.as_mut(), GONE);
+            replace(&mut location.folder, folder)
+        });
+    }
+    /// The process has come to its end, and the last one lets go of the folder and of the mounts. A removed folder keeps the one that it was in, and a tree in
+    /// memory may have a great many names. Both [end in parts](carrick_kernel::finishes), and only a thread can finish that. So it has to happen while the last
+    /// one is there, and not when this object goes.
+    pub(crate) fn leaves<H: Level>(&self, at: &mut At<'_, H>) {
+        let _all = (self.stand.0).with(at, |now, _| {
+            now.processes = now.processes.saturating_sub(1);
+            (now.processes == 0).then(|| (now.location.take(), now.mounts.take()))
+        });
     }
 }
 arguments! {
