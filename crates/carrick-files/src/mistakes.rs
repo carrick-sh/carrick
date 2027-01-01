@@ -122,6 +122,8 @@ carrick_wire::mistakes! {
     BothHaveTheSameBytes => ["carrick-ladder memory::a_file_keeps_what_each_personality_says" says "that is the other one's"];
     /// A mark may be any number, so programs see a negative one, and a tree over another has no bit left.
     AMarkTakesAllBits => ["carrick-ladder a_mark_has_two_bits_to_spare" says "nobody can have got it"];
+    /// A change of attributes is made from a look in a hold of its own. What somebody else has changed meanwhile is lost.
+    AChangeIsMadeFromAnEarlierLook => ["carrick-ladder shelf::two_who_change_other_parts_lose_nothing" says "both are there"];
     /// Two names of one file are two files, so nobody knows that they are the same.
     EachNameIsAFile => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "it's one file"];
     /// A new name goes into the file that gets it, and not into the folder that was asked for.

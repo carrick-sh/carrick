@@ -1,9 +1,9 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it isn't built yet, so each is empty.
 use crate::{
-    Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Held, Keeps,
-    Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, LookAtMove, Made, Makes, Mark, MayWrite, Move,
-    Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps, Takes, TakesNotes,
-    Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Held, Keeps, Kind,
+    Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mark,
+    MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps,
+    Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     names::{
         Aim, Begins, Called, Few, File, FileNr, Files, Full, Lists, Moves, NO_ENTRY, Names, Opened,
         Was,
@@ -604,11 +604,10 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
         of: &Which,
-        change: Change,
         _: Until,
-        look: &mut Look<'_>,
+        look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
-        (self.names).change(at, (of.held().0, file(of)), (change, by.whose), look)
+        (self.names).change(at, (of.held().0, file(of)), by.whose, look)
     }
     /// What a file has in it isn't built yet.
     fn write(

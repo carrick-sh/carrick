@@ -1,8 +1,9 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, Change, ChangeEnd, Custody, IfThere, Keeps, Lasts, Link, Look,
-    LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes, OwnerBytes,
-    Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd, WriteTo, Written,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, IfThere, Keeps, Lasts, Link, Look,
+    LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
+    OwnerBytes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd, WriteTo,
+    Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
@@ -654,14 +655,13 @@ impl<S: Sys> Node<S> {
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
-        change: Change,
         until: Until,
-        look: &mut Look<'_>,
+        look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Change, until)?;
         let at = &mut at.lend();
-        self.ask_its_tree(|tree, which| tree.change(at, by, which, change, until, look))
+        self.ask_its_tree(|tree, which| tree.change(at, by, which, until, look))
     }
     /// [`Tree::write`].
     pub fn write<L: Iterator<Item = UserRange>>(

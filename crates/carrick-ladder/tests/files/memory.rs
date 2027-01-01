@@ -335,15 +335,6 @@ fn a_file_keeps_what_each_personality_says() {
         let owner = Some(theirs);
         let note = Ref::new(cx.at, &NOTES, Mine).expect("there is memory");
         let mut note = Some(as_dyn!(note, dyn Note));
-        let marks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
-            *seen
-                .node
-                .expect("it's there")
-                .notes
-                .expect("it takes them")
-                .of(Whose::Second) = note.take();
-            Ok(())
-        };
         let times = NewTimes {
             written: Some(WallTime(5)),
             ..NewTimes::default()
@@ -353,7 +344,16 @@ fn a_file_keeps_what_each_personality_says() {
             owner,
             times,
         };
-        file.change(cx.at, &second, change, until, marks)
+        let marks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            *seen
+                .node
+                .expect("it's there")
+                .notes
+                .expect("it takes them")
+                .of(Whose::Second) = note.take();
+            Ok(change)
+        };
+        file.change(cx.at, &second, until, marks)
             .expect("nobody refuses");
         cx.renames((&root, "file"), (&root, "other"), IfThere::Replace)
             .expect("the name is free");
@@ -604,7 +604,7 @@ fn what_goes_later_is_looked_at_for_its_own() {
             owner: Some(theirs),
             ..carrick_files::Change::default()
         };
-        file.change(cx.at, &second, change, Until::default(), &mut may)
+        file.change(cx.at, &second, Until::default(), &mut |_, _| Ok(change))
             .expect("nobody refuses");
         let mut saw = None;
         let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
@@ -656,9 +656,15 @@ fn an_open_file_without_a_name() {
             runnable: Some(true),
             ..carrick_files::Change::default()
         };
-        file.change(cx.at, by, change, until, looks)
-            .expect("its name has gone, and it's open");
         assert_eq!(saw, Some((false, 0)), "no entry is left");
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen.node.map(|node| node.entry.is_some());
+            Ok(change)
+        };
+        file.change(cx.at, by, until, looks)
+            .expect("its name has gone, and it's open");
+        assert_eq!(saw, Some(false), "no entry is left");
         assert!(cx.attr(&file).expect("it's open").runnable);
         let gone = cx.removes(&file, None);
         assert!(matches!(gone, Err(ChangeEnd::Missing)), "{gone:?}")

@@ -14,9 +14,9 @@
 //!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, HasNames, IfThere, Kind, Look, LookAtMove, Mapped,
-    Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNode, SeenThere, Stamps, Times, TreeId,
-    WallTime, Whose, wrong,
+    Attr, ChangeEnd, EntryNr, FileEnd, FileId, HasNames, IfThere, Kind, Look, LookAtChange,
+    LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNode, SeenThere,
+    Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Map, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
@@ -745,20 +745,24 @@ impl<N: Called, S: Sys> Names<N, S> {
         })?;
         Ok(())
     }
-    /// Changes what is known of a file, also if its last name has gone.
+    /// Changes what is known of a file, also if its last name has gone. The look makes that from what it sees.
     pub fn change<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        of: (EntryNr, &File<S>),
-        (change, whose): (super::Change, Whose),
-        look: &mut Look<'_>,
+        (entry, file): (EntryNr, &File<S>),
+        whose: Whose,
+        look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         self.all.with(at, |all, at| {
             // Its entry may have gone by now.
-            let has_a_name = all.places.get(&of.0).is_some() || wrong!(AnOldEntryIsShown);
-            let entry = if has_a_name { of.0 } else { NO_ENTRY };
-            self.shows_alone(all, at, (entry, of.1), whose, look)?;
-            of.1.changes(at, |kept| {
+            let has_a_name = all.places.get(&entry).is_some() || wrong!(AnOldEntryIsShown);
+            let entry = if has_a_name { entry } else { NO_ENTRY };
+            let names = all.has_names(file);
+            let change = self.sees(at, (entry, file, names), whose, |at, node| {
+                let node = Some(node);
+                look(at, Seen { folder: None, node })
+            })?;
+            file.changes(at, |kept| {
                 kept.runnable = change.runnable.unwrap_or(kept.runnable);
                 let owner = kept.owner(whose);
                 *owner = change.owner.unwrap_or(*owner);

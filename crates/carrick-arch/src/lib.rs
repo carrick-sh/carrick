@@ -13,7 +13,7 @@ pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
 use carrick_wire::{EndOfSleep, image::Soon, index};
 
 pub const PAGE: usize = 4096;
-const _: () = carrick_wire::check(
+const _: () = carrick_wire::builds_if(
     PAGE as u64 == carrick_wire::image::PAGE,
     "a file in an image begins at a page",
 );
