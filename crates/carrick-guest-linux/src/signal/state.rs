@@ -12,7 +12,7 @@ use super::{
 };
 use carrick_arch::Ticks;
 use carrick_kernel::{
-    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Was,
+    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Usage, Was,
 };
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, Interval, Limit, MaskChange, Pid, SaidInfo,
@@ -306,11 +306,27 @@ impl<S: Sys> AtWork<S> {
         its: &ItsWork<'_, S>,
         of: WhichWork,
     ) -> Interval {
-        let used = its.used(&mut at.lend(), of);
-        self.timers.with(at, |timers, _| timers.of(of).when(used))
+        self.beside_its_work(at, its, of, |timers, _, used| timers.of(of).when(used))
     }
-    /// It's set to this from now on. Says what was left of the old one. What is used meanwhile counts for the new one, so by what the program can
-    /// know it's never early.
+    /// What is used is read in the hold that looks at the timers, and nobody can bring an older number along: a ring that came between the two would
+    /// have set the timer to its next time already, and more would seem to be left than there ever was.
+    fn beside_its_work<R>(
+        &self,
+        at: &mut At<'_, Top>,
+        its: &ItsWork<'_, S>,
+        of: WhichWork,
+        does: impl FnOnce(&mut WorkTimers<S>, &mut At<'_, SignalsL>, Moment) -> R,
+    ) -> R {
+        let older = wrong!(WhatIsUsedIsReadBeforeTheHold)
+            .then(|| its.moment(of, its.kernel.used(its.process, &mut at.lend())));
+        self.timers.with(at, |timers, at| {
+            let used =
+                older.unwrap_or_else(|| its.moment(of, its.kernel.used_in_a_hold(its.process, at)));
+            does(timers, at, used)
+        })
+    }
+    /// It's set to this from now on. Says what was left of the old one. Both go by what is used in this very moment, and the call ends after it. So by
+    /// what the program can know, it's never early.
     pub(crate) fn sets(
         this: &Ref<Self>,
         at: &mut At<'_, Top>,
@@ -318,9 +334,8 @@ impl<S: Sys> AtWork<S> {
         of: WhichWork,
         new: Interval,
     ) -> Interval {
-        let used = its.used(&mut at.lend(), of);
         let Interval { every, left } = new;
-        this.timers.with(at, |timers, at| {
+        this.beside_its_work(at, its, of, |timers, at, used| {
             let old = timers.of(of).when(used);
             let new = if left.is_zero() && wrong!(AWorkTimerThatIsOffForgetsAll) {
                 WorkTimer::NONE
@@ -356,6 +371,9 @@ impl<S: Sys> AtWork<S> {
     }
     /// The process has used so much. If that is enough for the timer, this is the signal that comes. The timer goes on at once, in the same hold. So one
     /// ring brings one signal, however many times have been missed.
+    ///
+    /// `used` is from before this hold, and may be older than what the timer was set by. That does no harm: it only says "enough for the time that is set
+    /// now", and a time that was set since then is later than it.
     fn rings(
         this: &Ref<Self>,
         at: &mut At<'_, FamilyL>,
@@ -413,12 +431,11 @@ pub(crate) struct ItsWork<'a, S: Sys> {
     pub(crate) process: &'a Process<S>,
 }
 impl<S: Sys> ItsWork<'_, S> {
-    /// How much is used.
-    fn used(&self, at: &mut At<'_, Drain>, of: WhichWork) -> Moment {
-        let used = self.kernel.used(self.process, at).time;
+    /// So much is used, as a moment of the timer's clock.
+    fn moment(&self, of: WhichWork, used: Usage) -> Moment {
         let ticks = match of {
-            WhichWork::All => used.all(),
-            WhichWork::Program => used.program,
+            WhichWork::All => used.time.all(),
+            WhichWork::Program => used.time.program,
         };
         Moment::since_zero(self.kernel.time_of(ticks))
     }
