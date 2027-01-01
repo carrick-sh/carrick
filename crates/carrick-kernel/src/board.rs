@@ -6,35 +6,24 @@
 //! drain point nobody may pause ([`changes_at_a_drain`](Board::changes_at_a_drain)). There the running thread goes on before its call goes back, as with
 //! all that it has let go.
 //!
-//! **Two threads may change one board at a drain point.** Only one of them has the rest then. It says that it has it no more *before* it looks, so it
-//! sees all that the other one changed before it asked. `model/boards.rs` tries that.
+//! **Two threads may change one board at a drain point.** Only one of them has the rest then: see `parts.rs`.
 use crate::{
     AllIdle, Finding,
-    lookout::{InParts, goes_on, goes_on_later},
+    lookout::{InParts, goes_on_later},
+    parts::Rest,
 };
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Law, Left, Level, Locked, MayAllocate, MayWaitForever,
-    NextPart, Node, ObjectL, Observer, OnlyLooks, Round, Until, Watch, WatchL,
+    At, Current, Drain, Ended, Gate, Left, Level, MayAllocate, MayWaitForever, Node, ObjectL,
+    Observer, OnlyLooks, Round, Until, Watch,
 };
-use carrick_wire::wrong;
-use core::mem::{offset_of, replace};
+use core::mem::offset_of;
 
 /// See above. `T` is what it says.
 pub struct Board<T: OnlyLooks, S: Sys> {
     says: Gate<T, ObjectL, S>,
-    rest: NextPart,
-    whose: Locked<Whose, WatchL, S>,
-}
-/// Who goes on with those at whom nobody has looked yet.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Whose {
-    Nobodys,
-    /// Some thread's, and it hasn't begun with its next part.
-    Somebodys,
-}
-impl Law for Whose {
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+    /// Those at whom nobody has looked yet.
+    rest: Rest<S>,
 }
 impl<T: OnlyLooks + Sync, S: Sys> Pooled for Board<T, S> {
     /// Whoever watched has gone before.
@@ -44,8 +33,7 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
     pub fn new(says: T) -> Self {
         Board {
             says: Gate::new(says),
-            rest: NextPart::new(goes_on::<Self, S>),
-            whose: Locked::new(Whose::Nobodys),
+            rest: Rest::of::<Self>(),
         }
     }
     pub fn reads<H: Level>(&self, at: &mut At<'_, H>) -> T {
@@ -66,20 +54,10 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
     /// The same for whoever can't pause. The running thread [finishes](crate::finishes) it.
     pub fn changes_at_a_drain(this: &Ref<Self>, at: &mut At<'_, Drain>, f: impl FnOnce(&mut T)) {
         let left = this.says.changes_at_a_drain(at, f);
-        if this.has_to_go_on(at, left) {
+        if left != Left::Nobody && this.rest.is_mine(at) {
             // SAFETY: it has just been on nobody's way.
             unsafe { goes_on_later(this.clone(), at) }
         }
-    }
-    /// Somebody is left, and no other thread has them.
-    fn has_to_go_on(&self, at: &mut At<'_, Drain>, left: Left) -> bool {
-        if left == Left::Nobody || wrong!(ABoardForgetsTheRest) {
-            return false;
-        }
-        let whose = self
-            .whose
-            .with(at, |whose, _| replace(whose, Whose::Somebodys));
-        whose == Whose::Nobodys
     }
     /// Sleeps until `want` is there. It may be gone again by the time that this returns.
     pub fn sleeps<H: MayWaitForever>(
@@ -118,17 +96,9 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
     }
 }
 impl<T: OnlyLooks + Sync, S: Sys> InParts<S> for Board<T, S> {
-    const REST: usize = offset_of!(Self, rest);
-    /// True if this thread has to go on once more.
+    const REST: usize = offset_of!(Self, rest).wrapping_add(offset_of!(Rest<S>, next));
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
-        let says_so_late = wrong!(ABoardSaysLateThatItLooks);
-        if !says_so_late {
-            self.whose.with(at, |whose, _| *whose = Whose::Nobodys)
-        }
-        let left = self.says.looks_on(at);
-        if says_so_late {
-            self.whose.with(at, |whose, _| *whose = Whose::Nobodys)
-        }
-        self.has_to_go_on(at, left)
+        let looks = |at: &mut At<'_, Drain>| self.says.looks_on(at) != Left::Nobody;
+        self.rest.does_a_part(at, looks)
     }
 }
