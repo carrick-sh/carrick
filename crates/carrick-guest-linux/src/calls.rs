@@ -933,6 +933,29 @@ fn the_internet_goes_with_its_feature() {
         stop(host)
     })
 }
+/// `SOCK_NONBLOCK` is the same flag as `O_NONBLOCK`, and `fcntl` shows it. A call that waits although it mustn't would only be noticed once a limit is over.
+#[test]
+fn a_socket_keeps_its_flag() {
+    alone("calls::a_socket_keeps_its_flag", || {
+        let mut host = boot();
+        const INET: u32 = 2;
+        const STREAM: u32 = 1;
+        const NEVER_WAITS: u32 = 0o4000;
+        const F_GETFL: u32 = 3;
+        const BOTH: i64 = 2;
+        let steps = [
+            call(SYS_SOCKET, [INET, STREAM | NEVER_WAITS, 0]),
+            call(SYS_FCNTL, [3, F_GETFL]),
+            call(SYS_SOCKET, [INET, STREAM, 0]),
+            call(SYS_FCNTL, [4, F_GETFL]),
+        ];
+        let program = program_with(Features::default(), &steps, &[]);
+        let (_, answers) = runs(&mut host, 1, &program);
+        let want = [3, BOTH | i64::from(NEVER_WAITS), 4, BOTH];
+        assert_eq!(answers, want, "the flags of two sockets");
+        stop(host)
+    })
+}
 /// Without them, whatever would give or take such a descriptor doesn't know the flag. That is no gap in carrick.
 #[test]
 fn pidfds_go_with_their_feature() {

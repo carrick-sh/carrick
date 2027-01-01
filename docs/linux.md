@@ -242,13 +242,19 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`listen`:** All of it.
 
-- **`accept`, `accept4`:** All of it. An unknown flag comes after the question whether the descriptor is open (EBADF), and before the one whether it's a socket (ENOTSOCK).
+- **`accept`:** All of it.
+
+- **`accept4`:** All of it. An unknown flag comes after the question whether the descriptor is open (EBADF), and before the one whether it's a socket (ENOTSOCK).
 
 - **`connect`:** To any address of 127.0.0.0/8, and to 0.0.0.0, which means 127.0.0.1. Any other address is ENETUNREACH. `AF_UNSPEC` is EAFNOSUPPORT: see "Different on purpose".
 
-- **`getsockname`, `getpeername`:** All of it.
+- **`getsockname`:** All of it.
 
-- **`setsockopt`, `getsockopt`:** `SO_REUSEADDR` and `SO_LINGER`, and to read only `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. What a linger does comes with the bytes. `SO_ERROR` is ENOSYS, and counted. Any other option is ENOPROTOOPT, as if Linux didn't know it, and nothing is counted.
+- **`getpeername`:** All of it.
+
+- **`setsockopt`:** `SO_REUSEADDR` and `SO_LINGER`. What a linger does comes with the bytes. Any other option is ENOPROTOOPT, as if Linux didn't know it, and nothing is counted.
+
+- **`getsockopt`:** The same two, and `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` is ENOSYS, and counted. Any other option is ENOPROTOOPT, as with `setsockopt`.
 
 - **`brk`:** All of it.
 
