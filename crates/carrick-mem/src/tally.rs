@@ -27,17 +27,17 @@ impl<S: Sys> Drop for OneOf<S> {
         }
     }
 }
-/// False if there are `most` already. Two CPUs never get the last one both.
+/// So many more, all at once, or `false` if that would be more than `most`. Two CPUs never get the last one both.
 ///
-/// Bare: a count of whatever they are.
-pub(crate) fn takes_one<S: Sys>(ones: &S::U64, most: usize) -> bool {
-    let mut now = ones.load(Relaxed);
-    while index(now) < most {
+/// Bare: counts of whatever they are.
+pub(crate) fn takes<S: Sys>(ones: &S::U64, some: usize, most: usize) -> bool {
+    let (mut now, some) = (ones.load(Relaxed), some as u64);
+    while now.saturating_add(some) <= most as u64 {
         if wrong!(TwoGetTheLastOne) {
-            ones.add(1, Relaxed);
+            ones.add(some, Relaxed);
             return true;
         }
-        match ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+        match ones.cas(now, now.wrapping_add(some), Relaxed, Relaxed) {
             Ok(_) => return true,
             Err(newer) => now = newer,
         }
@@ -49,7 +49,7 @@ impl<S: Sys> Tally<S> {
     ///
     /// Bare: a count of whatever they are.
     pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
-        takes_one::<S>(&this.ones, most).then(|| OneOf(this.clone()))
+        takes::<S>(&this.ones, 1, most).then(|| OneOf(this.clone()))
     }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
@@ -269,7 +269,7 @@ impl<S: Sys> Purse<S> {
         } else {
             most
         };
-        if !takes_one::<S>(&this.many, most) {
+        if !takes::<S>(&this.many, 1, most) {
             return None;
         }
         this.more(bytes);

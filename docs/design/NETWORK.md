@@ -136,7 +136,7 @@ pub struct Shows {
 8. **A `shutdown` on a socket that connects** ends the connect, whichever direction it names, as step 7 does. Whoever sleeps in the connect hears a break, and the socket is as good as new *(`tcp_sleepers`: ECONNRESET, and `poll` says what it says of a new one)*.
 9. **What a listener's face shows comes after the hold of its queue.** So two words may come in the wrong order. The queue counts its changes and who came, and the face drops what is older. An accept that has found nobody waits for something newer than the change that it saw. **The last word is that nobody is there,** whatever the queue still has: those clients hear of the end, and nobody will accept them. Otherwise `poll` would say of a stopped socket for ever that somebody waits. And whoever breaks a connection in the queue says too that it was connected, because its client may not have heard that yet.
 10. **An accept that can't say who has come** closes the connection that it has taken. Linux says EFAULT, the client reads a clean end, and the next accept gets the next one *(`tcp_echo`)*. That is the personality's part: the core has given the socket away by then, and the personality drops it.
-11. **A listener that begins again** is a new one, with the same face *(`tcp_halves`)*. Nobody from before is in there. Its queue goes on counting from what the face has, its changes and who came, also after a connect that was refused. Otherwise the face takes each word for an old one, or a client is no news. Once a listener is over its queue never changes again, so no late word of it reaches the next one. **An accept of the old one may go to sleep only now,** when the face says again that the socket listens and nobody is there. So the face says since which change it has been what it is, and whoever has looked before that is told. Whether the port stays with the socket meanwhile is the personality's to say: Linux keeps one that the program has named, and lets go of one that it chose itself *(`a_port_after_a_stop`, #5904)*.
+11. **A listener that begins again** is a new one, with the same face *(`tcp_halves`)*. Nobody from before is in there. Its queue goes on counting from what the face has, its changes and who came, also after a connect that was refused. Otherwise the face takes each word for an old one, or a client is no news. Once a listener is over its queue never changes again, so no late word of it reaches the next one. **An accept of the old one may go to sleep only now,** when the face says again that the socket listens and nobody is there. So the face says since which change it has been what it is, and whoever has looked before that is told. Whether the port stays with the socket meanwhile is the personality's to say: Linux keeps one that the program has named, also for a connect after that, and lets go of one that it chose itself. `poll` says of a stopped one what it says of a new one *(`a_port_after_a_stop`, #5904)*.
 
 **What stays in a half after a break** goes with the next turn there, or with the way. It counts until then.
 
@@ -227,7 +227,34 @@ The switches `sockets` and `internet` are there already. `carrick-net` is the fi
 - A port after the server has closed first. Here it's a difference on purpose (section 7).
 - When a connect at a full queue gives up by itself. tcp(7) has a time for that, about two minutes. We wait for ever, or until the program's own limit: a difference for `docs/linux.md`, until something needs it.
 
-**Which calls real programs make** is being traced. From the census it's known that Node and Go use `accept4`, `getsockname`, `getpeername`, `SO_ERROR`, the five options above that are remembered or set, and `somaxconn`. The trace can add lines to N5 and N6, and changes nothing below them.
+### What five real servers ask for
+
+Traced in Docker with official images pinned by digest (`nginx:1.27`, `redis:7.4`, `python:3.13`, `golang:1.24`, `node:22`), client and server on one machine over `127.0.0.1` and `::1` only (`strace -f -c` and `-s 256` on Linux 6.12 x86-64; script and full output in [#5840](https://github.com/carrick-sh/carrick/issues/5840#issuecomment-8272952402)). Each "tried" refusal below was verified in Docker with `--security-opt seccomp=...` (or an empty `tmpfs` over `/proc/sys/net/core`). Calls and files that none of the five asked for (such as `/proc/net/*`, `AF_NETLINK`, legacy `accept`, `sendmmsg`, `recvmmsg`, `sendfile`) are left out.
+
+| Call, option or file | Flags / values | Family | Cases | Piece |
+|---|---|---|---|---|
+| `socket` | `SOCK_STREAM`, optional `SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_IP`/`IPPROTO_TCP` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `socket` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_MPTCP` | `AF_INET`, `AF_INET6` | go | **says no** (`EPROTONOSUPPORT`; Go probes once at startup and falls back to TCP; tried) |
+| `socket` + `connect` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `/var/run/nscd/socket` | `AF_UNIX` | nginx+curl, python | **says no** (`EAFNOSUPPORT`; glibc falls back to `/etc/nsswitch.conf` and `/etc/hosts`; tried) |
+| `socketpair`, `sendmsg`, `recvmsg`, `ioctl(FIOASYNC)`, `fcntl(F_SETOWN)` | `SOCK_STREAM`, `0` (nginx master/worker channel) | `AF_UNIX` | nginx+curl | **needed by nginx as it comes** (`socketpair` refused with `EAFNOSUPPORT`: `master_process on` serves nothing, `master_process off` serves 200; tried) |
+| `bind` | `127.0.0.1` / `::1`, fixed port or `0` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `listen` | backlog `5`, `511`, `4096` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `accept4` | `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, both; addr or `NULL` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `connect` | `0`, `EINPROGRESS`, `ECONNREFUSED` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `getsockname`, `getpeername` | – | `AF_INET` / `AF_INET6` | nginx+curl, python, go, node (`getpeername`: nginx+curl, go) | **N5** / **N8** |
+| `getsockopt` | `SOL_SOCKET`, `SO_ERROR` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node | **N5** |
+| `setsockopt` | `SOL_SOCKET`, `SO_REUSEADDR` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `setsockopt` | `SOL_TCP`, `TCP_NODELAY` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N6** |
+| `setsockopt` | `SOL_SOCKET`, `SO_KEEPALIVE` (`[1]`), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node (`TCP_KEEPCNT`: redis, go, node) | **N6** |
+| `setsockopt` | `SOL_IPV6`, `IPV6_V6ONLY` (`[1]` and `[0]`) | `AF_INET6` | nginx+curl, redis, go, node | **N8** |
+| `sendto`, `recvfrom` | `0` or `MSG_NOSIGNAL`, `addr=NULL` | `AF_INET`, `AF_INET6` | nginx+curl, redis, python (`MSG_NOSIGNAL`: nginx+curl) | **N5** |
+| `read`, `write`, `writev` | stream I/O directly (`go` and `node` use no `sendto`/`recvfrom`) | `AF_INET`, `AF_INET6` | all 5 (`writev`: nginx, node) | **N5** |
+| `shutdown` | `SHUT_WR` | `AF_INET`, `AF_INET6` | python | **N5** |
+| `ioctl` | `FIONBIO`, `FIOCLEX` | `AF_INET`, `AF_INET6` | nginx+curl, node (`FIONBIO`); python (`FIOCLEX`) | **N5** |
+| `fcntl` | `F_GETFD`, `F_SETFD FD_CLOEXEC`, `F_GETFL`, `F_SETFL O_NONBLOCK`, `F_DUPFD` | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `poll`, `epoll_*` | `POLLIN`/`OUT`/`ERR`/`HUP`; `EPOLLIN`/`OUT`/`RDHUP`/`ET` | `AF_INET`, `AF_INET6` | all 5 (Go and Node use `epoll` and never `poll`) | **N6** |
+| `/proc/sys/net/core/somaxconn` | default listen backlog (`4096`) | – | redis, go | **N5** (if missing: both Go and Redis still serve cleanly; tried) |
+| `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/resolv.conf`, `/etc/host.conf` | local name resolution | – | nginx+curl, python, node | container image (Go skips them for numeric `127.0.0.1`/`::1`) |
 
 ## 10. The models, before any code
 

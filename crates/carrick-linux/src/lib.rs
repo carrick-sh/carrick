@@ -27,6 +27,7 @@ mod container;
 mod image;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod mounts;
 mod pack;
 
 #[cfg(not(miri))]
@@ -36,6 +37,7 @@ pub use carrick_pack::{Contents, PackError, TreePath, WritesIt};
 pub use carrick_wire::WallTime;
 pub use container::{BadContainer, Container, Settings};
 pub use image::Image;
+pub use mounts::{BadMount, BadSize, Memory, Mount, Size};
 pub use pack::{About, Packer, Special};
 use std::{error::Error, fmt};
 
