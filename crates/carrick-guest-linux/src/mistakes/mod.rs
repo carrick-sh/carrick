@@ -7,6 +7,7 @@ mod chain;
 mod clock;
 mod counter;
 mod descriptors;
+mod devices;
 mod door;
 mod epoll;
 mod eventfd;
@@ -54,6 +55,7 @@ carrick_wire::mistakes_of!(
     clock,
     counter,
     descriptors,
+    devices,
     door,
     epoll,
     eventfd,

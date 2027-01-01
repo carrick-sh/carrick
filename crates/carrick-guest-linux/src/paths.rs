@@ -233,7 +233,7 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
         What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place.clone()),
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)

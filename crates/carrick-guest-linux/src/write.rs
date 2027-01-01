@@ -7,7 +7,7 @@ use crate::{
     args::{Pieces, list_of_pieces},
     arguments,
     descriptors::{OpenFile, What},
-    eventfd,
+    devices, eventfd,
     linux::{Early, LinuxThread},
     pieces_of,
     signal::{self, Cut, NotYet, waits},
@@ -73,7 +73,7 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
         // A timerfd is open for writing too, and has nothing that anybody could write *(record: `timerfd_create`)*.
         What::Signals(_) | What::Timer(_) | What::Somebody(_) | What::Set(_) => true,
         What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
@@ -128,6 +128,10 @@ fn send_list<S: Sys>(
         return Ok(ByteCount::capped(done));
     }
     let len = pieces_of(all)?.map(UserRange::len).sum();
+    // `/dev/full` has room for no pieces, and none for a `write` of nothing.
+    if let (0, What::Device(..)) = (len, file.what()) {
+        return Ok(ByteCount::capped(0));
+    }
     send_all(cx, me, file, len, pieces_of(all)?)
 }
 /// Piece-by-piece `writev(2)` to a made-up `/proc` file.
@@ -176,8 +180,7 @@ fn send_all<S: Sys>(
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     let to = match file.what() {
-        // It takes everything and looks at nothing.
-        What::Null(_) => return Ok(ByteCount::capped(len)),
+        What::Device(device, _) => return devices::write(cx, me, *device, len, buffers),
         What::Output(to) => to,
         What::Writing(end) => {
             #[cfg(carrick_planted)]

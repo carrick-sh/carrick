@@ -43,6 +43,7 @@ mod chain;
 mod clock;
 mod counter;
 mod descriptors;
+mod devices;
 mod door;
 mod epoll;
 mod eventfd;
