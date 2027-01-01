@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ "$1" = "2" ] && [ -n "${RUN_BG_WAIT_FILE:-}" ]; then
+    while [ ! -s "$RUN_BG_WAIT_FILE" ]; do /bin/sleep 0.05; done
+    exit 0
+fi
+exec /bin/sleep "$@"

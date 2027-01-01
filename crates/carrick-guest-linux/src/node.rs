@@ -4,22 +4,24 @@
 //! `carrick-guest-linux`, so no caller can pass `Until::default()` and miss a fatal signal while
 //! waiting on the host.
 use crate::{
+    launch::no_file,
     linux::{Early, LinuxThread},
-    load::Loader,
+    load::{Loader, Steps},
+    paths::WalkEnd,
     signal::{self, AtWait},
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
     Asker, Attr, BadImage, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MayWrite,
-    MountAs, MountWord, Name, PlaceCalled, ReadEnd, TreeSize, Writable,
+    MountAs, MountWord, Name, New, PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Errno, FileSystemKind, Pid, Tid};
+use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
 use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, Until};
-use carrick_wire::{must, stop, wrong};
+use carrick_wire::{StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
 /// Context passed through [`Asker::who`] when generating a made-up file's text.
@@ -39,6 +41,28 @@ pub(crate) struct Node<S: Sys>(carrick_files::Node<S>);
 impl<S: Sys> Clone for Node<S> {
     fn clone(&self) -> Self {
         Node(self.0.clone())
+    }
+}
+impl<S: Sys> Node<S> {
+    /// Makes this folder for a mount that goes there. Only the launch does that, and nobody else can be in the tree yet.
+    pub(crate) fn make_for_a_mount(
+        &self,
+        by: &mut Steps<'_, '_, S>,
+        new: New<'_>,
+    ) -> Result<(), StartError> {
+        let mut refused = None;
+        let made = by.file_wait(|at, asker, until| {
+            match self.0.make(at, asker, new, until, &mut |_, _| Ok(())) {
+                Ok(_) => Ok(()),
+                Err(ChangeEnd::File(why)) => Err(why),
+                Err(why) => {
+                    refused = Some(why);
+                    Ok(())
+                }
+            }
+        });
+        made.map_err(|why| no_file(WalkEnd::File(why)))?;
+        refused.map_or(Ok(()), |_| Err(StartError::BadMount))
     }
 }
 
@@ -65,6 +89,10 @@ impl<S: Sys> Place<S> {
     }
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
+    }
+    /// Whether programs can make files there.
+    pub(crate) fn makes_files(&self) -> bool {
+        self.0.node().can().makes.files
     }
     /// How its bytes are read.
     pub(crate) fn data(&self) -> Data {
@@ -209,10 +237,33 @@ impl<S: Sys> Place<S> {
 }
 
 /// What Linux mounts.
-const MOUNTED: [FileSystemKind; 2] = [FileSystemKind::Image, FileSystemKind::Proc];
+const MOUNTED: [FileSystemKind; 3] = [
+    FileSystemKind::Image,
+    FileSystemKind::Proc,
+    FileSystemKind::Memory,
+];
+/// This bit is above all kinds.
+const NO_PROGRAMS: u32 = 1 << 8;
+/// What Linux knows of a mount, and the core doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountKind {
+    /// Which file system a program sees there.
+    pub(crate) is: FileSystemKind,
+    pub(crate) programs: Programs,
+}
+impl From<FileSystemKind> for MountKind {
+    fn from(is: FileSystemKind) -> MountKind {
+        let programs = Programs::MayRun;
+        MountKind { is, programs }
+    }
+}
 /// [`Mounts::kind_of`] is the other way.
-fn word_of(kind: FileSystemKind) -> MountWord {
-    MountWord(kind as u32)
+fn word_of(MountKind { is, programs }: MountKind) -> MountWord {
+    let programs = match programs {
+        Programs::MayRun => 0,
+        Programs::NeverRun => NO_PROGRAMS,
+    };
+    MountWord(is as u32 | programs)
 }
 
 /// Linux's handle on a container's mount table.
@@ -225,11 +276,16 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        let word = word_of(FileSystemKind::Image);
+        let word = word_of(FileSystemKind::Image.into());
         Mounts(carrick_files::Mounts::new(
             root.0,
             MountAs { writable, word },
         ))
+    }
+    /// The root of a table that has nothing else. A table with the same root has the same place.
+    #[inline(never)]
+    pub(crate) fn only_root(root: Node<S>) -> Place<S> {
+        Mounts::new(root, Writable::No).root()
     }
     pub(crate) fn mount(
         &mut self,
@@ -238,23 +294,31 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         covered: Option<&Node<S>>,
         root: Node<S>,
-        (writable, kind): (Writable, FileSystemKind),
+        (writable, kind): (Writable, impl Into<MountKind>),
     ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
         let how = MountAs {
             writable,
-            word: word_of(kind),
+            word: word_of(kind.into()),
         };
         self.0
             .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, how)
     }
-    /// Which file system a program sees there. Whoever has mounted it has said so.
-    pub(crate) fn kind_of(&self, place: &Place<S>) -> FileSystemKind {
-        let word = self.0.word(&place.0);
+    /// Whoever has mounted it has said so.
+    pub(crate) fn kind_of(&self, place: &Place<S>) -> MountKind {
+        let MountWord(word) = self.0.word(&place.0);
         if wrong!(EachMountIsAnImage) {
-            return FileSystemKind::Image;
+            return FileSystemKind::Image.into();
         }
-        let kind = MOUNTED.into_iter().find(|kind| word_of(*kind) == word);
-        must(kind, "each word is one that we gave out")
+        let mut kinds = MOUNTED.into_iter();
+        let is = kinds.find(|kind| *kind as u32 == word & !NO_PROGRAMS);
+        MountKind {
+            is: must(is, "each word is one that we gave out"),
+            programs: if word & NO_PROGRAMS == 0 {
+                Programs::MayRun
+            } else {
+                Programs::NeverRun
+            },
+        }
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())

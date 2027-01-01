@@ -28,7 +28,9 @@ mod tally;
 mod transfer;
 
 pub use collections::*;
-pub use file::{Cut, CutEnd, NextBytes, NextPiece, Piece, TreeRoom, WriteAt, WriteEnd, Written};
+pub use file::{
+    Cut, CutEnd, Maps, NextBytes, NextPiece, Piece, TreeRoom, WriteAt, WriteEnd, Written,
+};
 pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;

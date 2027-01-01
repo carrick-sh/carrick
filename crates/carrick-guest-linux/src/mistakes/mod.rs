@@ -22,6 +22,7 @@ mod linux;
 mod load;
 mod machine;
 mod memory;
+mod mounting;
 mod node;
 mod open;
 mod paths;
@@ -68,6 +69,7 @@ carrick_wire::mistakes_of!(
     load,
     machine,
     memory,
+    mounting,
     node,
     open,
     paths,

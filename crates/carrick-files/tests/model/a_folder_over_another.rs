@@ -336,9 +336,10 @@ fn a_folder_that_only_the_image_fills<const SHIPS: bool>() {
         assert_eq!(found, Some(No::NotThere))
     })
 }
-/// `d/a` goes, and `d`. Somebody has looked `d` up before.
+/// `d/a` goes, and `d`. Somebody has looked `d` up before, and another one is at its last mark. Both hear that it has gone, whatever they do there.
 fn nobody_looks_into_it<const SHIPS: bool>() {
     Root::<SHIPS>::with(A_FOLDER, |root| {
+        let end = root.layer.last_mark(&mut top(), D).expect("it's there");
         for place in [(D, 'a'), at_the_top('d')] {
             assert_eq!(root.layer.removes(&mut top(), place), Ok(()))
         }
@@ -352,6 +353,18 @@ fn nobody_looks_into_it<const SHIPS: bool>() {
         assert_eq!(found, Some(No::FolderHasGone));
         let last = root.layer.last_mark(&mut top(), D);
         assert_eq!(last, Err(No::FolderHasGone));
+        for mark in [Mark::START, end] {
+            let listed = root.layer.lists(&mut top(), D, mark);
+            assert_eq!(
+                listed,
+                Err(No::FolderHasGone),
+                "somebody lists a folder that has gone"
+            )
+        }
+        let gone = root.layer.removes(&mut top(), (D, 'a'));
+        assert_eq!(gone, Err(No::FolderHasGone));
+        let moved = root.renames(0, (D, 'a'), at_the_top('a'));
+        assert_eq!(moved, Err(No::FolderHasGone));
         drain()
     })
 }

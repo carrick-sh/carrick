@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Device, Errno, Fd, FileKind, FileSystem, FileSystemKind, RelativeTo, Statfs,
+    Device, Errno, Fd, FileKind, FileSystem, FileSystemKind, Programs, RelativeTo, Statfs,
 };
 use carrick_mem::Sys;
 use carrick_wire::wrong;
@@ -63,7 +63,9 @@ pub(crate) fn fstatfs<S: Sys>(
                 FileSystemKind::Devices
             },
             device: info.device,
+            programs: Programs::MayRun,
             bytes: 0,
+            free: 0,
             files: 0,
         },
     };
@@ -76,14 +78,17 @@ fn of_a_tree<S: Sys>(
 ) -> Result<FileSystem, Early> {
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
+    let mount = me.process.paths.mounts(&mut cx.at).kind_of(node);
     Ok(FileSystem {
-        kind: me.process.paths.mounts().kind_of(node),
+        kind: mount.is,
+        programs: mount.programs,
         device: if wrong!(AnImageIsOnAnotherDevice) {
             Device::NONE
         } else {
             device_of(node.id())
         },
         bytes: tree.bytes,
+        free: tree.free,
         files: if wrong!(AnImageHasNoFiles) {
             0
         } else {

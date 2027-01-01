@@ -158,6 +158,7 @@ fn hears<const SHIPS: bool>(
                 other @ (StartError::NoMemory
                 | StartError::NoPersonality
                 | StartError::SharedPage
+                | StartError::BadMount
                 | StartError::NotFound) => panic!("why it never ran: {other:?}"),
             }
             assert_eq!(STEPS.get(), 0, "it never ran, and has made a step");
