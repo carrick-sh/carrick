@@ -23,10 +23,14 @@ mod instead {
     }
     pub(crate) use wrong;
 }
+use face::{Direction, Face, Faces, Phase, Shows, Waits};
 use instead::wrong;
 
 mod a_listener_goes;
 mod a_queue_and_a_door;
+#[path = "../../src/face.rs"]
+#[expect(dead_code, reason = "no scenario needs all of it")]
+mod face;
 mod listeners;
 #[path = "../../src/ports.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]

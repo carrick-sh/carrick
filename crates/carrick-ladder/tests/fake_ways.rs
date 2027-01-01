@@ -66,7 +66,7 @@ impl<'a> Program<'a, '_> {
             bytes: &self.tallies[nth],
             itself: &self.purses[nth],
         });
-        let ends = WAYS.connects(self.at, Pages(room), [first, second]);
+        let ends = WAYS.pair(self.at, Pages(room), [first, second]);
         self.goes_back();
         ends.ok()
     }

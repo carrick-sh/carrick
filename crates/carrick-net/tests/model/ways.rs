@@ -132,7 +132,7 @@ fn with<const SHIPS: bool>(
     let at = &mut top();
     let bytes = &Tally::new(at).expect("there is memory");
     let itself = &Ref::new(at, purses, Purse::new(bytes.clone())).expect("there is memory");
-    let ends = ways.connects(at, Pages(1), [(); 2].map(|()| By { bytes, itself }));
+    let ends = ways.pair(at, Pages(1), [(); 2].map(|()| By { bytes, itself }));
     goes_back::<SHIPS>(());
     does(world, programs, ends.expect("there is memory"));
     join_all::<SHIPS>();
@@ -214,7 +214,7 @@ fn a_break_beside_an_end<const SHIPS: bool>() {
             runs(world.me(1));
             // It only watches. A read would wait for the turn, and that is over once both faces say it.
             {
-                let watch = pin!(other.watch(&second.me, Waits::ToRead));
+                let watch = pin!(other.face().watched(&second.me, Waits::ToRead));
                 let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                 let came = wait_any(&mut top(), &second.me, &set, Until::default());
                 assert_eq!(came.expect("nobody is killed"), 0)

@@ -14,8 +14,12 @@
 //!
 //! Both first go to the same face, so whoever comes second sees what the first one left.
 //!
+//! **The server's face belongs to this connection alone,** and nobody has seen it before an accept. So it also says whether there has ever been a
+//! connection. If not, both ends go in silence ([`Connected::never_was`]): the client's socket has its face longer than this, and may be in its next
+//! connect by then.
+//!
 //! The model in `tests/model` runs this file, and `way_sketch.rs` there tries far more orders and programs.
-use super::wrong;
+use super::{Direction, Face, Faces, Phase, Shows, Waits, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
@@ -24,107 +28,11 @@ use carrick_kernel::{
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Ended, InRounds, Level, MayAllocate, MayWaitForever, ObjectL, OnlyLooks,
-    PositionL, Round, Rounds, SizeL, State, Top, Until, Watch,
+    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, SizeL, Top,
+    Until,
 };
 
-/// What one end has heard of a direction. The first thing stays: a break that comes after an end changes nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Open,
-    /// Everything that was sent can be read, and no more comes.
-    Ended,
-    /// Something is lost, or an end has broken the connection off. What had come before can still be read.
-    Broken,
-}
-impl Direction {
-    fn hears(&mut self, what: Direction) {
-        if *self == Direction::Open || wrong!(ABreakTakesThePlaceOfAnEnd) {
-            *self = what
-        }
-    }
-}
-/// All that can be seen at one end.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shows {
-    pub bytes: There,
-    /// A third of the most is free.
-    pub room: There,
-    /// What the other end sends.
-    pub comes: Direction,
-    /// What this end sends.
-    pub goes: Direction,
-    /// This end has ended its own reading. What is there or still comes can be read, but nobody waits for it.
-    pub reads_no_more: bool,
-    /// Whoever waits here goes.
-    ends_waits: bool,
-    /// Nobody is at this end any more.
-    has_gone: bool,
-    /// Its end is a break, whether anything is unread or not.
-    breaks_off: bool,
-}
-impl Shows {
-    /// Of a connection that has just been made.
-    const AT_FIRST: Shows = Shows {
-        bytes: There::Nothing,
-        room: There::Something,
-        comes: Direction::Open,
-        goes: Direction::Open,
-        reads_no_more: false,
-        ends_waits: false,
-        has_gone: false,
-        breaks_off: false,
-    };
-    /// Whoever wants this needn't wait.
-    fn has(&self, what: Waits) -> bool {
-        let something = match what {
-            Waits::ToRead => {
-                self.bytes == There::Something
-                    || self.comes != Direction::Open
-                    || self.reads_no_more
-            }
-            Waits::ToWrite => self.room == There::Something || self.goes != Direction::Open,
-        };
-        something || self.ends_waits && !wrong!(AClosedNumberLeavesItsSleepers)
-    }
-    /// Everything that isn't over is broken.
-    fn breaks(&mut self) {
-        self.comes.hears(Direction::Broken);
-        if !wrong!(ABreakReachesOneDirection) {
-            self.goes.hears(Direction::Broken)
-        }
-    }
-}
-/// What somebody waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Waits {
-    /// Bytes, or that none can come any more.
-    ToRead,
-    /// Room, or that nobody wants any more.
-    ToWrite,
-}
-impl State for Shows {
-    type Shared = Rounds;
-    type Want = Waits;
-    /// It may be gone again by the time of the turn.
-    type Got = ();
-    const NAME: &'static str = "the other end of a connection";
-    fn ready(&self, _: &Rounds, waits: &Waits) -> bool {
-        self.has(*waits)
-    }
-    fn take(&mut self, _: &Rounds, _: &Waits) {}
-}
-impl InRounds for Shows {
-    const A_PORTION: usize = if cfg!(test) {
-        1
-    } else {
-        carrick_sync::A_PORTION
-    };
-}
-impl OnlyLooks for Shows {}
-type Face<S> = Ref<Board<Shows, S>>;
-
-/// Which of the two ends.
+/// Which of the two ends. The first one is the client's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Nth {
     First,
@@ -160,14 +68,14 @@ pub struct By<'a, S: Sys> {
 }
 /// Where all connections come from.
 pub struct Ways<S: Sys> {
-    faces: Pool<Board<Shows, S>>,
+    faces: Faces<S>,
     ways: Pool<Way<S>>,
     ends: Pool<Connected<S>>,
 }
 impl<S: Sys> Default for Ways<S> {
     fn default() -> Self {
         Ways {
-            faces: Pool::new::<S>(),
+            faces: Faces::default(),
             ways: Pool::new::<S>(),
             ends: Pool::new::<S>(),
         }
@@ -175,24 +83,33 @@ impl<S: Sys> Default for Ways<S> {
 }
 impl<S: Sys> Ways<S> {
     /// Two ends that are connected from the start. Each can have so much on its way.
-    pub fn connects(
+    pub fn pair<H: MayAllocate>(
         &'static self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
+        room: Pages,
+        by: [By<'_, S>; 2],
+    ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
+        let face = self.faces.connected(at)?;
+        self.connects(at, &face, room, by)
+    }
+    /// The same for a socket that isn't connected yet. This one says nothing to it. The first end is the client's, with its face.
+    pub fn connects<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        client: &Face<S>,
         room: Pages,
         by: [By<'_, S>; 2],
     ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
         let [first, second] = by;
-        let face = |at: &mut At<'_, Top>| Ref::new(at, &self.faces, Board::new(Shows::AT_FIRST));
-        let half = |at: &mut At<'_, Top>, by: &By<'_, S>| {
-            Half::new(at, room, Pieces::Any, by.bytes.clone())
-        };
+        let half =
+            |at: &mut At<'_, H>, by: &By<'_, S>| Half::new(at, room, Pieces::Any, by.bytes.clone());
         let way = Way {
             halves: Each(half(at, &first)?, half(at, &second)?),
-            faces: Each(face(at)?, face(at)?),
+            faces: Each(client.clone(), self.faces.connected(at)?),
             _shares: [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF)),
         };
         let way = Ref::new(at, &self.ways, way)?;
-        let end = |at: &mut At<'_, Top>, nth| {
+        let end = |at: &mut At<'_, H>, nth| {
             let way = way.clone();
             Ref::new(at, &self.ends, Connected { way, nth })
         };
@@ -243,18 +160,18 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
     fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2] {
         let readers = |at: &mut At<'_, SizeL>, is_lost: &mut bool| {
             self.face(Of::Readers).changes_now(at, |face| {
-                face.bytes = left.bytes;
+                face.has_bytes(left);
                 if self.also == Also::TheEnd {
-                    face.comes.hears(Direction::Ended)
+                    face.hears_of_what_comes(Direction::Ended)
                 }
                 *is_lost = face.has_gone && left.bytes == There::Something
             })
         };
         let writers = |at: &mut At<'_, SizeL>, is_lost: bool| {
             self.face(Of::Writers).changes_now(at, |face| {
-                face.room = left.room;
+                face.has_room(left);
                 if self.also == Also::TheEnd {
-                    face.goes.hears(Direction::Ended)
+                    face.hears_of_what_goes(Direction::Ended)
                 }
                 if is_lost && !wrong!(AWriterDoesntSeeThatTheReaderHasGone) {
                     // Both directions, and now: a read mustn't hear "nothing yet" after a write has heard of this.
@@ -289,7 +206,7 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
             Of::Readers => Waits::ToRead,
             Of::Writers => Waits::ToWrite,
         };
-        self.face(of).sleeps(at, me, waits, until)
+        self.face(of).sleeps(at, me, waits, until).map(|_| ())
     }
 }
 
@@ -356,23 +273,30 @@ pub struct Connected<S: Sys> {
 impl<S: Sys> Pooled for Connected<S> {
     /// Nobody has this end any more. What the other end hears depends on whether anything is unread here.
     fn last(&mut self, at: &mut At<'_, Drain>) {
+        let was_never = self.way.faces.of(Nth::Second).looks(at).phase == Phase::Refused;
+        if was_never && !wrong!(ARefusedOneSaysThatItGoes) {
+            return;
+        }
         let mut breaks = false;
-        Board::changes_at_a_drain(self.face(), at, |face| {
+        Board::changes_at_a_drain(&self.face().0, at, |face| {
             face.has_gone = true;
             let is_unread = face.bytes == There::Something && !wrong!(ACloseDoesntLook);
             breaks = is_unread || face.breaks_off
         });
-        Board::changes_at_a_drain(self.way.faces.of(self.nth.other()), at, |face| {
+        Board::changes_at_a_drain(&self.way.faces.of(self.nth.other()).0, at, |face| {
+            // Perhaps nobody has told the client yet that it was in.
+            face.is_in();
             if breaks {
                 face.breaks()
             } else {
-                face.comes.hears(Direction::Ended)
+                face.hears_of_what_comes(Direction::Ended)
             }
         })
     }
 }
 impl<S: Sys> Connected<S> {
-    fn face(&self) -> &Face<S> {
+    /// For whoever watches the socket.
+    pub fn face(&self) -> &Face<S> {
         self.way.faces.of(self.nth)
     }
     fn sends(&self, also: Also) -> Sends<'_, S> {
@@ -382,12 +306,22 @@ impl<S: Sys> Connected<S> {
             also,
         }
     }
+    /// What the socket shows that has this end.
     pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
-        self.face().reads(at)
+        self.face().looks(at)
     }
-    /// For one of several things that a thread waits for. It takes nothing.
-    pub fn watch<'a>(&'a self, me: &Current<'a, S>, waits: Waits) -> Watch<'a, Shows, ObjectL, S> {
-        self.face().watch(me, waits)
+    /// That of the client, which may not know yet that it's connected.
+    pub(crate) fn client(&self) -> &Face<S> {
+        self.way.faces.of(Nth::First)
+    }
+    /// Nobody has let it in, and nobody will. Whoever finds that says it here before it says anything to the client, and before it lets go of an end.
+    pub(crate) fn never_was(&self, at: &mut At<'_, Drain>) {
+        let server = self.way.faces.of(Nth::Second);
+        Board::changes_at_a_drain(&server.0, at, |face| face.phase = Phase::Refused)
+    }
+    /// It was in, and nobody will ever accept it.
+    pub(crate) fn breaks_off_at_a_drain(&self, at: &mut At<'_, Drain>) {
+        Board::changes_at_a_drain(&self.face().0, at, |face| face.breaks_off = true)
     }
     /// Waits for bytes, and takes all that there are, if there's room for them. Once it finds nothing it asks how long it may wait. With `None` it
     /// mustn't.
@@ -497,9 +431,9 @@ impl<S: Sys> Connected<S> {
     ) -> Result<(), Ended> {
         #[cfg(carrick_planted)]
         if wrong!(AnEndTakesNoTurn) {
-            let goes = |face: &mut Shows| face.goes.hears(Direction::Ended);
+            let goes = |face: &mut Shows| face.hears_of_what_goes(Direction::Ended);
             self.face().changes(at, goes);
-            let comes = |face: &mut Shows| face.comes.hears(Direction::Ended);
+            let comes = |face: &mut Shows| face.hears_of_what_comes(Direction::Ended);
             self.way.faces.of(self.nth.other()).changes(at, comes);
             return Ok(());
         }
