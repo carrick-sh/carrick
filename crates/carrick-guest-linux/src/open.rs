@@ -268,7 +268,7 @@ fn special<S: Sys, C: Cpu>(
         return Err(Errno::ENXIO.into());
     };
     // It can't do without the page cache.
-    if flags.has(OpenFlag::DIRECT) {
+    if flags.has(OpenFlag::DIRECT) && !wrong!(ADeviceTakesODirect) {
         return Err(Errno::EINVAL.into());
     }
     Ok(What::Device(device, Some(place)))
