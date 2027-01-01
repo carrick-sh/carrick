@@ -141,6 +141,16 @@ The ones of slice 6.5, about names and links (`chmodfollowsymlink`, `dirops`, `d
 - **`vfs_mount_rw` needs a root on which it may write.** It also asks for a name that is taken in the other file system.
 - **More is asked:** `dirops` counts a folder's links, `lchownsymlink` also changes only one of the two owners, `lutimesym` also sets the target's times through the link, `openbrokensymlinkcreate` also opens without `O_CREAT` and with `O_EXCL`, and `openeloop` also takes a link to itself.
 
+The ones of slices 6.7 and 6.8, about pipes with a name, locks, attributes and data from file to file (`fifoepolleof`, `fifoforkeof`, `fifonode`, `fifoopenmatrix`, `flocklock`, `legacyfs`, `lxattr`, `mknoddevnode`, `symlinkfollow`, `symlinkmknod`, `archiveflagmatrix`, `copyrangeflags`, `mem`, `opathfd`, `sendfilebadf`, `splicepipe`, `syncfilerange`), and `coredumpbit` live in `../std-slice6-files-6.x86_64.tar.xz` and `../std-slice6-files-6.aarch64.tar.xz`. Besides the same changes:
+
+- **`coredumpbit` no longer asks for the bit that says "there is a core dump",** where a signal may leave one. That depends on where the machine sends its dumps. It leaves none itself, and the part about the file of a dump is gone.
+- **`fifoopenmatrix` counts no time.** Its parent looks whether the child sleeps in `open` and then opens the other end, or sends it one signal. So the part where the other one comes after two seconds is gone: nothing here ends with a clock.
+- **`flocklock` unlocks only when all 32 threads sleep for the lock,** so each of them has waited. It also asks for shared locks, for more and for less of one's own lock, and who has it after `dup`.
+- **The two with epoll print what they hear,** and wait as long as it takes. They also ask after another writer has come, and after one that ended without closing.
+- **`archiveflagmatrix` is a table now.** It asks `fchmodat2` directly, because the C library has a way of its own without that call. It also goes on from each entry of a list, and prints the times it has set.
+- **`opathfd` prints whether each error is EBADF,** and asks for more calls. It also begins at a folder and at a link that are open this way.
+- **More is asked:** `copyrangeflags` copies past the end, within one file and to a file that appends. `sendfilebadf` sends from a given place. `splicepipe` goes from a file to a pipe, and by given places. `mknoddevnode` also makes a file, and a device with large numbers, and opens none of them. `lxattr` also asks a link. `mem` also looks at the bytes.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
