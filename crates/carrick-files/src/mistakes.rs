@@ -59,6 +59,8 @@ carrick_wire::mistakes! {
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
     /// Two folders move into each other at once. Neither is below the top any more.
     FoldersMoveWithoutATurn => ["carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself"];
+    /// Whoever moves a folder is killed as they wait for the turn. They move it all the same, without the turn and without a climb.
+    AKilledOneMovesItsFolder => ["carrick-files trees::many::whoever_waits_to_move_a_folder_is_killed" says "a folder is below itself"];
     /// A folder that gets another name in its own folder takes no turn. Another one is on its way into the folder that had the name before, and gets below
     /// itself.
     ARenameInsideTakesNoTurn => ["carrick-files trees::many::the_name_is_another_folder_by_then" says "a folder is below itself"];
