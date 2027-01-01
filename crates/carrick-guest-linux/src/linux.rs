@@ -227,7 +227,9 @@ impl<S: Sys> LinuxThread<S> {
             rseq,
         };
         let process = Ref::new(at, &linux.processes, process)?;
-        process.paths.comes(at);
+        if !wrong!(AChildIsNotCounted) {
+            process.paths.comes(at)
+        }
         Ok(linux.roles(at, process, thread)?)
     }
     /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
