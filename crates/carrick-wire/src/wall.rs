@@ -134,7 +134,10 @@ impl Setting {
         let apart = i128::from(after.0).saturating_sub(before.0.into());
         let sum = counted.saturating_add(apart.saturating_mul(gone.into()));
         let since = sum.unsigned_abs() / NonZeroU128::from(hz);
-        before.saturating_add(Duration::from_nanos_u128(since))
+        // 64 bits of them are 584 years, and a `WallTime` ends before that. `from_nanos_u128` would have a stop in it.
+        before.saturating_add(Duration::from_nanos(
+            u64::try_from(since).unwrap_or(u64::MAX),
+        ))
     }
     /// How it should go on from now on, if the clock on the host's wall said `right` when the counter was 0. `None` if it's right enough, or
     /// still on its way to being right.

@@ -1036,6 +1036,8 @@ carrick_wire::mistakes! {
             says "how: OutOfMemory"];
     /// Bytes that nobody changes begin again with each page that the kernel fills itself.
     BytesStartOver => ["carrick-ladder rows::bytes_that_nobody_may_change" says "other bytes"];
+    /// The kernel copies by itself, and asks for one byte less of the program's page than it has.
+    ACopyTakesLessOfThePage => ["carrick-ladder rows::bytes_that_nobody_may_change" says "a copy from one length to another"];
     /// A copy finds no memory on its way. What it has copied by then doesn't count.
     NoMemoryForgetsTheBytes => ["carrick-ladder a_copy_in_pieces_goes_on_after_no_memory"
         says "after 0 bytes"];

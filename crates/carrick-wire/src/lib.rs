@@ -17,6 +17,7 @@ pub mod mistakes;
 mod model;
 mod num;
 mod racy;
+pub mod reason;
 mod record;
 mod ring;
 mod slot;
