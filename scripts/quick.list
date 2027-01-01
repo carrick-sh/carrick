@@ -58,7 +58,7 @@ crates/carrick-ladder/src/yardstick.rs
 # The lists of planted mistakes. Each run tries those whose entry has changed.
 crates/carrick-guest-linux/src/mistakes/
 crates/carrick-kernel/src/mistakes/
-crates/carrick-ladder/src/mistakes.rs
+crates/carrick-ladder/src/mistakes/
 crates/carrick-linux-abi/src/mistakes.rs
 crates/carrick-mem/src/mistakes.rs
 crates/carrick-sync/src/mistakes.rs
