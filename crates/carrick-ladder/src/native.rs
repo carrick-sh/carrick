@@ -4,7 +4,7 @@ use crate::{
     ask, crash,
     directly::{self, Unpacked},
     early::{self, Early, Image},
-    facts::Container,
+    facts::{Container, Mounted},
     folder::Folder,
     images::{self, Official},
     layers::Unpacks,
@@ -340,6 +340,17 @@ pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
         .join(arch.name())
         .join(format!("{name}.json"))
 }
+/// Path to an older-Linux record for an early case (`recorded-only/<arch>/<case>-linux-<version>.json`).
+pub fn early_older_record_path(
+    name: &str,
+    version: crate::facts::OlderLinuxVersion,
+    arch: TargetArch,
+) -> PathBuf {
+    records_dir()
+        .join("recorded-only")
+        .join(arch.name())
+        .join(format!("{name}-linux-{version}.json"))
+}
 fn program_sha256(case: &Case, arch: TargetArch) -> io::Result<String> {
     if case.is_ours {
         Ok(sha256_hex(&case.file(arch)?))
@@ -434,6 +445,16 @@ pub fn early_record_of(
     now: &Taken,
 ) -> Result<NativeRecord, RecordError> {
     let json = kept(case, &early_record_path(case.name, arch))?;
+    early_record_in(&json, case, arch, now)
+}
+/// The same for an older-Linux record of an early case.
+pub fn early_older_record_of(
+    case: &Case,
+    version: crate::facts::OlderLinuxVersion,
+    arch: TargetArch,
+    now: &Taken,
+) -> Result<NativeRecord, RecordError> {
+    let json = kept(case, &early_older_record_path(case.name, version, arch))?;
     early_record_in(&json, case, arch, now)
 }
 /// What `early_record_of` wants of a record, for one that has no file yet.
@@ -1361,9 +1382,12 @@ impl Linux {
                     directly::REFUSED
                 ))
             }
-            Some(Container::Never(_) | Container::WithARootToWrite(_) | Container::Official) => {
-                Ok(())
-            }
+            Some(
+                Container::Never(_)
+                | Container::WithARootToWrite(_)
+                | Container::WithMounts(..)
+                | Container::Official,
+            ) => Ok(()),
             // If it's here only because it is otherwise as process 1, its two records say that already.
             Some(Container::Otherwise(_)) if !directly::shows_whether_it_needs_one(case) => Ok(()),
             Some(Container::Otherwise(why)) => {
@@ -1569,27 +1593,7 @@ impl Linux {
             Directly::Nobody => false,
             Directly::WhoeverNeedsNone(_) => directly::is_possible(),
         };
-        let needs = directly::needs_a_container(case);
-        match (way, needs) {
-            (Way::InAContainer, _) => Ok(false),
-            (Way::AsItNeeds, needs) => Ok(may && needs.is_none()),
-            (
-                Way::WithoutAContainer,
-                Some(
-                    needs @ (Container::Never(_)
-                    | Container::WithARootToWrite(_)
-                    | Container::Official),
-                ),
-            ) => Err(io::Error::other(format!(
-                "{} never runs without a container: {}",
-                case.name,
-                needs.why()
-            ))),
-            (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) if may => Ok(true),
-            (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) => Err(
-                io::Error::other("only a machine of GitHub's runs programs without a container"),
-            ),
-        }
+        without_a_container(way, case, may)
     }
     /// The files of this image, unpacked for the first who asks.
     fn unpacked(&self) -> io::Result<&Unpacked> {
@@ -1636,10 +1640,7 @@ impl Linux {
             .args(["create", "--name", start.name])
             .args(interactive)
             .args(&self.create);
-        if directly::may_write_its_root(case) {
-            // The last word counts, and the one before it is `--read-only`.
-            create.arg("--read-only=false");
-        }
+        create.args(its_own_options(case));
         if let Some(ear) = start.ear {
             let to = directly::LISTENER;
             let ear = format!("type=bind,source={},target={to}", ear.display());
@@ -1672,6 +1673,46 @@ impl Linux {
             )));
         }
         Ok(run)
+    }
+}
+/// What `docker create` gets for this case and for no other. Most get nothing.
+fn its_own_options(case: &Case) -> Vec<String> {
+    // The last word counts, and the one before it is `--read-only`.
+    let writes = directly::may_write_its_root(case).then(|| "--read-only=false".to_owned());
+    let mounts = directly::its_mounts(case).iter().map(Mounted::option);
+    let everybodys = wrong!(EveryCaseFindsATree).then(|| "--tmpfs=/tmp".to_owned());
+    let all = writes.into_iter().chain(mounts);
+    all.chain(everybodys).collect()
+}
+/// Whether this case has no container if somebody starts it in this way. `may` says whether this machine runs any program without one. It's an
+/// error if somebody wants that, and nobody may.
+fn without_a_container(way: Way, case: &Case, may: bool) -> io::Result<bool> {
+    let needs = directly::needs_a_container(case);
+    match (way, needs) {
+        (Way::InAContainer, _) => Ok(false),
+        (Way::AsItNeeds, Some(Container::WithMounts(..)))
+            if wrong!(TreesAreMountedInTheMachine) =>
+        {
+            Ok(may)
+        }
+        (Way::AsItNeeds, needs) => Ok(may && needs.is_none()),
+        (
+            Way::WithoutAContainer,
+            Some(
+                needs @ (Container::Never(_)
+                | Container::WithARootToWrite(_)
+                | Container::WithMounts(..)
+                | Container::Official),
+            ),
+        ) => Err(io::Error::other(format!(
+            "{} never runs without a container: {}",
+            case.name,
+            needs.why()
+        ))),
+        (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) if may => Ok(true),
+        (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) => Err(io::Error::other(
+            "only a machine of GitHub's runs programs without a container",
+        )),
     }
 }
 /// How one run begins.
@@ -2401,5 +2442,62 @@ mod tests {
         }
         let why = all("wait4", &run(&text), heard(&[61], false));
         assert!(matches!(why, Err(RecordError::LostCalls(_))), "{why:?}");
+    }
+}
+
+#[cfg(test)]
+mod every_case {
+    use super::*;
+    use crate::facts;
+
+    const FORMS: [Form; 3] = [Form::First, Form::Child, Form::Execed];
+
+    /// A case that asks for nothing special gets a container with the same words as ever.
+    #[test]
+    fn only_who_asks_for_it_gets_another_container() {
+        let (mut plain, mut special) = (0, 0);
+        for (its, form) in facts::cases().flat_map(|its| FORMS.map(|form| (its, form))) {
+            let options = its_own_options(&its.case.as_a(form));
+            let name = its.case.name;
+            match its.container {
+                Some(Container::WithMounts(all, _)) => {
+                    special += 1;
+                    assert_eq!(options.len(), all.len(), "the trees of {name}, {form:?}")
+                }
+                Some(Container::WithARootToWrite(_)) => {
+                    special += 1;
+                    assert_eq!(options, ["--read-only=false"], "{name}, {form:?}")
+                }
+                Some(Container::Never(_) | Container::Otherwise(_) | Container::Official)
+                | None => {
+                    plain += 1;
+                    assert!(options.is_empty(), "{name} gets {options:?}, {form:?}")
+                }
+            }
+        }
+        assert!(plain > special && special > 0, "{plain} and {special}");
+    }
+    /// Also on a machine that runs programs without a container, and whoever asks for that.
+    #[test]
+    fn no_tree_is_ever_mounted_in_the_machine() {
+        let may = true;
+        let with_mounts =
+            facts::cases().filter(|its| matches!(its.container, Some(Container::WithMounts(..))));
+        let mut cases = 0;
+        for (its, form) in with_mounts.flat_map(|its| FORMS.map(|form| (its, form))) {
+            let case = its.case.as_a(form);
+            for way in [Way::AsItNeeds, Way::InAContainer] {
+                let directly = without_a_container(way, &case, may).expect("it's a question");
+                assert!(!directly, "{} has no container, {form:?}", case.name)
+            }
+            without_a_container(Way::WithoutAContainer, &case, may)
+                .expect_err("nobody may start it without one");
+            cases += 1
+        }
+        assert!(cases > 0, "no case has mounts");
+        let hello = facts::cases().find(|its| its.case.name == "hello");
+        let hello = hello.expect("a case of ours").case;
+        let directly = without_a_container(Way::AsItNeeds, &hello, may);
+        assert!(directly.expect("it's a question"), "hello needs none");
     }
 }

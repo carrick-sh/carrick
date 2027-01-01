@@ -201,6 +201,10 @@ fn the_last_one_frees_it() {
     passes("the_last_one_frees_it", 1_000);
 }
 #[test]
+fn the_last_mapping_keeps_its_pages_until_the_flush() {
+    passes("the_last_mapping_keeps_its_pages_until_the_flush", 200);
+}
+#[test]
 fn a_program_reads_a_page_of_the_kernel() {
     passes("a_program_reads_a_page_of_the_kernel", 1_000);
 }

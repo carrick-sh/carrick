@@ -54,7 +54,13 @@ impl Files {
     }
     fn object(&self, cx: &mut Cx, name: char) -> Ref<MemObject<Fake>> {
         let file = self.node(cx, name);
-        file.object(&mut cx.at).expect("it's a file")
+        file.object(
+            &mut cx.at,
+            &carrick_files::Asker::nobody(&cx.me),
+            carrick_files::MayWrite::No,
+            carrick_sync::Until::default(),
+        )
+        .expect("it's a file")
     }
     /// All that is in the host's file.
     fn bytes(&self) -> Vec<u8> {

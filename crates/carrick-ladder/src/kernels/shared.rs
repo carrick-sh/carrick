@@ -45,6 +45,7 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_fork_leaves_shared_memory_open"),
     each_cpu("one_list_has_both"),
     each_cpu("the_last_one_frees_it"),
+    each_cpu("the_last_mapping_keeps_its_pages_until_the_flush"),
     each_cpu("what_is_left_shows_the_same_pages"),
     each_cpu("shared_memory_goes_elsewhere"),
     each_cpu("whose_a_place_is"),
