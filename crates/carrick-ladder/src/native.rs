@@ -4,7 +4,7 @@ use crate::{
     ask, crash,
     directly::{self, Unpacked},
     early::{self, Early, Image},
-    facts::Container,
+    facts::{Container, Mounted},
     folder::Folder,
     images::{self, Official},
     layers::Unpacks,
@@ -1361,9 +1361,12 @@ impl Linux {
                     directly::REFUSED
                 ))
             }
-            Some(Container::Never(_) | Container::WithARootToWrite(_) | Container::Official) => {
-                Ok(())
-            }
+            Some(
+                Container::Never(_)
+                | Container::WithARootToWrite(_)
+                | Container::WithMounts(..)
+                | Container::Official,
+            ) => Ok(()),
             // If it's here only because it is otherwise as process 1, its two records say that already.
             Some(Container::Otherwise(_)) if !directly::shows_whether_it_needs_one(case) => Ok(()),
             Some(Container::Otherwise(why)) => {
@@ -1578,6 +1581,7 @@ impl Linux {
                 Some(
                     needs @ (Container::Never(_)
                     | Container::WithARootToWrite(_)
+                    | Container::WithMounts(..)
                     | Container::Official),
                 ),
             ) => Err(io::Error::other(format!(
@@ -1640,6 +1644,7 @@ impl Linux {
             // The last word counts, and the one before it is `--read-only`.
             create.arg("--read-only=false");
         }
+        create.args(directly::its_mounts(case).iter().map(Mounted::option));
         if let Some(ear) = start.ear {
             let to = directly::LISTENER;
             let ear = format!("type=bind,source={},target={to}", ear.display());
