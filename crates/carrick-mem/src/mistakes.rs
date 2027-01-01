@@ -18,6 +18,10 @@ carrick_wire::mistakes! {
     ACutSeesOneMappingInABlock => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
     /// A cut looks at so many mappings of a program as go in one hold, and never at the others.
     ACutLooksOnce => ["carrick-ladder rows::a_cut_finds_a_file_behind_many_others" says "what a cut leaves behind many mappings"];
+    /// It goes on behind the mapping at which it stopped, and has never looked at that one.
+    ACutLeavesOneOut => ["carrick-ladder rows::a_cut_finds_a_file_behind_many_others" says "what a cut leaves behind many mappings"];
+    /// The pages of files that a memory has aren't a part of how large it is.
+    AFilesPagesArentShared => ["carrick-ladder rows::a_files_pages_count_while_they_are_there" says "how large the memory is"];
     /// The entries of a file's pages go, and the memory still counts as if it had them.
     AFilesPagesCountForever => ["carrick-ladder rows::a_files_pages_count_while_they_are_there" says "how large the memory is"];
     /// The entries of a file's pages go, and a CPU still uses them.

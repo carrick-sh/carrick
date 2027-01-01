@@ -241,33 +241,36 @@ fn a_cut_takes_pages_from_programs(cx: &mut Cx) {
 }
 
 /// A program has so many mappings in front of the file's that a cut looks at them in several holds, and as many again in front of the file's second
-/// one. The cut finds both.
+/// one. The cut finds both, also where the file's is the very first one of the next hold.
 fn a_cut_finds_a_file_behind_many_others(cx: &mut Cx) {
-    /// More than go in one hold.
-    const OTHERS: usize = 300;
-    const PLACES: [usize; 2] = [2 * OTHERS, 4 * OTHERS + 2];
+    /// So many go in one hold.
+    const AT_ONCE: usize = 256;
     let room = room(cx, None);
     let file = file_of(cx, &room, 2);
-    let space = Active::own(cx);
-    for at in PLACES {
-        // A gap behind each, or they would be one mapping.
-        for n in 0..OTHERS {
-            let before = Some(place(at - 2 * (n + 1)));
-            map(cx, &space, before, 1, READ).expect("room");
+    for others in [AT_ONCE - 1, AT_ONCE, AT_ONCE + 1, AT_ONCE + 44] {
+        cut(cx, &file, 2 * PAGE as u64);
+        let space = Active::own(cx);
+        let places = [2 * others, 4 * others + 2];
+        for at in places {
+            // A gap behind each, or they would be one mapping.
+            for n in 0..others {
+                let before = Some(place(at - 2 * (n + 1)));
+                map(cx, &space, before, 1, READ).expect("room");
+            }
+            show(cx, &space, range(place(at), 2), WRITE, file.clone());
+            for page in 0..2 {
+                write(cx, &space, place(at + page), 9).expect("it may be written");
+            }
         }
-        show(cx, &space, range(place(at), 2), WRITE, file.clone());
-        for page in 0..2 {
-            write(cx, &space, place(at + page), 9).expect("it may be written");
+        cut(cx, &file, PAGE as u64);
+        for at in places {
+            let found = [0, 1].map(|page| finds(cx, &space, place(at + page)));
+            assert_eq!(
+                found,
+                [Some(9), None],
+                "what a cut leaves behind many mappings"
+            )
         }
-    }
-    cut(cx, &file, PAGE as u64);
-    for at in PLACES {
-        let found = [0, 1].map(|page| finds(cx, &space, place(at + page)));
-        assert_eq!(
-            found,
-            [Some(9), None],
-            "what a cut leaves behind many mappings"
-        )
     }
 }
 

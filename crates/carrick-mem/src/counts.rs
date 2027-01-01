@@ -62,6 +62,11 @@ impl<U: AtomU64> Counts<U> {
     /// The frames of shared memory that the space's lists name now, and those of files that have an entry.
     pub(crate) fn shared(&self) -> Pages {
         let [listed, files] = [&self.shared, &self.files].map(|n| there(n.load(Relaxed)).0);
+        let files = if wrong!(AFilesPagesArentShared) {
+            0
+        } else {
+            files
+        };
         Pages(listed.saturating_add(files))
     }
     /// Only whoever has the list alone calls these two.

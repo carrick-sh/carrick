@@ -742,7 +742,7 @@ impl<S: Sys> Layout<S> {
             return Err(NotYet::AChangeIsOver);
         }
         has.was_right = true;
-        Ok(self.frame(page))
+        Ok(self.frame(page, what))
     }
     /// Why nobody may do that there.
     // In a function of its own, for the same reason.
@@ -823,7 +823,12 @@ impl<S: Sys> Layout<S> {
         let start = self.at(from).map_or(from, |(start, _)| start);
         for (looked, (start, mapping)) in self.each_from(start).enumerate() {
             if looked == IN_ONE_LOOK {
-                return (None, Some(start).filter(|_| !wrong!(ACutLooksOnce)));
+                let next = if wrong!(ACutLeavesOneOut) {
+                    UserVa::new(end_of(start, mapping.pages))
+                } else {
+                    Some(start)
+                };
+                return (None, next.filter(|_| !wrong!(ACutLooksOnce)));
             }
             S::step();
             let its = mapping.what.file().filter(|(its, _)| ptr::eq(*its, file));
@@ -842,10 +847,13 @@ impl<S: Sys> Layout<S> {
         }
         (None, None)
     }
-    /// The page that has an entry here. If it isn't in the list, it's a file's.
-    fn frame(&self, page: UserVa) -> Frame {
+    /// The page that has an entry here, in a mapping of `what`. A file's page is in no list. Any other one comes into the list before its entry.
+    fn frame(&self, page: UserVa, what: &Mapped<S>) -> Frame {
         let its = self.front.frame_at(page);
-        must(its.or_else(|| self.tables.frame(page)), "it has an entry")
+        if its.is_none() && what.file().is_some() {
+            return must(self.tables.frame(page), "it has an entry");
+        }
+        self.front.frame(page)
     }
     /// A file's page is there, and gets its entry. Its block is there, and `has` has the tables.
     fn enters_a_files(
@@ -3555,7 +3563,7 @@ impl<S: Sys> Space<S> {
                 return Err(Shared::AChangeIsOver);
             }
             has.was_right = true;
-            return Ok(layout.frame(page));
+            return Ok(layout.frame(page, &mapping.what));
         }
         if layout.is_forking {
             if wrong!(ATouchGoesOnBesideAFork) {
