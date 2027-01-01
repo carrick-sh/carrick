@@ -495,12 +495,13 @@ impl BitOr for PollEvents {
 }
 impl PollEvents {
     /// Bare: a wait in the core keeps them as a number, and gives that back to [`kept`](Self::kept).
-    pub const fn to_keep(self) -> u32 {
-        self.0 as u32
+    pub fn to_keep(self) -> u32 {
+        self.0.into()
     }
     /// Bare: see [`to_keep`](Self::to_keep).
-    pub const fn kept(number: u32) -> PollEvents {
-        PollEvents(low_half(number as u64) as u16)
+    pub fn kept(number: u32) -> PollEvents {
+        let bits = u16::try_from(number).ok();
+        PollEvents(must(bits, "`to_keep` made it from as many"))
     }
 }
 /// How long poll(2) and ppoll(2) wait if nothing is ready.
