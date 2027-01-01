@@ -7,6 +7,7 @@
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
 # `split` has words that take some of the kernel's tests out of `kernel`, each with the part that gets them. A test goes with the first word
 # that is in its name. `guest-models` has those tests of `guests` that have the word of `models`.
+# `net` has the crates whose own models take the longest. `others` had them too, until it reached its 15 minutes with every test green (#5883).
 # How long the models take differs a lot from one of GitHub's machines to the next: `models` reached its 15-minute limit on slower
 # machines (#5872), so `operations` (`model::operations::`) has a part of its own beside `pages` and `turns`.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
@@ -16,7 +17,7 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel waits pages turns operations models long-models guests guest-models others"
+parts="memory native programs ladder kernel waits pages turns operations models long-models guests guest-models net others"
 memory="fake_linux fake_memory habits beside slice3"
 native="linux native stumble frames stacks space only_builds"
 programs="children embedder forms jobs ladder line streams"
@@ -27,6 +28,7 @@ split="pages=model::memory:: pages=model::pieces:: pages=model::pockets:: turns=
     long-models=model::exits::ships:: long-models=model::by_key::ships:: models=$models
     waits=model::exits:: waits=model::by_key::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
+net="carrick-mem carrick-net"
 part=${1-}
 
 red=0
@@ -103,9 +105,14 @@ guests | guest-models)
     if [ "$part" = guests ]; then set -- "$@" --all-targets -- --skip "$models"; else set -- "$@" --all-targets -- "$models"; fi
     tests "$@"
     ;;
+net)
+    set --
+    for crate in $net; do set -- "$@" -p "$crate"; done
+    tests "$@" --all-targets
+    ;;
 others)
     set --
-    for crate in carrick-sync carrick-ladder $kernel $guests; do set -- "$@" --exclude "$crate"; done
+    for crate in carrick-sync carrick-ladder $kernel $guests $net; do set -- "$@" --exclude "$crate"; done
     tests --workspace "$@" --all-targets
     # Only with this variable does a stable compiler check that a `compile_fail` test fails with the error it names.
     export RUSTC_BOOTSTRAP=1
