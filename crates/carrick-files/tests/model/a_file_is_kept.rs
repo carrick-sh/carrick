@@ -1,15 +1,16 @@
 //! Who keeps a file of the image, and who finds which record of it.
 use super::{
     layers::{FileNr, Image, Kind, Made, No, Use, What},
-    machine::{Root, on_another_cpu},
+    machine::{Files, Root, on_another_cpu},
 };
 use carrick_kernel::model::platform::{drain, top, whole};
 
 carrick_kernel::scenarios! {
     a_last_user_beside_the_next_one = a_last_user_beside_the_next_one::<SHIPS>, Some(3), Some(3);
+    a_refused_one_beside_a_last_user = a_refused_one_beside_a_last_user::<SHIPS>, Some(3), Some(3);
+    it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, None, None;
     a_look_up_beside_a_write_and_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(3), Some(3);
     a_write_beside_a_last_user = a_write_beside_a_last_user::<SHIPS>, Some(3), Some(3);
-    it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, None, None;
     somebody_waits_and_its_rights_change = somebody_waits_and_it_changes::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_it_gets_another_name = somebody_waits_and_it_moves::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_its_name_goes = somebody_waits_and_it_goes::<SHIPS>, Some(3), Some(3);
@@ -26,20 +27,31 @@ const G: (FileNr, char) = (ROOT, 'g');
 /// The image has one file, `f`.
 const ONE_FILE: Image<char> = Image(&[(ROOT, 'f', FileNr(2), Kind::File)]);
 
-/// One user goes as another one comes, and that one looks it up once more. Each time it's the same record. When all have gone, there is none.
+/// One user goes as another one comes, and that one asks for it once more. Each time it's the same record. When all have gone, there is none.
 fn a_last_user_beside_the_next_one<const SHIPS: bool>() {
-    Root::<SHIPS>::with(ONE_FILE, |root| {
-        let first = root.keeps(What::Name(F), Use::Reads).expect("it's there");
-        let _other = on_another_cpu(root, |root| {
-            let one = root.keeps(What::Name(F), Use::Reads).expect("it's there");
-            let again = root.keeps(What::Name(F), Use::Reads).expect("it's there");
+    Files::<SHIPS>::with(|files| {
+        let first = files.keeps(Use::Reads).expect("it's there");
+        let _other = on_another_cpu(files, |files| {
+            let one = files.keeps(Use::Reads).expect("it's there");
+            let again = files.keeps(Use::Reads).expect("it's there");
             assert!(
-                core::ptr::eq(one.record(), again.record()),
+                core::ptr::addr_eq(&raw const *one.note, &raw const *again.note),
                 "somebody keeps it, and nobody finds its record"
             );
         });
         drop(first);
         drain()
+    })
+}
+/// The look refuses somebody, as another user of the file goes. Whoever is refused goes the same way as the other one, and the record goes with the last of
+/// them.
+fn a_refused_one_beside_a_last_user<const SHIPS: bool>() {
+    Files::<SHIPS>::with(|files| {
+        let reads = files.keeps(Use::Reads).expect("it's there");
+        let other = on_another_cpu(files, |files| files.keeps(Use::Refused).err());
+        drop(reads);
+        drain();
+        assert_eq!(other.hears(), Some(No::Refused))
     })
 }
 /// Somebody looks up `f`, and then opens what they have found. Meanwhile somebody else writes to it, removes it and lets go. So the first one finds what
@@ -80,9 +92,9 @@ fn a_write_beside_a_last_user<const SHIPS: bool>() {
 }
 /// Somebody starts `f` as a program, and somebody else opens it to write. At most one of them can, if neither has gone.
 fn it_runs_or_it_is_written<const SHIPS: bool>() {
-    Root::<SHIPS>::with(ONE_FILE, |root| {
-        let other = on_another_cpu(root, |root| root.keeps(What::Name(F), Use::Runs));
-        let writes = root.keeps(What::Name(F), Use::Writes);
+    Files::<SHIPS>::with(|files| {
+        let other = on_another_cpu(files, |files| files.keeps(Use::Runs));
+        let writes = files.keeps(Use::Writes);
         let runs = other.hears();
         let both = writes.is_ok() && runs.is_ok();
         assert!(!both, "it runs, and somebody writes to it");
