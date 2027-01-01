@@ -496,8 +496,11 @@ fn the_workflow_does_what_the_script_says() {
 #[test]
 fn workflow_pack_lines_are_checked() {
     use carrick_ladder::plant::check_pack_wiring;
-    let good = "\njobs:\n  mistakes-build:\n    steps:\n      - run: scripts/mistakes.sh\n        env:\n          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json\n  mistakes:\n    steps:\n      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1\n        env:\n          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}\n";
+    let good = "\njobs:\n  mistakes-build:\n    strategy:\n      matrix:\n        part: [core, ladder]\n    steps:\n      - run: scripts/mistakes.sh\n        env:\n          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest-${{ matrix.part }}.json\n          CARRICK_MISTAKES_PREBUILT_SCOPE: ${{ matrix.part }}\n  mistakes:\n    steps:\n      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1\n        env:\n          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest-core.json,target/planted/manifest-ladder.json' || '' }}\n";
     assert!(check_pack_wiring(good).is_ok());
+
+    let no_matrix = good.replace("part: [core, ladder]", "part: [core]");
+    check_pack_wiring(&no_matrix).expect_err("single-part matrix must be refused");
 
     let list_only = good.replace(
         "- run: scripts/mistakes.sh\n",
@@ -512,7 +515,7 @@ fn workflow_pack_lines_are_checked() {
     check_pack_wiring(&shard_list_only).expect_err("workflow without pack wiring must be refused");
 
     let no_read = good.replace(
-        "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}",
+        "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest-core.json,target/planted/manifest-ladder.json' || '' }}",
         "OTHER: 1",
     );
     check_pack_wiring(&no_read).expect_err("workflow without pack wiring must be refused");

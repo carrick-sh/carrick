@@ -37,7 +37,7 @@ carrick_wire::mistakes! {
     /// `writev` reads the `iovec` list before rejecting writes to a non-writable `/proc` file, signalfd, epoll set, or pidfd.
     WritevReadsListBeforeProcWriteCheck => [
         "carrick-ladder programs_from_the_manuals" says "proc_stat-writev: not as on Linux",
-        "carrick-ladder cases_that_run_already_s_z" says "signalfd4-read: not as on Linux",
+        "carrick-ladder cases_that_run_already_s" says "signalfd4-read: not as on Linux",
         "carrick-ladder timerfds::a_writev_is_refused_before_its_list" says "how the parent ended",
     ];
 }
