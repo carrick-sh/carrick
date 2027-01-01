@@ -9,6 +9,8 @@
 //! retrying the wake) so a broken cross-process wake yields `false` instead of
 //! hanging the harness.
 
+#[path = "../slice6/asleep.rs"]
+mod asleep;
 #[path = "../slice6/children.rs"]
 mod children;
 #[path = "../slice6/futex.rs"]
@@ -18,9 +20,9 @@ mod sleeps;
 #[path = "../slice6/mod.rs"]
 mod slice6;
 
+use asleep::{until_it_waits, waits};
 use children::beside;
-use futex::{wait_while, wake};
-use sleeps::until_it_sleeps;
+use futex::wake;
 use slice6::*;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
@@ -30,17 +32,15 @@ fn main() {
     cut(file, page());
     let both = libc::PROT_READ | libc::PROT_WRITE;
     let there = map(file, 0, page(), both, libc::MAP_SHARED);
-    let word = unsafe { &*there.cast::<AtomicU32>() };
+    let [word, says] = unsafe { &*there.cast::<[AtomicU32; 2]>() };
     let (number, child) = beside(|| {
         // It maps the same place of the file at an address of its own. That is still the same word.
         let mine = map(file, 0, page(), both, libc::MAP_SHARED);
-        let word = unsafe { &*mine.cast::<AtomicU32>() };
-        while word.load(SeqCst) == 0 {
-            wait_while(word, 0);
-        }
+        let [word, says] = unsafe { &*mine.cast::<[AtomicU32; 2]>() };
+        waits(word, 0, says);
         if mine == there { 1 } else { 0 }
     });
-    until_it_sleeps(number, number);
+    until_it_waits(number, says);
     word.store(1, SeqCst);
     println!("woken={}", wake(word, i32::MAX));
     println!("child={}", how(unsafe { child.ended() }));
