@@ -1,4 +1,4 @@
-//! What makes a name or takes one away: mkdir(2), rmdir(2), unlink(2), and the half of open(2) that makes a file.
+//! What makes a name or takes one away: mkdir(2), mknod(2), rmdir(2), unlink(2), and the half of open(2) that makes a file.
 //!
 //! The walk ends one name early, and the tree does the last one in a single step. So of two who make the same name one is told that it's there, and
 //! nobody removes something else than what they have looked at.
@@ -17,7 +17,8 @@ use carrick_files::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Device, Errno, Gid, Mode, Owner, RelativeTo, Removes, Rights, Uid, Wanted,
+    Device, Errno, FileKind, Gid, KindAndRights, Mode, NewDevice, Owner, RelativeTo, Removes,
+    Rights, Uid, Wanted,
 };
 use carrick_mem::Sys;
 use carrick_sync::{At, TreeL};
@@ -84,14 +85,14 @@ fn make<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (folder, name): (&Place<S>, Name<'_>),
-    (kind, mode): (NewKind<'_>, Mode),
+    (kind, mode, is): (NewKind<'_>, Mode, Device),
 ) -> Result<Made<Place<S>>, Early> {
     let now = cx.kernel().now().wall;
     let new = New {
         name,
         kind,
         runnable: matches!(kind, NewKind::File) && mode.lets_somebody_run(),
-        owner: OwnerBytes::of(&Owner::new(Device::NONE, Uid(0), Gid(0), mode)),
+        owner: OwnerBytes::of(&Owner::new(is, Uid(0), Gid(0), mode)),
         stamps: Stamps {
             folder: written_at(now),
             node: all_at(now),
@@ -122,7 +123,8 @@ pub(crate) fn make_file<S: Sys>(
     rights: Rights,
 ) -> Result<Made<Place<S>>, Early> {
     let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
-    make(cx, me, (&free.folder, free.name()), (NewKind::File, mode))
+    let new = (NewKind::File, mode, Device::NONE);
+    make(cx, me, (&free.folder, free.name()), new)
 }
 
 arguments! {
@@ -162,10 +164,99 @@ fn make_folder<S: Sys>(
     };
     made_nowhere(cx, me, (&folder, name))?;
     let mode = rights.of_a_folder(me.process.paths.mask(&mut cx.at));
-    match make(cx, me, (&folder, name), (NewKind::Folder, mode))? {
+    match make(
+        cx,
+        me,
+        (&folder, name),
+        (NewKind::Folder, mode, Device::NONE),
+    )? {
         Made::New(_) => Ok(()),
         Made::There(_) if wrong!(AFolderThatIsThereIsNew) => Ok(()),
         Made::There(_) => Err(Errno::EEXIST.into()),
+    }
+}
+
+arguments! {
+    pub(crate) struct MknodArgs { path: Text, mode: KindAndRights, device: NewDevice }
+    pub(crate) struct MknodatArgs { folder: RelativeTo, path: Text, mode: KindAndRights, device: NewDevice }
+}
+/// mknod(2). Only x86-64 has it.
+pub(crate) fn mknod<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: MknodArgs,
+) -> Result<(), Early> {
+    let new = (args.mode.read(), args.device.read());
+    make_any(cx, me, (RelativeTo::WorkingFolder, args.path.read()), new)
+}
+pub(crate) fn mknodat<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: MknodatArgs,
+) -> Result<(), Early> {
+    let new = (args.mode.read(), args.device.read());
+    make_any(cx, me, (args.folder.read(), args.path.read()), new)
+}
+/// A named pipe, a device, a socket's name or a file. Every program here is root's, and in Docker root may make devices.
+fn make_any<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (to, path): (RelativeTo, Text),
+    (mode, NewDevice(device)): (KindAndRights, NewDevice),
+) -> Result<(), Early> {
+    let kind = mode.kind()?;
+    let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
+    let ToAName {
+        folder,
+        name,
+        wants,
+    } = find_name(cx, me, to, &path)?;
+    let name = match name {
+        LastName::Name(name) => Name::new(name).map_err(no_name)?,
+        LastName::Itself | LastName::Above | LastName::Root => return Err(Errno::EEXIST.into()),
+    };
+    made_nowhere(cx, me, (&folder, name))?;
+    if wants == Wants::AFolder {
+        return Err(only_a_folder(cx, me, (&folder, name)));
+    }
+    let new = new_one(cx, me, (kind, mode.rights()), device);
+    match make(cx, me, (&folder, name), new)? {
+        Made::New(_) => Ok(()),
+        Made::There(_) => Err(Errno::EEXIST.into()),
+    }
+}
+/// Only a folder may have a name with a slash behind it. What anything else hears depends on whether the name is free.
+#[inline(never)]
+fn only_a_folder<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: (&Place<S>, Name<'_>),
+) -> Early {
+    match is_there(cx, me, place) {
+        Ok(true) => Errno::EEXIST.into(),
+        Ok(false) => Errno::ENOENT.into(),
+        Err(why) => why,
+    }
+}
+/// What goes to the tree for it. Only a device keeps its number.
+fn new_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (kind, rights): (FileKind, Rights),
+    device: Device,
+) -> (NewKind<'static>, Mode, Device) {
+    let rights = if wrong!(ANewPipeForgetsTheMask) {
+        rights.of(kind)
+    } else {
+        rights.of_a_new(kind, me.process.paths.mask(&mut cx.at))
+    };
+    match kind {
+        FileKind::Characters | FileKind::Blocks => (NewKind::Special, rights, device),
+        FileKind::Pipe if wrong!(APipeHasADevice) => (NewKind::Special, rights, device),
+        FileKind::File => (NewKind::File, rights, Device::NONE),
+        FileKind::Pipe | FileKind::Socket | FileKind::Folder | FileKind::Link => {
+            (NewKind::Special, rights, Device::NONE)
+        }
     }
 }
 /// Where nothing can be made, whoever makes something hears first that the name isn't free. Otherwise it's EROFS, and in `/proc` ENOENT

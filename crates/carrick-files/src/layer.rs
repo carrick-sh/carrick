@@ -307,6 +307,53 @@ impl<S: Sys> Layer<S> {
         let name = self.below().called(entry)?;
         self.asks(at, by, (folder, name), until).map(Some)
     }
+    #[inline(never)]
+    fn above_a_folder(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        folder: FileNr,
+        until: Until,
+    ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
+        if let Some((above, name)) = self.names.called(at, folder)? {
+            return Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)));
+        }
+        let which = must(self.is_below(folder), "the layer knows where its own are");
+        let above = self.below().above(at, by, &which, until)?;
+        Ok(above.map(|(which, name)| (key(FileNr(self.below().id(&which).nr)), name)))
+    }
+    /// Where the entry is by which a file was opened. Whoever has only looked it up has none.
+    #[inline(never)]
+    fn above_an_entry(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        until: Until,
+    ) -> Result<(Which, Bytes<S>), FileEnd> {
+        let entry = keeper::<S>(of).map_or(NO_ENTRY, |(entry, _)| entry);
+        if entry == NO_ENTRY {
+            return Err(FileEnd::OtherKind);
+        }
+        let (folder, name) = self.entry_is_at(at, by, (of, entry), until)?;
+        let name = match &name {
+            Some(name) => name.name(),
+            None => self.below().called(entry)?,
+        };
+        Ok((key(folder), Bytes::new(at, name.bytes())?))
+    }
+    #[inline(never)]
+    fn entry_is_at(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (of, entry): (&Which, EntryNr),
+        until: Until,
+    ) -> Result<(FileNr, Option<LongName<S>>), FileEnd> {
+        let asked = self.asks_entry(at, by, of, until)?;
+        let below = asked.as_ref().map(Asked::place);
+        self.names.entry_is_at(at, &Aim::Entry(entry, below))
+    }
     /// For a removal at a drain point.
     #[inline(never)]
     fn removal(
@@ -609,13 +656,12 @@ impl<S: Sys> Tree<S> for Layer<S> {
         of: &Which,
         until: Until,
     ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
-        let folder = nr::<S>(of);
-        if let Some((above, name)) = self.names.called(at, folder)? {
-            return Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)));
+        match self.above_a_folder(at, by, nr::<S>(of), until) {
+            Err(FileEnd::OtherKind) if !wrong!(AnOpenFileInALayerHasNoName) => {
+                self.above_an_entry(at, by, of, until).map(Some)
+            }
+            above => above,
         }
-        let which = must(self.is_below(folder), "the layer knows where its own are");
-        let above = self.below().above(at, by, &which, until)?;
-        Ok(above.map(|(which, name)| (key(FileNr(self.below().id(&which).nr)), name)))
     }
     fn list(
         &self,

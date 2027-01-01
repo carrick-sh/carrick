@@ -503,6 +503,47 @@ fn a_tree_has_no_more_files_than_it_may() {
     })
 }
 
+/// An open file says where its name is now, whoever has changed that since. So does a folder. When the name has gone, both say so.
+#[test]
+fn an_open_file_knows_its_name() {
+    in_the_kernel("memory::an_open_file_knows_its_name", |cx| {
+        let root = cx.tree();
+        let (dir, file) = (cx.folder(&root, "dir"), cx.file(&root, "file"));
+        let is = |cx: &mut Cx<'_, '_, '_>, file: &Node| {
+            let called = cx.called(file).expect("a file knows what it's called");
+            let called = called.expect("it isn't the root");
+            (
+                called.above,
+                String::from_utf8_lossy(&called.name).into_owned(),
+            )
+        };
+        let (above, name) = is(cx, &file);
+        assert!(
+            above.same(&root) && name == "file",
+            "as it was made: {name}"
+        );
+        cx.renames((&root, "file"), (&dir, "moved"), IfThere::Refuse)
+            .expect("the name is free");
+        let (above, name) = is(cx, &file);
+        assert!(above.same(&dir) && name == "moved", "after a move: {name}");
+        // Its folder gets another name, and the file is still in that one.
+        cx.renames((&root, "dir"), (&root, "other"), IfThere::Refuse)
+            .expect("the name is free");
+        let (above, name) = is(cx, &file);
+        assert!(
+            above.same(&dir) && name == "moved",
+            "its folder moved: {name}"
+        );
+        assert_eq!(is(cx, &above).1, "other");
+        // Somebody else gets its name, and it has none any more.
+        cx.file(&root, "new");
+        cx.renames((&root, "new"), (&dir, "moved"), IfThere::Replace)
+            .expect("it's replaced");
+        let gone = cx.called(&file);
+        assert!(matches!(gone, Err(FileEnd::Gone)), "a name that has gone");
+    })
+}
+
 /// How much fits goes by the limit, and by how much the machine still has.
 #[test]
 fn a_limit_is_no_more_than_there_is() {

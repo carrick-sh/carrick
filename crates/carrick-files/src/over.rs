@@ -1566,6 +1566,16 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             Ok(its.and_then(|its| its.above.clone()))
         })
     }
+    /// The folder of an entry, and its name if that's one of the layer's own.
+    pub fn entry_is_at<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        aim: &Aim<'_, N>,
+    ) -> Result<(FileNr, Option<N>), FileEnd> {
+        let here = self.all.with(at, |all, _| all.aimed(aim));
+        here.map(|here| (here.folder, here.name))
+            .map_err(|_| FileEnd::Gone)
+    }
 
     /// The next one of its end. The layer's last mount and last node have gone, so nobody asks any more. Some who kept a file may still be on their way out,
     /// and they find their record.
