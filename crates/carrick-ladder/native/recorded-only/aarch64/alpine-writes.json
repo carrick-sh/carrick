@@ -1,0 +1,79 @@
+{
+  "program": "bin/sh",
+  "arch": "aarch64",
+  "args": [
+    "-c",
+    "set -eu\nmkdir -p /tmp/w && cd /tmp/w\ncat > l <<EOF\nb 2\na 1\nEOF\nsort l > s; cat s; cat l s | uniq -c | tee u | wc -l; echo x >> l; sed -i s/x/y/ l; tail -n 1 l\ncp l m; mv m n; ln n o; ln -s n p; ls -l | awk 'NR>1 {print $1,$2,$NF}'; find . -type f | sort; tar cf t.tar l s; tar tf t.tar; mkdir u2; tar xf t.tar -C u2; cmp l u2/l && echo same; gzip l; zcat l.gz; rm -r u2\nrm /etc/motd 2>/dev/null || true; echo me >> /etc/group; tail -n1 /etc/group; mv /etc/passwd /etc/p2; wc -l < /etc/p2; cd /; rm -rf /tmp/w; ls /tmp; (sleep 0; echo sub) & wait; echo \"$((1+2))\""
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "c2fd04c01d77deaa530a5f17f47fa2637f40fb7b5d4fbe7e043a07840b850ef3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 153,
+  "stdout_sha256": "fd8fd5fd6b4d53fec7eead4e4cb3d7b06b682b0a2d0af19e196b1b0abc4b9c50",
+  "stdout": "a 1\nb 2\n3\ny\n-rw-r--r-- 1 l\n-rw-r--r-- 2 n\n-rw-r--r-- 2 o\nlrwxrwxrwx 1 n\n-rw-r--r-- 1 s\n-rw-r--r-- 1 u\n./l\n./n\n./o\n./s\n./u\nl\ns\nsame\nb 2\na 1\ny\nme\n17\nsub\n3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "54c6e96ffdeffa1ea68469b915ee345a2e1098f71cf39bf12a9eb1376baad4ad",
+    "noticed": [
+      24,
+      25,
+      34,
+      35,
+      36,
+      37,
+      38,
+      49,
+      52,
+      56,
+      57,
+      59,
+      61,
+      62,
+      63,
+      64,
+      66,
+      78,
+      79,
+      80,
+      133,
+      134,
+      135,
+      174,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": [
+      17,
+      29,
+      48,
+      53,
+      54,
+      55,
+      71,
+      88,
+      96,
+      101,
+      166,
+      172,
+      173,
+      214,
+      215,
+      226
+    ]
+  }
+}
