@@ -302,6 +302,17 @@ impl Mounted {
         format!("--tmpfs={at}:{limit}mode=1777{runs}")
     }
 }
+/// GitHub's machines are small, and a program may fill all of its trees.
+const MOST_TOGETHER: Mib = Mib(255);
+/// One tree at least, and all of them together no larger than that.
+const fn fit_together(all: &[Mounted]) -> bool {
+    let (mut at, mut sum) = (0, 0u32);
+    while at < all.len() {
+        sum = sum.saturating_add(all[at].limit.0);
+        at += 1
+    }
+    sum > 0 && sum <= MOST_TOGETHER.0
+}
 /// Only letters, digits and lines between its slashes, and at least one name. So Docker can't read anything else in it.
 ///
 /// Bare: a path that one of our facts has.
@@ -667,6 +678,11 @@ pub mod check {
             None => None,
             Some(Missing { why, .. }) => Some(why),
         };
+        if let Some(Container::WithMounts(all, _)) = facts.container
+            && !fit_together(all)
+        {
+            return false;
+        }
         let container = match facts.container {
             None => None,
             Some(container) => Some(container.why()),
