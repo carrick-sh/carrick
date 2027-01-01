@@ -283,6 +283,72 @@ fn an_operation_has_so_many_pieces() {
         program.ends(all)
     })
 }
+/// All of a program's operations together have only so many pieces. One that would bring more is refused before it takes any memory, and leaves nothing
+/// behind: one with fewer still fits. Another program of the same container has its own limit. Once somebody has told the end of one, there is room again.
+#[test]
+fn a_programs_pieces_have_a_limit_too() {
+    const MANY: usize = Pieces::<Fake>::MOST;
+    const LISTS: usize = Operations::<Fake>::MOST_PIECES.0 as usize / MANY;
+    once("a_programs_pieces_have_a_limit_too", 32 << 20, |program| {
+        let (all, others) = (program.operations(), program.operations());
+        let Reads { side, other } = program.reads();
+        let name = program.hears(0);
+        let of = |program: &mut Program, all: &Operations<Fake>, pieces: usize| {
+            let mut memory = Pieces::with_room_for(program.at, pieces).expect("there is memory");
+            for n in 0..pieces {
+                memory.adds(program.range(n, 1)).expect("there is room")
+            }
+            let before = asked_for();
+            let new = all.operation(program.at, memory, name.clone());
+            if new.is_err() {
+                assert_eq!(asked_for(), before, "it took memory first")
+            }
+            new
+        };
+        let begins = |program: &mut Program, all: &Operations<Fake>, pieces: usize| {
+            let new = of(program, all, pieces)?;
+            let nr = new.nr();
+            all.begins(&mut program.here(), &side, new)?;
+            Ok::<_, NotBegun>(nr)
+        };
+        let first = begins(program, &all, MANY).expect("the first one");
+        for _ in 2..LISTS {
+            begins(program, &all, MANY).expect("it may have them");
+        }
+        begins(program, &all, MANY - 1).expect("one piece is left");
+        let held = program.held();
+        // More often than it may have operations. None of them may count.
+        for _ in 0..=MOST {
+            match of(program, &all, 2) {
+                Err(NotBegun::TooManyPiecesTogether) => {}
+                Ok(_) => panic!("one piece too many"),
+                Err(why) => panic!("whoever was refused left something behind: {why:?}"),
+            }
+        }
+        assert_eq!(program.held(), held, "whoever was refused counts");
+        begins(program, &all, 1).expect("the last piece");
+        let more = of(program, &all, 1).err();
+        assert!(
+            matches!(more, Some(NotBegun::TooManyPiecesTogether)),
+            "one piece too many: {more:?}"
+        );
+        begins(program, &all, 0).expect("one without a piece");
+        begins(program, &others, MANY).expect("another program");
+        assert!(all.cancels(&mut program.here(), &side, first));
+        assert!(
+            of(program, &all, 1).is_err(),
+            "nobody has heard of an end yet"
+        );
+        assert!(all.a_round(&mut program.here()));
+        assert_eq!(heard(), [ends(0, Why::Cancelled)]);
+        begins(program, &all, MANY).expect("there is room again");
+        program.goes(side.clone());
+        for all in [all, others] {
+            program.ends(all)
+        }
+        other.close(&mut program.at.lend());
+    })
+}
 /// Reads into the program's last pages, without an operation, and says what was there.
 fn reads(program: &mut Program, reader: &Reader<Fake>, most: usize) -> Vec<u8> {
     let range = program.range(2 * PAGE, most);
