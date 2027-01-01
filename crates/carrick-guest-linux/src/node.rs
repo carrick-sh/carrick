@@ -4,22 +4,24 @@
 //! `carrick-guest-linux`, so no caller can pass `Until::default()` and miss a fatal signal while
 //! waiting on the host.
 use crate::{
+    launch::no_file,
     linux::{Early, LinuxThread},
-    load::Loader,
+    load::{Loader, Steps},
+    paths::WalkEnd,
     signal::{self, AtWait},
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, Name,
-    PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MayWrite,
+    MountAs, MountWord, Name, New, PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Errno, Pid, Tid};
+use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, Drain, Top, Until};
-use carrick_wire::{must, stop, wrong};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, Until};
+use carrick_wire::{StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
 /// Context passed through [`Asker::who`] when generating a made-up file's text.
@@ -39,6 +41,28 @@ pub(crate) struct Node<S: Sys>(carrick_files::Node<S>);
 impl<S: Sys> Clone for Node<S> {
     fn clone(&self) -> Self {
         Node(self.0.clone())
+    }
+}
+impl<S: Sys> Node<S> {
+    /// Makes this folder for a mount that goes there. Only the launch does that, and nobody else can be in the tree yet.
+    pub(crate) fn make_for_a_mount(
+        &self,
+        by: &mut Steps<'_, '_, S>,
+        new: New<'_>,
+    ) -> Result<(), StartError> {
+        let mut refused = None;
+        let made = by.file_wait(|at, asker, until| {
+            match self.0.make(at, asker, new, until, &mut |_, _| Ok(())) {
+                Ok(_) => Ok(()),
+                Err(ChangeEnd::File(why)) => Err(why),
+                Err(why) => {
+                    refused = Some(why);
+                    Ok(())
+                }
+            }
+        });
+        made.map_err(|why| no_file(WalkEnd::File(why)))?;
+        refused.map_or(Ok(()), |_| Err(StartError::BadMount))
     }
 }
 
@@ -66,14 +90,13 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
-    pub(crate) fn is_made(&self) -> bool {
-        self.0.node().is_made()
+    /// Whether programs can make files there.
+    pub(crate) fn makes_files(&self) -> bool {
+        self.0.node().can().makes.files
     }
-    pub(crate) fn is_image(&self) -> bool {
-        self.0.node().is_image()
-    }
-    pub(crate) fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
-        self.0.node().tree::<T>()
+    /// How its bytes are read.
+    pub(crate) fn data(&self) -> Data {
+        self.0.node().can().data
     }
     /// Checks whether a made-up node still exists for `asks`.
     pub(crate) fn alive<W: AtWait<S>>(
@@ -103,7 +126,7 @@ impl<S: Sys> Place<S> {
         bytes: &[u8],
     ) -> Result<(), NodeEnd> {
         wait_file(at, me, |tok, asker, _until| {
-            self.0.node().write(tok, asker, bytes)
+            self.0.node().write_text(tok, asker, bytes)
         })
     }
     /// Generates the full text of a made-up file into `shown`, swapping atomically on success.
@@ -176,8 +199,12 @@ impl<S: Sys> Place<S> {
     ) -> Result<Bytes<S>, NodeEnd> {
         self.node().target(at, me)
     }
-    pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        self.0.node().object(at)
+    pub(crate) fn object<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Ref<MemObject<S>>, NodeEnd> {
+        self.node().object(at, me)
     }
     pub(crate) fn parent_in_tree<W: AtWait<S>>(
         &self,
@@ -193,7 +220,7 @@ impl<S: Sys> Place<S> {
         at: &mut W,
         me: &LinuxThread<S>,
         after: Mark,
-        each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
+        each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ListedEnd<B>, NodeEnd> {
         self.node().list(at, me, after, each)
     }
@@ -209,6 +236,36 @@ impl<S: Sys> Place<S> {
     }
 }
 
+/// What Linux mounts.
+const MOUNTED: [FileSystemKind; 3] = [
+    FileSystemKind::Image,
+    FileSystemKind::Proc,
+    FileSystemKind::Memory,
+];
+/// This bit is above all kinds.
+const NO_PROGRAMS: u32 = 1 << 8;
+/// What Linux knows of a mount, and the core doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountKind {
+    /// Which file system a program sees there.
+    pub(crate) is: FileSystemKind,
+    pub(crate) programs: Programs,
+}
+impl From<FileSystemKind> for MountKind {
+    fn from(is: FileSystemKind) -> MountKind {
+        let programs = Programs::MayRun;
+        MountKind { is, programs }
+    }
+}
+/// [`Mounts::kind_of`] is the other way.
+fn word_of(MountKind { is, programs }: MountKind) -> MountWord {
+    let programs = match programs {
+        Programs::MayRun => 0,
+        Programs::NeverRun => NO_PROGRAMS,
+    };
+    MountWord(is as u32 | programs)
+}
+
 /// Linux's handle on a container's mount table.
 #[repr(transparent)]
 pub(crate) struct Mounts<S: Sys>(carrick_files::Mounts<S>);
@@ -219,7 +276,16 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        Mounts(carrick_files::Mounts::new(root.0, writable))
+        let word = word_of(FileSystemKind::Image.into());
+        Mounts(carrick_files::Mounts::new(
+            root.0,
+            MountAs { writable, word },
+        ))
+    }
+    /// The root of a table that has nothing else. A table with the same root has the same place.
+    #[inline(never)]
+    pub(crate) fn only_root(root: Node<S>) -> Place<S> {
+        Mounts::new(root, Writable::No).root()
     }
     pub(crate) fn mount(
         &mut self,
@@ -228,10 +294,31 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         covered: Option<&Node<S>>,
         root: Node<S>,
-        writable: Writable,
+        (writable, kind): (Writable, impl Into<MountKind>),
     ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
+        let how = MountAs {
+            writable,
+            word: word_of(kind.into()),
+        };
         self.0
-            .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, writable)
+            .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, how)
+    }
+    /// Whoever has mounted it has said so.
+    pub(crate) fn kind_of(&self, place: &Place<S>) -> MountKind {
+        let MountWord(word) = self.0.word(&place.0);
+        if wrong!(EachMountIsAnImage) {
+            return FileSystemKind::Image.into();
+        }
+        let mut kinds = MOUNTED.into_iter();
+        let is = kinds.find(|kind| *kind as u32 == word & !NO_PROGRAMS);
+        MountKind {
+            is: must(is, "each word is one that we gave out"),
+            programs: if word & NO_PROGRAMS == 0 {
+                Programs::MayRun
+            } else {
+                Programs::NeverRun
+            },
+        }
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())
@@ -352,8 +439,42 @@ impl<S: Sys> Node<S> {
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {
         Node(inner)
     }
-    pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        self.0.object(at)
+    /// For a mapping that only reads. No program can write to a file yet.
+    pub(crate) fn object<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Ref<MemObject<S>>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.object_once(tok, asker, until)
+        })
+    }
+    /// The same for a program that is being loaded.
+    pub(crate) fn object_by(&self, by: &mut impl Loader<S>) -> Result<Ref<MemObject<S>>, FileEnd> {
+        by.file_wait(|at, me, until| self.object_once(at, me, until_for_file(until)))
+    }
+    fn object_once<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<Ref<MemObject<S>>, FileEnd> {
+        let object = self.0.object(at, by, MayWrite::No, until);
+        object.map_err(|why| match why {
+            ChangeEnd::File(why) => why,
+            ChangeEnd::ReadOnly
+            | ChangeEnd::Missing
+            | ChangeEnd::Taken
+            | ChangeEnd::FolderGone
+            | ChangeEnd::NoFolder
+            | ChangeEnd::NotEmpty
+            | ChangeEnd::IntoItself
+            | ChangeEnd::OtherTree
+            | ChangeEnd::NotThisKind
+            | ChangeEnd::NoRoom
+            | ChangeEnd::TooLarge
+            | ChangeEnd::Refused(_) => stop("a mapping that only reads changes nothing"),
+        })
     }
 
     pub(crate) fn attr<W: AtWait<S>>(
@@ -369,7 +490,7 @@ impl<S: Sys> Node<S> {
         me: &LinuxThread<S>,
     ) -> Result<TreeSize, NodeEnd> {
         wait_file(at, me, |tok, asker, until| {
-            self.0.whole_tree(tok, asker.me, until)
+            self.0.whole_tree(tok, asker, until)
         })
     }
     pub(crate) fn target<W: AtWait<S>>(
@@ -386,7 +507,7 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
         after: Mark,
-        mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
+        mut each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ListedEnd<B>, NodeEnd> {
         wait_file(at, me, |tok, asker, until| {
             self.0.list(tok, asker, after, until, |tok, one| {

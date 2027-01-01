@@ -7,6 +7,8 @@ use crate::{
     chain::{self, Chain, Given, NotRun, Ran, WalkFrom, look_up},
     linux::LinuxThread,
     load::{Loader, Steps},
+    mounting,
+    node::Place,
     paths::{Last, Path, WalkEnd, walk},
     signal,
 };
@@ -28,10 +30,12 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let mut by = Steps::new(cx, me);
+    mounting::mounts(&mut by, me, payload.first().mounts)?;
     goes_to(&mut by, me, payload.first().folder)?;
     let location = me.process.paths.now(&mut by.cx.at);
+    let mounts = me.process.paths.mounts(&mut by.cx.at);
     let from = WalkFrom {
-        mounts: me.process.paths.mounts(),
+        mounts: &mounts,
         location: &location,
     };
     let found = find(&mut by, &from, payload)?;
@@ -75,7 +79,10 @@ where
 /// Where a path in a launch leads, and the path. It may be in parts.
 ///
 /// Bare: a path without a zero.
-fn path_of<S: Sys>(by: &mut Steps<'_, '_, S>, parts: &[&[u8]]) -> Result<Path<S>, StartError> {
+pub(crate) fn path_of<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    parts: &[&[u8]],
+) -> Result<Path<S>, StartError> {
     let path = by.with(|at, _| Path::of(at, parts));
     path?.ok_or(StartError::BadProgram)
 }
@@ -91,18 +98,28 @@ fn goes_to<S: Sys>(
     if !path.is_absolute() {
         return Err(StartError::BadProgram);
     }
+    let folder = folder_at(by, me, &path)?;
+    if !wrong!(ItBeginsInTheRoot) {
+        me.process.paths.goes_to(&mut by.cx.at, folder)
+    }
+    Ok(())
+}
+#[inline(never)]
+fn folder_at<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    path: &Path<S>,
+) -> Result<Place<S>, StartError> {
     let root = me.process.paths.now(&mut by.cx.at);
-    let there = match walk(by, me.process.paths.mounts(), root, &path, Last::Follow) {
+    let mounts = me.process.paths.mounts(&mut by.cx.at);
+    let there = match walk(by, &mounts, root, path, Last::Follow) {
         Ok(found) => found.there().map_err(|why| no_file(why.into()))?,
         Err(why) => return Err(no_file(why)),
     };
     if there.attr.kind != Kind::Folder {
         return Err(StartError::NotFound);
     }
-    if !wrong!(ItBeginsInTheRoot) {
-        me.process.paths.goes_to(&mut by.cx.at, there.place)
-    }
-    Ok(())
+    Ok(there.place)
 }
 /// The program's file, and the path that led there.
 struct Found<S: Sys> {
@@ -175,7 +192,7 @@ fn not_run(why: NotRun) -> StartError {
         NotRun::Program(why) => why,
     }
 }
-fn no_file(why: WalkEnd) -> StartError {
+pub(crate) fn no_file(why: WalkEnd) -> StartError {
     match why {
         WalkEnd::Refused(Errno::ENOENT | Errno::ENOTDIR) | WalkEnd::File(FileEnd::Gone) => {
             StartError::NotFound

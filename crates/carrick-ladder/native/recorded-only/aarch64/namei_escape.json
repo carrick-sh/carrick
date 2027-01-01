@@ -1,0 +1,43 @@
+{
+  "program": "namei_escape",
+  "arch": "aarch64",
+  "program_sha256": "4ee041f141deadf9167e083d09b553b3a0e015d110978d1484b85cd56201f061",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 460,
+  "stdout_sha256": "f7e8177bf3214c28dce7ef27fb231eb23ae9d59cc67d3357af25540d6077d5fe",
+  "stdout": "/sub/../target=target\n/sub/deep/../../target=target\n/none/../target=errno 2\n/target/../target=errno 20\n/target/=errno 20\n/target/.=errno 20\n//sub/.//deep/nested=nested\n/to_sub/deep/nested=nested\n/to_sub/../target=target\n/sub/abs=target\n/sub/abs/=errno 20\n/sub/hop_a=target\n/sub/dotdot=target\n/sub/loop_a=errno 40\nby_the_root=target\nlstat_link=true\nnofollow_eloop=true\nexcl_eexist=true\nlinks_40_of_many_tries=true\nlinks_41_of_many_tries=false\nlinks_41=errno 40\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a0cc8d06b00cbb479c99e2762dbca87d033563477e5c3df93bf0f97249aa2edc",
+    "noticed": [
+      34,
+      35,
+      36,
+      56,
+      57,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

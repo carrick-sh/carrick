@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for `df` used by `tests/run_bg.rs` to test low-disk refusal.
+set -eu
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/fake 104857600 99614720 ${FAKE_FREE_KB:-5242880} 95% /"

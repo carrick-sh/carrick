@@ -1,0 +1,38 @@
+{
+  "program": "nameless",
+  "arch": "x86_64",
+  "program_sha256": "598d40053382241e931030282144b6fffa32a1d4b314d8fbe0fb67dba2ae292c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1737,
+  "stdout_sha256": "ad85cb419df3d74e082c2a42132af4326807a0422078cb056dc757e4e96af32a",
+  "stdout": "O_TMPFILE, and what else it needs:\n  O_WRONLY 1\n  O_RDONLY -22\n  O_RDWR and O_CREAT -22\n  O_RDWR and O_TRUNC 1\n  in what is no folder -20\n  in what isn't there -2\n  in /proc -95\n  in /proc, to read -22\nsuch a file:\n  its folder's time is the old one 1\n  its kind 8\n  who may do what 416\n  its names 0\n  its size 0\n  it's called /a/# (deleted)\n  it takes bytes 5\nits first name:\n  in another tree -18\n  one that is taken -17\n  one that is free 0\n  its kind 8\n  who may do what 416\n  its names 1\n  its size 5\n  it's called /a/# (deleted)\n  its folder's time is the old one 0\n  a second name 0\n  both have gone, and it has 0\n  a name once more -2\nwith O_EXCL:\n  a name -2\n  a name that is taken, and it may have none -17\nin a folder that has gone:\n  a file with a name -2\n  one without 1\n  that gets a name 0\nmemfd_create, what it takes:\n  a name of 249 bytes 1\n  a name of 250 bytes -22\n  no name 1\n  a name with a slash 1\n  a flag that nobody knows -22\n  MFD_EXEC and MFD_NOEXEC_SEAL -22\n  a name that nobody can read -14\n  that, and a flag that nobody knows -22\nsuch a file:\n  its kind 8\n  who may do what 511\n  its names 0\n  its size 0\n  it's called /memfd:hello (deleted)\n  it closes at the next program 1\n  it's open to read and to write 1\n  its seals 1\n  another seal -1\n  it takes bytes 5\n  it gets longer 0\n  and is as long as that 5000\n  a name in a tree -18\n  somebody else opens it 1\na second one of that name:\n  on the same file system 1\n  the same file 0\n  that file system is /a's 0\n  it stays open at the next program 0\n  its seals 0\nwith MFD_EXEC:\n  its kind 8\n  who may do what 511\n  its names 0\n  its size 0\n  its seals 1\nwith MFD_NOEXEC_SEAL:\n  its kind 8\n  who may do what 438\n  its names 0\n  its size 0\n  its seals 32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d136b5d1798bed19f98740d32a961577d0006595435ae7d967adf9b9d7853f8e",
+    "noticed": [
+      1,
+      3,
+      5,
+      72,
+      77,
+      257,
+      258,
+      263,
+      265,
+      267,
+      280,
+      319
+    ],
+    "unnoticed": []
+  }
+}

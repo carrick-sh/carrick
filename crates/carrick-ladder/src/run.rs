@@ -17,7 +17,7 @@ use carrick_elf::{
 use carrick_linux::{
     About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
-use carrick_linux_abi::{First, HEAD, Parsed, Payload, Program, Status};
+use carrick_linux_abi::{First, HEAD, MountList, Parsed, Payload, Program, Status};
 use carrick_wire::{Writer, wrong};
 use std::{
     collections::HashMap,
@@ -289,6 +289,7 @@ pub(crate) fn by_its_name(
         path: args.first().expect("a name"),
         folder: c"/",
         features,
+        mounts: MountList::default(),
     };
     start(image, &first, args, env)
 }

@@ -158,9 +158,12 @@ dependencies = [
 name = "carrick-files"
 version = "0.0.0"
 dependencies = [
+ "carrick-kernel",
  "carrick-mem",
+ "carrick-model",
  "carrick-sync",
  "carrick-wire",
+ "loom",
 ]
 
 [[package]]
@@ -276,6 +279,7 @@ dependencies = [
  "carrick-look",
  "carrick-machine",
  "carrick-mem",
+ "carrick-net",
  "carrick-oci",
  "carrick-pack",
  "carrick-soft",
@@ -347,6 +351,18 @@ dependencies = [
 name = "carrick-model"
 version = "0.0.0"
 dependencies = [
+ "loom",
+]
+
+[[package]]
+name = "carrick-net"
+version = "0.0.0"
+dependencies = [
+ "carrick-kernel",
+ "carrick-mem",
+ "carrick-model",
+ "carrick-sync",
+ "carrick-wire",
  "loom",
 ]
 
