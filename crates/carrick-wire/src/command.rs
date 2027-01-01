@@ -99,7 +99,7 @@ record! {
     }
 }
 const _: () = {
-    laid_out(size_of::<Command>() == 64);
+    laid_out(size_of::<Command>() == 64 && crate::PROTOCOL == 16);
     laid_out(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
     laid_out(offset_of!(Command, personality) == 8);
     laid_out(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
