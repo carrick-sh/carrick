@@ -598,6 +598,22 @@ impl<S: Sys> Layer<S> {
         keeper.removes_later(at, entry, needs);
         Ok(which(entry, keeper))
     }
+    /// What something new has in it on its first day.
+    #[inline(never)]
+    fn inside(
+        &self,
+        at: &mut At<'_, PositionL>,
+        kind: NewKind<'_>,
+    ) -> Result<Option<Inside<S>>, ChangeEnd> {
+        Ok(match kind {
+            NewKind::File => {
+                let bytes = MemObject::of_bytes(at, self.room.clone(), self.whose())?;
+                Some(Inside::Bytes(bytes))
+            }
+            NewKind::Link(way) => Some(way_to(at, (self.ways, &self.purse), way)?),
+            NewKind::Folder | NewKind::Special => None,
+        })
+    }
     #[inline(never)]
     fn makes(
         &self,
@@ -1152,14 +1168,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             owner: new.owner,
             stamps: new.stamps,
         };
-        let bytes = match new.kind {
-            NewKind::File => {
-                let bytes = MemObject::of_bytes(at, self.room.clone(), self.whose())?;
-                Some(Inside::Bytes(bytes))
-            }
-            NewKind::Link(way) => Some(way_to(at, (self.ways, &self.purse), way)?),
-            NewKind::Folder | NewKind::Special => None,
-        };
+        let bytes = self.inside(at, new.kind)?;
         self.makes(at, &asked, ((&mut begins, bytes), by.whose), look)
     }
     fn remove(
