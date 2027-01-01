@@ -164,6 +164,8 @@ carrick_wire::mistakes! {
     ALayerHasItsImagesNumber => ["carrick-ladder layer::what_is_kept_is_what_was_looked_up" says "a container has a tree of its own"];
     /// A container's root lies over a tree that somebody can change, and what the layer has read there is no longer right.
     ALayerLiesOverAnything => ["carrick-ladder layer::a_layer_lies_over_what_nobody_changes" says "somebody can change what is below"];
+    /// A program reads a file of its container's root, and nobody tells the host before that what it will read.
+    ALayerTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_under_a_layer_is_wanted_too" says "a layer says what its image says"];
     /// A container opens files for ever, and none of that memory is its own.
     AnOpenFileCountsForNobody => ["carrick-ladder layer::an_open_file_counts_and_keeps_its_layer" says "200 opens count"];
     /// The last user says that they go, and takes the record out in the next hold. Meanwhile somebody else has opened the file.
