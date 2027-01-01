@@ -1,4 +1,4 @@
-//! What can go wrong in `pipe.rs`, and who notices.
+//! What can go wrong in `pipe.rs` and `half.rs`, and who notices.
 carrick_wire::mistakes! {
     /// A short write takes the rest of a pipe's last page, and goes on in the next one.
     SmallWritesSplit => ["carrick-guest-linux pipe::tests::a_short_write_goes_in_whole_or_not_at_all" says "and a write of 6"];
