@@ -14,7 +14,7 @@ use carrick_mem::{
     Bytes, MemObject, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, as_dyn,
 };
 use carrick_sync::{At, Current, Drain, Level, MayAllocate, PositionL, Top, Until};
-use carrick_wire::{must, wrong};
+use carrick_wire::{image::PAGE, must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
 /// How many names, folders and records one hold or one part goes over. `no_change_of_a_name_is_a_long_hold` counts the steps of that.
@@ -188,6 +188,8 @@ impl<S: Sys> Held for File<S> {}
 pub struct Limits {
     /// Bare: so many files and folders, without the root. `None` if nothing but memory ends it.
     pub files: Option<u64>,
+    /// Bare: so many bytes of files, without their names. `None` if nothing but memory ends it.
+    pub bytes: Option<u64>,
 }
 /// What a tree begins with.
 pub struct NewTree<S: Sys> {
@@ -228,8 +230,20 @@ impl<S: Sys> MemoryTrees<S> {
         &'static self,
         at: &mut At<'_, H>,
         id: TreeId,
-        root: (Begins, Whose),
+        (whose, owner): (Whose, OwnerBytes),
+        times: NewTimes,
     ) -> Result<(AllNames<S>, Ref<File<S>>), TakeError> {
+        let stamps = Stamps {
+            folder: NewTimes::default(),
+            node: times,
+        };
+        let root = Begins {
+            kind: Kind::Folder,
+            runnable: false,
+            owner,
+            stamps,
+        };
+        let root = (root, whose);
         let (names, file) = Names::new(at, id, &self.files, FEW, root)?;
         Ok((Ref::new(at, &self.names, Portions::new(names))?, file))
     }
@@ -239,19 +253,8 @@ impl<S: Sys> MemoryTrees<S> {
         at: &mut At<'_, H>,
         new: NewTree<S>,
     ) -> Result<Node<S>, TakeError> {
-        let (whose, owner) = new.owner;
-        let stamps = Stamps {
-            folder: NewTimes::default(),
-            node: new.times,
-        };
-        let root = Begins {
-            kind: Kind::Folder,
-            runnable: false,
-            owner,
-            stamps,
-        };
         let purse = Ref::new(at, &self.purses, Purse::new(new.by))?;
-        let (names, file) = self.names(at, new.id, (root, whose))?;
+        let (names, file) = self.names(at, new.id, new.owner, new.times)?;
         let tree = MemoryTree {
             names,
             called: &self.called,
@@ -381,16 +384,18 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     }
     fn space(
         &self,
-        _: &mut At<'_, PositionL>,
+        at: &mut At<'_, PositionL>,
         _: &Asker<'_, S>,
         _: Until,
     ) -> Result<TreeSize, FileEnd> {
+        let free = S::memory().frames.free(&mut at.lend());
+        let free = (free.0 as u64).saturating_mul(PAGE);
         let files = self.purse.many().saturating_add(1);
         // Nobody can write yet.
         Ok(TreeSize {
             bytes: 0,
             files,
-            free: 0,
+            free: self.limits.bytes.map_or(free, |most| most.min(free)),
         })
     }
     fn attr(

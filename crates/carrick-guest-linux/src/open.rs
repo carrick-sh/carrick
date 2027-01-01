@@ -151,6 +151,10 @@ fn opened<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
     let kind = found.there.as_ref().map(|there| there.attr.kind);
+    // Nobody has written yet how a program makes a file.
+    if found.makes_files && makes_one(how, kind) {
+        return Err(Early::Unwritten);
+    }
     let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
     let there = found.there()?;
     #[cfg(carrick_planted)]
@@ -193,6 +197,13 @@ fn opened<S: Sys, C: Cpu>(
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
     Ok(open)
+}
+fn makes_one(how: How, there: Option<Kind>) -> bool {
+    match how {
+        How::Place { .. } => false,
+        How::File { make, .. } => make.is_some() && there.is_none(),
+        How::Nameless { .. } => true,
+    }
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
@@ -354,9 +365,9 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let location = me.process.paths.now(&mut cx.at);
-    let mounts = me.process.paths.mounts();
+    let mounts = me.process.paths.mounts(&mut cx.at);
     let way =
-        way_to(&mut Steps::new(cx, me), mounts, location).map_err(|why| walk_end(cx, me, why))?;
+        way_to(&mut Steps::new(cx, me), &mounts, location).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }

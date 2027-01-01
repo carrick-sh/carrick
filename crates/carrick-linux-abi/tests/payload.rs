@@ -1,27 +1,46 @@
 //! What is written is what is read, and nothing else is ever read.
-use carrick_linux_abi::{Feature, Features, First, Payload, Told};
-use carrick_wire::{Writer, record};
-use std::ffi::{CStr, CString};
+use carrick_linux_abi::{
+    Feature, Features, First, MountAt, MountList, Payload, Programs, Told, TreeLimit,
+};
+use carrick_wire::{Writer, bytes_of, record};
+use std::{
+    ffi::{CStr, CString},
+    num::NonZeroU64,
+};
 
 record! {
     /// As it is on the wire. The crate keeps its own to itself.
     struct Head {
         args: u32,
         env: u32,
+        mounts: u32,
+        mounts_len: u32,
         /// A bit for each that is off.
         features: u64,
     }
 }
 /// The head, the program's path and its folder, and then whatever is in `rest`.
 fn raw(features: u64, args: u32, env: u32, rest: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0; size_of::<Head>() + HERE.len() + rest.len()];
+    raw_with((0, 0, &[]), features, (args, env), rest)
+}
+/// The same with mounts: how many, how long they are, and what is there.
+fn raw_with(
+    (mounts, mounts_len, its): (u32, u32, &[u8]),
+    features: u64,
+    (args, env): (u32, u32),
+    rest: &[u8],
+) -> Vec<u8> {
+    let mut bytes = vec![0; size_of::<Head>() + its.len() + HERE.len() + rest.len()];
     let mut to = Writer::new(&mut bytes);
     let head = Head {
         args,
         env,
+        mounts,
+        mounts_len,
         features,
     };
     to.put(&head).unwrap();
+    to.bytes(its).unwrap();
     to.bytes(HERE).unwrap();
     to.bytes(rest).unwrap();
     bytes
@@ -33,6 +52,7 @@ fn here(features: Features) -> First<'static> {
         path: c"",
         folder: c"/",
         features,
+        mounts: MountList::default(),
     }
 }
 fn written(args: &[&CStr], env: &[&CStr]) -> Vec<u8> {
@@ -111,6 +131,7 @@ fn a_payload_says_where_the_program_is() {
             path,
             folder,
             features,
+            mounts: MountList::default(),
         };
         let bytes = written_with(&first, &[c"a"], &[c"B=1"]);
         let payload = Payload::read(&bytes).expect("what we wrote");
@@ -215,4 +236,75 @@ fn a_payload_with_senseless_features_is_refused() {
         taken += usize::from(good);
     }
     assert_eq!(taken, bits);
+}
+
+fn limit(bytes: u64) -> Option<TreeLimit> {
+    NonZeroU64::new(bytes).map(TreeLimit)
+}
+#[test]
+fn a_payload_says_what_is_mounted() {
+    let work = MountAt {
+        path: c"/work",
+        limit: limit(64 << 20),
+        programs: Programs::NeverRun,
+    };
+    let tools = MountAt {
+        path: c"/a b/\xff",
+        limit: None,
+        programs: Programs::MayRun,
+    };
+    for all in [&[][..], &[work], &[tools, work], &[work; 60]] {
+        let mut room = vec![0; MountList::len(all).expect("it's short")];
+        let mounts = MountList::write(all, &mut room).expect("as much as `len` says");
+        let first = First {
+            mounts,
+            ..here(Features::default())
+        };
+        let bytes = written_with(&first, &[c"a"], &[c"B=1"]);
+        let payload = Payload::read(&bytes).expect("what we wrote");
+        assert!(payload.first().mounts.iter().eq(all.iter().copied()));
+        assert_eq!(payload.first(), first);
+        assert!(payload.args().eq([c"a"]) && payload.env().eq([c"B=1"]));
+        for len in 0..bytes.len() {
+            assert!(Payload::read(&bytes[..len]).is_none(), "it ends in there");
+        }
+    }
+    let many = [work; 61];
+    let mut room = vec![0; MountList::len(&many).expect("it's short")];
+    assert_eq!(MountList::write(&many, &mut room), None, "one too many");
+    let mut short = vec![0; MountList::len(&[work]).expect("it's short") - 1];
+    assert_eq!(MountList::write(&[work], &mut short), None);
+}
+/// Neither number is believed, and nothing but 0 and 1 says whether programs run.
+#[test]
+fn a_payload_with_senseless_mounts_is_refused() {
+    let one = |runs: u64, path: &[u8]| [&[0; 8][..], bytes_of(&runs), path].concat();
+    let good = one(1, b"/a\0");
+    let len = good.len() as u32;
+    let read = |count, len, its: &[u8]| {
+        let bytes = raw_with((count, len, its), 0, (0, 0), &[]);
+        again(&bytes)
+            .inspect(|again| assert_eq!(*again, bytes))
+            .is_some()
+    };
+    assert!(read(1, len, &good));
+    for (count, len) in [
+        (0, len),
+        (2, len),
+        (1, len - 1),
+        (1, len + 1),
+        (u32::MAX, len),
+        (1, u32::MAX),
+    ] {
+        assert!(!read(count, len, &good), "{count} mounts in {len} bytes");
+    }
+    for (runs, path) in [
+        (2, &b"/a\0"[..]),
+        (u64::MAX, b"/a\0"),
+        (1, b"/a"),
+        (1, b"/a\0b"),
+    ] {
+        let its = one(runs, path);
+        assert!(!read(1, its.len() as u32, &its), "{runs} at {path:?}");
+    }
 }

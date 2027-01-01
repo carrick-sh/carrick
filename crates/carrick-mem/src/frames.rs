@@ -129,6 +129,10 @@ impl Nr {
         // Nobody finds anything by it that another CPU has written.
         Nr(S::memory().numbers.fetch_add(1, Relaxed))
     }
+    /// Bare: it only tells one from all others.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// The machine's memory. There is one, at [`Sys::memory`].

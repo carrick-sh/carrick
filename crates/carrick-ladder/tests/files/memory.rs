@@ -18,7 +18,10 @@ use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
-const NO_LIMIT: Limits = Limits { files: None };
+const NO_LIMIT: Limits = Limits {
+    files: None,
+    bytes: None,
+};
 fn name(name: &[u8]) -> Name<'_> {
     Name::new(name).expect("a name")
 }
@@ -460,7 +463,14 @@ fn a_list_ends_where_the_folder_ended() {
 #[test]
 fn a_tree_has_no_more_files_than_it_may() {
     in_the_kernel("memory::a_tree_has_no_more_files_than_it_may", |cx| {
-        let root = grows(cx, Limits { files: Some(2) }).expect("there is memory");
+        let root = grows(
+            cx,
+            Limits {
+                files: Some(2),
+                ..NO_LIMIT
+            },
+        )
+        .expect("there is memory");
         let (one, _two) = (cx.file(&root, "one"), cx.folder(&root, "two"));
         cx.settles();
         let full = cx.makes(&root, "three", NewKind::File);
