@@ -139,7 +139,7 @@ enum Of {
 impl<S: Sys> Pooled for Its<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
         if self.of == Of::AProcess {
-            let _had_no_thread = Member::never_ran(&self.member, at);
+            Member::never_ran(&self.member, at)
         }
     }
 }
