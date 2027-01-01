@@ -392,7 +392,11 @@ fn boot() -> Host {
 pub(crate) fn boot_on(cpus: u32) -> Host {
     // Miri takes long to go through it all.
     const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
-    boot_with(cpus, RAM, |record, cpu| {
+    boot_on_with(cpus, RAM)
+}
+/// The same with so many bytes of memory.
+pub(crate) fn boot_on_with(cpus: u32, ram: u64) -> Host {
+    boot_with(cpus, ram, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             let (linux, last) = (Linux::new(kinds, at)?, Mutex::new(None));
             kinds.add(at, Watched { linux, last })

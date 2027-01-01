@@ -352,8 +352,9 @@ impl<S: Sys> Kernel<S> {
         index(self.own_threads.load(Relaxed))
     }
     /// The first thread begins one more, which has the [`Rests`] and sleeps nearly always. It ends once
-    /// [that is over](Rests::is_over).
-    pub(crate) fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
+    /// [that is over](Self::ends_the_rests). A test kernel with a first thread of its own asks for it too, if its rows end a pipe or a set.
+    #[doc(hidden)]
+    pub fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
         if wrong!(NobodyHasTheRests) {
             return;
         }
@@ -365,6 +366,12 @@ impl<S: Sys> Kernel<S> {
         );
         self.own_threads.store(OWN_THREADS as u64 + 1, Relaxed);
         Thread::start(&thread, at)
+    }
+    /// Once every program has left. Whoever still leaves may leave something for that thread, so this waits for them.
+    #[doc(hidden)]
+    pub fn ends_the_rests(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) {
+        let have_left = self.waits_for_the_last(at, me);
+        self.rests.is_over(at, have_left)
     }
     /// For a new hidden thread, before its record is there.
     pub(crate) fn one_more_unseen(&'static self) -> Unseen<S> {

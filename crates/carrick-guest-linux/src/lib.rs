@@ -40,6 +40,7 @@ mod bell;
 #[cfg(test)]
 mod calls;
 mod chain;
+mod change;
 mod clock;
 mod counter;
 mod descriptors;
@@ -50,6 +51,8 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+#[expect(dead_code, reason = "its calls come next (#5819, 6.7)")]
+mod fifo;
 #[expect(dead_code, reason = "its calls come with 6.7 (#5819)")]
 mod file_locks;
 mod file_systems;
@@ -58,6 +61,7 @@ mod folders;
 mod futex;
 mod launch;
 mod linux;
+mod listed;
 mod load;
 mod long_list;
 mod machine;
@@ -65,6 +69,7 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounting;
+mod names;
 mod news;
 mod node;
 mod open;

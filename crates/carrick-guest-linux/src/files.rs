@@ -5,7 +5,7 @@ use crate::{
     Arg, CpuOf, Dup3Fds, LinuxRegs, PieceList, ReadOrWriteBuffer,
     args::list_of_pieces,
     arguments,
-    descriptors::{Copying, FileFlags, Files, NoChange, Numbers, OpenFile, What},
+    descriptors::{Copying, FileFlags, Files, NoChange, NoInfo, Numbers, OpenFile, What},
     devices::{self, MemDevice},
     eventfd,
     linux::{Early, LinuxThread},
@@ -416,7 +416,7 @@ enum FcntlOne<S: Sys> {
     File(Ref<OpenFile<S>>, FcntlFileCommand, Arg),
 }
 /// `O_PATH` in open(2) refuses operations on the file itself with EBADF.
-fn not_a_place<S: Sys>(file: Ref<OpenFile<S>>) -> Result<Ref<OpenFile<S>>, Errno> {
+pub(crate) fn not_a_place<S: Sys>(file: Ref<OpenFile<S>>) -> Result<Ref<OpenFile<S>>, Errno> {
     if let What::Place(_) = file.what() {
         return Err(Errno::EBADF);
     }
@@ -622,12 +622,14 @@ arguments! {
 enum IoctlFile {
     Nonblocking,
     Ready,
+    SharesBlocks,
     Another,
 }
 enum IoctlOne<S: Sys> {
     Done,
     Nonblocking(Ref<OpenFile<S>>),
     Ready(Ref<OpenFile<S>>),
+    SharesBlocks(Ref<OpenFile<S>>),
 }
 fn ioctl_one<S: Sys>(
     at: &mut At<'_, Top>,
@@ -647,6 +649,7 @@ fn ioctl_one<S: Sys>(
         }
         Ok(Control::Nonblocking) => Ok(IoctlFile::Nonblocking),
         Ok(Control::Ready) => Ok(IoctlFile::Ready),
+        Ok(Control::SharesBlocks) => Ok(IoctlFile::SharesBlocks),
         Ok(Control::Another) => Ok(IoctlFile::Another),
         Err(why) => Err(why),
     };
@@ -658,6 +661,7 @@ fn ioctl_one<S: Sys>(
     match what? {
         IoctlFile::Nonblocking => Ok(IoctlOne::Nonblocking(file)),
         IoctlFile::Ready => Ok(IoctlOne::Ready(file)),
+        IoctlFile::SharesBlocks => Ok(IoctlOne::SharesBlocks(file)),
         IoctlFile::Another => Err(Early::Unwritten),
     }
 }
@@ -701,8 +705,48 @@ pub(crate) fn ioctl<S: Sys>(
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
+        IoctlOne::SharesBlocks(to) => {
+            let from = open_file_of(cx, me, args.with.read())?;
+            let appends = to.flags(&mut cx.at).append;
+            return Err(shares_no_blocks(&from, (&to, appends)).into());
+        }
     }
     Ok(())
+}
+fn open_file_of<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    fd: Arg,
+) -> Result<Ref<OpenFile<S>>, Errno> {
+    not_a_place(me.process.files.open.get(&mut cx.at, fd.fd()?)?)
+}
+/// No tree here has blocks that two files can share. `cp` tries that first, and copies after EOPNOTSUPP. Which other mistakes come before it, Linux
+/// 6.12 has said, for each of a file, a folder, the null device and a pipe.
+fn shares_no_blocks<S: Sys>(from: &OpenFile<S>, (to, appends): (&OpenFile<S>, bool)) -> Errno {
+    let place = |file| match OpenFile::info(file) {
+        Err(NoInfo::Of(place)) => Some(place),
+        Ok(_) | Err(NoInfo::NobodyKnows) => None,
+    };
+    let (Some(one), Some(other)) = (place(from), place(to)) else {
+        return if place(from).is_some() || place(to).is_some() {
+            Errno::EXDEV
+        } else {
+            Errno::EINVAL
+        };
+    };
+    if one.id().tree != other.id().tree {
+        return Errno::EXDEV;
+    }
+    let either = |is: fn(&What<S>) -> bool| is(from.what()) || is(to.what());
+    if either(|what| matches!(what, What::Folder(..))) {
+        Errno::EISDIR
+    } else if either(|what| matches!(what, What::Device(..))) {
+        Errno::EINVAL
+    } else if !from.access().reads() || !to.access().writes() || appends {
+        Errno::EBADF
+    } else {
+        Errno::EOPNOTSUPP
+    }
 }
 /// `FIONREAD` of an input: what a `read` would get at once. At the end that is nothing, and so it is if the input has broken. A `read`
 /// says which of the two it is.

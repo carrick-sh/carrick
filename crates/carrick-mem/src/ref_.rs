@@ -14,6 +14,7 @@ use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, Platfo
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
+    any::{Any, TypeId},
     cell::Cell,
     marker::PhantomData,
     mem::{self, ManuallyDrop, offset_of},
@@ -139,6 +140,26 @@ impl<T: ?Sized> Ref<T> {
     #[doc(hidden)]
     pub unsafe fn from_inner(raw: *mut Inner<T>) -> Ref<T> {
         Ref(must(NonNull::new(raw), "a `Ref` is never null"))
+    }
+}
+/// What an object is, also for whoever sees only its trait. Each type has it, and none can say something else.
+pub trait Itself: Any {
+    fn its_type(&self) -> TypeId;
+}
+impl<T: Any> Itself for T {
+    fn its_type(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+impl<T: Pooled> Ref<T> {
+    /// The way back from `as_dyn!`: a new `Ref` to the same object, if it's a `T`. No method, so that it hides none of `T`'s.
+    pub fn back<U: Itself + ?Sized>(this: &Ref<U>) -> Option<Ref<T>> {
+        let is = U::its_type(this) == TypeId::of::<T>() || wrong!(AnyWayBackIsRight);
+        is.then(|| {
+            let same = ManuallyDrop::new(this.clone());
+            // The same count, and the object is a `T`, as it was before `as_dyn!`.
+            Ref(same.0.cast())
+        })
     }
 }
 impl<T: ?Sized> Clone for Ref<T> {

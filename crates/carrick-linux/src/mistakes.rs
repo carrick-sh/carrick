@@ -3,6 +3,8 @@ carrick_wire::mistakes! {
     /// A container's launch doesn't say which image it is for.
     TheImageStaysAtHome => ["carrick-linux container::tests::a_container_takes_its_image_along"
         says "the program's image goes along"];
+    /// A container's launch doesn't say how many threads and processes it may have.
+    TheLimitStaysAtHome => ["carrick-linux container::tests::a_launch_takes_its_limit_along" says "the limit goes along"];
     /// `echo hello` in a container writes an empty line.
     OnlyItsNameGoesAlong => ["carrick-linux container::tests::a_container_says_what_to_run" says "what the kernel gets to run"];
     /// `docker run image help` runs `help`, and not the image's own program with that word.

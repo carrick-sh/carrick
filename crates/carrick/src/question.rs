@@ -13,7 +13,7 @@ use crate::{
     Ask,
     link::{GuestBuf, ReplyTo},
 };
-use carrick_wire::{Command, JobId, Offer, PersonalityName, Reply, Verb, bytes_of};
+use carrick_wire::{Command, JobId, Offer, PersonalityName, Reply, ThreadsWord, Verb, bytes_of};
 
 pub(crate) struct Question {
     into: GuestBuf,
@@ -103,6 +103,8 @@ impl Answer {
             payload: 0,
             image: 0,
             image_len: 0,
+            most_threads: ThreadsWord::NO_LIMIT,
+            _spare: 0,
         };
         question.launch(&command, &[]);
         matches!(verb, Verb::Stop).then_some(Ended(None))

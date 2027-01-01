@@ -15,6 +15,15 @@ carrick_wire::mistakes! {
     /// A reader that finds a hole undoes what somebody else has asked for since.
     ThePositionGoesBackAnyway => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back"
         says "somebody else has moved it"];
+    /// The same, if somebody has gone to the very place where the read would have ended: only the place is compared.
+    OnlyThePlaceIsCompared => ["carrick-guest-linux read::tests::a_position_that_was_set_twice_to_the_same_place"
+        says "a seek that came later is lost"];
+    /// Somebody only asks where the position is, or reads nothing. A reader that finds a hole takes that for a new place, and nobody gets the rest.
+    WhoeverAsksHasSetIt => [
+        "carrick-guest-linux read::tests::whoever_only_asks_sets_no_position" says "nobody has moved it",
+        "carrick-guest-linux read::tests::whoever_reads_nothing_sets_no_position" says "nobody has moved it"];
+    /// A reader that couldn't copy a byte puts the position back, and that counts like a seek. Somebody who stands before a hole meanwhile leaves the rest to nobody.
+    WhoeverGotNothingHasSetIt => ["carrick-guest-linux read::tests::whoever_gets_efault_sets_no_position" says "nobody has moved it"];
     /// However long a read is, all of it is copied before anybody else gets a turn or a kill is heard.
     ALongReadNeverBreathes => ["carrick-guest-linux read::tests::a_long_read_is_killed" says "it goes on and on"];
     /// It breathes, and hears that its process has ended, but not a signal that its thread has to take first, such as SIGQUIT.

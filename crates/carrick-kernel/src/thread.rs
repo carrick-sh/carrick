@@ -15,8 +15,8 @@ use carrick_arch::{
     Access, Arch, CpuId, Left, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa,
 };
 use carrick_mem::{
-    AccessError, Bytes, Held, NoAccess, NotTaken, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
-    Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, Held, NoAccess, NotTaken, OneThread, Pool, Pooled, Ref, Refusal, Space,
+    SpaceNr, Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -1091,6 +1091,15 @@ impl<'a, S: Sys> Exiting<'a, S> {
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
         self.process.is_ending(&mut self.at)
+    }
+    /// The place that this thread has in its container. It counts until whoever takes it here drops it, and otherwise until the thread retires. So a
+    /// personality that lets others see when a thread has gone can give the place back by then. `None` if somebody has taken it before, and for a thread
+    /// that is its process's place too: that one [stays longer](crate::LastOut::place).
+    pub fn place(&mut self) -> Option<OneThread<S>> {
+        if wrong!(AThreadTakesNoPlaceAlong) {
+            return None;
+        }
+        self.process.place_of(&mut self.at.lend(), self.thread.id())
     }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.
