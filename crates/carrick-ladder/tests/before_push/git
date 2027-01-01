@@ -1,0 +1,24 @@
+#!/bin/sh
+# Stand-in for `git` used by `tests/before_push.rs`.
+set -eu
+case "${1-}" in
+rev-parse)
+    [ "${FAKE_BAD_BASE-}" != "1" ]
+    ;;
+symbolic-ref)
+    echo "${FAKE_BRANCH:-work/fake}"
+    ;;
+diff)
+    if [ -n "${FAKE_DIFF-}" ]; then
+        printf '%s\n' "$FAKE_DIFF"
+    fi
+    ;;
+ls-files)
+    if [ -n "${FAKE_UNTRACKED-}" ]; then
+        printf '%s\n' "$FAKE_UNTRACKED"
+    fi
+    ;;
+*)
+    exit 0
+    ;;
+esac

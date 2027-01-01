@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for `rustfmt` used by `tests/before_push.rs`.
+set -eu
+echo "rustfmt $*" >> "$ROOM/calls"
+[ "${FAKE_RUSTFMT_FAIL-}" != "1" ]

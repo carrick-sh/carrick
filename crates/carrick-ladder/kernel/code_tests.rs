@@ -287,7 +287,14 @@ fn private(
     rights: Rights,
 ) -> NewMapping<OneEach> {
     let source = Source {
-        object: file.object(&mut cx.at).expect("it's a file"),
+        object: file
+            .object(
+                &mut cx.at,
+                &carrick_files::Asker::nobody(&cx.me),
+                carrick_files::MayWrite::No,
+                carrick_sync::Until::default(),
+            )
+            .expect("it's a file"),
         first,
         most: ALL,
     };
