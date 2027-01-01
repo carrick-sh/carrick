@@ -2234,7 +2234,6 @@ fn hash_stream(mut reader: impl io::Read) -> io::Result<(u64, String, Option<Str
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::facts;
 
     #[test]
     fn what_doesnt_end_says_how_busy_the_machine_is() {
@@ -2423,6 +2422,12 @@ mod tests {
         let why = all("wait4", &run(&text), heard(&[61], false));
         assert!(matches!(why, Err(RecordError::LostCalls(_))), "{why:?}");
     }
+}
+
+#[cfg(test)]
+mod every_case {
+    use super::*;
+    use crate::facts;
 
     const FORMS: [Form; 3] = [Form::First, Form::Child, Form::Execed];
 

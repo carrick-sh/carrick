@@ -861,10 +861,10 @@ carrick_wire::mistakes! {
     AMountHasNoLimit => ["carrick-ladder directly::tests::who_has_mounts_has_a_container_in_each_form"
         says "what Docker gets for mount_edges"];
     /// On a machine that runs programs without a container, a case with trees in memory has none either.
-    TreesAreMountedInTheMachine => ["carrick-ladder native::tests::no_tree_is_ever_mounted_in_the_machine"
+    TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
         says "mount_edges has no container"];
     /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
-    EveryCaseFindsATree => ["carrick-ladder native::tests::only_who_asks_for_it_gets_another_container"
+    EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
         says "gets [\"--tmpfs=/tmp\"]"];
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
