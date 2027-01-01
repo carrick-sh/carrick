@@ -9,29 +9,43 @@
 //! **A page's bytes are there before the file is so long.** And behind the end there are only zeros, or whatever a mapping has left there. So whoever
 //! makes a file longer first clears the rest of its last page.
 //!
+//! **A page that somebody has mapped stands only in page tables,** and in no memory's list. The file alone keeps it, and the mapping keeps the
+//! file. So whoever takes a mapping away flushes before it lets go of the file. Whoever touches a page asks the file in the same hold of the
+//! memory's list in which the entry goes in, and the file says no behind its end.
+//!
+//! **A cut** first makes the file shorter, in one hold, and from then on nobody finds a page behind the end. Then it goes over all memories, from
+//! the newest to the oldest, and takes the entries out. So it meets none that was made after it began, and those need no visit: they ask for the new length. In
+//! each memory it has the `change`, so no mapping moves away from it, and it flushes. Only then do the pages go, and only then the turn.
+//! So nobody makes the file longer again while a program could still see what was cut away.
+//!
 //! **A page takes its room before its frame,** and gives it back with it: [`TreeRoom`].
 use crate::{
-    AccessError, Counted, Held, Map, MemObject, NoMemory, PageNr, PageRef, Pooled, Ref, Sys,
+    AccessError, Counted, Held, Map, MemObject, NoMemory, PageNr, PageRef, Pooled, Ref, Space, Sys,
     TakeError, Tally,
     frames::{Need, Nr},
-    list::{List, PageSlot},
-    object::{Back, NewBlock},
+    list::{List, PageSlot, SLOTS},
+    object::{Back, Brings, NewBlock},
     space::BlockNr,
-    tally::takes_one,
+    tally::takes,
 };
-use carrick_arch::{PAGE, Pages};
+use carrick_arch::{Frame, PAGE, Pages};
 use carrick_sync::{
     At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, Mutex, PagesL,
     SizeL, Top, Until,
 };
 use carrick_wire::{Racy, check, index, must, stop, wrong};
-use core::{mem, ops::Range, sync::atomic::Ordering::Relaxed};
+use core::{
+    mem,
+    ops::Range,
+    sync::atomic::Ordering::{Acquire, Relaxed, Release},
+};
 
 /// How much room a tree of files has, and how much of it is taken. Each page of its files takes one place, from the moment before it gets
-/// its frame until it goes. What a file needs beside its pages takes none.
+/// its frame until it goes.
 ///
 /// **All files in memory together take at most seven eighths of the machine's memory,** also if their trees have no limit. So there is always some
-/// left to run a program that removes one.
+/// left to run a program that removes one. Here the lists of their pages count too, each as a page, and in a tree they don't: a program sees that
+/// number, and expects one for each page. The few bytes that a file needs beside both count nowhere.
 pub struct TreeRoom<S: Sys> {
     taken: S::U64,
     /// `None` if nobody has set a limit.
@@ -64,52 +78,97 @@ impl<S: Sys> TreeRoom<S> {
         let all = S::memory().frames.all().0;
         Pages(all.saturating_sub(all / 8))
     }
-    /// One more page, if there is room in the tree and in the machine. Two CPUs never get the last one both.
-    fn one(&self) -> Result<OnePage<'_, S>, WriteEnd> {
-        let most = self.most.unwrap_or(Pages(usize::MAX));
-        if !takes_one::<S>(&self.taken, most.0) {
-            return Err(WriteEnd::NoRoom);
-        }
-        let all = &S::memory().in_files;
-        if wrong!(EachTreeHasAllForItself) && self.taken() <= TreeRoom::<S>::of_all() {
-            all.add(1, Relaxed);
-        } else if !takes_one::<S>(all, TreeRoom::<S>::of_all().0) {
-            self.taken.sub(1, Relaxed);
-            return Err(WriteEnd::NoRoom);
-        }
-        Ok(OnePage(Some(self)))
+    /// So many pages and lists of pages do all files in memory have together. It may be old as soon as this has answered.
+    pub fn taken_of_all() -> Pages {
+        Pages(index(S::memory().in_files.load(Relaxed)))
     }
-    fn gives(&self, pages: Pages) {
+    /// Room for what a page `lacks`, if there is enough in the tree and in the machine. Two CPUs never get the last place both.
+    fn one(&self, lacks: Lacks) -> Option<NewRoom<'_, S>> {
+        let most = self.most.unwrap_or(Pages(usize::MAX));
+        if !takes::<S>(&self.taken, 1, most.0) {
+            return None;
+        }
+        let (all, some) = (&S::memory().in_files, lacks.takes().in_all().0);
+        if wrong!(EachTreeHasAllForItself) && self.taken() <= TreeRoom::<S>::of_all() {
+            all.add(some as u64, Relaxed);
+        } else if !takes::<S>(all, some, TreeRoom::<S>::of_all().0) {
+            self.taken.sub(1, Relaxed);
+            return None;
+        }
+        Some(NewRoom {
+            room: self,
+            takes: lacks.takes(),
+        })
+    }
+    /// Whether there is room for what a page `lacks` just now.
+    fn has_any(&self, lacks: Lacks) -> bool {
+        let all = TreeRoom::<S>::taken_of_all().0;
+        self.most.is_none_or(|most| self.taken() < most)
+            && all.saturating_add(lacks.takes().in_all().0) <= TreeRoom::<S>::of_all().0
+    }
+    fn gives(&self, back: Places) {
         if wrong!(APageKeepsItsRoom) {
             return;
         }
-        self.taken.sub(pages.0 as u64, Relaxed);
-        S::memory().in_files.sub(pages.0 as u64, Relaxed);
+        self.taken.sub(back.pages.0 as u64, Relaxed);
+        S::memory().in_files.sub(back.in_all().0 as u64, Relaxed);
     }
 }
-/// Room for a page that isn't in a file yet. It goes back, unless the file [keeps](Has::brings) it.
-struct OnePage<'a, S: Sys>(Option<&'a TreeRoom<S>>);
-impl<S: Sys> Drop for OnePage<'_, S> {
-    fn drop(&mut self) {
-        if let Some(room) = self.0 {
-            room.gives(Pages(1))
+/// So many places in the room: one for each page, and one for each list of pages.
+#[derive(Clone, Copy)]
+struct Places {
+    pages: Pages,
+    lists: Pages,
+}
+impl Places {
+    const NONE: Places = Places {
+        pages: Pages(0),
+        lists: Pages(0),
+    };
+    /// What counts in the machine. In a tree it's only the pages.
+    fn in_all(self) -> Pages {
+        if wrong!(AListTakesNoRoom) {
+            return self.pages;
         }
+        self.frames()
+    }
+    fn frames(self) -> Pages {
+        Pages(self.pages.0.saturating_add(self.lists.0))
+    }
+    fn more(&mut self, new: Places) {
+        self.pages.0 = self.pages.0.saturating_add(new.pages.0);
+        self.lists.0 = self.lists.0.saturating_add(new.lists.0)
+    }
+    fn fewer(&mut self, gone: Places) {
+        let pages = self.pages.0.checked_sub(gone.pages.0);
+        self.pages.0 = must(pages, "a page goes that took no room");
+        let lists = self.lists.0.checked_sub(gone.lists.0);
+        self.lists.0 = must(lists, "a list goes that took no room")
+    }
+}
+/// Room for a page that isn't in a file yet, and for its list. It goes back, but for what the file [keeps](Has::brings).
+struct NewRoom<'a, S: Sys> {
+    room: &'a TreeRoom<S>,
+    takes: Places,
+}
+impl<S: Sys> Drop for NewRoom<'_, S> {
+    fn drop(&mut self) {
+        self.room.gives(self.takes)
     }
 }
 /// The room that a file's pages take. It goes back with the file.
 struct Takes<S: Sys> {
     room: Ref<TreeRoom<S>>,
-    pages: Pages,
+    has: Places,
 }
 impl<S: Sys> Takes<S> {
-    fn more(&mut self, mut one: OnePage<'_, S>) {
-        one.0 = None;
-        self.pages.0 = self.pages.0.saturating_add(1)
+    fn more(&mut self, new: &mut NewRoom<'_, S>, keeps: Places) {
+        new.takes.fewer(keeps);
+        self.has.more(keeps)
     }
     /// The pages have left the file, and still have their frames. So their room stays taken until [those go](Gone::go).
-    fn fewer(&mut self, gone: Pages) {
-        let left = self.pages.0.checked_sub(gone.0);
-        self.pages.0 = must(left, "a page goes that took no room");
+    fn fewer(&mut self, gone: Places) {
+        self.has.fewer(gone);
         if wrong!(RoomGoesBeforeItsPages) {
             self.room.gives(gone)
         }
@@ -117,7 +176,7 @@ impl<S: Sys> Takes<S> {
 }
 impl<S: Sys> Drop for Takes<S> {
     fn drop(&mut self) {
-        self.room.gives(self.pages)
+        self.room.gives(self.has)
     }
 }
 
@@ -204,6 +263,30 @@ pub struct Cut {
     pub from: u64,
     /// Bare: a file's length in bytes.
     pub to: u64,
+    pub mapped: Maps,
+}
+/// Whether a program has a part of the file mapped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Maps {
+    Nobody,
+    Somebody,
+}
+/// Whether a page was there before somebody touched it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Came {
+    Before,
+    Now,
+}
+/// Why a touch gets no page.
+pub(crate) enum NoFilePage {
+    PastTheEnd,
+    /// The tree is full, or the machine.
+    NoRoom,
+    /// This has to be there first.
+    Lacks {
+        page: bool,
+        block: bool,
+    },
 }
 /// Why a file is as long as before.
 #[derive(Debug)]
@@ -220,6 +303,13 @@ pub enum CutEnd<R> {
 fn page_of(place: u64) -> (PageNr, usize) {
     (PageNr(place / PAGE as u64), index(place % PAGE as u64))
 }
+/// What ends a wait for the file's turn.
+fn hears(until: Until) -> Until {
+    if wrong!(AWaitForTheTurnIsDeaf) {
+        return Until::default();
+    }
+    until
+}
 /// So many pages go in one hold of the lock.
 const IN_ONE_HOLD: usize = 64;
 /// After so many pages a long read or write gives way once.
@@ -230,6 +320,9 @@ pub(crate) struct Data<S: Sys> {
     /// Whoever writes or cuts.
     turn: Mutex<(), SizeL, S>,
     has: Locked<Has<S>, PagesL, S>,
+    /// So many mappings show it, or parts of one. The first one comes under the lock of `has`, so a look at a cut knows of it. Whoever makes
+    /// another out of one that is there needs no lock, and whoever lets go of one has flushed before.
+    mapped: S::U64,
     room: Ref<TreeRoom<S>>,
 }
 struct Has<S: Sys> {
@@ -244,15 +337,19 @@ impl<S: Sys> Law for Has<S> {
     /// Nobody waits for a page or a length.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// A page for a place where none is, and all that goes with it.
-struct NewPage<'a, S: Sys> {
-    room: OnePage<'a, S>,
-    page: Counted<S>,
-    block: Option<NewBlock<S>>,
-}
+/// What a place without a page needs for one.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Lacks {
     APage,
     AListToo,
+}
+impl Lacks {
+    fn takes(self) -> Places {
+        Places {
+            pages: Pages(1),
+            lists: Pages(usize::from(self == Lacks::AListToo)),
+        }
+    }
 }
 impl<S: Sys> Has<S> {
     /// For one more, so it stays while that one copies.
@@ -262,6 +359,10 @@ impl<S: Sys> Has<S> {
         let slot = list.and_then(|list| list.slots().get(place));
         slot.and_then(PageSlot::for_one_more).transpose()
     }
+    fn frame(&self, nr: PageNr) -> Option<Frame> {
+        let (block, place) = BlockNr::of_page(nr);
+        self.all.get(&block)?.slots().get(place)?.frame()
+    }
     /// What a new page there takes.
     fn lacks(&self, nr: PageNr) -> Lacks {
         match self.all.get(&BlockNr::of_page(nr).0) {
@@ -269,33 +370,54 @@ impl<S: Sys> Has<S> {
             None => Lacks::AListToo,
         }
     }
-    /// Whoever brings it has the turn, and found nothing there. So nothing is there still.
-    fn brings(&mut self, nr: PageNr, new: NewPage<'_, S>) {
+    /// A page of zeros comes to a place where none is.
+    ///
+    /// Of `list` and `room` it takes what the file still lacks.
+    fn brings(
+        &mut self,
+        nr: PageNr,
+        page: Counted<S>,
+        list: &mut Option<NewBlock<S>>,
+        room: &mut NewRoom<'_, S>,
+    ) {
         let (block, place) = BlockNr::of_page(nr);
-        let mut frames = Pages(1);
-        if let Some(NewBlock(room, list)) = new.block {
+        let lacks = self.lacks(nr);
+        if lacks == Lacks::AListToo {
+            let NewBlock(room, list) = must(list.take(), "whoever brings a page has looked");
             let old = self.all.insert(room, block, list);
-            check(old.is_none(), "PAGE: a block takes the place of another");
-            frames.0 += 1
+            check(old.is_none(), "PAGE: a block takes the place of another")
         }
         if let Some(held) = self
             .held
             .as_mut()
             .filter(|_| !wrong!(AFilesPageIsntCounted))
         {
-            held.more(frames)
+            held.more(lacks.takes().frames())
         }
         let slots = self.all.get_mut(&block).and_then(List::slots_mut);
         let slot = must(
             slots.and_then(|slots| slots.get_mut(place)),
             "a block has a place for it",
         );
-        self.takes.more(new.room);
+        self.takes.more(room, lacks.takes());
         check(
-            slot.frame().is_none() || wrong!(TheEndIsFoundBeforeTheTurn),
+            slot.frame().is_none(),
             "PAGE: a file has two pages for one place",
         );
-        *slot = PageSlot::new(PageRef::Everybodys(new.page))
+        *slot = PageSlot::new(PageRef::Everybodys(page))
+    }
+    /// So many pages are in front of the end.
+    fn pages(&self) -> PageNr {
+        PageNr(self.len.div_ceil(PAGE as u64))
+    }
+    /// The bytes from `start` to `end` are in. If the file ended before those, what is between is zeros.
+    ///
+    /// Bare: places in the file.
+    fn grows(&mut self, start: u64, end: u64) {
+        if start > self.len {
+            self.clears(self.len, start)
+        }
+        self.len = self.len.max(end)
     }
     /// What is behind the end in its last page is zeros from now on, as far as `to`.
     ///
@@ -316,6 +438,26 @@ impl<S: Sys> Has<S> {
             rest.copy_from(zeros(to - start))
         }
     }
+    /// The page that a write has brought, and that nobody has found. Its room stays taken until it's on its way back.
+    fn gives_up(&mut self, nr: PageNr) -> Option<(PageSlot<S>, Option<List<S>>, Places)> {
+        let (block, place) = BlockNr::of_page(nr);
+        let list = self.all.get_mut(&block)?;
+        let slot = mem::replace(list.slots_mut()?.get_mut(place)?, PageSlot::empty());
+        slot.frame()?;
+        let list = if list.is_empty() {
+            self.all.remove(&block)
+        } else {
+            None
+        };
+        let took = Places {
+            pages: Pages(1),
+            lists: Pages(usize::from(
+                list.is_some() && !wrong!(AWriteOfNothingKeepsAPlace),
+            )),
+        };
+        self.fewer(took);
+        Some((slot, list, took))
+    }
     /// Some of the pages from this one on leave the file, into `gone`. All of them have, if it says that none did.
     fn lets_go(&mut self, from: PageNr, gone: &mut Gone<S>) -> Pages {
         let (block, place) = BlockNr::of_page(from);
@@ -334,8 +476,12 @@ impl<S: Sys> Has<S> {
                 some.0 += 1
             }
             if some > Pages(0) {
-                self.fewer(some, some);
-                gone.room = some;
+                let took = Places {
+                    pages: some,
+                    lists: Pages(0),
+                };
+                self.fewer(took);
+                gone.room = took;
                 return some;
             }
         }
@@ -345,21 +491,23 @@ impl<S: Sys> Has<S> {
         let nr = *nr;
         let list = must(self.all.remove(&nr), "it was there just now");
         let pages = list.slots().iter().inspect(|_| S::step());
-        let pages = Pages(pages.filter(|page| page.frame().is_some()).count());
-        let frames = Pages(pages.0 + 1);
-        self.fewer(pages, frames);
-        gone.room = pages;
+        let took = Places {
+            pages: Pages(pages.filter(|page| page.frame().is_some()).count()),
+            lists: Pages(1),
+        };
+        self.fewer(took);
+        gone.room = took;
         gone.list = Some(list);
-        frames
+        took.frames()
     }
-    fn fewer(&mut self, pages: Pages, frames: Pages) {
-        self.takes.fewer(pages);
+    fn fewer(&mut self, gone: Places) {
+        self.takes.fewer(gone);
         if let Some(held) = self
             .held
             .as_mut()
             .filter(|_| !wrong!(AFilesPageIsntCounted))
         {
-            held.fewer(frames)
+            held.fewer(gone.frames())
         }
     }
 }
@@ -370,7 +518,7 @@ struct Gone<S: Sys> {
     /// Or some.
     some: [PageSlot<S>; IN_ONE_HOLD],
     /// So much room they still take.
-    room: Pages,
+    room: Places,
 }
 impl<S: Sys> Gone<S> {
     /// First the frames are on their way back, and then their room is free. Whoever takes that room and finds no frame waits for those, and hears
@@ -380,7 +528,7 @@ impl<S: Sys> Gone<S> {
         for page in &mut self.some {
             *page = PageSlot::empty()
         }
-        let took = mem::replace(&mut self.room, Pages(0));
+        let took = mem::replace(&mut self.room, Places::NONE);
         if !wrong!(RoomGoesBeforeItsPages) {
             room.gives(took)
         }
@@ -395,13 +543,14 @@ impl<S: Sys> Data<S> {
             held: for_whom.map(|tally| Held::nothing(tally.clone())),
             takes: Takes {
                 room: room.clone(),
-                pages: Pages(0),
+                has: Places::NONE,
             },
         };
         Data {
             nr: Nr::new::<S>(),
             turn: Mutex::new(()),
             has: Locked::new(has),
+            mapped: S::U64::new(0),
             room,
         }
     }
@@ -469,6 +618,7 @@ impl<S: Sys> Data<S> {
         until: Until,
         from: &mut NextBytes<'_, S>,
     ) -> Result<Written, WriteEnd> {
+        let until = hears(until);
         let early = wrong!(TheEndIsFoundBeforeTheTurn).then(|| self.len(at));
         self.turn.with(at, me, until, |(), at| {
             let begin = match to {
@@ -484,11 +634,6 @@ impl<S: Sys> Data<S> {
             let room = most.min(MemObject::<S>::LONGEST).checked_sub(begin);
             let room = room.filter(|room| *room > 0).ok_or(WriteEnd::TooLarge)?;
             let len = usize::try_from(room).map_or(len, |room| room.min(len));
-            self.has.with(at, |has, _| {
-                if begin > has.len {
-                    has.clears(has.len, begin)
-                }
-            });
             let (mut count, mut pages) = (0, 0);
             while count < len {
                 let place = begin + count as u64;
@@ -518,6 +663,9 @@ impl<S: Sys> Data<S> {
     }
     /// One page's part of a write, with the turn. Says how much is in, and why no more. Whatever is in belongs to the file already.
     ///
+    /// The page comes first, and the bytes go right into it. So they are copied once, also if a program touches the same page meanwhile. Behind
+    /// the end nobody finds it before the length says so.
+    ///
     /// Bare: a place in the page, and a count of bytes.
     fn writes(
         &self,
@@ -527,50 +675,191 @@ impl<S: Sys> Data<S> {
         within: Range<usize>,
         from: &mut NextBytes<'_, S>,
     ) -> (usize, Result<(), WriteEnd>) {
-        let (there, lacks) = self.has.with(at, |has, _| (has.page(nr), has.lacks(nr)));
-        let there = match there {
-            Ok(there) => there,
-            Err(why) => return (0, Err(why.into())),
+        let (page, came) = match self.page_for_a_write(at, nr) {
+            Ok(page) => page,
+            Err(why) => return (0, Err(why)),
         };
-        let new = match there {
-            Some(_) => None,
-            None => match self.new_page(at, lacks) {
-                Ok(new) => Some(new),
-                Err(why) => return (0, Err(why)),
-            },
-        };
-        let page = must(
-            there.as_ref().or(new.as_ref().map(|new| &new.page)),
-            "one of them is there",
-        );
         let start = (nr.0 * PAGE as u64) + within.start as u64;
         if wrong!(TheLengthComesBeforeTheBytes) {
-            self.has.with(at, |has, _| {
-                has.len = has.len.max(start + within.len() as u64)
-            })
+            self.has
+                .with(at, |has, _| has.grows(start, start + within.len() as u64))
         }
         let bytes = page.bytes().part(within.start, within.len());
         let (copied, end) = from(at, me, &must(bytes, "it's inside of the page"));
-        // Of a page with nothing in it nobody hears.
-        if copied > 0 {
-            self.has.with(at, |has, _| {
-                if let Some(new) = new {
-                    has.brings(nr, new)
-                }
-                has.len = has.len.max(start + copied as u64)
-            })
+        drop(page);
+        let gone = self.has.with(at, |has, _| {
+            if copied > 0 {
+                has.grows(start, start + copied as u64);
+                return None;
+            }
+            // Of a page with nothing in it nobody hears, and the hole stays one. But in front of the end a program that maps the file may have it by now.
+            // Whoever maps it later finds the hole.
+            let has_it = nr < has.pages() && self.maps() == Maps::Somebody;
+            let goes = came == Came::Now && !has_it && !wrong!(AWriteOfNothingLeavesAPage);
+            goes.then(|| has.gives_up(nr)).flatten()
+        });
+        if let Some((page, list, took)) = gone {
+            drop((page, list));
+            self.room.gives(took)
         }
         (copied, end.map_err(WriteEnd::Memory))
     }
-    /// It's zeros, and nobody else has it yet.
-    fn new_page(&self, at: &mut At<'_, SizeL>, lacks: Lacks) -> Result<NewPage<'_, S>, WriteEnd> {
-        let room = self.room.one()?;
-        let page = S::memory().frames.take(at)?;
-        let block = match lacks {
+    /// The page there, and if there is none, one of zeros comes.
+    fn page_for_a_write(
+        &self,
+        at: &mut At<'_, SizeL>,
+        nr: PageNr,
+    ) -> Result<(Counted<S>, Came), WriteEnd> {
+        let (there, lacks) = self.has.with(at, |has, _| (has.page(nr), has.lacks(nr)));
+        if let Some(page) = there? {
+            return Ok((page, Came::Before));
+        }
+        // Its room comes first and goes last, also if nobody needs the page after all.
+        let mut room = self.room.one(lacks).ok_or(WriteEnd::NoRoom)?;
+        let mut page = Some(S::memory().frames.take(at)?);
+        let mut list = match lacks {
             Lacks::APage => None,
             Lacks::AListToo => Some(NewBlock::take(at, Need::CanDoWithout)?),
         };
-        Ok(NewPage { room, page, block })
+        // Whoever has touched the file meanwhile may have brought one, or its list. Then this takes that, and its own go back after the hold.
+        self.has.with(at, |has, _| {
+            if let Some(page) = has.page(nr)? {
+                return Ok((page, Came::Before));
+            }
+            let page = must(page.take(), "it's there");
+            has.brings(nr, page, &mut list, &mut room);
+            Ok((must(has.page(nr)?, "it has just come"), Came::Now))
+        })
+    }
+    /// Takes the pages from `first` on out of every memory. When it returns, no CPU uses any of them.
+    ///
+    /// This needs no memory, and goes to its end, also after a kill: half a cut would show a program what isn't the file's any more.
+    fn leaves_all_memories(&self, at: &mut At<'_, SizeL>, me: &Current<'_, S>, first: PageNr) {
+        let mut last: Option<Ref<Space<S>>> = None;
+        loop {
+            let next = S::memory().spaces.before(&mut at.lend(), last.as_ref());
+            // It may be the last one that has this memory. That ends after the cut, or whoever waits for the turn waits for it too.
+            if let Some(last) = last.take() {
+                if wrong!(AMemoryEndsInsideOfACut) {
+                    drop(last)
+                } else {
+                    Ref::ends_later::<S>(last)
+                }
+            }
+            let Some(space) = next else { return };
+            space.loses(at, me, self, first);
+            last = Some(space)
+        }
+    }
+    fn maps(&self) -> Maps {
+        // Acquire: whoever has let go of the last one had flushed before.
+        if self.mapped.load(Acquire) > 0 {
+            Maps::Somebody
+        } else {
+            Maps::Nobody
+        }
+    }
+    /// One more mapping shows it, and none has to before this.
+    pub(crate) fn is_mapped<H: Level>(&self, at: &mut At<'_, H>) {
+        self.has.with(at, |_, _| {
+            self.mapped.add(1, Relaxed);
+        })
+    }
+    /// One more, made from one that is there.
+    pub(crate) fn is_mapped_again(&self) {
+        self.mapped.add(1, Relaxed);
+    }
+    /// One fewer. No CPU uses any of its entries.
+    pub(crate) fn isnt_mapped(&self) {
+        // Release: see `cut`.
+        self.mapped.sub(1, Release);
+    }
+    /// The page for an entry of a memory whose list is held. It counts nobody: the mapping keeps the file, and the file the page.
+    ///
+    /// If there is none yet, one of zeros comes from `brings`, and if that isn't enough, nothing has changed.
+    pub(crate) fn touch<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nr: PageNr,
+        brings: Brings<'_, S>,
+    ) -> Result<(Frame, Came), NoFilePage> {
+        self.has.with(at, |has, _| {
+            if nr >= has.pages() && !wrong!(ATouchDoesntAskForTheEnd) {
+                return Err(NoFilePage::PastTheEnd);
+            }
+            if let Some(frame) = has.frame(nr) {
+                return Ok((frame, Came::Before));
+            }
+            let lacks = has.lacks(nr);
+            if !self.room.has_any(lacks) {
+                return Err(NoFilePage::NoRoom);
+            }
+            let page = brings.pages.left() == Pages(0);
+            let block = lacks == Lacks::AListToo;
+            if page || block && brings.block.is_none() {
+                return Err(NoFilePage::Lacks { page, block });
+            }
+            let mut room = self.room.one(lacks).ok_or(NoFilePage::NoRoom)?;
+            let page = must(brings.pages.next(), "it's there");
+            has.brings(nr, page, brings.block, &mut room);
+            Ok((must(has.frame(nr), "it has just come"), Came::Now))
+        })
+    }
+    /// Which pages from `first` on are there, one for each place.
+    pub(crate) fn those_there<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        first: PageNr,
+        frames: &mut [Option<Frame>],
+    ) {
+        self.has.with(at, |has, _| {
+            let left = has.pages().0.saturating_sub(first.0);
+            let left = usize::try_from(left).unwrap_or(usize::MAX);
+            // Side by side in a file may be in two of its blocks.
+            let mut done = 0;
+            while let Some(rest) = frames.get_mut(done..).filter(|rest| !rest.is_empty()) {
+                let (block, place) = BlockNr::of_page(first.behind(Pages(done)));
+                let many = rest.len().min(SLOTS - place);
+                let slots = has.all.get(&block);
+                let slots = slots.and_then(|list| list.slots().get(place..));
+                let slots = slots.unwrap_or_default().iter().take(many);
+                // While a cut goes on there are pages behind the end. It may have been at this memory already, and then nobody would take them out.
+                let left = if wrong!(NeighboursComeFromBehindTheEnd) {
+                    usize::MAX
+                } else {
+                    left
+                };
+                let places = rest.iter_mut().take(left.saturating_sub(done));
+                for (frame, slot) in places.zip(slots) {
+                    S::step();
+                    *frame = slot.frame()
+                }
+                done += many
+            }
+        })
+    }
+    /// Whether the page is there, in front of the end.
+    pub(crate) fn has_page<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
+        self.has
+            .with(at, |has, _| nr < has.pages() && has.frame(nr).is_some())
+    }
+    /// The pages from `first` on, portion by portion. Nobody finds them any more.
+    #[inline(never)]
+    fn lets_all_go<H: MayAllocate>(&self, at: &mut At<'_, H>, first: PageNr) {
+        let mut gone = Gone {
+            list: None,
+            some: [const { PageSlot::empty() }; IN_ONE_HOLD],
+            room: Places::NONE,
+        };
+        while !wrong!(ACutKeepsItsPages)
+            && self.has.with(at, |has, _| has.lets_go(first, &mut gone)) > Pages(0)
+        {
+            gone.go(&self.room);
+            if wrong!(ACutIsOneHold) {
+                break;
+            }
+            S::pauses(&mut at.lend())
+        }
     }
     /// See [`MemObject::cut`].
     ///
@@ -586,31 +875,30 @@ impl<S: Sys> Data<S> {
         if to > MemObject::<S>::LONGEST {
             return Err(CutEnd::TooLarge);
         }
-        let cut = self.turn.with(at, me, until, |(), at| {
-            self.has.with(at, |has, at| {
+        let cut = self.turn.with(at, me, hears(until), |(), at| {
+            let (last, within) = page_of(to);
+            let first = PageNr(last.0 + u64::from(within > 0));
+            let mapped = self.has.with(at, |has, at| {
                 let from = has.len;
-                look(at, Cut { from, to })?;
+                let mapped = self.maps();
+                look(at, Cut { from, to, mapped })?;
                 has.len = to;
                 // Shorter: what was behind the new end. Longer: what a mapping has left behind the old one.
                 has.clears(from.min(to), from.max(to));
-                Ok::<_, R>(())
+                Ok::<_, R>(if to < from { mapped } else { Maps::Nobody })
             })?;
-            // Nobody finds these any more. And nobody makes the file longer before they have gone.
-            let (last, within) = page_of(to);
-            let first = PageNr(last.0 + u64::from(within > 0));
-            let mut gone = Gone {
-                list: None,
-                some: [const { PageSlot::empty() }; IN_ONE_HOLD],
-                room: Pages(0),
-            };
-            while !wrong!(ACutKeepsItsPages)
-                && self.has.with(at, |has, _| has.lets_go(first, &mut gone)) > Pages(0)
-            {
-                gone.go(&self.room);
-                S::pauses(&mut at.lend())
+            // From here on nobody finds these, and nobody makes the file longer before they have gone.
+            if mapped == Maps::Somebody && !wrong!(ACutVisitsNobody) {
+                self.leaves_all_memories(at, me, first)
+            }
+            if !wrong!(ACutEndsItsTurnFirst) {
+                self.lets_all_go(at, first)
             }
             Ok(())
         });
+        if wrong!(ACutEndsItsTurnFirst) {
+            self.lets_all_go(at, page_of(to).0)
+        }
         match cut {
             Ok(done) => done.map_err(CutEnd::Refused),
             Err(why) => Err(CutEnd::Ended(why)),
@@ -624,7 +912,7 @@ impl<S: Sys> MemObject<S> {
     pub const LONGEST: u64 = i64::MAX as u64;
     /// An empty one, in a tree that has so much `room`. Its pages count `for_whom`, each once, until they go.
     ///
-    /// Nobody can map it yet: a cut doesn't know how to take a page away from a program.
+    /// Nobody can have a private mapping of it yet: a cut doesn't know how to take the copies away.
     pub fn of_bytes<H: MayAllocate>(
         at: &mut At<'_, H>,
         room: Ref<TreeRoom<S>>,
@@ -646,7 +934,7 @@ impl<S: Sys> MemObject<S> {
     }
     /// So many pages it has.
     pub fn pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
-        self.data().has.with(at, |has, _| has.takes.pages)
+        self.data().has.with(at, |has, _| has.takes.has.pages)
     }
     /// Gives the bytes behind `from` to `to`, as many as are wanted or there are, and says how many. It takes no turn.
     ///
@@ -678,6 +966,11 @@ impl<S: Sys> MemObject<S> {
         from: &mut NextBytes<'_, S>,
     ) -> Result<Written, WriteEnd> {
         self.data().write(at, me, (to, most, len), until, from)
+    }
+    /// Whether a program has a part of it mapped. It asks no lock. So a mapping that has just gone may still count, and one that was there before
+    /// this began is never missed. Only a look at a [`cut`](MemObject::cut) knows that none comes before the change.
+    pub fn is_mapped(&self) -> Maps {
+        self.data().maps()
     }
     /// Makes it so long, shorter or longer. What is new is zeros.
     ///

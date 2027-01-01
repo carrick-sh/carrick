@@ -550,7 +550,7 @@ the list above.
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
 maps, and `carrick-oci` does the same with the images that it has pulled. Each program starts from
-such a file. Docker mounts several files over each image, and carrick mounts only `/proc`. So it puts these into the packed file, in place of what the image has there:
+such a file. Docker mounts several files over each image, and carrick mounts only `/proc`, and what an embedder asks for. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
 |---|---|---|
@@ -818,6 +818,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Its kind is a number of our own, `0x63617272`. Its size is that of the packed image, it counts all files, folders and links, and nothing in it is free. Its flags say that nobody can write there and that no reading changes a time. In Docker an image is an overlayfs, `0x794c7630`, as large as the host's disk, and `/dev` is a tmpfs of its own.
   *Why:* No kind of Linux's is like this one, and a program that goes by the kind could rely on something that isn't there. A number that it doesn't know tells it to rely on nothing. `tail -f` of Debian treats it as it treats overlayfs, and looks again and again *(Linux 6.12)*. `stat -f` prints the number.
 
+- **How large a tree in memory without a limit is.**
+  `statfs` says what is in it and what the container could still get. On Linux a tmpfs has half of the machine's memory as its limit, unless somebody gives it one.
+  *Why:* Whoever mounts one here says whether it has a limit, and no number of ours goes in between.
+
 - **Whoever is next at a pipe looks before it sleeps.**
   Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back.
   *Why:* Nobody has to pass a wake on to the next one, so none can be lost.
@@ -1038,7 +1042,10 @@ Nobody has chosen these for good. Don't rely on them.
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
 
 - **Almost all files are on one file system.**
-  Only `/proc` is mounted as its own device; everything else has the root image's device and cannot be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
+  Only `/proc`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
+
+- **Trees in memory over an image.**
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. But no program can make a file there yet, and `open` with `O_CREAT` is ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.

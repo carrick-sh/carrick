@@ -1,0 +1,49 @@
+{
+  "program": "named_pipes",
+  "arch": "aarch64",
+  "program_sha256": "1ab92ff07e500d1ee03bf1d2596015a3e1a662a7a6edc49ee8d28bc298a8bae6",
+  "args": [
+    "root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1144,
+  "stdout_sha256": "c52dbfad4d7988df012719d639c2bb0b8b98c9ffcaa0b3ecb3cc9c236cf8e6af",
+  "stdout": "one opens it to read, and waits:\n  it had its number as it slept 1\n  poll: the reader 0\n  the writer 4\nthe writer goes, and has left bytes:\n  poll 17\n  read 3\n  poll 16\n  read 0\nanother writer comes:\n  poll 0\n  somebody sleeps in read, and it goes: 0\none opens it to write, and waits:\n  poll: the writer 4\nwith O_NONBLOCK:\n  to write, and nobody reads -6\n  to read, and nobody writes\n  poll 0\n  read 0\n  a writer comes\n  poll 0\n  read -11\n  and goes\n  poll 16\n  read 0\nthe reader goes, and bytes are left:\n  poll 12\n  write -32\n  a reader comes back\n  poll 4\n  read 4\nboth ends with one open:\n  poll 5\n  after the last end, read 0\n  somebody has only its path, and a writer -6\n  O_TRUNC 1\n  O_CREAT and O_EXCL -17\nsomebody waits to read, and meanwhile:\n  a writer comes and goes: 0\n  somebody has both ends: 1\n  another reader, and it waits on 1\n  a writer comes by another name 1\n  it's done 1\nits last name goes, and a new pipe gets that name:\n  two meet there, and it waits on 1\n  a signal comes -4\na signal comes to somebody who waits:\n  -4\n  it isn't there any more: a writer -6\n  with SA_RESTART it waits on 1\n  and then a writer comes 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8d7130fc9324dbc3a19c19f2a2d8cc6d39113538e4993c136184e4b5e6a2e21f",
+    "noticed": [
+      23,
+      33,
+      34,
+      35,
+      37,
+      49,
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      124,
+      131,
+      134,
+      135,
+      172,
+      220,
+      222,
+      276
+    ],
+    "unnoticed": []
+  }
+}

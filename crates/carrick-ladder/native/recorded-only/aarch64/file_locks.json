@@ -1,0 +1,43 @@
+{
+  "program": "file_locks",
+  "arch": "aarch64",
+  "program_sha256": "672f319bdd8ab79bb71d77a5d296cbaf296385db69e65c3ed10f88492159d029",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1209,
+  "stdout_sha256": "6cf16dba23b2bf26aa90526d2edda8f5519dabc48999447040eaa72454cb20e9",
+  "stdout": "what it takes:\n  alone 0\n  once more 0\n  nothing -22\n  shared and alone -22\n  only at once or not -22\n  lets go, at once or not 0\n  lets go of nothing 0\n  lets go, and shared -22\nwhat has a lock:\n  a file that is only read 0\n  one that is only written 0\n  only its path -9\n  a folder 0\n  /dev/null 0\n  a file under /proc 0\n  a pipe 0\none has it shared, and a second one waits to be alone:\n  a third one, shared 0\n  the first one lets go, and the second waits on 1\n  the third one lets go 0\n  now a shared one -11\nfrom one kind to the other:\n  to be alone beside a shared one -11\n  has it kept the old one? a third one, alone 0\n  from alone to shared 0\n  and somebody who waited for that 0\nwho has a lock:\n  another number of the same open file 0\n  the first number is closed: another one -11\n  the second one too 0\na child:\n  it ends, and the lock is still there -11\n  it lets go, and a thread of its parent waited 0\nthe number of somebody who waits is closed:\n  it waits on 1\n  then it says 0\n  and a third one gets the lock 0\ntwo threads with one open file:\n  one 0\n  the other 0\na signal comes to somebody who waits:\n  -4\n  with SA_RESTART it waits on 1\n  and gets the lock as the other number is closed 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1b55d97ca0e20a73c26975c654a0515e72652d690ae0c84e9946c10dcdcce1ef",
+    "noticed": [
+      23,
+      32,
+      49,
+      56,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      131,
+      134,
+      135,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

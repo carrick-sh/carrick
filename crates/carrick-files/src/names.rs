@@ -15,8 +15,8 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, HasNames, IfThere, Kind, Look, LookAtChange,
-    LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNode, SeenThere,
-    Stamps, Times, TreeId, WallTime, Whose, wrong,
+    LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
+    SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Map, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
@@ -171,13 +171,16 @@ impl<S: Sys> File<S> {
             kept: Locked::new(kept),
         }
     }
+    fn id(&self, tree: TreeId) -> FileId {
+        FileId {
+            tree,
+            nr: self.nr.0,
+        }
+    }
     /// It needs no lock of the tree.
     pub fn attr<H: Level>(&self, at: &mut At<'_, H>, tree: TreeId, whose: Whose) -> Attr {
         self.kept.with(at, |kept, _| Attr {
-            id: FileId {
-                tree,
-                nr: self.nr.0,
-            },
+            id: self.id(tree),
             kind: self.kind,
             size: 0,
             links: kept.links,
@@ -583,25 +586,26 @@ impl<N: Called, S: Sys> Names<N, S> {
         file.changes(at, |kept| core::mem::swap(&mut kept.notes, &mut notes));
         said
     }
-    /// What a look sees of an entry, or of a name that is free.
+    /// What a look sees of an entry, or of a name that is free. Then it's what will have it.
     fn shows(
         &self,
         at: &mut At<'_, TreeL>,
         folder: &Folder<N, S>,
-        node: Option<(&Opened<S>, HasNames)>,
+        node: Result<(&Opened<S>, HasNames), SeenNew>,
         whose: Whose,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         let attr = folder.itself.file.attr(at, self.id, whose);
         let folder = Some(&attr);
         match node {
-            Some((it, names)) => {
-                self.sees(at, (it.entry, &it.file, names), whose, |at, node| {
-                    let node = Some(node);
-                    look(at, Seen { folder, node })
-                })?
+            Ok((it, names)) => self.sees(at, (it.entry, &it.file, names), whose, |at, node| {
+                let (node, new) = (Some(node), None);
+                look(at, Seen { folder, node, new })
+            })?,
+            Err(new) => {
+                let (node, new) = (None, Some(new));
+                look(at, Seen { folder, node, new })?
             }
-            None => look(at, Seen { folder, node: None })?,
         }
         Ok(())
     }
@@ -640,12 +644,22 @@ impl<N: Called, S: Sys> Names<N, S> {
             let name = needs.as_ref().map(|needs| &needs.name);
             if let Some(entry) = name.and_then(|name| its.names.get(name)) {
                 let names = all.has_names(&entry.is.file);
-                self.shows(at, its, Some((&entry.is, names)), whose, look)?;
+                self.shows(at, its, Ok((&entry.is, names)), whose, look)?;
                 return Ok((Was::There, entry.is.clone()));
             }
             let share = room()?;
-            self.shows(at, its, None, whose, look)?;
-            let new_one = must(needs.take(), "nobody has used it");
+            const UNUSED: &str = "nobody has used it";
+            let file = &must(needs.as_ref(), UNUSED).file;
+            let will_be = SeenNew {
+                file: file.id(self.id),
+                entry: if wrong!(ALookHearsTheEntryBefore) {
+                    EntryNr(all.next_entry.0.wrapping_sub(1))
+                } else {
+                    all.next_entry
+                },
+            };
+            self.shows(at, its, Err(will_be), whose, look)?;
+            let new_one = must(needs.take(), UNUSED);
             new_one.file.changes(at, |kept| kept.share = share);
             Ok((Was::Made, all.adds(at, folder, new_one, new.stamps)))
         })
@@ -722,7 +736,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             };
             let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
             let names = all.has_names(&entry.is.file);
-            self.shows(at, folder, Some((&entry.is, names)), whose, look)?;
+            self.shows(at, folder, Ok((&entry.is, names)), whose, look)?;
             Ok(match what {
                 Aim::Name(..) => Some(entry.is.clone()),
                 Aim::Entry(_) => None,
@@ -741,7 +755,14 @@ impl<N: Called, S: Sys> Names<N, S> {
         let names = all.has_names(file);
         self.sees(at, (entry, file, names), whose, |at, node| {
             let node = Some(node);
-            look(at, Seen { folder: None, node })
+            look(
+                at,
+                Seen {
+                    folder: None,
+                    node,
+                    new: None,
+                },
+            )
         })?;
         Ok(())
     }
@@ -760,7 +781,14 @@ impl<N: Called, S: Sys> Names<N, S> {
             let names = all.has_names(file);
             let change = self.sees(at, (entry, file, names), whose, |at, node| {
                 let node = Some(node);
-                look(at, Seen { folder: None, node })
+                look(
+                    at,
+                    Seen {
+                        folder: None,
+                        node,
+                        new: None,
+                    },
+                )
             })?;
             file.changes(at, |kept| {
                 kept.runnable = change.runnable.unwrap_or(kept.runnable);
@@ -791,7 +819,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             if names == HasNames::Yes && wrong!(AFullFolderIsNotLookedAt) {
                 return Err(ChangeEnd::NotEmpty);
             }
-            self.shows(at, folder, Some((&entry.is, names)), whose, look)?;
+            self.shows(at, folder, Ok((&entry.is, names)), whose, look)?;
             if names == HasNames::Yes {
                 return Err(ChangeEnd::NotEmpty);
             }

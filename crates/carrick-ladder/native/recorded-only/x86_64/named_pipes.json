@@ -1,0 +1,45 @@
+{
+  "program": "named_pipes",
+  "arch": "x86_64",
+  "program_sha256": "485404a6f608ada8909449759fef177e1516124d525216593139ebd05fbbe245",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1144,
+  "stdout_sha256": "c52dbfad4d7988df012719d639c2bb0b8b98c9ffcaa0b3ecb3cc9c236cf8e6af",
+  "stdout": "one opens it to read, and waits:\n  it had its number as it slept 1\n  poll: the reader 0\n  the writer 4\nthe writer goes, and has left bytes:\n  poll 17\n  read 3\n  poll 16\n  read 0\nanother writer comes:\n  poll 0\n  somebody sleeps in read, and it goes: 0\none opens it to write, and waits:\n  poll: the writer 4\nwith O_NONBLOCK:\n  to write, and nobody reads -6\n  to read, and nobody writes\n  poll 0\n  read 0\n  a writer comes\n  poll 0\n  read -11\n  and goes\n  poll 16\n  read 0\nthe reader goes, and bytes are left:\n  poll 12\n  write -32\n  a reader comes back\n  poll 4\n  read 4\nboth ends with one open:\n  poll 5\n  after the last end, read 0\n  somebody has only its path, and a writer -6\n  O_TRUNC 1\n  O_CREAT and O_EXCL -17\nsomebody waits to read, and meanwhile:\n  a writer comes and goes: 0\n  somebody has both ends: 1\n  another reader, and it waits on 1\n  a writer comes by another name 1\n  it's done 1\nits last name goes, and a new pipe gets that name:\n  two meet there, and it waits on 1\n  a signal comes -4\na signal comes to somebody who waits:\n  -4\n  it isn't there any more: a writer -6\n  with SA_RESTART it waits on 1\n  and then a writer comes 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b0c787d12297c3bb9a80434c14e8808a764382520b7a07a62a8baff80e97cc69",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      24,
+      32,
+      39,
+      56,
+      80,
+      202,
+      234,
+      257,
+      259,
+      263,
+      265,
+      271,
+      316
+    ],
+    "unnoticed": []
+  }
+}
