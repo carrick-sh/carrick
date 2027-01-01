@@ -49,7 +49,7 @@ impl<S: Sys> Path<S> {
     /// All but the zero.
     ///
     /// Bare: a path. [`Name`] makes the type of each part.
-    fn names(&self) -> &[u8] {
+    pub(crate) fn names(&self) -> &[u8] {
         let zero = self.0.split_last();
         zero.map_or(&[], |(_, names)| names)
     }

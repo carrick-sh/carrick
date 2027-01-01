@@ -21,6 +21,7 @@ mod files;
 mod folders;
 mod futex;
 mod launch;
+mod links;
 mod linux;
 mod load;
 mod machine;
@@ -72,6 +73,7 @@ carrick_wire::mistakes_of!(
     folders,
     futex,
     launch,
+    links,
     linux,
     load,
     machine,

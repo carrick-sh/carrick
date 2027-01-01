@@ -266,6 +266,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// `linkat` gives the name to what a link leads to, and nobody has asked for that.
+    ASecondNameFollowsALink => ["carrick-linux-abi linkat_follows_only_if_asked" says "linkat with 0x0"];
     /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
     ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
     /// A program asks `fstatat` of a descriptor with a flag that nobody knows, and doesn't hear that. Linux 7.0 is like this, and 6.12
