@@ -1,0 +1,48 @@
+{
+  "program": "mem",
+  "arch": "x86_64",
+  "program_sha256": "e5d6decc3a050b724a0238d83d46ee534209ce7204f476cb77ddd004e4777a77",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 153,
+  "stdout_sha256": "1ce2925222ee2360836ddfe2fc1970d2ff25c5363516f8ee4f5f8650ea2c4a8d",
+  "stdout": "zeros=true\nwritten=7\nstill_there=7\nafter_dontneed=0\nmremap=0x5a 0\nbrk=true\nmlock=0\nmunlock=0\nmunlock_again=0\nmlock_nothing_enomem=true\nmsync=0\nfile=[66]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3f6ddb399f1a3315a94e65e5200a105a37ce19f05ec2d8979c6e679d19216de7",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      12,
+      13,
+      17,
+      25,
+      26,
+      28,
+      77,
+      87,
+      149,
+      150,
+      158
+    ],
+    "unnoticed": [
+      14,
+      131,
+      218
+    ]
+  }
+}

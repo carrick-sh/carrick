@@ -1192,7 +1192,7 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 
 *Files:* `signalfd.rs`, `news.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
 
-- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`; signal descriptors in a set leave this slice: #5693)*. Each process has one gate for this, and it only counts. Whatever comes to the process or to one of its threads counts one up there, in the hold in which it begins to wait, and so does a new set, at the gate of whoever sets it. Whoever watches reads the count, then the set, then looks, and sleeps until the count is higher. A wake says only "look again". So nobody has to know which signal goes to whom. The gate is made at the first look, so a process without a signalfd has none.
+- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`; signal descriptors in a set leave this slice: #5693)*. Each process has one gate for this, and it only counts. Whatever comes to the process or to one of its threads counts one up there, in the hold in which it begins to wait, and so does a new set, at the gate of whoever sets it. Whoever watches reads the count, then looks at the set and the signals in one hold, and sleeps until the count is higher. So a read takes only what the set says when it takes it. A wake says only "look again". So nobody has to know which signal goes to whom. The gate is made at the first look, so a process without a signalfd has none.
 - **It takes a signal as `rt_sigtimedwait` does,** so both are one function. Ignored signals come too, if they are held back *(record)*.
 - **A pidfd is an open file with a reference to what outlives the process (`About`), its family and its number,** and never the number alone. A `Member` would keep the signals and the children too. A stage is there, in a gate: it lives, it has ended, or it has gone (`Stage`). A wait by a pidfd goes by the child's birth, because its number may come back. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
 - **It closes at an `execve`.** Its `read` is EINVAL *(record)*.
@@ -1200,7 +1200,7 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 - **A thread has a stage of its own only if somebody asks for one,** with `PIDFD_THREAD`. The first thread's is its process's, whoever goes on without it *(record: `pidfd_execs`)*.
 - *Built with its models* (`model/exits.rs`). *Tests:* `a_pidfd_is_no_number`, `a_watched_end_is_a_short_hold`, `pidfds_go_with_their_feature`, and the programs `pidfd_open`, `pidfd_wakes`, `pidfd_execs`, `clone pidfd`, `clone3 pidfd`, `clone3pidfdsig` and `first_thread pidfd`.
 
-**It has a page** (#5400). That had two gates, one for the process and one for each thread. One is enough: a watcher looks anew after each wake in any case. It wakes once more for a signal to another thread, and in return a signal counts at one place. All that sleep there wake in one hold, as at an eventfd. *Model:* `signalfds`. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalComesUnshown`, `ANewSetTellsNobody`, `TheSetIsReadBeforeTheCount`, `ASignalIsReadAndStays`, `APidfdIsANumber`.
+**It has a page** (#5400). That had two gates, one for the process and one for each thread. One is enough: a watcher looks anew after each wake in any case. It wakes once more for a signal to another thread, and in return a signal counts at one place. All that sleep there wake in one hold, as at an eventfd. *Model:* `signalfds`. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalComesUnshown`, `ANewSetTellsNobody`, `TheSetIsReadBeforeTheHold`, `ASignalIsReadAndStays`, `APidfdIsANumber`.
 
 ### 5.10 The files under `/proc` that the list opens
 
@@ -1333,7 +1333,7 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 | Held | Taken under it | By whom |
 |---|---|---|
 | `FamilyL` 30 | `SignalsL` 40, `ObjectL` 60 | a child's end, a stop's news: the state, then the parent's gate |
-| `SignalsL` 40 | `ObjectL` 60 | a signal that a signalfd shows |
+| `SignalsL` 40 | `ObjectL` 60 | a signal that a signalfd shows, and whoever looks for one and reads the set of it |
 | `SignalsL` 40 | `WatchL` 55, then `TimerL` 85 | whoever clears SIGALRM's bit, and sets the timer again in the same hold |
 | `SizeL` 12 | `LayoutL` and what a copy needs | the events go out to the program |
 | `SizeL` 12 | `WatchL` 55, `ObjectL` 60 | whoever takes events, ADD, MOD, DEL; a pipe's turn that changes its marks |

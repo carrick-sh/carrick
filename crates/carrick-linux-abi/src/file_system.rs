@@ -2,7 +2,7 @@
 use crate::{Device, Programs};
 use carrick_arch::PAGE;
 use carrick_wire::{laid_out, low_half, record, wrong};
-use core::mem::offset_of;
+use core::{ffi::CStr, mem::offset_of};
 
 /// One of them.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +46,51 @@ impl FileSystemKind {
             FileSystemKind::Devices | FileSystemKind::Memory => 0x0102_1994,
             FileSystemKind::Proc => 0x9fa0,
         }
+    }
+    /// What the lists of all mounts call it: filesystems(5). An image is no file system of Linux's, and so its name is nobody's either.
+    pub const fn name(self) -> &'static CStr {
+        match self {
+            FileSystemKind::Image => c"carrick",
+            FileSystemKind::Pipes => c"pipefs",
+            FileSystemKind::Devices | FileSystemKind::Memory => c"tmpfs",
+            FileSystemKind::Proc => c"proc",
+        }
+    }
+    /// `f_flags`, but for the one that says that they are there.
+    ///
+    /// Bare: only a program reads them.
+    fn flags(self, programs: Programs) -> u64 {
+        match self {
+            FileSystemKind::Image if !wrong!(AnImageCanBeWritten) => {
+                Statfs::READ_ONLY | Statfs::NO_ACCESS_TIMES
+            }
+            // As Docker mounts one.
+            FileSystemKind::Memory => {
+                let all = Statfs::NO_SUID | Statfs::NO_DEVICES | Statfs::ACCESS_TIMES_SOMETIMES;
+                match programs {
+                    Programs::NeverRun if !wrong!(StatfsForgetsNoexec) => all | Statfs::NO_PROGRAMS,
+                    Programs::NeverRun | Programs::MayRun => all,
+                }
+            }
+            FileSystemKind::Devices if !wrong!(NoDeviceOpensInDev) => {
+                Statfs::NO_SUID | Statfs::ACCESS_TIMES_SOMETIMES
+            }
+            FileSystemKind::Devices => Statfs::NO_SUID | Statfs::NO_DEVICES,
+            FileSystemKind::Image | FileSystemKind::Pipes | FileSystemKind::Proc => 0,
+        }
+    }
+    /// The same flags as words, in the order in which Linux writes them: mount(8). Whether somebody may write there isn't among them.
+    pub fn words(self, programs: Programs) -> impl Iterator<Item = &'static CStr> {
+        let flags = self.flags(programs);
+        let all = [
+            (Statfs::NO_SUID, c"nosuid"),
+            (Statfs::NO_DEVICES, c"nodev"),
+            (Statfs::NO_PROGRAMS, c"noexec"),
+            (Statfs::NO_ACCESS_TIMES, c"noatime"),
+            (Statfs::ACCESS_TIMES_SOMETIMES, c"relatime"),
+        ];
+        let its = all.into_iter().filter(move |(flag, _)| flags & flag != 0);
+        its.map(|(_, word)| word)
     }
 }
 record! {
@@ -93,23 +138,7 @@ impl Statfs {
 impl From<FileSystem> for Statfs {
     fn from(its: FileSystem) -> Statfs {
         const BLOCK: u64 = PAGE as u64;
-        let of_an_image = Statfs::READ_ONLY | Statfs::NO_ACCESS_TIMES;
-        let flags = match its.kind {
-            FileSystemKind::Image if !wrong!(AnImageCanBeWritten) => of_an_image,
-            // As Docker mounts one.
-            FileSystemKind::Memory => {
-                let all = Statfs::NO_SUID | Statfs::NO_DEVICES | Statfs::ACCESS_TIMES_SOMETIMES;
-                match its.programs {
-                    Programs::NeverRun if !wrong!(StatfsForgetsNoexec) => all | Statfs::NO_PROGRAMS,
-                    Programs::NeverRun | Programs::MayRun => all,
-                }
-            }
-            FileSystemKind::Devices if !wrong!(NoDeviceOpensInDev) => {
-                Statfs::NO_SUID | Statfs::ACCESS_TIMES_SOMETIMES
-            }
-            FileSystemKind::Devices => Statfs::NO_SUID | Statfs::NO_DEVICES,
-            FileSystemKind::Image | FileSystemKind::Pipes | FileSystemKind::Proc => 0,
-        };
+        let flags = its.kind.flags(its.programs);
         // No more than whole ones, or a program would be told of room that it can't have.
         let free = its.free / BLOCK;
         let Device(id) = its.device;

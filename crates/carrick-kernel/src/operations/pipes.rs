@@ -5,7 +5,7 @@ use crate::operations::By;
 use crate::{
     AllIdle, Finding, StreamEnd,
     lookout::{Awaits, Entry, Kind, Sight, There},
-    pipe::{self, Begins, Counts, End, Moved, Reader, Seen, Sees, Writer},
+    pipe::{self, Begins, Counts, End, Moved, Others, Reader, Seen, Sees, View, Writer},
 };
 use carrick_mem::{Ref, Sys, TakeError};
 #[cfg(carrick_planted)]
@@ -118,13 +118,11 @@ impl From<Moved> for Tried {
 /// The try of a read of 0 bytes. It takes none, and is over once some are there. Somebody else may have them by the time that the program hears
 /// of it.
 fn looks_for_bytes<S: Sys>(from: &Reader<S>, at: &mut At<'_, Top>) -> Moved {
-    let Seen {
-        there, others_gone, ..
-    } = from.look(at);
+    let View { there, others, .. } = from.look(at);
     let end = match there {
         // Before the end: the last bytes may still be there when nobody writes any more.
         There::Something => End::Done,
-        There::Nothing if others_gone => End::NobodyWrites,
+        There::Nothing if others != Others::There => End::NobodyWrites,
         There::Nothing => End::WouldWait,
     };
     Moved { bytes: 0, end }

@@ -870,7 +870,7 @@ pub enum SoFar {
     Done,
     /// There is nothing more at the moment.
     NotYet,
-    /// The other side has gone.
+    /// Nobody is at the other side: it has gone, or nobody has come there yet.
     NobodyIsThere,
     Failed(Failed),
     /// The thread that has tried has to go.

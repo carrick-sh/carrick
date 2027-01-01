@@ -1,0 +1,39 @@
+{
+  "program": "list_and_change",
+  "arch": "x86_64",
+  "program_sha256": "771ee19b1768ed5059503551a557f85460e1ef7b1e0481213e7f5167680be03f",
+  "args": [
+    "root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 479,
+  "stdout_sha256": "c2f100ab8e36eb544ba18a614034c047ca089b1ac4da802245b3cfae40235c99",
+  "stdout": "each name that comes is renamed:\n  it ends 1\n  files shown once by their first name 16\na file is made, and one goes:\n  all others are shown once 1\n  anew: the one that was made 1\n  anew: the one that was removed 0\n  anew: all others are shown once 1\nits working folder is moved and removed:\n  moved: .. is the new one 1\n  removed: .. is the new one 1\n  removed: .. is the first one 0\n  removed: ../.. is the first one 1\n  make a file by .. 1\n  chdir to .. 0\n  . is the new one 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a6c9c86b130b3aed50b245b5ed34db75e3cb7e81bb2506dc826c3f9a297742b9",
+    "noticed": [
+      1,
+      3,
+      8,
+      80,
+      217,
+      257,
+      258,
+      262,
+      263,
+      316
+    ],
+    "unnoticed": []
+  }
+}

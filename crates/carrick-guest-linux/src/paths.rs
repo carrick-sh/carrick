@@ -17,7 +17,7 @@ use crate::{
 use carrick_files::{Attr, BadName, FileEnd, Kind, Name, Writable};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
-use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo, Umask};
+use carrick_linux_abi::{Errno, FileKind, FileSystemKind, LONGEST_PATH, Mode, RelativeTo, Umask};
 use carrick_mem::{Array, Bytes, NoMemory, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{check, must, stop, wrong};
@@ -52,6 +52,24 @@ impl<S: Sys> Path<S> {
     fn names(&self) -> &[u8] {
         let zero = self.0.split_last();
         zero.map_or(&[], |(_, names)| names)
+    }
+    /// All before its last name, that name, and whether there's a slash behind it.
+    ///
+    /// Bare: a path.
+    fn last_name(&self) -> (&[u8], LastName<'_>, Wants) {
+        let all = self.names();
+        let Some(left) = Left::<S>::of(Words::Path(all)) else {
+            return (all, LastName::Root, Wants::AFolder);
+        };
+        let (names, wants) = (must(all.get(..left.end), "it ends there"), left.wants());
+        let slash = names.iter().rposition(|byte| *byte == b'/');
+        let (before, name) = names.split_at(slash.map_or(0, |slash| slash.saturating_add(1)));
+        let name = match name {
+            b"." => LastName::Itself,
+            b".." => LastName::Above,
+            name => LastName::Name(name),
+        };
+        (before, name, wants)
     }
     /// As whoever gave it wrote it.
     pub(crate) fn text(&self) -> &CStr {
@@ -101,24 +119,57 @@ pub(crate) struct There<S: Sys> {
     pub(crate) place: Place<S>,
     pub(crate) attr: Attr,
 }
-/// Where a path leads. The folder is there, or nobody would have one of these. Slice 6 needs it too, and the last name, to
-/// make something new.
+/// A name that nothing has, and the folder that it would be in. Whoever makes something there may still find that somebody else was faster.
+pub(crate) struct Free<S: Sys> {
+    pub(crate) folder: Place<S>,
+    name: Bytes<S>,
+}
+impl<S: Sys> Free<S> {
+    pub(crate) fn name(&self) -> Name<'_> {
+        must(Name::new(&self.name).ok(), "the walk has asked for it")
+    }
+}
+/// What has the last name of a path.
+pub(crate) enum To<S: Sys> {
+    There(There<S>),
+    /// Nothing has it, and somebody may want to [make](Last::Make) it.
+    Free(Free<S>),
+    Nothing,
+}
+/// Whether a device opens in this mount. Docker mounts each tree in memory so that none does, but for `/dev` itself: mount(2), `MS_NODEV`. `statfs` says so
+/// too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Devices {
+    Open,
+    Never,
+}
+/// Where a path leads. The folder is there, or nobody would have one of these.
 pub(crate) struct Found<S: Sys> {
-    /// What has the last name, if anything has.
-    pub(crate) there: Option<There<S>>,
+    pub(crate) to: To<S>,
     /// Whether the target mount permits writes.
     pub(crate) writable: Writable,
+    pub(crate) devices: Devices,
     /// Whether files can be made in the last folder.
     pub(crate) makes_files: bool,
     /// A folder, if it ended with a slash, or a link at its end did.
     pub(crate) wants: Wants,
 }
 impl<S: Sys> Found<S> {
+    /// What kind of thing has the last name, if anything has.
+    pub(crate) fn kind(&self) -> Option<Kind> {
+        match &self.to {
+            To::There(there) => Some(there.attr.kind),
+            To::Free(_) | To::Nothing => None,
+        }
+    }
     /// For whoever wants what is there. ENOENT if nothing is, and ENOTDIR if there's a slash behind something else than a
     /// folder.
     pub(crate) fn there(self) -> Result<There<S>, Errno> {
-        what_is(self.there.as_ref().map(|there| there.attr.kind), self.wants)?;
-        self.there.ok_or(Errno::ENOENT)
+        what_is(self.kind(), self.wants)?;
+        match self.to {
+            To::There(there) => Ok(there),
+            To::Free(_) | To::Nothing => Err(Errno::ENOENT),
+        }
     }
 }
 pub(crate) fn what_is(there: Option<Kind>, wants: Wants) -> Result<Kind, Errno> {
@@ -280,7 +331,7 @@ pub(crate) fn walk<S: Sys>(
     path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, WalkEnd> {
-    walk_inner(by, mounts, from, path, last, None)
+    walk_inner(by, mounts, from, path.names(), last, None)
 }
 
 /// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
@@ -297,8 +348,8 @@ pub(crate) fn walk_way<S: Sys>(
 ) -> Result<Found<S>, WalkEnd> {
     let root = from.root.clone();
     let mut step = None;
-    let found = walk_inner(by, mounts, from, path, last, Some(&mut step))?;
-    if found.there.is_some()
+    let found = walk_inner(by, mounts, from, path.names(), last, Some(&mut step))?;
+    if found.kind().is_some()
         && let Some(step) = step
     {
         *exe = Some(build_way(by, mounts, root, step)?);
@@ -369,11 +420,71 @@ fn record_last_step<S: Sys>(
     Ok(())
 }
 
+/// The last name of a path that leads to a folder's name, and not to what has it.
+pub(crate) enum LastName<'p> {
+    Name(
+        /// Bare: whoever needs it asks whether it can be a [`Name`]. Linux says at a place of its own, for each call, that it's too long.
+        &'p [u8],
+    ),
+    /// `.`
+    Itself,
+    /// `..`
+    Above,
+    /// There are only slashes.
+    Root,
+}
+/// For a call that makes a name or takes one away. **A link at the end is never followed,** not even with a slash behind it *(asked: `mkdir`, `rmdir`,
+/// `unlink`)*.
+pub(crate) struct ToAName<'p, S: Sys> {
+    pub(crate) folder: Place<S>,
+    pub(crate) name: LastName<'p>,
+    pub(crate) wants: Wants,
+}
+/// Only the folder is walked to. What the name is in there, nobody has asked yet.
+#[inline(never)]
+pub(crate) fn find_name<'p, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: RelativeTo,
+    path: &'p Path<S>,
+) -> Result<ToAName<'p, S>, Early> {
+    let (before, name, wants) = path.last_name();
+    let from = begin(cx, me, to, path)?;
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    let by = &mut Steps::new(cx, me);
+    let folder = find_folder(by, &mounts, from, before);
+    Ok(ToAName {
+        folder: folder.map_err(|why| walk_end(cx, me, why))?,
+        name,
+        wants,
+    })
+}
+/// A folder in which somebody may look for a name.
+///
+/// Bare: the beginning of a path.
+#[inline(never)]
+fn find_folder<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
+    before: &[u8],
+) -> Result<Place<S>, WalkEnd> {
+    let found = walk_inner(by, mounts, from, before, Last::Follow, None)?;
+    let there = found.there()?;
+    if there.attr.kind != Kind::Folder {
+        return Err(Errno::ENOTDIR.into());
+    }
+    may(Who::Root, &there.attr, Wanted::RUN)?;
+    Ok(there.place)
+}
+
+/// Bare: a path, or its beginning.
+#[inline(never)]
 fn walk_inner<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
     from: Location<S>,
-    path: &Path<S>,
+    path: &[u8],
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
@@ -401,48 +512,63 @@ struct Walk<'p, 'm, S: Sys> {
     step: Option<&'m mut Option<LastStep<S>>>,
 }
 impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
+    /// Bare: a path, or its beginning. An empty one is where the walk begins.
     #[inline(never)]
     fn begins(
         by: &mut impl Loader<S>,
         (mounts, Location { root, folder }): (&'m Mounts<S>, Location<S>),
-        path: &'p Path<S>,
+        path: &'p [u8],
         last: Last,
         step: Option<&'m mut Option<LastStep<S>>>,
     ) -> Result<Self, WalkEnd> {
-        let place = if path.is_absolute() {
+        let place = if path.starts_with(b"/") {
             root.clone()
         } else {
             folder
         };
         let attr = place.attr_by(by)?;
-        let mut walk = Walk {
+        let mut texts = Array::new();
+        by.with(|at, _| goes_by(&mut texts, at, Words::Path(path)))?;
+        Ok(Walk {
             mounts,
             root,
             here: There { place, attr },
-            texts: Array::new(),
+            texts,
             last,
             links: 0,
             wants: Wants::Anything,
             step,
-        };
-        by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
-        Ok(walk)
+        })
     }
     /// Goes all of it.
     #[inline(never)]
     fn ends(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
-        let there = match self.goes_on(by)? {
-            End::Here => {
-                (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
-                true
-            }
-            End::Nothing => false,
+        let end = self.goes_on(by)?;
+        if matches!(end, End::Here) {
+            (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
+        }
+        let writable = self.mounts.writable(&self.here.place);
+        let makes_files = self.here.place.can().makes.files;
+        let is = self.mounts.kind_of(&self.here.place).is;
+        let devices = if is == FileSystemKind::Memory && !wrong!(ADeviceOpensAnywhere) {
+            Devices::Never
+        } else {
+            Devices::Open
+        };
+        let to = match end {
+            End::Here => To::There(self.here),
+            End::Free(name) => To::Free(Free {
+                folder: self.here.place,
+                name,
+            }),
+            End::Nothing => To::Nothing,
         };
         Ok(Found {
-            writable: self.mounts.writable(&self.here.place),
-            makes_files: self.here.place.makes_files(),
+            to,
+            writable,
+            devices,
+            makes_files,
             wants: self.wants,
-            there: there.then_some(self.here),
         })
     }
     /// Only for a mistake: the root of all, out of the process's own.
@@ -465,14 +591,17 @@ struct Left<'p, S: Sys> {
     end: usize,
 }
 enum Words<'p, S: Sys> {
-    Path(&'p Path<S>),
+    Path(
+        /// Bare: a path. [`Name`] makes the type of each part.
+        &'p [u8],
+    ),
     Link(Bytes<S>),
 }
 impl<S: Sys> Words<'_, S> {
     /// Bare: a path. [`Name`] makes the type of each part.
     fn all(&self) -> &[u8] {
         match self {
-            Words::Path(path) => path.names(),
+            Words::Path(path) => path,
             Words::Link(way) => way,
         }
     }
@@ -505,20 +634,34 @@ impl<'p, S: Sys> Left<'p, S> {
     }
 }
 /// What a walk has come to. Where that is, it knows itself: [`Walk::here`] is large, and each copy would lie on a small stack.
-enum One {
+enum One<S: Sys> {
     Name,
     Link,
-    End(End),
+    End(End<S>),
 }
-enum End {
+enum End<S: Sys> {
     /// The way ends here.
     Here,
     /// Its last name isn't in the folder here.
     Nothing,
+    /// The same, and somebody wants to make that one.
+    Free(Bytes<S>),
+}
+/// One more text, if it has a name.
+fn goes_by<'p, S: Sys>(
+    texts: &mut Array<Left<'p, S>, S>,
+    at: &mut At<'_, Top>,
+    text: Words<'p, S>,
+) -> Result<(), WalkEnd> {
+    if let Some(left) = Left::of(text) {
+        texts.reserve(at, 1)?;
+        must(texts.push(left).ok(), "there is room for it")
+    }
+    Ok(())
 }
 impl<'p, S: Sys> Walk<'p, '_, S> {
     /// Until no name is left, or a last one that isn't there.
-    fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End, WalkEnd> {
+    fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End<S>, WalkEnd> {
         loop {
             let cost = match self.one_name(by)? {
                 One::End(end) => return Ok(end),
@@ -533,15 +676,8 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             }
         }
     }
-    fn goes_by(&mut self, at: &mut At<'_, Top>, text: Words<'p, S>) -> Result<(), WalkEnd> {
-        if let Some(left) = Left::of(text) {
-            self.texts.reserve(at, 1)?;
-            must(self.texts.push(left).ok(), "there is room for it")
-        }
-        Ok(())
-    }
     /// One name, or the end if none is left.
-    fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One, WalkEnd> {
+    fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One<S>, WalkEnd> {
         let Some(text) = self.texts.last() else {
             return Ok(One::End(End::Here));
         };
@@ -570,8 +706,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
                     if !is_last {
                         return Err(Errno::ENOENT.into());
                     }
+                    let end = self.comes_to_nothing(by, name);
                     self.passes(behind);
-                    return Ok(One::End(End::Nothing));
+                    return end;
                 }
                 if is_last && let Some(slot) = self.step.as_deref_mut() {
                     record_last_step(by, slot, &self.here.place, name)?;
@@ -585,8 +722,16 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             None => Ok(One::Name),
         }
     }
+    /// Nothing has the last name.
+    #[inline(never)]
+    fn comes_to_nothing(&self, by: &mut impl Loader<S>, name: Name<'_>) -> Result<One<S>, WalkEnd> {
+        Ok(One::End(match self.last {
+            Last::Make { .. } => End::Free(by.with(|at, _| Bytes::new(at, name.bytes()))?),
+            Last::Follow | Last::Itself => End::Nothing,
+        }))
+    }
     /// The name before led there.
-    fn comes_to(&mut self, by: &mut impl Loader<S>, place: Place<S>) -> Result<One, WalkEnd> {
+    fn comes_to(&mut self, by: &mut impl Loader<S>, place: Place<S>) -> Result<One<S>, WalkEnd> {
         let attr = place.attr_by(by)?;
         let goes_on = !self.texts.is_empty() || self.wants == Wants::AFolder;
         if attr.kind == Kind::Link && (goes_on || self.last.follows()) {
@@ -612,7 +757,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         }
     }
     /// A link's own folder is where its way begins, unless that begins with a slash.
-    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<One, WalkEnd> {
+    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<One<S>, WalkEnd> {
         self.links = self.links.saturating_add(1);
         let one_more = u32::from(wrong!(FortyOneLinks));
         if self.links > MOST_LINKS.saturating_add(one_more) {
@@ -648,12 +793,12 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             self.here.attr = root.attr_by(by)?;
             self.here.place = root
         }
-        by.with(|at, _| self.goes_by(at, Words::Link(way)))?;
+        by.with(|at, _| goes_by(&mut self.texts, at, Words::Link(way)))?;
         Ok(One::Link)
     }
 }
 /// A path has no zeros, and neither has a link's way. So a part of it can only be too long.
-fn no_name(why: BadName) -> Errno {
+pub(crate) fn no_name(why: BadName) -> Errno {
     match why {
         BadName::TooLong => Errno::ENAMETOOLONG,
         BadName::Empty | BadName::Dots | BadName::HasSlash | BadName::HasZero => {
@@ -708,9 +853,14 @@ impl<S: Sys> Clone for Location<S> {
 /// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
 pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
 struct Now<S: Sys> {
+    /// So many processes stand in it: [`OfProcess::comes`] and [`OfProcess::leaves`].
+    ///
+    /// Bare: a count of processes.
+    processes: usize,
     /// The container's table, which never changes. `None` until the [first thread has made it](crate::mounting), before its program begins.
     mounts: Option<Ref<Mounts<S>>>,
-    location: Location<S>,
+    /// `None` once the last process has left.
+    location: Option<Location<S>>,
     mask: Umask,
 }
 impl<S: Sys> Law for Now<S> {
@@ -728,11 +878,28 @@ pub(crate) enum Stands {
     /// Its parent's, from now on: `CLONE_FS`.
     WithItsParent,
 }
+/// Nobody asks where a process is once all of its threads have gone.
+const GONE: &str = "a process is somewhere until it ends";
 /// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
     stand: Ref<Stand<S>>,
+    counts: Locked<Counts, ObjectL, S>,
+}
+/// Whether this process is one of those that [stand there](Now::processes). Only the process itself knows, and not its family: a child may never have
+/// begun, and then nobody else can say for it that it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counts {
+    No,
+    Yes,
+}
+impl Law for Counts {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
+    fn at(stand: Ref<Stand<S>>) -> Self {
+        let counts = Locked::new(Counts::No);
+        OfProcess { stand, counts }
+    }
     /// In the root, with the usual umask. Nothing is mounted yet, and until [`sees`](OfProcess::sees) nobody may ask for a mount.
     pub(crate) fn new(
         at: &mut At<'_, Top>,
@@ -741,12 +908,13 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<OfProcess<S>, TakeError> {
         let folder = root.clone();
         let now = Now {
+            processes: 0,
             mounts: None,
-            location: Location { root, folder },
+            location: Some(Location { root, folder }),
             mask: Umask::USUAL,
         };
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
-        Ok(OfProcess { stand })
+        Ok(Self::at(stand))
     }
     /// From now on these are its mounts. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
     /// finished.
@@ -761,11 +929,19 @@ impl<S: Sys> OfProcess<S> {
         pool: &'static Pool<Stand<S>>,
         stands: Stands,
     ) -> Result<OfProcess<S>, TakeError> {
-        let stand = match stands {
-            Stands::WithItsParent if !wrong!(CloneFsIsForgotten) => self.stand.clone(),
-            Stands::ByItself if wrong!(EveryChildStandsWithItsParent) => self.stand.clone(),
-            Stands::WithItsParent | Stands::ByItself => {
+        let shares = match stands {
+            Stands::WithItsParent => !wrong!(CloneFsIsForgotten),
+            Stands::ByItself => wrong!(EveryChildStandsWithItsParent),
+        };
+        let stand = match shares {
+            true => self.stand.clone(),
+            false => {
                 let mut now = self.stand.0.with(at, |now, _| Now {
+                    processes: if wrong!(ACopyIsCountedTwice) {
+                        now.processes
+                    } else {
+                        0
+                    },
                     mounts: now.mounts.clone(),
                     location: now.location.clone(),
                     mask: now.mask,
@@ -776,7 +952,16 @@ impl<S: Sys> OfProcess<S> {
                 Ref::new(at, pool, Stand(Locked::new(now)))?
             }
         };
-        Ok(OfProcess { stand })
+        Ok(Self::at(stand))
+    }
+    /// The process stands here from now on. Only its object can take that back, so it has to be there: if there's no memory for that, nobody would.
+    pub(crate) fn comes(&self, at: &mut At<'_, Top>) {
+        self.counts.with(at, |counts, _| *counts = Counts::Yes);
+        (self.stand.0).with(at, |now, _| {
+            if now.processes == 0 || !wrong!(ASharedFolderCountsOnce) {
+                now.processes = now.processes.saturating_add(1)
+            }
+        })
     }
     pub(crate) fn mounts<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Mounts<S>> {
         let mounts = (self.stand.0).with(at, |now, _| now.mounts.clone());
@@ -784,11 +969,35 @@ impl<S: Sys> OfProcess<S> {
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
     pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {
-        self.stand.0.with(at, |now, _| now.location.clone())
+        let location = self.stand.0.with(at, |now, _| now.location.clone());
+        must(location, GONE)
+    }
+    /// What it takes off the rights of a new file now.
+    pub(crate) fn mask<H: Level>(&self, at: &mut At<'_, H>) -> Umask {
+        self.stand.0.with(at, |now, _| now.mask)
     }
     pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Place<S>) {
         // The old one goes once the lock is open.
-        let _old = (self.stand.0).with(at, |now, _| replace(&mut now.location.folder, folder));
+        let _old = (self.stand.0).with(at, |now, _| {
+            let location = must(now.location.as_mut(), GONE);
+            replace(&mut location.folder, folder)
+        });
+    }
+    /// The process has come to its end, and the last one lets go of the folder and of the mounts. A removed folder keeps the one that it was in, and a tree in
+    /// memory may have a great many names. Both [end in parts](carrick_kernel::finishes), and only a thread can finish that. So it has to happen while the last
+    /// one is there, and not when this object goes.
+    ///
+    /// Whoever never was a process leaves when its object goes, and beside it stands the one that wanted it. For all others that comes a second time, and is
+    /// nothing any more.
+    pub(crate) fn leaves<H: Level>(&self, at: &mut At<'_, H>) {
+        if (self.counts).with(at, |counts, _| replace(counts, Counts::No)) == Counts::No {
+            return;
+        }
+        let _all = (self.stand.0).with(at, |now, _| {
+            now.processes = now.processes.saturating_sub(1);
+            let is_last = now.processes == 0 || wrong!(TheFirstToEndTakesTheFolder);
+            is_last.then(|| (now.location.take(), now.mounts.take()))
+        });
     }
 }
 arguments! {
