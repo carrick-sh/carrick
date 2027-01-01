@@ -21,8 +21,6 @@ pub struct Tally<S: Sys> {
     threads: S::U64,
 }
 /// So many threads and processes may a container have together, and never none at all.
-///
-/// Bare: a count of both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MostThreads(NonZeroU32);
 impl MostThreads {
