@@ -195,6 +195,7 @@ pub const RUN: [Part; 13] = [
     Part {
         files: &[
             ladder("asked"),
+            ladder("any_calls"),
             ladder("copies"),
             ladder("exec"),
             ladder("killed_calls"),
@@ -362,6 +363,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fake_linux"),
     ladder("fake_lookout"),
     ladder("fake_memory"),
+    ladder("fake_names"),
     ladder("fake_operations"),
     ladder("fake_pipe"),
     ladder("fake_programs"),
@@ -385,9 +387,11 @@ pub const NO_MACHINE: &[TestFile] = &[
     // The job `only-builds-arm64` runs it there.
     ladder("only_builds"),
     ladder("plant"),
+    ladder("reasons"),
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),
+    ladder("stumble_script"),
     ladder("to_facts"),
     ladder("tiers"),
     ladder("workflows"),
