@@ -232,6 +232,12 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_begins_again::ships::a_stop_beside_the_first_listen" says "a stop came early, and it listens on",
         "carrick-net a_listener_begins_again::many::a_close_beside_the_first_listen" says "a thread sleeps for ever",
         "carrick-net a_listener_begins_again::ships::a_close_beside_the_first_listen" says "a thread sleeps for ever"];
+    /// A client is the first one in the queue, and the `listen` hasn't returned yet. Whoever hears of it accepts, and hears that the socket doesn't listen.
+    OnlyTheListenOpensTheQueue => [
+        "carrick-net a_listener_begins_again::many::a_watcher_beside_the_first_listen" says "somebody is there, so it listens",
+        "carrick-net a_listener_begins_again::ships::a_watcher_beside_the_first_listen" says "somebody is there, so it listens"];
+    /// A server stops and then closes, both before its `listen` has returned. That one only stops it, and the port stays taken.
+    AStopHidesALaterClose => ["carrick-ladder listeners::a_close_after_a_stop_before_the_listen" says "somebody has closed it, and it only stops"];
     /// A thread accepts in the middle of a `listen`. It looks again and again, and sleeps only once that has gone on.
     AnAcceptWaitsBeforeTheListen => [
         "carrick-net a_listener_begins_again::many::a_close_beside_the_first_listen" says "Model exceeded maximum number of branches",

@@ -1,6 +1,6 @@
 //! A socket stops listening, and begins again or connects: `shutdown`, and then `listen` or `connect`. Each listener is a new one, with the same face.
 use super::{
-    Phase,
+    Phase, Shows,
     a_listener_goes::{come, is_whole},
     listener::{Began, CantListen, IfFull, No},
     server::{Close, Fate, Here, Server, all, closes, fate, goes_back, looks, most, this},
@@ -20,6 +20,7 @@ carrick_kernel::scenarios! {
     a_late_word_beside_the_next_listener = a_late_word::<SHIPS>, None, None;
     a_listener_after_a_refused_connect = after_a_refused_connect::<SHIPS>, None, None;
     a_client_beside_the_first_listen = a_client_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
+    a_watcher_beside_the_first_listen = a_watcher_beside_the_first_listen::<SHIPS>, Some(2), Some(2);
     a_stop_beside_the_first_listen = a_stop_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
     a_close_beside_the_first_listen = a_close_beside_the_first_listen::<SHIPS>, Some(1), Some(2);
     a_connect_after_a_stop = a_connect_after_a_stop::<SHIPS>, None, None;
@@ -163,6 +164,28 @@ fn a_client_beside_the_first_listen<const SHIPS: bool>() {
         join_all::<SHIPS>();
         server.says_what_is_there();
         goes_back::<SHIPS>(face);
+        here.stops(server)
+    })
+}
+/// Somebody has watched the socket since before its `listen`, and is told once. Whoever hears that somebody is there gets that one.
+fn a_watcher_beside_the_first_listen<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (client, later) = (here.client(), here.client());
+        let bound = here.binds_with(here.face(), this(), most(2));
+        let (server, mut heard) = (bound.server.clone(), looks(&bound.server.face));
+        here.beside(move |here| {
+            let somebody = |it: Shows| it.bytes == There::Something;
+            here.hears(1, &server.face, somebody, &mut heard);
+            let it = server.accepts_at_once();
+            let it = it.expect("somebody is there, so it listens");
+            closes(it.expect("nobody else accepts"));
+            goes_back::<SHIPS>(server)
+        });
+        here.beside(move |here| drop(here.connects(client, IfFull::SaysSo)));
+        let server = here.begins(bound).expect("nobody else listens");
+        // The first one may have come too early, and found nobody.
+        drop(here.connects(later, IfFull::SaysSo).expect("it listens"));
+        join_all::<SHIPS>();
         here.stops(server)
     })
 }
