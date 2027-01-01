@@ -248,6 +248,11 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_begins_again::ships::a_watcher_beside_the_first_listen" says "somebody is there, and an accept hears"];
     /// A server stops and then closes, both before its `listen` has returned. That one only stops it, and the port stays taken.
     AStopHidesALaterClose => ["carrick-ladder listeners::a_close_after_a_stop_before_the_listen" says "somebody has closed it, and it only stops"];
+    /// The other way round: a close, and then a stop. The `listen` only stops it, and the port stays taken.
+    AStopTakesACloseBack => ["carrick-ladder listeners::a_stop_after_a_close_before_the_listen" says "somebody has closed it, and it only stops"];
+    /// An accept takes the only one in the queue and lets in the next one from the door. The face says that nobody is there, and a `poll` sleeps beside a
+    /// client.
+    WhoeverIsLetInIsNoNews => ["carrick-ladder listeners::whoever_is_let_in_shows" says "the one from the door is there now"];
     /// An accept has just taken one and let in the next one, and the server stops. The accept tells the face last, and the socket says for ever that somebody
     /// is there.
     TheEndOfAQueueIsNoChange => [
