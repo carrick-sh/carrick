@@ -1,7 +1,7 @@
 //! A listener ends, and each client hears of one end.
 use super::{
     listeners::{Close, Direction, IfFull, No, Phase, Shows, Stands, Stood, Way},
-    server::{Here, Server, all, most, this},
+    server::{Face, Here, Server, all, most, this},
 };
 use carrick_kernel::model::{
     machine::join_all,
@@ -24,6 +24,10 @@ carrick_kernel::scenarios! {
     a_close_ends_two_accepts = a_close_ends_two::<SHIPS>, Some(2), Some(2);
     who_ends_it_stands_at_its_door = who_ends_it::<SHIPS>, None, None;
     two_wait_at_one_face = two_wait_at_one_face::<SHIPS>, Some(2), Some(2);
+    a_watcher_of_the_listener = a_watcher_of_the_listener::<SHIPS>, None, None;
+    a_watcher_at_the_door = a_watcher_at_the_door::<SHIPS>, None, None;
+    a_client_sleeps_at_the_door = a_client_sleeps_at_the_door::<SHIPS>, None, None;
+    an_old_end_beside_the_next_connect = an_old_end::<SHIPS>, None, None;
     one_address_beside_all = one_address_beside_all::<SHIPS>, None, None;
 }
 
@@ -315,5 +319,76 @@ fn two_wait_at_one_face<const SHIPS: bool>() {
         here.is_free(this());
         assert_eq!(fate(&way), Fate::Breaks);
         drop((way, stands))
+    })
+}
+/// Somebody watches from before the end, and hears of it. He has heard all that was before.
+fn watches<const SHIPS: bool>(here: &Here<SHIPS>, face: &Ref<Face<SHIPS>>, phase: Phase) {
+    let (face, shows) = (face.clone(), face.looks(&mut top()));
+    here.beside(move |here| {
+        let mut heard = (shows.came, shows.room);
+        here.hears(1, &face, |it| it.phase == phase, &mut heard)
+    })
+}
+/// As `epoll` does that has the listener itself. Its end is news there.
+fn a_watcher_of_the_listener<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        watches(here, server.face(), Phase::Stopped);
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this())
+    })
+}
+/// As `epoll` does that has a socket whose connect mustn't wait, and the queue was full.
+fn a_watcher_at_the_door<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, stand) = come::<SHIPS, 2>(here);
+        watches(here, &ways[1].client, Phase::Refused);
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        drop((ways, stand))
+    })
+}
+/// A client sleeps in its connect as the listener ends, and hears that nobody listens.
+fn a_client_sleeps_at_the_door<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, [first, second]) = come::<SHIPS, 2>(here);
+        here.beside(move |here| {
+            let shows = here.waits(1, &second, Until::default());
+            assert_eq!(shows.expect("nobody ends it").phase, Phase::Refused)
+        });
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        drop((ways, first))
+    })
+}
+/// A client stands at the door, and is refused as the listener ends. Its socket connects once more, to another listener, and only then the end of its first try
+/// goes. Neither side of that first try says anything there.
+fn an_old_end<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens_at(this(), most(1));
+        let others = here.listens_at(all(), most(1));
+        let (ways, [first, second]) = come::<SHIPS, 2>(here);
+        let again = here.client_at(ways[1].client.clone());
+        here.beside(move |here| here.goes(server, Close::LetsThemWait));
+        let shows = here.waits(0, &second, Until::default());
+        assert_eq!(shows.expect("nobody ends it").phase, Phase::Refused);
+        let stands = here.connects(again, IfFull::SaysSo);
+        let stands = stands.expect("another one listens");
+        second.gives_up(&mut top());
+        drain();
+        join_all::<SHIPS>();
+        let shows = ways[1].client.looks(&mut top());
+        let is_as_new = shows.comes == Direction::Open && !shows.has_gone;
+        assert!(
+            shows.phase == Phase::Connected && is_as_new,
+            "an old end speaks at the face of the next connect"
+        );
+        drop((ways, first, stands));
+        here.stops(others)
     })
 }

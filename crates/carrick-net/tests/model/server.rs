@@ -19,6 +19,7 @@ use carrick_kernel::{
 use carrick_mem::{Pool, Pooled, Purse, Ref, Tally, Vacant};
 use carrick_net::{Host, Ours, Port};
 use carrick_sync::{Ended, Until, Watched, finishes, wait_any};
+use loom::sync::atomic::AtomicBool;
 use std::{
     ops::Deref,
     pin::{Pin, pin},
@@ -173,9 +174,14 @@ impl<const SHIPS: bool> Here<SHIPS> {
         face.expect("there is memory")
     }
     pub fn client(&self) -> Client<SHIPS> {
+        self.client_at(self.face())
+    }
+    /// A connect of the socket that has this face.
+    pub fn client_at(&self, client: Ref<Face<SHIPS>>) -> Client<SHIPS> {
         let way = Way {
-            client: self.face(),
+            client,
             server: self.face(),
+            was_in: AtomicBool::new(false),
         };
         let way = Ref::new(&mut top(), self.pools.ways, way);
         let room = Vacant::new(&mut top());
@@ -209,7 +215,7 @@ impl<const SHIPS: bool> Here<SHIPS> {
     pub fn binds(&self, most: Most) -> Server<SHIPS> {
         self.binds_at(this(), most)
     }
-    fn binds_at(&self, host: Host, most: Most) -> Server<SHIPS> {
+    pub fn binds_at(&self, host: Host, most: Most) -> Server<SHIPS> {
         let socket = Socket::new(self.face());
         let socket = Ref::new(&mut top(), self.pools.sockets, socket);
         let socket = socket.expect("there is memory");

@@ -1,7 +1,7 @@
 //! Clients that come to a listener, and who accepts them.
 use super::{
-    listeners::{Direction, IfFull, No, Phase, Stood},
-    server::{Here, Server, most},
+    listeners::{Close, Direction, IfFull, No, Phase, Stood},
+    server::{Here, Server, all, most},
 };
 use carrick_kernel::{
     lookout::{There, Times},
@@ -11,6 +11,8 @@ use carrick_kernel::{
     },
 };
 use carrick_sync::{Alert, Alerts, Ended, Until};
+use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::Arc;
 
 carrick_kernel::scenarios! {
     two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(2), Some(2);
@@ -27,6 +29,8 @@ carrick_kernel::scenarios! {
     a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(4), Some(4);
     a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(2), Some(2);
     a_watcher_from_before_the_listen = a_watcher_from_before_the_listen::<SHIPS>, None, None;
+    two_connect_one_socket = two_connect_one_socket::<SHIPS>, None, None;
+    a_connect_beside_a_listen = a_connect_beside_a_listen::<SHIPS>, None, None;
 }
 
 const SIGNAL: Alert = Alert::new(1);
@@ -376,6 +380,54 @@ fn a_watcher_from_before_the_listen<const SHIPS: bool>() {
         let stands = here.connects(client, IfFull::SaysSo);
         drop(stands.expect("it listens now"));
         join_all::<SHIPS>();
+        here.stops(server)
+    })
+}
+/// Two threads connect one socket. One of them gets in, and the other one hears that it's too late.
+fn two_connect_one_socket<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(2));
+        let first = here.client();
+        let second = here.client_at(first.way.client.clone());
+        let ways = [first.way.clone(), second.way.clone()];
+        let is_in = Arc::new(AtomicU32::new(0));
+        let connects = |client, is_in: Arc<AtomicU32>| {
+            move |here: &Here<SHIPS>| match here.connects(client, IfFull::SaysSo) {
+                Ok(_) => drop(is_in.fetch_add(1, SeqCst)),
+                Err(why) => assert!(matches!(why, No::Already), "{why:?}"),
+            }
+        };
+        here.beside(connects(second, is_in.clone()));
+        connects(first, is_in.clone())(here);
+        join_all::<SHIPS>();
+        assert_eq!(is_in.load(SeqCst), 1, "connects of one socket that got in");
+        let it = server.accepts_at_once().expect("it listens");
+        it.expect("one is there").closes(&mut top());
+        server.is_empty();
+        drop(ways);
+        here.stops(server)
+    })
+}
+/// One thread connects a socket, and another one makes it listen. It becomes one of the two.
+fn a_connect_beside_a_listen<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (server, both) = (here.listens(most(1)), here.binds_at(all(), most(1)));
+        let claim = here.claims(all(), here.room());
+        let claim = claim.expect("the other one has only its own address");
+        let client = here.client_at(both.face().clone());
+        let (way, its) = (client.way.clone(), both.clone());
+        let listens = Arc::new(AtomicU32::new(0));
+        let does = listens.clone();
+        here.beside(move |here| match here.begins_with(1, &its, Some(claim)) {
+            Ok(()) => does.store(1, SeqCst),
+            Err(why) => assert!(matches!(why, No::Already), "{why:?}"),
+        });
+        let connects = here.connects(client, IfFull::SaysSo).map(drop);
+        join_all::<SHIPS>();
+        let listens = listens.load(SeqCst) == 1;
+        assert_ne!(listens, connects.is_ok(), "a socket listens and connects");
+        drop(way);
+        here.goes(both, Close::LetsThemWait);
         here.stops(server)
     })
 }

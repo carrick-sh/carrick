@@ -16,6 +16,8 @@ carrick_kernel::scenarios! {
     a_client_beside_a_stop_and_a_listen = a_client_beside_both::<SHIPS>, None, None;
     an_accept_beside_a_stop_and_a_listen = an_accept_beside_both::<SHIPS>, Some(5), Some(5);
     a_stop_beside_the_last_close = a_stop_beside_the_last_close::<SHIPS>, None, None;
+    a_late_word_beside_the_next_listener = a_late_word::<SHIPS>, None, None;
+    a_listener_after_a_refused_connect = after_a_refused_connect::<SHIPS>, None, None;
     a_port_stays_or_goes = a_port_stays_or_goes::<SHIPS>, None, None;
 }
 
@@ -120,6 +122,45 @@ fn a_port_stays_or_goes<const SHIPS: bool>() {
         let client = here.connects(here.client(), IfFull::SaysSo);
         drop(client.expect("it listens again"));
         assert_eq!(server.accepts_all(), 1, "the client of the third listener");
+        here.stops(server)
+    })
+}
+/// Somebody makes the queue longer as the socket stops and begins again. What that says of the old queue never reaches the new one's face.
+fn a_late_word<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (old, again) = (server.listener(), here.another(&server, most(1)));
+        let old = old.expect("it listens");
+        here.beside(move |_| {
+            old.has_room_for(&mut top(), most(3));
+            drop(old);
+            drain()
+        });
+        here.stops_listening(0, &server, ItsPort::Stays);
+        here.begins_with(0, &again, None).expect("it has the port");
+        join_all::<SHIPS>();
+        server.says_what_is_there();
+        drop(again);
+        here.stops(server)
+    })
+}
+/// A socket's connect was refused, which was news. Then it listens. Whoever has heard of the first hears of a client too.
+fn after_a_refused_connect<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (server, client) = (here.binds(most(1)), here.client());
+        let refused = here.connects(here.client_at(server.face().clone()), IfFull::SaysSo);
+        assert!(matches!(refused, Err(No::NobodyListens)), "nobody listens");
+        let face = server.face().clone();
+        let shows = face.looks(&mut top());
+        here.beside(move |here| {
+            let mut heard = (shows.came, shows.room);
+            here.hears(1, &face, |it| it.there == There::Something, &mut heard)
+        });
+        here.begins(&server);
+        let stands = here.connects(client, IfFull::SaysSo);
+        drop(stands.expect("it listens now"));
+        join_all::<SHIPS>();
+        server.says_what_is_there();
         here.stops(server)
     })
 }
