@@ -1,0 +1,39 @@
+{
+  "program": "unix_rights_full",
+  "arch": "aarch64",
+  "program_sha256": "c8f92c178d72f1f961959f18d55e1615abb5fc9dd76fe21afc593038c938c6b8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 371,
+  "stdout_sha256": "49f87925f6ae81e0d270a2ba40b50f9812bc091dbdc4538ce8fc6492e31cca96",
+  "stdout": "sendmsg with descriptor when socket is full\n  fill hit -11\n  sendmsg when full -11\n  pipe poll before close 0\n  pipe poll after close 16\n  drain ended with -11\n  all bytes read 1\n  fds received 0\n1,000,000 bytes with one descriptor\n  sendmsg rc 1000000\n  first read got fd 1\n  later reads got fds 0\n  more than one read 1\n  all bytes arrived 1\n  pipe poll after close 16\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d9e3e7cb1c05e858c11b6636f73aede47b1af0a68ddcf3f27daaac7684bf00a4",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      199,
+      211,
+      212,
+      215,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

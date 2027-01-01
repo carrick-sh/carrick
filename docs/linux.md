@@ -702,9 +702,16 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A child stops, or goes on after that, and its parent ends without having asked. A thread of whoever gets the child sleeps in `wait4` with `WUNTRACED` or `WCONTINUED` already. Here it wakes and has the news. On Linux it sleeps on until something else happens, such as the end of another child, although a second call made at that moment would find the news at once *(record: `stop_heir-sleeps`, Linux 7.0)*. Without a sleeper both say the same.
   *Why:* The kernel checks itself that nobody sleeps beside what they wait for. To do as Linux does it would need an exception there, and a sleeper that really was forgotten could hide behind that. wait(2) doesn't promise the longer sleep.
 
-- **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
-  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
+- **A signal with a handler, while a thread waits for a file and only a kill cuts that short.**
+  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux the signal waits for the thread that was
+  to take it *(inferred: a parent in `vfork` waits the same way, and its signal waits for it, record: `vfork_signal_sibling`; here too)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
+
+- **A thread begins `rt_sigsuspend` while a signal with a handler waits for its process,** and another thread is to take that one, but can't run a handler
+  yet, such as a parent in `vfork`. If the thread lets the signal through, it runs the handler at once. On Linux it does so only if the call changes what
+  it holds back *(records: `vfork_signal_sibling-late-changes` and `-late-opens`)*. If that stays the same, it sleeps on, and the parent runs the handler after
+  its `vfork` *(record: `vfork_signal_sibling-late`)*. Whoever sleeps already as the signal comes sleeps on here too *(record: `vfork_signal_sibling`)*.
+  *Why:* A thread that can take the signal takes it, sooner than on Linux. kill(2) promises no program which thread it will be.
 
 - **Which thread gets a signal for the process,** if several could.
   Here it's always the one that was made first. On Linux it's so only at first, and later it begins with the thread that got the process's last signal *(record: `waits_for_signals-last`)*.
@@ -805,6 +812,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **The order of the names in a folder.**
   `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
   *Why:* It's the same on every host, and in each run.
+
+- **A list of a folder in memory in which names change,** as soon as programs can write files (#5819).
+  Each file that nobody touches meanwhile will come exactly once. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+  *Why:* Nobody can want the other.
+
+- **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
+  A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
+  *Why:* A file has one content.
 
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.

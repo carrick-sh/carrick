@@ -892,6 +892,10 @@ impl<N: Called, S: Sys> Names<N, S> {
                     Stays::NeedsTheTurn => stop("the turn is theirs"),
                 })
         });
+        if done.is_err() && wrong!(AKilledOneMovesItsFolder) {
+            let moved = self.moves(at, what, Turn::IsTheirs, look);
+            return moved.map_err(|_| ChangeEnd::NotThisKind);
+        }
         done.map_err(FileEnd::Ended)?
     }
     /// From the target to the top: `what` isn't there. Whoever calls this has the turn. So nobody gets another folder above it meanwhile. One that is

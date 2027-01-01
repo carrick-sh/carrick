@@ -16,7 +16,7 @@ pub fn a_process<S: Sys>(
     let containers = crate::pool::<S, Container<S>>(at)?;
     let processes = crate::pool::<S, Process<S>>(at)?;
     let tally = Tally::new(at)?;
-    let container = Ref::new(at, containers, Container::new(tally))?;
+    let container = Ref::new(at, containers, Container::new(tally, None))?;
     let space = Space::new_for(at, container.tally())?;
     let id = ProcessId::of(ThreadId::NONE.next());
     let process = Process::new(id, role, space, container, Some(Ok(())), Pages(0));

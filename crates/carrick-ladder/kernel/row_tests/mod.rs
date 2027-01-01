@@ -247,6 +247,7 @@ impl Row<'_, '_, '_> {
             payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
             image: None,
+            most_threads: None,
         };
         self.kernel.launch(self.at, personality, what)
     }

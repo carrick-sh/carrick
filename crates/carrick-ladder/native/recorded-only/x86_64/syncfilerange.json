@@ -1,0 +1,43 @@
+{
+  "program": "syncfilerange",
+  "arch": "x86_64",
+  "program_sha256": "c113e952b3927b43783d83d7639ce9a71680ad9b9fab1f8c29413d2b39f9c61f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 116,
+  "stdout_sha256": "e53ca36c437e294efa5d28db18ee5474a5df5b1dddf6348550e71b1ef7120ab2",
+  "stdout": "badfd=9\npipe=29\nneg_offset=22\nneg_nbytes=22\nend_wraps=22\nbad_flags=22\nwrite=0\nall_flags=0\nno_flags=0\npast_the_end=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dd80b7bb800bd96d18898983640ffbe02e08e835920aea7d0d171d92d4310515",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      87,
+      158,
+      277
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
