@@ -3,8 +3,9 @@
 use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
 use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
+pub use carrick_wire::MostThreads;
 use carrick_wire::{check, index, must, wrong};
-use core::{num::NonZeroU32, sync::atomic::Ordering::Relaxed};
+use core::sync::atomic::Ordering::Relaxed;
 
 /// One for each container. Whoever holds frames for it has a [`Held`], and that alone changes how many are held beside the memories.
 /// Nothing else is found by a number here, so nobody needs a lock or an order.
@@ -19,15 +20,6 @@ pub struct Tally<S: Sys> {
     ones: S::U64,
     /// So many threads and processes have a place ([`OneThread`]).
     threads: S::U64,
-}
-/// So many threads and processes may a container have together, and never none at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MostThreads(NonZeroU32);
-impl MostThreads {
-    /// Bare: a count of both.
-    pub const fn of(many: NonZeroU32) -> MostThreads {
-        MostThreads(many)
-    }
 }
 /// The place of one thread or process in its container. It counts until it goes, and may do so under any lock.
 #[must_use = "a place counts only for as long as somebody has it"]
@@ -76,7 +68,7 @@ impl<S: Sys> Tally<S> {
     }
     /// A place for one more thread or process. `None` if the container has `most` of them already. Without a limit they count all the same.
     pub fn one_more_thread(this: &Ref<Self>, most: Option<MostThreads>) -> Option<OneThread<S>> {
-        let most = most.map_or(usize::MAX, |most| index(most.0.get().into()));
+        let most = most.map_or(usize::MAX, |most| index(most.count().into()));
         #[cfg(carrick_planted)]
         if wrong!(AllContainersCountAsOne) {
             return takes::<S>(&S::memory().threads, 1, most).then(|| {

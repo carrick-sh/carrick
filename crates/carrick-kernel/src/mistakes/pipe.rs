@@ -96,4 +96,38 @@ carrick_wire::mistakes! {
         "carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
     /// A write has put bytes into a pipe, and then comes to a bad address. Only the first few hear of the bytes.
     AnErrorForgetsTheRest => ["carrick-ladder poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
+    /// Somebody waits in `open` for the other side, and one comes there and goes at once. The open sees only that nobody is there.
+    AnOpenSeesOnlyWhoStays => [
+        "carrick-kernel model::named_pipes::many::somebody_comes_and_goes" says "its open is done, and nobody has come",
+        "carrick-kernel model::named_pipes::ships::somebody_comes_and_goes" says "its open is done, and nobody has come"];
+    /// An open says that it's there, and only then looks who is. Somebody has heard of it, come and gone in between.
+    AnOpenLooksTooLate => [
+        "carrick-kernel model::named_pipes::many::somebody_comes_and_goes" says "a thread sleeps for ever",
+        "carrick-kernel model::named_pipes::ships::somebody_comes_and_goes" says "a thread sleeps for ever"];
+    /// Nobody has written yet, and a reader takes that for a hang-up. So its open doesn't wait either.
+    NotYetIsGone => [
+        "carrick-kernel model::named_pipes::many::what_each_end_sees" says "no writer has come yet",
+        "carrick-kernel model::named_pipes::ships::what_each_end_sees" says "no writer has come yet"];
+    /// Two have a pipe open to write, and one of them closes it. Whoever reads hears that nobody writes.
+    TheFirstEndIsTheLast => [
+        "carrick-kernel model::named_pipes::many::what_each_end_sees" says "one of the two still writes",
+        "carrick-kernel model::named_pipes::ships::what_each_end_sees" says "one of the two still writes"];
+    /// Somebody opens a pipe, and whoever waits for news hears of bytes that nobody has written.
+    AnOpenIsNews => [
+        "carrick-kernel model::named_pipes::many::what_each_end_sees" says "no byte has come",
+        "carrick-kernel model::named_pipes::ships::what_each_end_sees" says "no byte has come"];
+    /// An open waits, and a kill ends that. The pipe takes it for somebody who reads, for ever.
+    WhoeverIsCutShortStaysThere => [
+        "carrick-kernel model::named_pipes::many::a_kill_beside_the_other_end" says "somebody reads who has gone",
+        "carrick-kernel model::named_pipes::ships::a_kill_beside_the_other_end" says "somebody reads who has gone"];
+    /// An open that mustn't wait looks whether somebody reads, and looks again for what its end notes. The last reader goes in between.
+    AnOpenLooksTwice => ["carrick-kernel model::named_pipes::many::the_last_reader_goes_beside_an_open" says "it was opened because somebody read",
+        "carrick-kernel model::named_pipes::ships::the_last_reader_goes_beside_an_open" says "it was opened because somebody read"];
+    /// More wait for the other end than one hold looks at. It comes, and the rest of them never hears of that.
+    AnOpenForgetsTheRest => ["carrick-kernel model::named_pipes::many::two_wait_for_one_who_comes" says "a thread sleeps for ever",
+        "carrick-kernel model::named_pipes::ships::two_wait_for_one_who_comes" says "a thread sleeps for ever"];
+    /// Somebody mustn't wait, and nobody reads. It's refused, and for a moment it was there. So another open goes on for nobody.
+    ARefusedOpenWasThere => [
+        "carrick-kernel model::named_pipes::many::nobody_reads_and_nobody_hears" says "an open hears of a writer that was refused",
+        "carrick-kernel model::named_pipes::ships::nobody_reads_and_nobody_hears" says "an open hears of a writer that was refused"];
 }

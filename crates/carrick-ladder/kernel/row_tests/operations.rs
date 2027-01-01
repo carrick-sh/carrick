@@ -45,6 +45,8 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     };
     // Those two do their rounds themselves, in one program.
     let is_one = matches!(does, Does::HasNoMemory | Does::OpensAndCloses);
+    // A pipe that ends leaves some of those who wait there to this thread.
+    row.kernel.has_the_rests(row.at);
     for _ in 0..if is_one { 1 } else { rounds() } {
         IS_OVER.store(false, Release);
         let new = row.try_to_launch(exec::EXEC, bytes_of(&[does as u32]));
@@ -59,6 +61,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
             round_done()
         }
     }
+    row.kernel.ends_the_rests(row.at, row.me);
     true
 }
 
@@ -520,11 +523,11 @@ impl Works {
         self.has_a_write_in_the_middle(cx, &scene, who);
         scene.closes_writes(&mut cx.at.lend());
         finishes::<Machine>(&mut cx.at.lend());
-        let is_closed = scene.reader.look(&mut cx.at).others_gone;
+        let is_closed = scene.reader.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(!is_closed, "the end comes before the last bytes");
         gives_turn(cx, KEEPER);
         hears(cx, &scene, &[done(1, 1)]);
-        let is_closed = scene.reader.look(&mut cx.at).others_gone;
+        let is_closed = scene.reader.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(is_closed, "the last handle has gone, and the side is open");
         assert_eq!(takes(cx, &scene, 2), 1, "the byte came before the end");
         cx.end_thread(WELL)
@@ -596,7 +599,7 @@ impl Works {
             !all.has_a_row(&mut cx.at),
             "a row stays, and its side has gone"
         );
-        let is_closed = scene.writer.look(&mut cx.at).others_gone;
+        let is_closed = scene.writer.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(is_closed, "an operation keeps the side open");
         let late = (3, &scene, Slow::No);
         let late = self.begins(cx, &all, &scene.reads, late, bytes_at(UNTOUCHED, 1));
@@ -633,11 +636,14 @@ impl Works {
         process.end(&mut cx.at, Kill::Asked);
         let end = process.closed(&mut cx.at, &cx.me, Until::default());
         assert_eq!(end.expect("nobody ends it"), KILLED, "how the child ended");
-        let is_closed = scene.reader.look(&mut cx.at).others_gone;
+        let is_closed = scene.reader.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(!is_closed, "the end comes before the last bytes");
         gives_turn(cx, KEEPER);
         hears(cx, &scene, &[done(1, 1)]);
-        assert!(scene.reader.look(&mut cx.at).others_gone, "both have gone");
+        assert!(
+            scene.reader.look(&mut cx.at).others == pipe::Others::Gone,
+            "both have gone"
+        );
         assert_eq!(takes(cx, &scene, 2), 1, "the byte came before the end");
         cx.end_thread(WELL)
     }

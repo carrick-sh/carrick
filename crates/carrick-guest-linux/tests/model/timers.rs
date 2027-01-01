@@ -27,6 +27,8 @@ carrick_kernel::scenarios! {
     an_end_long_before_its_alarm = || with_clocks(long_before::<SHIPS>), None;
     a_ring_beside_the_end_of_its_process = || with_clocks(beside_an_end::<SHIPS>), None;
     enough_work_beside_a_later_time = || with_clocks(work_beside_a_later_time::<SHIPS>), None;
+    whoever_asks_beside_enough_work = || with_clocks(asks_beside_enough_work::<SHIPS>), None;
+    a_new_time_beside_enough_work = || with_clocks(a_new_time_beside_enough_work::<SHIPS>), None;
     enough_work_beside_the_end = || with_clocks(work_beside_the_end::<SHIPS>), None;
 }
 
@@ -265,6 +267,75 @@ fn work_beside_a_later_time<const SHIPS: bool>(_: Clocks<SHIPS>) {
         drop(at_work);
         leaves(cx, its)
     })
+}
+/// It waits until 5 seconds are used, and then every second. The second CPU says that they are used, and the timer rings there. The first one asks
+/// meanwhile what is left: all 5, or hardly anything, or the next second. So much is never left again: 6 seconds.
+fn asks_beside_enough_work<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        hears_one(who, Signal::SIGPROF);
+        let (at_work, _) = sets_by_work(who, cx.process(), 5);
+        works_beside::<SHIPS>(cx.process(), 5);
+        let its_work = ItsWork {
+            kernel: cx.kernel(),
+            process: cx.process(),
+        };
+        let now = at_work.left(&mut top(), &its_work, WhichWork::All);
+        join_all::<SHIPS>();
+        let _ = has_rung_before(now);
+        assert_eq!(takes(cx, who), Some(Signal::SIGPROF), "it never rang");
+        drop(at_work);
+        leaves(cx, its)
+    })
+}
+/// The same, and the first CPU sets it to 50 more meanwhile. If the old time hasn't rung by then, it never does, although the ring has found already that
+/// enough is used for it. The new time comes once, and not before 50 more are used.
+fn a_new_time_beside_enough_work<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        hears_one(who, Signal::SIGPROF);
+        let (at_work, _) = sets_by_work(who, cx.process(), 5);
+        works_beside::<SHIPS>(cx.process(), 5);
+        let (again, before) = sets_by_work(who, cx.process(), 50);
+        join_all::<SHIPS>();
+        assert_eq!(
+            takes(cx, who) == Some(Signal::SIGPROF),
+            has_rung_before(before),
+            "it rang for a time that was gone, or not for its own"
+        );
+        let [too_early, in_time, again_then] = [49, 55, 55].map(|used| {
+            has_worked(cx.process(), Ticks(used));
+            drain();
+            takes(cx, who)
+        });
+        let rings = Some(Signal::SIGPROF);
+        assert_eq!(too_early, None, "the new time has an old number");
+        assert_eq!(
+            (in_time, again_then),
+            (rings, None),
+            "the new time comes once"
+        );
+        drop((at_work, again));
+        leaves(cx, its)
+    })
+}
+/// The second CPU finds that this process has used so much.
+fn works_beside<const SHIPS: bool>(process: &OfTheCore<SHIPS>, used: u64) {
+    let other = process.clone();
+    beside::<SHIPS>(move || {
+        has_worked(&other, Ticks(used));
+        drain();
+        drop(other)
+    })
+}
+/// The timer was set to 5 seconds and then every one, and this is what was left at some moment. Had it rung by then?
+fn has_rung_before(Interval { every, left }: Interval) -> bool {
+    assert_eq!(every, SECOND, "the time between two");
+    assert!(
+        [5 * SECOND, Duration::from_micros(1), SECOND].contains(&left),
+        "more is left than there ever was, or what nobody set: {left:?}"
+    );
+    left == SECOND
 }
 /// A child has such a timer, and has only its family still to leave. It does that on the first CPU. The second one looks meanwhile, and enough is
 /// used. Nothing is left at its gates, and nothing of it is left once both have come to rest.
