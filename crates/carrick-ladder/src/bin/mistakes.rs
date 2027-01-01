@@ -156,7 +156,26 @@ fn main() -> ExitCode {
     let part = asked.as_deref().and_then(Part::named);
     let part = part.filter(|part| matches!(part, Part::OneOf { .. }));
     match asked.as_deref() {
-        None | Some("check") => {}
+        None | Some("check") => {
+            if check_only {
+                if !wrong.is_empty() {
+                    wrong.iter().for_each(|error| eprintln!("{error}"));
+                    return ExitCode::FAILURE;
+                }
+                if since.is_some() {
+                    for (name, why) in &reached {
+                        match why {
+                            Some(why) => println!("try     {name}: {why}"),
+                            None => println!("leave   {name}"),
+                        }
+                    }
+                    alone.iter().for_each(|test| println!("healthy {test}"));
+                    for NewCase { test, case } in new_cases(&new, arch, Part::All).ours {
+                        println!("new     {test}, {case}")
+                    }
+                }
+            }
+        }
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") if since.is_some() => {
             for (name, why) in &reached {
@@ -263,7 +282,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if all.is_empty() && alone.is_empty() && new_ones.is_empty() {
-        println!("\nNOT A WHOLE RUN: this change can reach none of the mistakes in this part.");
+        if !check_only {
+            println!("\nNOT A WHOLE RUN: this change can reach none of the mistakes in this part.");
+        }
         return ExitCode::from(u8::from(!wrong.is_empty()));
     }
     only.extend(lane.map(|lane| format!("lane {}", lane.name)));
@@ -422,12 +443,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if check_only {
-        for err in &wrong {
-            eprintln!("mistakes.sh: {err}");
-        }
-        if !wrong.is_empty() {
-            return ExitCode::FAILURE;
-        }
         let checked = all
             .iter()
             .filter(|m| m.only_on.is_none_or(|only| only == cpu))
@@ -436,7 +451,7 @@ fn main() -> ExitCode {
             .count()
             + alone.len()
             + new_test_names.len();
-        println!("mistakes.sh check: all {checked} witness test(s) exist in the compiled list.");
+        eprintln!("mistakes.sh check: all {checked} witness test(s) exist in the compiled list.");
         return ExitCode::SUCCESS;
     }
 

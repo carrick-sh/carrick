@@ -46,7 +46,10 @@ run)
         [ "${FAKE_MISTAKES_LIST_FAIL-}" != "1" ]
         ;;
     *" --bin mistakes -- check "*)
-        [ "${FAKE_MISTAKES_CHECK_FAIL-}" != "1" ]
+        if [ -n "${FAKE_MISTAKES_LIST-}" ]; then
+            printf '%s\n' "$FAKE_MISTAKES_LIST"
+        fi
+        [ "${FAKE_MISTAKES_LIST_FAIL-}" != "1" ] && [ "${FAKE_MISTAKES_CHECK_FAIL-}" != "1" ]
         ;;
     *" --bin mistakes "*)
         [ "${FAKE_MISTAKES_FAIL-}" != "1" ]

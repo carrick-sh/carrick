@@ -106,7 +106,7 @@ fn list_test_failure_stops_before_mistakes() {
     assert!(!calls.contains("--bin mistakes -- check"), "{calls}");
     assert!(!calls.contains("--bin mistakes -- --since"), "{calls}");
     assert!(!calls.contains("cargo clippy "), "{calls}");
-    assert!(said.contains("FAILED at step [3/6 list tests]"), "{said}");
+    assert!(said.contains("FAILED at step [2/5 list tests]"), "{said}");
 }
 
 #[test]
@@ -127,7 +127,7 @@ fn records_check_failure_stops_before_mistakes() {
     assert!(!calls.contains("--bin mistakes -- --since"), "{calls}");
     assert!(!calls.contains("cargo clippy "), "{calls}");
     assert!(
-        said.contains("FAILED at step [3/6 records check]"),
+        said.contains("FAILED at step [2/5 records check]"),
         "{said}"
     );
 }
@@ -143,19 +143,19 @@ fn mistakes_list_failure_is_not_swallowed() {
     );
     assert!(!ok, "{said}");
     assert!(
-        calls.contains("--bin mistakes -- list --since origin/main --near"),
+        calls.contains("--bin mistakes -- check --since origin/main --near"),
         "{calls}"
     );
     assert!(
-        !calls.contains("cargo test "),
-        "mistakes list failure must stop before list tests: {calls}"
+        !calls.contains("--bin mistakes -- list "),
+        "must read the tree once (via check), not list + check: {calls}"
     );
     assert!(
         !calls.contains("cargo clippy "),
-        "mistakes list failure must stop before clippy: {calls}"
+        "mistakes check failure must stop before clippy: {calls}"
     );
     assert!(
-        said.contains("FAILED at step [2/6 mistakes list]"),
+        said.contains("FAILED at step [3/5 mistakes check]"),
         "must name failing step: {said}"
     );
 }
@@ -179,6 +179,10 @@ fn witness_check_failure_stops_before_clippy_and_mistakes() {
         "{calls}"
     );
     assert!(
+        !calls.contains("--bin mistakes -- list "),
+        "must read the tree once: {calls}"
+    );
+    assert!(
         !calls.contains("cargo clippy "),
         "witness check failure must stop before clippy: {calls}"
     );
@@ -188,7 +192,7 @@ fn witness_check_failure_stops_before_clippy_and_mistakes() {
     );
     assert!(receipt.is_empty(), "{receipt}");
     assert!(
-        said.contains("FAILED at step [4/6 witness check]"),
+        said.contains("FAILED at step [3/5 mistakes check]"),
         "must name failing step: {said}"
     );
 }
@@ -208,8 +212,12 @@ fn touched_mistake_runs_mistakes_and_propagates_failure() {
     );
     assert!(!ok, "{said}");
     assert!(
-        calls.contains("--bin mistakes -- list --since origin/main --near"),
+        calls.contains("--bin mistakes -- check --since origin/main --near"),
         "{calls}"
+    );
+    assert!(
+        !calls.contains("--bin mistakes -- list "),
+        "must read the tree once: {calls}"
     );
     assert!(
         calls.contains("--bin mistakes -- --since origin/main --near"),
@@ -330,8 +338,12 @@ fn custom_base_uses_merge_base_and_runs_all_expected_checks() {
         "{calls}"
     );
     assert!(
-        calls.contains("--bin mistakes -- list --since custom/base --near"),
+        calls.contains("--bin mistakes -- check --since custom/base --near"),
         "{calls}"
+    );
+    assert!(
+        !calls.contains("--bin mistakes -- list "),
+        "must read the tree once: {calls}"
     );
     assert!(
         !calls.contains("--bin mistakes -- --since custom/base --near"),
@@ -409,9 +421,10 @@ fn over_cap_skips_mistakes_run_and_writes_not_tried_receipt() {
     );
     assert!(ok, "{said}");
     assert!(
-        calls.contains("--bin mistakes -- list --since origin/main --near"),
+        calls.contains("--bin mistakes -- check --since origin/main --near"),
         "{calls}"
     );
+    assert!(!calls.contains("--bin mistakes -- list "), "{calls}");
     assert!(
         !calls.contains("--bin mistakes -- --since origin/main --near"),
         "should skip full run over cap: {calls}"
@@ -693,7 +706,7 @@ fn clippy_plain_failure_stops_before_mistakes_and_writes_no_receipt() {
         "must not write receipt when clippy fails: {receipt}"
     );
     assert!(
-        said.contains("FAILED at step [5/6 clippy]"),
+        said.contains("FAILED at step [4/5 clippy]"),
         "must name failing step: {said}"
     );
 }

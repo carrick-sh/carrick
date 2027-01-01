@@ -5,20 +5,19 @@
 #
 # 1. Format (`cargo fmt --all --check`, and `rustfmt --edition 2024 --check` on
 #    `crates/carrick-ladder/programs/*.rs` and `crates/carrick-ladder/programs/std/src/**/*.rs`).
-# 2. The planted mistakes list (`scripts/mistakes.sh list --since BASE --near`).
-# 3. The tests of our lists (`facts`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
+# 2. The tests of our lists (`facts`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
 #    when `scripts/tier.sh` says the change touches `crates/carrick-ladder/`).
-# 4. Witness check (`scripts/mistakes.sh check --since BASE --near`): verifies every touched
-#    planted mistake's witness test exists in the compiled test list before anything slow runs
-#    (even when the mistake count exceeds the local cap).
-# 5. Clippy on the crates touched since BASE via `scripts/lint.sh --crates ...` (plain and
+# 3. Mistakes list & witness check (`scripts/mistakes.sh check --since BASE --near`): reads the
+#    tree once, lists touched mistakes, and verifies every touched witness test exists in the
+#    compiled test list before clippy or slow tests run (even when above the local cap).
+# 4. Clippy on the crates touched since BASE via `scripts/lint.sh --crates ...` (plain and
 #    planted, batched `-p` per role, including both bare-metal kernel targets when a touched
 #    crate has a kernel/guest role).
 #    Disk note: clippy keeps its own build files under `target/<host-target>/`,
 #    `target/x86_64-unknown-none/`, `target/aarch64-unknown-none-softfloat/`, and `target/planted/`
 #    (shared with `scripts/mistakes.sh`) — about 5.7 GB total on a clean tree (2.2 GB host +
 #    0.4 GB bare-metal + 3.1 GB planted).
-# 6. The planted mistakes that the change against BASE adds or touches (`scripts/mistakes.sh --since BASE --near`).
+# 5. The planted mistakes that the change against BASE adds or touches (`scripts/mistakes.sh --since BASE --near`).
 #    When at most CARRICK_BEFORE_PUSH_CAP (default 20) are selected, runs them locally; above the cap,
 #    skips the run so GitHub's parallel runners try them and records `N-not-tried` in the receipt.
 #
@@ -113,36 +112,28 @@ if [ "$code" = "false" ]; then
     exit 0
 fi
 
-current_step="1/6 format"
-echo "before-push.sh: [1/6] format"
+current_step="1/5 format"
+echo "before-push.sh: [1/5] format"
 cargo fmt --all --check
 rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
 find crates/carrick-ladder/programs/std/src -name '*.rs' -exec rustfmt --edition 2024 --check {} +
 
-current_step="2/6 mistakes list"
-echo "before-push.sh: [2/6] mistakes list (--since $base --near)"
-if ! mistakes_list=$(sh scripts/mistakes.sh list --since "$base" --near); then
+current_step="2/5 list tests"
+echo "before-push.sh: [2/5] list tests"
+cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows
+if [ "$records" = "true" ]; then
+    current_step="2/5 records check"
+    echo "before-push.sh: [2/5] records check (tier.sh: records=true)"
+    cargo run --locked -p carrick-ladder --bin take_records -- --records "$branch"
+fi
+
+current_step="3/5 mistakes check"
+echo "before-push.sh: [3/5] mistakes list & witness check (--since $base --near)"
+if ! mistakes_list=$(sh scripts/mistakes.sh check --since "$base" --near); then
     [ -n "$mistakes_list" ] && printf '%s\n' "$mistakes_list" >&2
     exit 1
 fi
 try_count=$(printf '%s\n' "$mistakes_list" | awk '/^(try|new) / { n++ } END { print n + 0 }')
-
-current_step="3/6 list tests"
-echo "before-push.sh: [3/6] list tests"
-cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows
-if [ "$records" = "true" ]; then
-    current_step="3/6 records check"
-    echo "before-push.sh: [3/6] records check (tier.sh: records=true)"
-    cargo run --locked -p carrick-ladder --bin take_records -- --records "$branch"
-fi
-
-current_step="4/6 witness check"
-if [ "$try_count" -gt 0 ]; then
-    echo "before-push.sh: [4/6] witness check (scripts/mistakes.sh check --since $base --near)"
-    sh scripts/mistakes.sh check --since "$base" --near
-else
-    echo "before-push.sh: [4/6] no planted mistakes touched since $base (--near); skipping witness check."
-fi
 
 touched_crates=$(
     printf '%s\n' "$files_list" | tr '\t' '\n' | awk -F '/' '
@@ -163,24 +154,24 @@ workspace_lint_files=$(
     '
 )
 
-current_step="5/6 clippy"
+current_step="4/5 clippy"
 if [ -n "$clippy_crates" ]; then
-    echo "before-push.sh: [5/6] clippy on touched crates:$clippy_crates"
+    echo "before-push.sh: [4/5] clippy on touched crates:$clippy_crates"
     sh scripts/lint.sh --crates $clippy_crates
 elif [ -n "$workspace_lint_files" ]; then
-    echo "before-push.sh: [5/6] top-level workspace/lint config changed ($workspace_lint_files) without a crate edit; run scripts/lint.sh for full workspace clippy."
+    echo "before-push.sh: [4/5] top-level workspace/lint config changed ($workspace_lint_files) without a crate edit; run scripts/lint.sh for full workspace clippy."
 else
-    echo "before-push.sh: [5/6] no crates touched since $base; skipping clippy."
+    echo "before-push.sh: [4/5] no crates touched since $base; skipping clippy."
 fi
 
-current_step="6/6 planted mistakes"
-echo "before-push.sh: [6/6] planted mistakes touched since $base (--near)"
+current_step="5/5 planted mistakes"
+echo "before-push.sh: [5/5] planted mistakes touched since $base (--near)"
 receipt_kind="all"
 skipped_note=""
 if [ "$try_count" -eq 0 ]; then
-    echo "before-push.sh: [6/6] no planted mistakes touched since $base (--near); skipping run."
+    echo "before-push.sh: [5/5] no planted mistakes touched since $base (--near); skipping run."
 elif [ "$try_count" -gt "$cap" ]; then
-    echo "before-push.sh: [6/6] $try_count --near mistakes (over cap $cap); skipping run (GitHub will run them)."
+    echo "before-push.sh: [5/5] $try_count --near mistakes (over cap $cap); skipping run (GitHub will run them)."
     receipt_kind="${try_count}-not-tried"
     skipped_note="${try_count} --near mistakes (over cap $cap), "
 else
@@ -192,7 +183,7 @@ else
         case "$(uname -m)" in
         arm64 | aarch64) stumble_flags="--cfg carrick_planted -C target-feature=+lse -C force-unwind-tables=yes" ;;
         esac
-        echo "before-push.sh: [6/6] new program(s) in stumble; to check fast first, try: CARGO_TARGET_DIR=target/planted RUSTFLAGS=\"$stumble_flags\" CARRICK_CASE=$first_new_case CARRICK_ALONE=1 cargo test --locked -p carrick-ladder --test stumble -- --exact $first_new_test"
+        echo "before-push.sh: [5/5] new program(s) in stumble; to check fast first, try: CARGO_TARGET_DIR=target/planted RUSTFLAGS=\"$stumble_flags\" CARRICK_CASE=$first_new_case CARRICK_ALONE=1 cargo test --locked -p carrick-ladder --test stumble -- --exact $first_new_test"
     fi
     sh scripts/mistakes.sh --since "$base" --near
 fi
