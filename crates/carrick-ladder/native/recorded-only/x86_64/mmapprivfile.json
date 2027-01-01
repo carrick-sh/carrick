@@ -1,0 +1,45 @@
+{
+  "program": "mmapprivfile",
+  "arch": "x86_64",
+  "program_sha256": "aebe32bb2bdaad89af54d98263ec08aeefbf12e6e7ff1dd5f03c4c3322284785",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 178,
+  "stdout_sha256": "dae509cabaa6d75ba4db6b513eee8a23d92e5d6bf83721dcd04c603f7a65a67a",
+  "stdout": "content=true\nzeros_after_the_end=true\na_page_behind_the_end=SIGBUS\nstore_in_the_map=0x5a\nstore_not_in_the_file=true\nown_page_with_the_end_in_it=0x77\nsecond_page_after_close=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1cf44758b67912f9700a22f6c599224d4e774eba853fb2c20f7ba330363488d6",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      57,
+      61,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

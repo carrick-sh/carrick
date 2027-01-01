@@ -8,7 +8,7 @@ use crate::{
     Array, Counted, PageRef, Space, Sys, TakeError, counts,
     frames::{Need, gives_soon},
     list::{List, PageSlot, Turn},
-    space::{AT_ONCE, page_of},
+    space::{AT_ONCE, Mapping, page_of},
 };
 use carrick_arch::{
     Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, Told, UserVa, VaRange,
@@ -44,6 +44,8 @@ pub(crate) struct Tables<S: Sys> {
     unpublished: bool,
     /// So many entries have come that [`Counts`] hasn't heard of yet.
     come: Pages,
+    /// So many of them name pages of files.
+    files_come: Pages,
     /// The same for page tables.
     tables_come: Pages,
 }
@@ -103,12 +105,14 @@ impl<S: Sys> Tables<S> {
             first,
             unpublished: false,
             come: Pages(0),
+            files_come: Pages(0),
             tables_come: Pages(0),
         }
     }
     /// Before anybody else can have the list, and before anything goes.
     pub(crate) fn tells(&mut self, counts: &counts::OfASpace) {
         counts.has_more(mem::replace(&mut self.come, Pages(0)));
+        counts.has_more_of_files(mem::replace(&mut self.files_come, Pages(0)));
         counts.has_more_tables(mem::replace(&mut self.tables_come, Pages(0)))
     }
     /// The last table on the way to `va`. One that is missing on the way comes from `spare`.
@@ -299,6 +303,67 @@ impl<S: Sys> Tables<S> {
             S::A::publish_entries();
         }
     }
+    /// Which frame the entry names.
+    pub(crate) fn frame(&self, va: UserVa) -> Option<Frame> {
+        let table = self.last_table(va, None).ok()?;
+        match Pte::<S>::decode(entry_in::<S>(table, va, Above::PAGES).load(Acquire)) {
+            Entry::Page(frame, _) => Some(frame),
+            Entry::Absent | Entry::Table(_) => None,
+        }
+    }
+    /// The same for each page of a turn that has a frame here and no entry yet. Its table is there.
+    pub(crate) fn fill_files(
+        &mut self,
+        turn: VaRange,
+        frames: &[Option<Frame>],
+        rights: Rights,
+        names: &mut counts::InAList,
+    ) {
+        let mut new = Pages(0);
+        for (entry, frame) in self.entries_of(turn).unwrap_or_default().iter().zip(frames) {
+            S::step();
+            let Some(frame) = *frame else { continue };
+            if Pte::<S>::decode(entry.load(Relaxed)) != Entry::Absent {
+                continue;
+            }
+            if rights.execute && !wrong!(AFilesCodeIsntPublished) {
+                S::A::publish_code(frame)
+            }
+            entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
+            new.0 += 1
+        }
+        names.more_files(new);
+        self.files_come.0 += new.0;
+        self.come.0 += new.0;
+        self.unpublished = true
+    }
+    /// A page that only the entry names.
+    pub(crate) fn fill_a_files(
+        &mut self,
+        page: UserVa,
+        frame: Frame,
+        rights: Rights,
+        names: &mut counts::InAList,
+        spare: &mut Spare<S>,
+    ) {
+        let before = spare.left();
+        let table = must(self.last_table(page, Some(spare)).ok(), "it has its tables");
+        self.tables_come.0 += before - spare.left();
+        let entry = entry_in::<S>(table, page, Above::PAGES);
+        S::step();
+        check(
+            Pte::<S>::decode(entry.load(Relaxed)) == Entry::Absent,
+            "PAGE: an entry goes from one page to another",
+        );
+        if rights.execute && !wrong!(AFilesCodeIsntPublished) {
+            S::A::publish_code(frame)
+        }
+        entry.store(Pte::<S>::encode(Entry::Page(frame, rights)), Release);
+        names.more_files(Pages(1));
+        self.files_come.0 += 1;
+        self.come.0 += 1;
+        self.unpublished = true
+    }
     /// Whoever has the list lets go of it, and then somebody may use what was filled. A test build looks.
     pub(crate) fn are_published(&self) {
         if cfg!(debug_assertions) {
@@ -357,7 +422,7 @@ impl<S: Sys> Tables<S> {
             return;
         };
         let slots = turn.slots;
-        let mut gone = Pages(0);
+        let (mut gone, mut files_gone) = (Pages(0), Pages(0));
         check(
             slots.len() == entries.len(),
             "PAGE: a turn has as many pages",
@@ -368,12 +433,21 @@ impl<S: Sys> Tables<S> {
             let Entry::Page(frame, had) = old else {
                 continue;
             };
+            // It stands in no list: only its entry says that it's there.
+            let is_a_files = page.frame().is_none();
             check(
-                page.frame() == Some(frame),
+                page.frame() == Some(frame) || is_a_files && turn.names.files() > Pages(0),
                 "PAGE: an entry names another page than the mapping",
             );
             let to = match to {
                 To::Gone => None,
+                To::ReadOnly if is_a_files => Some(had),
+                To::With(rights) if is_a_files => {
+                    if rights.execute && !had.execute && !wrong!(AFilesCodeIsntPublished) {
+                        S::A::publish_code(frame)
+                    }
+                    Some(rights)
+                }
                 To::ReadOnly if page.is_everybodys() && !wrong!(AForkTakesWriteAway) => Some(had),
                 To::ReadOnly => Some(Rights {
                     write: false,
@@ -384,10 +458,15 @@ impl<S: Sys> Tables<S> {
             };
             let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
             if new != old || wrong!(WhatStaysIsFlushed) {
-                if let Some(to) = to {
+                if let Some(to) = to
+                    && !is_a_files
+                {
                     turn.notes(page, to)
                 }
                 entry.store(Pte::<S>::encode(new), Release);
+                if is_a_files && new == Entry::Absent {
+                    files_gone.0 += 1
+                }
                 gone.0 += usize::from(new == Entry::Absent);
                 if wrong!(AddedRightDoesntFlush) && to.is_some_and(|to| to.write && !had.write) {
                     continue;
@@ -398,7 +477,11 @@ impl<S: Sys> Tables<S> {
         }
         let counts = out.space.layout.counts();
         self.tells(counts);
-        counts.has_fewer(gone)
+        counts.has_fewer(gone);
+        turn.names.fewer_files(files_gone);
+        if !wrong!(AFilesPagesCountForever) {
+            counts.has_fewer_of_files(files_gone)
+        }
     }
 }
 /// The page isn't there, or it's another one, or more than the right to write would change: [`adds_write`](Tables::adds_write).
@@ -492,6 +575,8 @@ pub struct Shootdown<'s, S: Sys> {
     used: usize,
     /// All pages of a block, for which the same goes.
     list: Option<List<S>>,
+    /// Mappings of files, for which the same goes: nobody else may keep those pages.
+    mappings: [Option<Mapping<S>>; 2],
     /// Every CPU has flushed since. But this may be the last one that has the list, and then up to 512 pages go. So it's kept
     /// until nobody waits for that: [`flushed`](Shootdown::flushed).
     flushed: Option<List<S>>,
@@ -507,6 +592,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             pages: [const { PageSlot::empty() }; ROOM],
             used: 0,
             list: None,
+            mappings: [None, None],
             flushed: None,
             #[cfg(carrick_planted)]
             has_said_so: false,
@@ -515,6 +601,14 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     /// Whether there is room for so many page tables, and for the list of a block.
     pub(crate) fn takes(&self, Missing(n): Missing) -> bool {
         n <= ROOM - self.used && self.list.is_none()
+    }
+    /// Keeps a file until every CPU has flushed. Its mapping is gone, and its entries are. If there is no place left, they flush now.
+    pub(crate) fn keep_mapping<H: MaySleep>(&mut self, at: &mut At<'_, H>, mapping: Mapping<S>) {
+        if self.mappings.iter().all(Option::is_some) {
+            self.release(at)
+        }
+        let place = self.mappings.iter_mut().find(|place| place.is_none());
+        *must(place, "a flush leaves none") = Some(mapping)
     }
     /// Keeps the list of a block that is gone, with all pages that are still in it, until every CPU has flushed.
     pub(crate) fn keep(&mut self, list: List<S>) {
@@ -620,6 +714,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             }
             self.space.layout.is_heard()
         }
+        self.mappings = [None, None];
         let used = mem::take(&mut self.used);
         for page in self.pages.iter_mut().take(used) {
             *page = PageSlot::empty()

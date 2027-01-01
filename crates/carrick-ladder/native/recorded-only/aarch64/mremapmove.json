@@ -1,0 +1,41 @@
+{
+  "program": "mremapmove",
+  "arch": "aarch64",
+  "program_sha256": "45b1d981182a9de3a325bca8ae51a4542ced1de2d28380d5bf13cf4e68305324",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 213,
+  "stdout_sha256": "aea91b364cdd05cb23565f03b919c0d1d95f71c00e05f75b83a0cae9ce74c9ac",
+  "stdout": "no_room_enomem=true\nmoved=true\nold_place_is_gone=SIGSEGV\nbytes_came_along=true\nthe_new_ones_are_zeros=true\nmove_integrity=true\nstays=true\nhead_is_mapped=true\nshrink_unmaps_tail=true\nbyte=0x58\nfresh_is_zeroed=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4a5928e35046acd14392c88f6245189890d164047719f015a9b83fa3f740f284",
+    "noticed": [
+      64,
+      73,
+      134,
+      215,
+      216,
+      220,
+      222,
+      226,
+      232,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

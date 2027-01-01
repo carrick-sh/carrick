@@ -214,8 +214,7 @@ impl<S: Sys> MemObject<S> {
             Back::Image { image, file } => (image, file),
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
             Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
-            // Nobody maps one yet.
-            Back::File(_) => return Below::Nothing,
+            Back::File(data) => return Below::Files(data, nr),
             Back::Kernels(its) if nr == PageNr(0) => return Below::Image(*its),
             Back::Kernels(its) if wrong!(MoreOfTheKernelIsBehind) => {
                 return Below::Image(Frame(its.0.saturating_add(nr.0)));
@@ -237,7 +236,7 @@ impl<S: Sys> MemObject<S> {
     fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
         match &self.back {
             Back::Image { .. } | Back::Kernels(_) => true,
-            Back::File(_) => false,
+            Back::File(data) => data.has_page(at, nr),
             Back::Zeros { touched, .. } => {
                 let (block, place) = BlockNr::of_page(nr);
                 touched.with(at, |Touched { all, .. }, _| {
@@ -331,7 +330,7 @@ impl<S: Sys> Source<S> {
         self.object.is_there(at, self.first.behind(before))
     }
     /// The page behind so many of these, if it's everybody's and somebody has touched it. It brings none, and counts nobody: the object
-    /// keeps each page for as long as it's there itself, and so does whoever has this.
+    /// keeps each page for as long as it's there itself, and so does whoever has this. A file's page may go with a cut, so it's none of these.
     pub(crate) fn everybodys_if_there<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -412,6 +411,8 @@ pub(crate) enum Below<'a, S: Sys> {
     Zeros,
     /// The object's own page, there or not yet.
     Everybodys(Everybodys<'a, S>),
+    /// A file's own page, if that is so long.
+    Files(&'a Data<S>, PageNr),
     /// The image's own page, which nobody may write to.
     Image(Frame),
     /// The same, but only this much of it is the file's.
@@ -502,10 +503,19 @@ impl<S: Sys> Mapped<S> {
         let is_private = matches!(self, Mapped::Private(_));
         self.source()
             .is_some_and(|source| match &source.object.back {
-                Back::Zeros { .. } => is_private,
-                Back::File(_) => true,
+                Back::Zeros { .. } | Back::File(_) => is_private,
                 Back::Image { .. } | Back::Kernels(_) => false,
             })
+    }
+    /// The file in memory that it shows to all, and its first page there. Those pages stand only in page tables.
+    pub(crate) fn file(&self) -> Option<(&Data<S>, PageNr)> {
+        match self {
+            Mapped::Shared(Source { object, first, .. }) => match &object.back {
+                Back::File(data) => Some((data, *first)),
+                Back::Image { .. } | Back::Zeros { .. } | Back::Kernels(_) => None,
+            },
+            Mapped::Reserved | Mapped::Private(_) => None,
+        }
     }
     fn source(&self) -> Option<&Source<S>> {
         match self {

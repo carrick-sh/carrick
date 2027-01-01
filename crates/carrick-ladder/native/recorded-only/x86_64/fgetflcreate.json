@@ -1,0 +1,42 @@
+{
+  "program": "fgetflcreate",
+  "arch": "x86_64",
+  "program_sha256": "f554932e02f2f937d0468337caa79ea515173de363e0d20581f3c50e00e3d442",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 75,
+  "stdout_sha256": "8c451698c883062899f8c164f5e4e2ffc355624b4589d5ad903b9468fe26ff5c",
+  "stdout": "no_o_creat=true\nno_o_trunc=true\naccmode_is_rdwr=true\nkeeps_o_nonblock=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "77e934b2fe312ebc4cd955bc75dd304e82fbe91c633b699ec73ae6430d896956",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      72,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

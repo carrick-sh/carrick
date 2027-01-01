@@ -96,6 +96,7 @@ fn each_mistake_has_its_signal_on_x86() {
     ] {
         let (Trouble::Memory { cause, .. }
         | Trouble::PastTheEnd { cause, .. }
+        | Trouble::NoRoom { cause, .. }
         | Trouble::Cpu(_, cause)) = trouble;
         let want = wants(signal, code, address, cause.0, TOUCHED);
         assert_eq!(mistake(trouble), want, "{name}");
