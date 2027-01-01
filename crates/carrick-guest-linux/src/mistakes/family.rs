@@ -20,6 +20,9 @@ carrick_wire::mistakes! {
     AnIgnoredChildCounts => ["carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "nobody has waited for this one"];
     /// A process ends beside one that is still leaving, and helps that one. Then its parent hears what the helper has used.
     AHelperTellsItsOwnUse => ["carrick-guest-linux family::tests::whoever_ends_while_its_parent_leaves_comes_after_it" says "has used itself"];
+    /// A thread has gone, and its place in the container goes only once the kernel has done the rest of its end. So a program that sees that the thread has
+    /// gone hears that there is no room for a new one.
+    AThreadsPlaceOutlivesItsNumber => ["carrick-guest-linux family::tests::a_threads_place_goes_with_its_number" says "its place is still taken"];
     /// A process without children waits for one, for ever.
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"]
         only_waits 0;

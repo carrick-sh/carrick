@@ -2832,11 +2832,14 @@ impl<S: Sys> Member<S> {
     /// `Err` if it hasn't left, because it has children and another row is still being [sorted](Member::sorts). Then it finishes that one
     /// first, and asks again. Threads that are always new and always have children could overtake it again and again. Each of them
     /// has left by then, so somebody always gets on.
-    pub(crate) fn thread_goes(
+    ///
+    /// Its `place` in the container goes back in this hold too. So whoever finds the number gone has room for a new thread *(record: `task_limit`)*.
+    pub(crate) fn thread_goes_with(
         &self,
         at: &mut At<'_, Drain>,
         its: &Called<S>,
         who: Goes,
+        place: &mut Option<OneThread<S>>,
     ) -> Result<(), RowOf> {
         let number = its.number();
         let gone = (self.family.known).with(at, |known, at| {
@@ -2852,6 +2855,11 @@ impl<S: Sys> Member<S> {
                     (self.children).pulse(at, leaves, Children::all_is_told);
                     goes
                 })
+                .inspect(|_| {
+                    if !wrong!(AThreadsPlaceOutlivesItsNumber) {
+                        drop(place.take())
+                    }
+                })
                 .map(|its_place| match its_place {
                     ItsPlace::Goes => self.goes_with_its_number(known, at, (its.nth, number)),
                     ItsPlace::Stays => None,
@@ -2859,6 +2867,16 @@ impl<S: Sys> Member<S> {
         })?;
         drop(gone);
         Ok(())
+    }
+    /// The same for one that no container counts.
+    #[cfg(test)]
+    pub(crate) fn thread_goes(
+        &self,
+        at: &mut At<'_, Drain>,
+        its: &Called<S>,
+        who: Goes,
+    ) -> Result<(), RowOf> {
+        self.thread_goes_with(at, its, who, &mut None)
     }
     /// The last of a thread: its signal state and its number, in one hold of the family's lock. Whoever has that drops what comes back afterwards.
     fn goes_with_its_number(
