@@ -1,7 +1,8 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
 use super::names::{
-    Aim, Another, Begins, Called, Few, FileNr, Files, Inside, Left, Moves, Names, Opened, Was,
+    Aim, Another, Begins, Called, Few, FileNr, Files, Full, Inside, Left, Moves, Names, Opened,
+    Shares, Was,
 };
 use super::wrong;
 use carrick_files::{
@@ -94,6 +95,13 @@ const STAMPS: Stamps = {
     }
 };
 const WE: Whose = Whose::First;
+/// Nobody counts anything here.
+fn no_shares<const SHIPS: bool>() -> Result<Shares<Loom<SHIPS>>, Full> {
+    Ok(Shares {
+        file: None,
+        name: None,
+    })
+}
 /// What this thread has let go ends, also what ends in parts.
 fn drains<const SHIPS: bool>() {
     carrick_kernel::finishes::<Loom<SHIPS>>(&mut top().lend())
@@ -155,7 +163,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         let new = (Begins { kind, ..NEW }, WE, Inside::Nothing);
         let made = self
             .names
-            .make(&mut top(), place, new, &|| Ok(None), &mut may);
+            .make(&mut top(), place, new, &no_shares, &mut may);
         drains::<SHIPS>();
         Ok(made?)
     }
@@ -419,12 +427,11 @@ fn one_more_name_beside_a_remove<const SHIPS: bool>() {
             file: node.file.clone(),
             folder: top,
             name: 'g',
-            share: None,
             stamps: STAMPS,
             whose: WE,
         };
         let at = &mut carrick_kernel::model::platform::top();
-        let linked = (tree.names).link(at, what, &mut |_, _| Ok(()));
+        let linked = (tree.names).link(at, what, &|| Ok(None), &mut |_, _| Ok(()));
         drains::<SHIPS>();
         join_all::<SHIPS>();
         let without_it = other.lock().unwrap().take().expect("it has stopped");

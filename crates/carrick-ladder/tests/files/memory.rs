@@ -506,6 +506,52 @@ fn a_tree_has_no_more_files_than_it_may() {
     })
 }
 
+/// Each name of a file has a place there, whichever of them goes first. The last one's place goes with the file.
+#[test]
+fn each_name_is_one_of_its_files() {
+    in_the_kernel("memory::each_name_is_one_of_its_files", |cx| {
+        let limits = Limits {
+            files: Some(3),
+            ..NO_LIMIT
+        };
+        let root = grows(cx, limits).expect("there is memory");
+        let file = cx.file(&root, "one");
+        cx.links(&file, (&root, "two")).expect("there is room");
+        cx.links(&file, (&root, "three")).expect("there is room");
+        let full = cx.links(&file, (&root, "four"));
+        assert!(
+            matches!(full, Err(ChangeEnd::NoRoom)),
+            "a full tree takes one more name"
+        );
+        let taken = cx.links(&file, (&root, "two"));
+        assert!(
+            matches!(taken, Err(ChangeEnd::Taken)),
+            "a taken name comes before a full tree"
+        );
+        for (goes, comes) in [("one", "four"), ("two", "five")] {
+            cx.removes(&root, Some(goes)).expect("it's there");
+            cx.links(&file, (&root, comes)).expect("one place is free");
+            let full = cx.makes(&root, "another", NewKind::File);
+            assert!(matches!(full, Err(ChangeEnd::NoRoom)), "only one was free")
+        }
+        for name in ["three", "four", "five"] {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        let taken = cx.links(&file, (&root, "late"));
+        assert!(matches!(taken, Err(ChangeEnd::Missing)));
+        // It's open, and has one place still.
+        let [_a, _b] = ["a", "b"].map(|name| cx.file(&root, name));
+        let full = cx.makes(&root, "c", NewKind::File);
+        assert!(
+            matches!(full, Err(ChangeEnd::NoRoom)),
+            "somebody has it open"
+        );
+        drop((file, full));
+        cx.settles();
+        cx.file(&root, "c");
+    })
+}
+
 /// How much fits goes by the limit, and by how much the machine still has.
 #[test]
 fn a_limit_is_no_more_than_there_is() {
@@ -628,6 +674,11 @@ fn a_file_has_more_than_one_name() {
         assert!(
             matches!(late, Err(ChangeEnd::Missing)),
             "a file without a name gets one: {late:?}"
+        );
+        let taken = cx.links(&file, (&root, "dir"));
+        assert!(
+            matches!(taken, Err(ChangeEnd::Taken)),
+            "a taken name comes first"
         );
 
         // Names take memory, and their bytes do too.

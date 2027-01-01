@@ -8,7 +8,7 @@ use crate::{
     WriteEnd, WriteTo, Written,
     names::{
         Aim, Another, Begins, Called, Few, File, FileNr, Files, Full, Inside, Lists, Moves,
-        NO_ENTRY, Names, Opened, Was, Way,
+        NO_ENTRY, Names, Opened, Shares, Was, Way,
     },
 };
 use carrick_arch::{PAGE, Pages};
@@ -375,15 +375,19 @@ impl<S: Sys> MemoryTree<S> {
         };
         Ok(Inside::Way(Ref::new(at, self.ways, its)?))
     }
-    /// For one more file.
-    fn share(&self, kind: Kind) -> Result<Option<Share<S>>, Full> {
+    /// For one more file, and its name.
+    fn shares(&self, kind: Kind) -> Result<Shares<S>, Full> {
+        let name = Some(self.place()?);
+        let file = Some(Purse::also(&self.purse, ItsNames::<S>::each(kind)));
+        Ok(Shares { file, name })
+    }
+    /// For one more name. Each has a place among the tree's files.
+    fn place(&self) -> Result<Share<S>, Full> {
         let most = match self.limits.files {
             Some(most) if !wrong!(ATreeHasNoLimit) => usize::try_from(most).unwrap_or(usize::MAX),
             Some(_) | None => usize::MAX,
         };
-        Purse::one_more(&self.purse, ItsNames::<S>::each(kind), most)
-            .map(Some)
-            .ok_or(Full)
+        Purse::one_more(&self.purse, ItsNames::<S>::each_name(), most).ok_or(Full)
     }
     fn removes<H: Level>(
         &self,
@@ -613,7 +617,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             owner: new.owner,
             stamps: new.stamps,
         };
-        let room = &|| self.share(kind);
+        let room = &|| self.shares(kind);
         let has = match new.kind {
             NewKind::File => {
                 let by = Some(&self.by).filter(|_| !wrong!(ATreesBytesCountForNobody));
@@ -691,16 +695,20 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: Until,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
-        let each = ItsNames::<S>::each_name();
         let another = Another {
             file: must(kept(what.file), "a file of this tree"),
             folder: folder_to_change::<S>(what.folder)?.nr,
             name: self.name(at, what.name)?,
-            share: (!wrong!(ASecondNameCountsNothing)).then(|| Purse::also(&self.purse, each)),
             stamps: what.stamps,
             whose: by.whose,
         };
-        self.names.link(at, another, look)
+        let room = &|| {
+            if wrong!(ASecondNameCountsNothing) {
+                return Ok(None);
+            }
+            self.place().map(Some)
+        };
+        self.names.link(at, another, room, look)
     }
     fn change(
         &self,
