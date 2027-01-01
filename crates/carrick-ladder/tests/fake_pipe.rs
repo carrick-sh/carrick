@@ -467,11 +467,8 @@ fn whoever_stands_behind_hears_of_its_time() {
     let sleeps = Barrier::new();
     on("whoever_stands_behind_hears_of_its_time", 2, |program| {
         if program.cpu == 0 {
-            let asleep = || {
-                meet(&sleeps);
-                meet(&sleeps)
-            };
-            let bytes = program.falls_asleep(asleep, |program| program.reads(Begins::New, FULL));
+            let reads = |program: &mut Program| program.reads(Begins::New, FULL);
+            let bytes = program.falls_asleep(|| meet(&sleeps), reads);
             assert_eq!(bytes, b"a")
         } else {
             meet(&sleeps);
@@ -485,8 +482,7 @@ fn whoever_stands_behind_hears_of_its_time() {
                 reader.read(program.at, program.me, &mut its, Begins::New, |_| Some(now));
             let is_late = matches!(end, End::Ended(StreamEnd::Ended(Ended::TimedOut)));
             assert!(bytes == 0 && is_late, "{bytes}: {end:?}");
-            program.writes(Begins::New, b'a', 1);
-            meet(&sleeps)
+            program.writes(Begins::New, b'a', 1)
         }
     })
 }
