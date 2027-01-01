@@ -26,7 +26,7 @@ use crate::{
     list::{List, PageSlot, SLOTS},
     object::{Back, Brings, NewBlock},
     space::BlockNr,
-    tally::takes_one,
+    tally::takes,
 };
 use carrick_arch::{Frame, PAGE, Pages};
 use carrick_sync::{
@@ -41,10 +41,11 @@ use core::{
 };
 
 /// How much room a tree of files has, and how much of it is taken. Each page of its files takes one place, from the moment before it gets
-/// its frame until it goes. What a file needs beside its pages takes none.
+/// its frame until it goes.
 ///
 /// **All files in memory together take at most seven eighths of the machine's memory,** also if their trees have no limit. So there is always some
-/// left to run a program that removes one.
+/// left to run a program that removes one. Here the lists of their pages count too, each as a page, and in a tree they don't: a program sees that
+/// number, and expects one for each page. The few bytes that a file needs beside both count nowhere.
 pub struct TreeRoom<S: Sys> {
     taken: S::U64,
     /// `None` if nobody has set a limit.
@@ -77,58 +78,97 @@ impl<S: Sys> TreeRoom<S> {
         let all = S::memory().frames.all().0;
         Pages(all.saturating_sub(all / 8))
     }
-    /// One more page, if there is room in the tree and in the machine. Two CPUs never get the last one both.
-    fn one(&self) -> Option<OnePage<'_, S>> {
+    /// So many pages and lists of pages do all files in memory have together. It may be old as soon as this has answered.
+    pub fn taken_of_all() -> Pages {
+        Pages(index(S::memory().in_files.load(Relaxed)))
+    }
+    /// Room for what a page `lacks`, if there is enough in the tree and in the machine. Two CPUs never get the last place both.
+    fn one(&self, lacks: Lacks) -> Option<NewRoom<'_, S>> {
         let most = self.most.unwrap_or(Pages(usize::MAX));
-        if !takes_one::<S>(&self.taken, most.0) {
+        if !takes::<S>(&self.taken, 1, most.0) {
             return None;
         }
-        let all = &S::memory().in_files;
+        let (all, some) = (&S::memory().in_files, lacks.takes().in_all().0);
         if wrong!(EachTreeHasAllForItself) && self.taken() <= TreeRoom::<S>::of_all() {
-            all.add(1, Relaxed);
-        } else if !takes_one::<S>(all, TreeRoom::<S>::of_all().0) {
+            all.add(some as u64, Relaxed);
+        } else if !takes::<S>(all, some, TreeRoom::<S>::of_all().0) {
             self.taken.sub(1, Relaxed);
             return None;
         }
-        Some(OnePage(Some(self)))
+        Some(NewRoom {
+            room: self,
+            takes: lacks.takes(),
+        })
     }
-    /// Whether there is room for one more just now.
-    fn has_any(&self) -> bool {
-        let all = S::memory().in_files.load(Relaxed);
+    /// Whether there is room for what a page `lacks` just now.
+    fn has_any(&self, lacks: Lacks) -> bool {
+        let all = TreeRoom::<S>::taken_of_all().0;
         self.most.is_none_or(|most| self.taken() < most)
-            && Pages(index(all)) < TreeRoom::<S>::of_all()
+            && all.saturating_add(lacks.takes().in_all().0) <= TreeRoom::<S>::of_all().0
     }
-    fn gives(&self, pages: Pages) {
+    fn gives(&self, back: Places) {
         if wrong!(APageKeepsItsRoom) {
             return;
         }
-        self.taken.sub(pages.0 as u64, Relaxed);
-        S::memory().in_files.sub(pages.0 as u64, Relaxed);
+        self.taken.sub(back.pages.0 as u64, Relaxed);
+        S::memory().in_files.sub(back.in_all().0 as u64, Relaxed);
     }
 }
-/// Room for a page that isn't in a file yet. It goes back, unless the file [keeps](Has::brings) it.
-struct OnePage<'a, S: Sys>(Option<&'a TreeRoom<S>>);
-impl<S: Sys> Drop for OnePage<'_, S> {
-    fn drop(&mut self) {
-        if let Some(room) = self.0 {
-            room.gives(Pages(1))
+/// So many places in the room: one for each page, and one for each list of pages.
+#[derive(Clone, Copy)]
+struct Places {
+    pages: Pages,
+    lists: Pages,
+}
+impl Places {
+    const NONE: Places = Places {
+        pages: Pages(0),
+        lists: Pages(0),
+    };
+    /// What counts in the machine. In a tree it's only the pages.
+    fn in_all(self) -> Pages {
+        if wrong!(AListTakesNoRoom) {
+            return self.pages;
         }
+        self.frames()
+    }
+    fn frames(self) -> Pages {
+        Pages(self.pages.0.saturating_add(self.lists.0))
+    }
+    fn more(&mut self, new: Places) {
+        self.pages.0 = self.pages.0.saturating_add(new.pages.0);
+        self.lists.0 = self.lists.0.saturating_add(new.lists.0)
+    }
+    fn fewer(&mut self, gone: Places) {
+        let pages = self.pages.0.checked_sub(gone.pages.0);
+        self.pages.0 = must(pages, "a page goes that took no room");
+        let lists = self.lists.0.checked_sub(gone.lists.0);
+        self.lists.0 = must(lists, "a list goes that took no room")
+    }
+}
+/// Room for a page that isn't in a file yet, and for its list. It goes back, but for what the file [keeps](Has::brings).
+struct NewRoom<'a, S: Sys> {
+    room: &'a TreeRoom<S>,
+    takes: Places,
+}
+impl<S: Sys> Drop for NewRoom<'_, S> {
+    fn drop(&mut self) {
+        self.room.gives(self.takes)
     }
 }
 /// The room that a file's pages take. It goes back with the file.
 struct Takes<S: Sys> {
     room: Ref<TreeRoom<S>>,
-    pages: Pages,
+    has: Places,
 }
 impl<S: Sys> Takes<S> {
-    fn more(&mut self, mut one: OnePage<'_, S>) {
-        one.0 = None;
-        self.pages.0 = self.pages.0.saturating_add(1)
+    fn more(&mut self, new: &mut NewRoom<'_, S>, keeps: Places) {
+        new.takes.fewer(keeps);
+        self.has.more(keeps)
     }
     /// The pages have left the file, and still have their frames. So their room stays taken until [those go](Gone::go).
-    fn fewer(&mut self, gone: Pages) {
-        let left = self.pages.0.checked_sub(gone.0);
-        self.pages.0 = must(left, "a page goes that took no room");
+    fn fewer(&mut self, gone: Places) {
+        self.has.fewer(gone);
         if wrong!(RoomGoesBeforeItsPages) {
             self.room.gives(gone)
         }
@@ -136,7 +176,7 @@ impl<S: Sys> Takes<S> {
 }
 impl<S: Sys> Drop for Takes<S> {
     fn drop(&mut self) {
-        self.room.gives(self.pages)
+        self.room.gives(self.has)
     }
 }
 
@@ -290,14 +330,19 @@ impl<S: Sys> Law for Has<S> {
     /// Nobody waits for a page or a length.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// A page for a place where none is, and its room.
-struct NewPage<'a, S: Sys> {
-    room: OnePage<'a, S>,
-    page: Counted<S>,
-}
+/// What a place without a page needs for one.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Lacks {
     APage,
     AListToo,
+}
+impl Lacks {
+    fn takes(self) -> Places {
+        Places {
+            pages: Pages(1),
+            lists: Pages(usize::from(self == Lacks::AListToo)),
+        }
+    }
 }
 impl<S: Sys> Has<S> {
     /// For one more, so it stays while that one copies.
@@ -320,34 +365,34 @@ impl<S: Sys> Has<S> {
     }
     /// A page of zeros comes to a place where none is.
     ///
-    /// Of `list` it takes what the file still lacks.
+    /// Of `list` and `room` it takes what the file still lacks.
     fn brings(
         &mut self,
         nr: PageNr,
-        NewPage { room, page }: NewPage<'_, S>,
+        page: Counted<S>,
         list: &mut Option<NewBlock<S>>,
+        room: &mut NewRoom<'_, S>,
     ) {
         let (block, place) = BlockNr::of_page(nr);
-        let mut frames = Pages(1);
-        if matches!(self.lacks(nr), Lacks::AListToo) {
+        let lacks = self.lacks(nr);
+        if lacks == Lacks::AListToo {
             let NewBlock(room, list) = must(list.take(), "whoever brings a page has looked");
             let old = self.all.insert(room, block, list);
-            check(old.is_none(), "PAGE: a block takes the place of another");
-            frames.0 += 1
+            check(old.is_none(), "PAGE: a block takes the place of another")
         }
         if let Some(held) = self
             .held
             .as_mut()
             .filter(|_| !wrong!(AFilesPageIsntCounted))
         {
-            held.more(frames)
+            held.more(lacks.takes().frames())
         }
         let slots = self.all.get_mut(&block).and_then(List::slots_mut);
         let slot = must(
             slots.and_then(|slots| slots.get_mut(place)),
             "a block has a place for it",
         );
-        self.takes.more(room);
+        self.takes.more(room, lacks.takes());
         check(
             slot.frame().is_none(),
             "PAGE: a file has two pages for one place",
@@ -387,7 +432,7 @@ impl<S: Sys> Has<S> {
         }
     }
     /// The page that a write has brought, and that nobody has found. Its room stays taken until it's on its way back.
-    fn gives_up(&mut self, nr: PageNr) -> Option<(PageSlot<S>, Option<List<S>>)> {
+    fn gives_up(&mut self, nr: PageNr) -> Option<(PageSlot<S>, Option<List<S>>, Places)> {
         let (block, place) = BlockNr::of_page(nr);
         let list = self.all.get_mut(&block)?;
         let slot = mem::replace(list.slots_mut()?.get_mut(place)?, PageSlot::empty());
@@ -397,8 +442,12 @@ impl<S: Sys> Has<S> {
         } else {
             None
         };
-        self.fewer(Pages(1), Pages(1 + usize::from(list.is_some())));
-        Some((slot, list))
+        let took = Places {
+            pages: Pages(1),
+            lists: Pages(usize::from(list.is_some())),
+        };
+        self.fewer(took);
+        Some((slot, list, took))
     }
     /// Some of the pages from this one on leave the file, into `gone`. All of them have, if it says that none did.
     fn lets_go(&mut self, from: PageNr, gone: &mut Gone<S>) -> Pages {
@@ -418,8 +467,12 @@ impl<S: Sys> Has<S> {
                 some.0 += 1
             }
             if some > Pages(0) {
-                self.fewer(some, some);
-                gone.room = some;
+                let took = Places {
+                    pages: some,
+                    lists: Pages(0),
+                };
+                self.fewer(took);
+                gone.room = took;
                 return some;
             }
         }
@@ -429,21 +482,23 @@ impl<S: Sys> Has<S> {
         let nr = *nr;
         let list = must(self.all.remove(&nr), "it was there just now");
         let pages = list.slots().iter().inspect(|_| S::step());
-        let pages = Pages(pages.filter(|page| page.frame().is_some()).count());
-        let frames = Pages(pages.0 + 1);
-        self.fewer(pages, frames);
-        gone.room = pages;
+        let took = Places {
+            pages: Pages(pages.filter(|page| page.frame().is_some()).count()),
+            lists: Pages(1),
+        };
+        self.fewer(took);
+        gone.room = took;
         gone.list = Some(list);
-        frames
+        took.frames()
     }
-    fn fewer(&mut self, pages: Pages, frames: Pages) {
-        self.takes.fewer(pages);
+    fn fewer(&mut self, gone: Places) {
+        self.takes.fewer(gone);
         if let Some(held) = self
             .held
             .as_mut()
             .filter(|_| !wrong!(AFilesPageIsntCounted))
         {
-            held.fewer(frames)
+            held.fewer(gone.frames())
         }
     }
 }
@@ -454,7 +509,7 @@ struct Gone<S: Sys> {
     /// Or some.
     some: [PageSlot<S>; IN_ONE_HOLD],
     /// So much room they still take.
-    room: Pages,
+    room: Places,
 }
 impl<S: Sys> Gone<S> {
     /// First the frames are on their way back, and then their room is free. Whoever takes that room and finds no frame waits for those, and hears
@@ -464,7 +519,7 @@ impl<S: Sys> Gone<S> {
         for page in &mut self.some {
             *page = PageSlot::empty()
         }
-        let took = mem::replace(&mut self.room, Pages(0));
+        let took = mem::replace(&mut self.room, Places::NONE);
         if !wrong!(RoomGoesBeforeItsPages) {
             room.gives(took)
         }
@@ -479,7 +534,7 @@ impl<S: Sys> Data<S> {
             held: for_whom.map(|tally| Held::nothing(tally.clone())),
             takes: Takes {
                 room: room.clone(),
-                pages: Pages(0),
+                has: Places::NONE,
             },
         };
         Data {
@@ -633,9 +688,9 @@ impl<S: Sys> Data<S> {
             let goes = came == Came::Now && !has_it && !wrong!(AWriteOfNothingLeavesAPage);
             goes.then(|| has.gives_up(nr)).flatten()
         });
-        if gone.is_some() {
-            drop(gone);
-            self.room.gives(Pages(1))
+        if let Some((page, list, took)) = gone {
+            drop((page, list));
+            self.room.gives(took)
         }
         (copied, end.map_err(WriteEnd::Memory))
     }
@@ -649,19 +704,20 @@ impl<S: Sys> Data<S> {
         if let Some(page) = there? {
             return Ok((page, Came::Before));
         }
-        let room = self.room.one().ok_or(WriteEnd::NoRoom)?;
-        let page = S::memory().frames.take(at)?;
+        // Its room comes first and goes last, also if nobody needs the page after all.
+        let mut room = self.room.one(lacks).ok_or(WriteEnd::NoRoom)?;
+        let mut page = Some(S::memory().frames.take(at)?);
         let mut list = match lacks {
             Lacks::APage => None,
             Lacks::AListToo => Some(NewBlock::take(at, Need::CanDoWithout)?),
         };
-        let mut new = Some(NewPage { room, page });
         // Whoever has touched the file meanwhile may have brought one, or its list. Then this takes that, and its own go back after the hold.
         self.has.with(at, |has, _| {
             if let Some(page) = has.page(nr)? {
                 return Ok((page, Came::Before));
             }
-            has.brings(nr, must(new.take(), "it's there"), &mut list);
+            let page = must(page.take(), "it's there");
+            has.brings(nr, page, &mut list, &mut room);
             Ok((must(has.page(nr)?, "it has just come"), Came::Now))
         })
     }
@@ -724,19 +780,18 @@ impl<S: Sys> Data<S> {
             if let Some(frame) = has.frame(nr) {
                 return Ok((frame, Came::Before));
             }
-            if !self.room.has_any() {
+            let lacks = has.lacks(nr);
+            if !self.room.has_any(lacks) {
                 return Err(NoFilePage::NoRoom);
             }
             let page = brings.pages.left() == Pages(0);
-            let block = matches!(has.lacks(nr), Lacks::AListToo);
+            let block = lacks == Lacks::AListToo;
             if page || block && brings.block.is_none() {
                 return Err(NoFilePage::Lacks { page, block });
             }
-            let new = NewPage {
-                room: self.room.one().ok_or(NoFilePage::NoRoom)?,
-                page: must(brings.pages.next(), "it's there"),
-            };
-            has.brings(nr, new, brings.block);
+            let mut room = self.room.one(lacks).ok_or(NoFilePage::NoRoom)?;
+            let page = must(brings.pages.next(), "it's there");
+            has.brings(nr, page, brings.block, &mut room);
             Ok((must(has.frame(nr), "it has just come"), Came::Now))
         })
     }
@@ -805,7 +860,7 @@ impl<S: Sys> Data<S> {
             let mut gone = Gone {
                 list: None,
                 some: [const { PageSlot::empty() }; IN_ONE_HOLD],
-                room: Pages(0),
+                room: Places::NONE,
             };
             while !wrong!(ACutKeepsItsPages)
                 && self.has.with(at, |has, _| has.lets_go(first, &mut gone)) > Pages(0)
@@ -850,7 +905,7 @@ impl<S: Sys> MemObject<S> {
     }
     /// So many pages it has.
     pub fn pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
-        self.data().has.with(at, |has, _| has.takes.pages)
+        self.data().has.with(at, |has, _| has.takes.has.pages)
     }
     /// Gives the bytes behind `from` to `to`, as many as are wanted or there are, and says how many. It takes no turn.
     ///

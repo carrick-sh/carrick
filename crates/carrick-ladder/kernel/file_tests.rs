@@ -4,8 +4,8 @@ use carrick_arch::{PAGE, Pages};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Array, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt, WriteEnd,
-    Written,
+    AccessError, Array, Counted, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt,
+    WriteEnd, Written,
 };
 use carrick_sync::{At, SizeL, Until};
 use carrick_wire::{Count, Racy};
@@ -19,6 +19,8 @@ use core::{
 };
 
 pub type File = Ref<MemObject<OneEach>>;
+/// So many pages have a list together.
+const BLOCK: usize = 512;
 /// No limit but what any file has.
 const ANY: u64 = MemObject::<OneEach>::LONGEST;
 
@@ -28,6 +30,8 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_file_does_what_bytes_do" => alone(cx, a_file_does_what_bytes_do),
         "a_longer_file_shows_zeros" => alone(cx, a_longer_file_shows_zeros),
         "a_full_tree_says_how_much_is_in" => alone(cx, a_full_tree_says_how_much_is_in),
+        "a_list_takes_room_too" => alone(cx, a_list_takes_room_too),
+        "a_refusal_gives_room_back" => alone(cx, a_refusal_gives_room_back),
         "all_files_leave_some_memory" => alone(cx, all_files_leave_some_memory),
         "where_a_file_ends" => alone(cx, where_a_file_ends),
         "bytes_come_before_the_length" => alone(cx, bytes_come_before_the_length),
@@ -345,11 +349,17 @@ fn all_files_leave_some_memory(cx: &mut Cx) {
         in_both += written.expect("there is some room").count / PAGE
     }
     let free = OneEach::memory().frames.all().0 - in_both;
+    // Each block of pages has a list, and that takes a place too. If only one is left, a page that needs a list doesn't get it.
+    let one = all.0 / 2;
+    let left = all.0 - one - one.div_ceil(BLOCK);
+    let other = left / (BLOCK + 1) * BLOCK + (left % (BLOCK + 1)).saturating_sub(1);
     assert_eq!(
-        Pages(in_both),
-        all,
+        in_both,
+        one + other,
         "two trees without a limit take so many pages, and {free} are left"
     );
+    let machine = OneEach::memory().frames.all().0;
+    assert_eq!(all.0, machine - machine / 8, "the share of all files");
     for file in &files {
         let end = write(cx, file, WriteAt::End, b"x");
         assert!(matches!(end, Err(WriteEnd::NoRoom)), "full: {end:?}")
@@ -358,6 +368,91 @@ fn all_files_leave_some_memory(cx: &mut Cx) {
     assert!(frame.is_ok(), "some memory is left");
     drop((frame, files));
     cx.drain()
+}
+
+/// A file with one page in each block has as many lists as pages. So it gets half as many pages as another one, and the same is left for others.
+fn a_list_takes_room_too(cx: &mut Cx) {
+    let room = room(cx, None);
+    let file = file(cx, &room, None);
+    let all = TreeRoom::<OneEach>::of_all().0;
+    let mut pages = 0;
+    let end = loop {
+        let to = WriteAt::Place((pages * BLOCK * PAGE) as u64);
+        match write(cx, &file, to, b"x") {
+            Ok(_) => pages += 1,
+            Err(why) => break why,
+        }
+    };
+    assert!(matches!(end, WriteEnd::NoRoom), "full: {end:?}");
+    assert_eq!(pages, all / 2, "places for pages and lists");
+    assert_eq!(room.taken(), Pages(pages), "in the tree only pages count");
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(2 * pages), "what the machine counts");
+    // In a block that has its list there may be room for one page more, and then nowhere.
+    let last = write(cx, &file, WriteAt::Place(PAGE as u64), b"x");
+    assert_eq!(last.is_ok(), all % 2 == 1, "the last place: {last:?}");
+    let frame = OneEach::memory().frames.take(&mut cx.at);
+    assert!(frame.is_ok(), "some memory is left");
+    drop(frame);
+    cut(cx, &file, 0);
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(0), "the lists give their places back")
+}
+
+/// A write of three pages in two blocks needs several pieces of memory. Each is refused once. Whatever is in the file by then has its room, and
+/// nothing else.
+fn a_refusal_gives_room_back(cx: &mut Cx) {
+    const FIRST: u64 = ((BLOCK - 1) * PAGE) as u64;
+    const ALL: usize = 3 * PAGE;
+    let tally = Tally::new(&mut cx.at).expect("room");
+    let room = room(cx, None);
+    let mut hoard = Array::<Counted<OneEach>, OneEach>::new();
+    hoard.reserve(&mut cx.at, 1 << 15).expect("room");
+    let mut refused = 0;
+    loop {
+        let file = file(cx, &room, Some(&tally));
+        while let Ok(frame) = OneEach::memory().frames.take(&mut cx.at) {
+            hoard.push(frame).ok().expect("there aren't that many")
+        }
+        (0..refused).for_each(|_| drop(hoard.pop()));
+        cx.drain();
+        let count = match write(cx, &file, WriteAt::Place(FIRST), &[5; ALL]) {
+            Ok(written) => written.count,
+            Err(WriteEnd::NoRoom) => 0,
+            Err(why) => panic!("without memory: {why:?}"),
+        };
+        cx.drain();
+        let pages = count / PAGE;
+        let lists = pages.min(2);
+        assert_eq!(file.pages(&mut cx.at), Pages(pages), "pages that are in");
+        assert_eq!(room.taken(), Pages(pages), "room after a refusal");
+        let taken = TreeRoom::<OneEach>::taken_of_all();
+        assert_eq!(
+            taken,
+            Pages(pages + lists),
+            "the machine's room after a refusal"
+        );
+        assert_eq!(
+            tally.held(),
+            Pages(pages + lists),
+            "what its container holds"
+        );
+        drop(file);
+        cx.drain();
+        assert_eq!(
+            TreeRoom::<OneEach>::taken_of_all(),
+            Pages(0),
+            "and after the file"
+        );
+        if count == ALL {
+            break;
+        }
+        refused += 1
+    }
+    drop(hoard);
+    cx.drain();
+    // Three pages and two lists.
+    assert!(refused >= 5, "only {refused} frames for all of it")
 }
 
 /// The largest length that a write may take a file to, and the largest that there is.
@@ -391,7 +486,10 @@ fn where_a_file_ends(cx: &mut Cx) {
         0,
         "behind all files"
     );
-    assert_eq!(file.pages(&mut cx.at), Pages(2), "a hole takes no page")
+    assert_eq!(file.pages(&mut cx.at), Pages(2), "a hole takes no page");
+    cut(cx, &file, 0);
+    cut(cx, &file, ANY);
+    assert_eq!(file.len(&mut cx.at), ANY, "a cut may make it just as long")
 }
 
 /// Nobody finds a file longer before the bytes are in.

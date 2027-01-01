@@ -281,6 +281,14 @@ fn a_long_read_gives_way_and_ends() {
     passes("a_long_read_gives_way_and_ends", 1);
 }
 #[test]
+fn a_list_takes_room_too() {
+    passes("a_list_takes_room_too", 1);
+}
+#[test]
+fn a_refusal_gives_room_back() {
+    passes("a_refusal_gives_room_back", 1);
+}
+#[test]
 fn a_cut_gives_room_back_last() {
     passes("a_cut_gives_room_back_last", 1);
 }

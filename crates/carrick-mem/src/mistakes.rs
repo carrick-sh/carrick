@@ -38,6 +38,8 @@ carrick_wire::mistakes! {
     ALongReadIsDeaf => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "pages read after a kill"];
     /// Somebody reads a file from one end to the other, and no other thread gets the CPU meanwhile.
     ALongReadKeepsItsCpu => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "how often it gives way"];
+    /// The lists of a file's pages take no place in the machine's room, and a file with many holes takes more than its pages say.
+    AListTakesNoRoom => ["carrick-ladder rows::a_list_takes_room_too" says "places for pages and lists"];
     /// A cut gives the room of its pages back first, and only then are their frames on their way.
     RoomGoesBeforeItsPages => ["carrick-ladder rows::a_cut_gives_room_back_last" says "room while the pages go"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.

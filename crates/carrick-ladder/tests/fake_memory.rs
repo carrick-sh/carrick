@@ -261,6 +261,8 @@ mod rows {
         bytes_come_before_the_length: 5;
         a_kill_ends_a_long_write: 1;
         a_long_read_gives_way_and_ends: 1;
+        a_list_takes_room_too: 1;
+        a_refusal_gives_room_back: 1;
         a_cut_gives_room_back_last: 1;
         two_at_the_end_lose_nothing: 200;
         new_pages_in_order_come_together: 3;
