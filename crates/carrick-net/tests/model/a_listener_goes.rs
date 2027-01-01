@@ -61,7 +61,11 @@ fn a_connect_beside_the_end<const SHIPS: bool>() {
         here.goes(server, Close::LetsThemWait);
         join_all::<SHIPS>();
         here.is_free(this());
-        assert_ne!(fate(&way), Fate::Accepted)
+        assert_ne!(
+            fate(&way),
+            Fate::Accepted,
+            "it hears that somebody took it, and nobody did"
+        )
     })
 }
 /// The same, and somebody else wants the port. It's free once the close is over, wherever the connect is by then.

@@ -86,10 +86,10 @@ carrick_wire::mistakes! {
     AnAcceptDoesntTellItsClient => [
         "carrick-net a_queue_and_a_door::many::an_accept_is_faster_than_the_connect" says "a client gets bytes before it is connected",
         "carrick-net a_queue_and_a_door::ships::an_accept_is_faster_than_the_connect" says "a client gets bytes before it is connected"];
-    /// A client gets to a listener that has just ended. Nobody ever accepts it, and nobody tells it.
+    /// A client gets to a listener that has just ended. Nobody ever accepts it, and it hears of a clean end.
     AListenerTakesOneMore => [
-        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "nobody has told a client of the end",
-        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "nobody has told a client of the end"];
+        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "it hears that somebody took it, and nobody did",
+        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "it hears that somebody took it, and nobody did"];
     /// A client has given up, and its server still gets it later, as if it waited.
     WhoGaveUpStaysAtTheDoor => [
         "carrick-net a_queue_and_a_door::many::a_client_gives_up_beside_an_accept" says "somebody is let in who has given up",
@@ -141,8 +141,8 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_goes::ships::a_close_lets_an_accept_wait" says "the port isn't free after its listener"];
     /// A signal comes while a client waits at a full queue, and its connect ends with the call.
     ASignalTakesItAway => [
-        "carrick-net a_queue_and_a_door::many::a_signal_at_the_door" says "a thread sleeps for ever",
-        "carrick-net a_queue_and_a_door::ships::a_signal_at_the_door" says "a thread sleeps for ever"];
+        "carrick-net a_queue_and_a_door::many::a_signal_at_the_door" says "its connect goes on without the call",
+        "carrick-net a_queue_and_a_door::ships::a_signal_at_the_door" says "its connect goes on without the call"];
     /// A program waits for a socket with `epoll`, and its connect is through. It never hears that.
     ToBeConnectedIsNoNews => [
         "carrick-net a_queue_and_a_door::many::a_watcher_from_before" says "a thread sleeps for ever",

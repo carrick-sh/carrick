@@ -323,7 +323,7 @@ fn a_signal_at_the_door<const SHIPS: bool>() {
         closes(it.expect("one is there"));
         join_all::<SHIPS>();
         let it = server.accepts_at_once().expect("it listens");
-        closes(it.expect("the second one is in"));
+        closes(it.expect("its connect goes on without the call"));
         drop(first);
         here.stops(server)
     })
