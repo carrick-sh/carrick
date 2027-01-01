@@ -1,0 +1,43 @@
+{
+  "program": "mmapmunmap",
+  "arch": "aarch64",
+  "program_sha256": "40126eacbebc77c0a5bb18442555494a72dc78e1e68d6c500f5d66f9d5547dd7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 211,
+  "stdout_sha256": "7393025508115c1fed82e92a0612de97c97ee50032422e2df926df1ce2394698",
+  "stdout": "bad_file_ebadf=true\nbad_file_len0_ebadf=true\nlen0_einval=true\nfrom_1_einval=true\nno_kind_einval=true\nshared_after_munmap=SIGSEGV\nprivate_after_munmap=SIGSEGV\nmunmap_unaligned_einval=true\nmunmap_len0_einval=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4ede93897754ef7b23f3ed15eb8f6c58e0fdbd25f69e39f0af5ba8766718eb1e",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      64,
+      73,
+      134,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

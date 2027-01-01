@@ -1,0 +1,46 @@
+{
+  "program": "otmpfileforkexec",
+  "arch": "x86_64",
+  "program_sha256": "f88c512964d5d358b3106f566d1f559eae7d95563edf5ba74c6c5b1f45a4c0b3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 73,
+  "stdout_sha256": "92e966c9aa691c55746bec29f442744f2d88f5da6bc2849ea0469db6bcc26def",
+  "stdout": "rdonly_einval=true\nnames=0 mode=100600\nchild=exit:0\nparent_readback=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a49d24c854f5caec95bcd1c9169fcc7fccf5cdc40e668c7c6b740070f9c474de",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      5,
+      7,
+      8,
+      9,
+      10,
+      13,
+      57,
+      59,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

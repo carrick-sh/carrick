@@ -1,0 +1,44 @@
+{
+  "program": "writeseek",
+  "arch": "aarch64",
+  "program_sha256": "73713f6cb2bbd002fe5893dfdb981881917ef7e367aad23f710852dae4df9159",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 66,
+  "stdout_sha256": "0e983b14bf12612b11d47c4b76145a72f815fee871ca7f817a0a3aa387e5eade",
+  "stdout": "last_round_stays=true\nplace=64\nlen=64\nplaces=[1, 1, 0]\nbyte=[120]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "baa9374e637a53001c277edbdd249d414a98d478301dde3fb50ffbc829bf9730",
+    "noticed": [
+      23,
+      35,
+      56,
+      57,
+      62,
+      63,
+      64,
+      73,
+      80,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

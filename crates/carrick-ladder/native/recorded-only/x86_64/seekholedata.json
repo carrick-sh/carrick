@@ -1,0 +1,43 @@
+{
+  "program": "seekholedata",
+  "arch": "x86_64",
+  "program_sha256": "c181fd3b65fb2d5125014a56ea18e4bbf2e8153b1e1c12a36f568ce8402ebe4d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 107,
+  "stdout_sha256": "5912eb72171e623417fdc40033f1744d22adca5a551f201d8dabaed5cdea70ce",
+  "stdout": "data_from_0=true\nhole_from_0=true\nhole_in_the_hole=true\nno_more_data_enxio=true\nhole_at_the_end_enxio=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "070bb6e400367f1278b1396ad7a08b722db35242d42f86ee13260950a25a49a0",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
