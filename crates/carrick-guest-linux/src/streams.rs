@@ -556,14 +556,8 @@ impl<S: Sys> Socket<S> {
         let (belongs, face) = (self.belongs.clone(), end.face().clone());
         #[cfg(carrick_planted)]
         if wrong!(AnAcceptedOneHasItsPortFirst) {
-            let claim = Network::accepted(&self.belongs.network, &mut cx.at, place, lets, room);
-            let is = Is::Connected {
-                end,
-                here,
-                there,
-                claim,
-            };
-            return Ok(Self::with(&mut cx.at, belongs, face, options, is)?);
+            let accepted = Accepted { end, who };
+            return self.a_server_with_its_port(cx, accepted, room, options);
         }
         let nothing = Is::Free(Place::Nowhere);
         let socket = Self::with(&mut cx.at, belongs, face, options, nothing)?;
@@ -577,6 +571,29 @@ impl<S: Sys> Socket<S> {
             }
         })?;
         Ok(socket)
+    }
+    /// Planted mistake `AnAcceptedOneHasItsPortFirst`.
+    #[cfg(carrick_planted)]
+    #[inline(never)]
+    fn a_server_with_its_port(
+        &self,
+        cx: &mut Cx<'_, S>,
+        Accepted { end, who }: Accepted<S>,
+        room: Room<Its<S>, S>,
+        options: Options,
+    ) -> Result<Ref<Self>, Early> {
+        let (here, there) = (who.to, who.from);
+        let ours = must(Ours::new(here.ip).ok(), "a client comes to one of ours");
+        let (place, lets) = ((ours, here.port), options.lets());
+        let (belongs, face) = (self.belongs.clone(), end.face().clone());
+        let claim = Network::accepted(&self.belongs.network, &mut cx.at, place, lets, room);
+        let is = Is::Connected {
+            end,
+            here,
+            there,
+            claim,
+        };
+        Ok(Self::with(&mut cx.at, belongs, face, options, is)?)
     }
 
     // ---- who connects ----

@@ -93,11 +93,9 @@ where
         Call::Getpid => answer(process::getpid(cx, me)),
         Call::Getppid => answer(process::getppid(cx, me)),
         Call::Gettid => answer(process::gettid(cx, me)),
-        Call::Setpgid => passed.to(|args| process::setpgid(cx, me, args)),
-        Call::Getpgid => passed.to(|args| process::getpgid(cx, me, args)),
-        Call::Getpgrp => answer(process::getpgrp(cx, me)),
-        Call::Setsid => answer(process::setsid(cx, me)),
-        Call::Getsid => passed.to(|args| process::getsid(cx, me, args)),
+        Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => {
+            about_groups(cx, me, call, passed)
+        }
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
@@ -470,6 +468,26 @@ where
         Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
         Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
         Call::Mincore => passed.to(|args| memory::mincore::mincore(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// Groups of processes and sessions, for the same reason.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn about_groups<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early> {
+    match call {
+        Call::Setpgid => passed.to(|args| process::setpgid(cx, me, args)),
+        Call::Getpgid => passed.to(|args| process::getpgid(cx, me, args)),
+        Call::Getpgrp => answer(process::getpgrp(cx, me)),
+        Call::Setsid => answer(process::setsid(cx, me)),
+        Call::Getsid => passed.to(|args| process::getsid(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }
