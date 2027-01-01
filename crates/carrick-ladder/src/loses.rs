@@ -49,7 +49,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_eventfd2, "eventfd2"),
     (libc::SYS_inotify_add_watch, "inotify_add_watch"),
     (libc::SYS_inotify_init1, "inotify_init1"),
-    (libc::SYS_linkat, "linkat"),
     (libc::SYS_memfd_create, "memfd_create"),
     (libc::SYS_mincore, "mincore"),
     (libc::SYS_mknodat, "mknodat"),
@@ -78,7 +77,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_socket, "socket"),
     (libc::SYS_splice, "splice"),
     (libc::SYS_statfs, "statfs"),
-    (libc::SYS_symlinkat, "symlinkat"),
     (libc::SYS_sync_file_range, "sync_file_range"),
     (libc::SYS_tee, "tee"),
     (libc::SYS_timer_create, "timer_create"),
@@ -91,11 +89,9 @@ const LATER: &[(libc::c_long, &str)] = &[
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[
     (libc::SYS_eventfd, "eventfd"),
     (libc::SYS_inotify_init, "inotify_init"),
-    (libc::SYS_link, "link"),
     (libc::SYS_mknod, "mknod"),
     (libc::SYS_select, "select"),
     (libc::SYS_signalfd, "signalfd"),
-    (libc::SYS_symlink, "symlink"),
 ];
 #[cfg(not(target_arch = "x86_64"))]
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[];
