@@ -1,0 +1,49 @@
+{
+  "program": "dirops",
+  "arch": "aarch64",
+  "program_sha256": "9fdd0045c80104ac38259ad424ebe248096f04df32312464ec946c60b1b1c09c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 329,
+  "stdout_sha256": "92db5474c17051d471cc6a11f2a91bba4488c61c0f7f93a71af44901a6babed0",
+  "stdout": "mkdir=true\nmkdir_links=2\nwith_a_folder_in_it_links=3\nreaddir=a,b,c,zzz\nhardlink_same=true links=2\nhardlink_again_eexist=true\nlinks_after_unlink=1\nreadlink=d\nlink_stat_folder=true\nlink_lstat_link=true\nrename_source_gone=true\nrename_what_is_in_it=a,b,c,zzz\nlink_leads_nowhere=true\nrmdir_notempty=true\ndot=a,b,c,zzz\nrmdir_gone=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "101cfef0bfd1798b0493e3f1a347e80a28985d63145bf2c324c0e474e0e1324e",
+    "noticed": [
+      34,
+      35,
+      36,
+      37,
+      38,
+      49,
+      56,
+      57,
+      61,
+      64,
+      73,
+      78,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      25,
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

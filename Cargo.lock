@@ -358,6 +358,7 @@ dependencies = [
 name = "carrick-net"
 version = "0.0.0"
 dependencies = [
+ "carrick-arch",
  "carrick-kernel",
  "carrick-mem",
  "carrick-model",

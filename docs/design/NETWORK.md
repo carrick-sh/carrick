@@ -19,7 +19,7 @@ Nothing here is built. No signature on this page has been compiled.
 
 A server and its clients run in one container. They find each other at `127.0.0.1` or `::1`, send and receive, close or break off, and wait with `poll` or `epoll`. Node's and Go's tests that connect to themselves are the measure, and a web server with a client beside it is the demonstration. A Linux and a Windows program in one network reach each other too.
 
-**Not here:** anything that crosses to the host, names, datagrams, urgent data, and Unix sockets. Datagrams get a page of their own. Unix sockets come with slice 7, and use the streams and the queue of this page without its ports (section 3).
+**Not here:** anything that crosses to the host, names, datagrams, urgent data, and Unix sockets, but for one pair. Datagrams get a page of their own. Unix sockets come with slice 7, and use the streams and the queue of this page without its ports (section 3). The pair that nginx needs comes straight after N5, as N5b (owner, 2027-01-01).
 
 ## 2. Four rules that carry the rest
 
@@ -51,7 +51,7 @@ A server and its clients run in one container. They find each other at `127.0.0.
 
 **A close ends no wait by itself.** Linux lets a thread go on that sleeps in `accept`, `recv`, `send` or `connect` while another one closes the number: a client still gets in, bytes still come, and all that the sender had is still sent *(`tcp_sleepers`)*. So a call has the open file for as long as it runs, sleeping or not. The socket goes with the last of them, and that is a number or a call. Until then a listener listens and keeps its port. If a call is the last one, its end is the close, also if the end is a kill. So step 3 of section 6 mustn't sleep there either. The close of the number only takes the number away, and no call has to know whether others are in there. `way_sketch.rs` tries it *(`a_call_has_the_socket_too`)*.
 
-**On Windows a close does end what waits** *(Windows)*. So the core has both: a socket can be told to end its waits, and then each of them comes back with "ended", once. The NT personality says so when the last handle of a socket goes, and Linux never does. A second handle keeps the socket as it is. Those calls leave as if there were nothing for them, and the last one ends the connection in the same way.
+**On Windows a close does end what waits** *(Windows)*. So the core has both: a socket can be told to end its waits, and then each of them comes back with "ended", once. The NT personality says so when the last handle of a socket goes, and Linux never does. A second handle keeps the socket as it is. **What waits at that moment makes it a break:** each call that is sent away says so at its face before it leaves, and the last one ends the connection in the same way *(Windows)*. If a program cancels its calls first, the close is clean. **A program that ends with a socket open breaks it off as well,** also if nothing waits and everything is read *(Windows)*. On Linux that is a close like any other. So whoever lets the last handle go says `breaks_off_when_it_goes` first. Nobody sees that word before the last one has gone, so it needs no hold together with the going.
 
 **An accept makes the socket,** from memory that it took before it looked. Windows wants the end for an accept to be there before the connection *(Windows)*. That is its own object, with an empty place for a `Socket`. The accept fills that place, and if the object is closed before, the accept ends. So the core needs no second kind of accept.
 
@@ -182,6 +182,7 @@ These are data and no callback, because the table looks at them under its lock. 
 | A socket, a way, a listener | the container of the program that made it. They are small, so they share a `Purse` | the files that a program may have open |
 | A connection that nobody has accepted | whoever connected | the queue: as `listen` says, at most 4,096. Linux takes one more than it says *(`tcp_backlog`)*, and that one is Linux's to add |
 | Those at the door | whoever connected | each is an open socket of its own program |
+| Files on their way between Unix sockets (N5b) | the container of the program that sent them: each of them, and its place in the list | so many for a container, set with N5b and from its first version on. One more is `ETOOMANYREFS` |
 | Ports | nobody | 65,535 for an address, and for port 0 the range: 32768 to 60999 on Linux *(asked once)*, 49152 to 65535 on Windows *(Windows)* |
 
 No hold takes more than 6,000 steps: 64 watchers, 16 of a queue that ends, or 64 ports of a search in one.
@@ -236,7 +237,7 @@ Traced in Docker with official images pinned by digest (`nginx:1.27`, `redis:7.4
 | `socket` | `SOCK_STREAM`, optional `SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_IP`/`IPPROTO_TCP` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
 | `socket` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_MPTCP` | `AF_INET`, `AF_INET6` | go | **says no** (`EPROTONOSUPPORT`; Go probes once at startup and falls back to TCP; tried) |
 | `socket` + `connect` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `/var/run/nscd/socket` | `AF_UNIX` | nginx+curl, python | **says no** (`EAFNOSUPPORT`; glibc falls back to `/etc/nsswitch.conf` and `/etc/hosts`; tried) |
-| `socketpair`, `sendmsg`, `recvmsg`, `ioctl(FIOASYNC)`, `fcntl(F_SETOWN)` | `SOCK_STREAM`, `0` (nginx master/worker channel) | `AF_UNIX` | nginx+curl | **needed by nginx as it comes** (`socketpair` refused with `EAFNOSUPPORT`: `master_process on` serves nothing, `master_process off` serves 200; tried) |
+| `socketpair`, `sendmsg`, `recvmsg`, `ioctl(FIOASYNC)`, `fcntl(F_SETOWN)` | `SOCK_STREAM`, `0` (nginx master/worker channel) | `AF_UNIX` | nginx+curl | **N5b** (owner, 2027-01-01: nginx needs it as it comes; `socketpair` refused with `EAFNOSUPPORT`: `master_process on` serves nothing, `master_process off` serves 200; tried) |
 | `bind` | `127.0.0.1` / `::1`, fixed port or `0` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
 | `listen` | backlog `5`, `511`, `4096` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
 | `accept4` | `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, both; addr or `NULL` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
@@ -284,6 +285,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 | **N3** | Addresses and the table of ports | – |
 | **N4** | Listeners: queue, door, connect, accept | N2, N3 |
 | **N5** | Linux's calls over IPv4, sleeping or not, with `SO_REUSEADDR`, `SO_ERROR` and `SO_LINGER` | N4, N0 |
+| **N5b** | `socketpair(AF_UNIX, SOCK_STREAM)`, with what nginx's master and workers do with it. nginx itself serves once N6 is there | N5 |
 | **N6** | `poll` and `epoll`, the other options, peeking, `sendmsg` and `recvmsg` | N5 |
 | **N7** | A stream as the second user of operations that end later | N4 |
 | **N8** | IPv6: `::1`, and `::` for both families | N5 |
@@ -301,13 +303,15 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds`, `tcp_connects` and `tcp_sleepers` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
 
+**N5b. Done when,** in two steps. After N5: `unix_pair` and `unix_rights` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
+
 **N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
 
 **N7. Done when** the echo runs with operations only, in the model and with the toy personality, and a cancelled send says how much is in. From the Windows side:
 
 - A receive of 0 bytes takes nothing, and ends when bytes, an end or a break are there. Several may end on the same byte. Pipes have this already, and the trait keeps it.
 - An operation says when it is made whether it wants the bytes before a break, because the break may come long after.
-- The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side only if bytes are unread, or if the personality breaks off.
+- The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side if an operation still waited, if bytes are unread, or if the personality breaks off.
 
 It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *Planted:* an operation that ends with its handle and not with the socket; only the first receive of 0 bytes hears of a byte.
 
@@ -330,3 +334,66 @@ It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *
 5. **`AF_UNSPEC`, a socket that connects to itself, and the end of a wait at the door** may be used by a test of Go or Node. The trace will say.
 
 **Stop and decide first** if a short lock has to be held together with a second one; if a close needs to sleep; if a connect needs a timer to be right; or if the operations need a rule that pipes don't have.
+
+## 13. A pair of Unix sockets for nginx (N5b)
+
+The owner decided on 1 January 2027 that it comes straight after N5, and not in slice 7. **It is only this:** `socketpair(AF_UNIX, SOCK_STREAM)`, `read`, `write`, `sendmsg`, `recvmsg`, `close`, `FIONBIO`, `FIOASYNC`, `F_SETOWN` and `epoll`. A name, `listen`, `connect`, datagrams, and who the other side is stay in slice 7. There `socket(AF_UNIX)` begins to work too. Until then it says no, as now.
+
+### What nginx does
+
+Traced with `bpftrace` in Docker, with `nginx:1.27` on Linux 6.12 on x86-64: start, load the settings again (SIGHUP), and stop (SIGQUIT).
+
+- **Yes, it passes descriptors through the pair,** with one worker as well. Each time a worker starts, the master sends every older one a message of 32 bytes with one descriptor: the master's end of the new worker's pair. With three workers that was 15 times in one run, and 15 messages had none.
+- The master makes both ends `O_NONBLOCK`, and its own end `FIOASYNC` with itself as the owner. It gets SIGIO when a worker's end closes.
+- Workers wait with `epoll`, for `EPOLLIN | EPOLLRDHUP`. Each of them also makes one pair at its start, only to find out whether `EPOLLRDHUP` works.
+
+### What Linux says *(asked once)*
+
+| Question | Answer |
+|---|---|
+| A descriptor is on its way, and its sender closes | The reader still gets it |
+| It's on its way, and the reader's end closes | It closes then. A pipe whose only writer it was says so at once |
+| The end of a pair is on its way through its own pair, and both are closed | It isn't left behind: the same pipe says so a moment later |
+| A `read`, or a `recvmsg` without room for it | The bytes come, and the descriptor is closed. `recvmsg` says `MSG_CTRUNC` |
+| `aa` with one, then `bb` without | Two reads. A read ends after a message with a descriptor |
+| `aa` without, then `bb` with one | One read: `aabb` and the descriptor |
+| Half of a message is read | The descriptor comes with the first half |
+| No bytes, only a descriptor | 0, and nothing arrives |
+| 253 in one message, and 254 | Yes, and EINVAL. One that isn't open: EBADF, and nothing is sent |
+| An end closes with something unread | The other one reads ECONNRESET once, and then the end |
+| SIGIO at an end | For each write of the other side, for its `shutdown` and for its close. Not for what its owner reads or writes. For what the other side reads only if somebody here had found no room before |
+| A message of 1,000,000 bytes with a descriptor, which goes in over several turns | The first read brings the descriptor and ends after the part that came with it. The next ones have none |
+| Room for one of three descriptors | That one comes, the others are closed, and `MSG_CTRUNC` says so |
+| `MSG_PEEK` | Gives a descriptor too, and the next read gives it again |
+
+### What we do with a descriptor on its way
+
+**The file belongs to the bytes that it came with.** It stands in a short list beside that half of the way, with its place in the stream, and keeps the open file as a table would. The list has a short lock of its own. The turn of the half can't guard it, because an end that goes can't sleep, and so can't take a turn.
+
+1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again. They do the same if not one byte found room or could be read from the program's memory: then nothing was sent, and the numbers below go back too.
+2. **Somebody reads:** in their turn they take out what belongs to the bytes that they read. It goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
+3. **The reader's end goes:** it says so at its face first, and then takes the files out, a few at a time. The thread that runs finishes that, as for a listener's clients.
+4. **The writer's end goes:** nothing changes for what is on its way.
+
+The sender and a reader's end that goes meet at the same face, so whoever comes second sees what the other one has left. It's the same argument as for bytes (section 6). Files are taken out in a hold, and closed after it.
+
+**A ring is never let in.** An end that lies in its own pair, or two that lie in each other's, would keep each other for ever. Linux looks for such rings and clears them away. We don't build that for nginx. Two rules keep every ring out:
+
+- An end that has other ends on their way to it can't be sent.
+- Nobody can send an end to one that is on its way itself. So nobody can send an end to itself.
+
+So ends never lie more than one deep, and a ring would need two. Every other kind of file holds no files, and may always be sent. A test holds that for each kind, above all for an `epoll` set: it may watch an end, and never keeps it open.
+
+**One number at each end is enough for both rules.** An end is free, or so many are on their way to it, or it is on its way itself, so many times. It is never two of these at once. Whoever sends first says at the receiving end "one more is on its way to you", and then at each end in the message "you are on your way". Each is a short hold of that end alone. If one of them can't, those before it take back what they said. So no lock sees two pairs. Of two sends at once that would make a ring at most one gets through, and sometimes none.
+
+Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, so it goes into `docs/linux.md` with N5b. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
+
+### What is the core's, and what is Linux's
+
+The core's half of a way learns one thing: something may stand beside its bytes, and a read ends after it. It doesn't know what it is. Files, messages, SIGIO and the two rules are Linux's. Only Linux uses it for now, and a pipe never pays for it.
+
+### To settle before the code
+
+1. **The model comes first:** two sends that would make a ring together, a send beside a reader's end that goes, a send that finds no room, and a read beside all of them.
+2. **Who waits if a file's close has to ask the host?** It should be the same as at the end of a program.
+3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once. The last rows of the table come from a second reader's questions, on the same Linux 6.12.
