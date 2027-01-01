@@ -7,15 +7,44 @@
 //! public log says only `N lines aren't shown here` followed by each line's identifier encrypted
 //! with the nightly public key (`night-seed.pub.pem`, same RSA-OAEP-SHA256 format as
 //! `random::night`).
-use crate::random::night::{PADDING, answer};
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, io,
+    fmt,
+    io::{self, Write},
     path::Path,
-    process::Command,
+    process::{Command, Stdio},
 };
+
+/// RSA-OAEP-SHA256 padding arguments matching `random::night::PADDING`.
+pub const OAEP_PADDING: [&str; 4] = [
+    "-pkeyopt",
+    "rsa_padding_mode:oaep",
+    "-pkeyopt",
+    "rsa_oaep_md:sha256",
+];
+
+/// Runs an `openssl` command with `input` on stdin and returns stdout.
+///
+/// # Errors
+/// Returns an error if `openssl` cannot start or exits non-zero.
+pub fn run_openssl(program: &mut Command, input: &[u8]) -> io::Result<Vec<u8>> {
+    let mut child = program
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .map_or(Ok(()), |mut to| to.write_all(input));
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(format!("openssl: {}", out.status)));
+    }
+    written?;
+    Ok(out.stdout)
+}
 
 /// Which official image a line belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -469,12 +498,12 @@ pub fn encrypt_stopped_line(line: &LineId, key: &Path) -> io::Result<String> {
     encrypts
         .args(["pkeyutl", "-encrypt", "-pubin", "-inkey"])
         .arg(key)
-        .args(PADDING);
-    let secret = answer(&mut encrypts, text.as_bytes())?;
+        .args(OAEP_PADDING);
+    let secret = run_openssl(&mut encrypts, text.as_bytes())?;
     if secret.len() < 256 {
         return Err(io::Error::other("this is too short to be encrypted"));
     }
-    let base64 = answer(Command::new("openssl").args(["base64", "-A"]), &secret)?;
+    let base64 = run_openssl(Command::new("openssl").args(["base64", "-A"]), &secret)?;
     let base64 = String::from_utf8(base64).map_err(io::Error::other)?;
     Ok(format!("{STOPPED_ENCRYPTED_PREFIX}{}", base64.trim_end()))
 }
@@ -497,81 +526,76 @@ pub fn format_public_log(
     let mut out = String::new();
 
     if !diff.has_previous {
-        writeln!(
+        let _ = writeln!(
             out,
             "No previous list yet (first night or empty cache); baseline has {} stopped line(s).",
             diff.new_items.len()
-        )
-        .ok();
+        );
     } else {
-        writeln!(
+        let _ = writeln!(
             out,
             "Changes since last night: {} new, {} gone, {} same",
             diff.new_items.len(),
             diff.gone_items.len(),
             diff.same_count
-        )
-        .ok();
+        );
         if !diff.new_items.is_empty() {
-            writeln!(out, "\nNEW:").ok();
+            let _ = writeln!(out, "\nNEW:");
             for (k, line) in &diff.new_items {
-                writeln!(out, "  + {line} [{k}]").ok();
+                let _ = writeln!(out, "  + {line} [{k}]");
             }
         }
         if !diff.gone_items.is_empty() {
-            writeln!(out, "\nGONE:").ok();
+            let _ = writeln!(out, "\nGONE:");
             for (k, line) in &diff.gone_items {
-                writeln!(out, "  - {line} [{k}]").ok();
+                let _ = writeln!(out, "  - {line} [{k}]");
             }
         }
     }
 
-    writeln!(out, "\nMissing calls / messages (sorted by lines stopped):").ok();
+    let _ = writeln!(out, "\nMissing calls / messages (sorted by lines stopped):");
     if tonight.gaps.is_empty() {
-        writeln!(out, "  (none)").ok();
+        let _ = writeln!(out, "  (none)");
     } else {
         for entry in &tonight.gaps {
             let names: Vec<String> = entry.stopped.iter().map(ToString::to_string).collect();
             if entry.unknown_calls > 0 {
-                writeln!(
+                let _ = writeln!(
                     out,
                     "  {} line(s) ({} unknown calls)  {}  [{}]",
                     entry.stopped.len(),
                     entry.unknown_calls,
                     entry.key,
                     names.join(", ")
-                )
-                .ok();
+                );
             } else {
-                writeln!(
+                let _ = writeln!(
                     out,
                     "  {} line(s)  {}  [{}]",
                     entry.stopped.len(),
                     entry.key,
                     names.join(", ")
-                )
-                .ok();
+                );
             }
         }
     }
 
     if !tonight.works_with_unknown.is_empty() {
-        writeln!(out, "\nWorks, but asked for something that is missing:").ok();
+        let _ = writeln!(out, "\nWorks, but asked for something that is missing:");
         for item in &tonight.works_with_unknown {
-            writeln!(
+            let _ = writeln!(
                 out,
                 "  {} ({} unknown calls)",
                 item.line, item.unknown_calls
-            )
-            .ok();
+            );
         }
     }
 
     if !stopped_lines.is_empty() {
-        writeln!(out, "\n{} lines aren't shown here", stopped_lines.len()).ok();
+        let _ = writeln!(out, "\n{} lines aren't shown here", stopped_lines.len());
         if wrong!(ShellStopShownInPublicLog) {
             for line in stopped_lines {
-                writeln!(out, "  stopped: {line}").ok();
+                let _ = writeln!(out, "  stopped: {line}");
             }
         } else {
             let key_path = key.ok_or_else(|| {
@@ -581,7 +605,7 @@ pub fn format_public_log(
             })?;
             for line in stopped_lines {
                 let encrypted = encrypt_stopped_line(line, key_path)?;
-                writeln!(out, "{encrypted}").ok();
+                let _ = writeln!(out, "{encrypted}");
             }
         }
     }

@@ -4,10 +4,10 @@
 
 use carrick_ladder::{
     folder::Folder,
-    random::night::{PADDING, answer},
     shell_session::{
-        ImageName, LineId, LineRun, NightReport, RunStatus, SESSION, STOPPED_ENCRYPTED_PREFIX,
-        check_docker_consistency, diff_nights, format_public_log, lines_for, summarize,
+        ImageName, LineId, LineRun, NightReport, OAEP_PADDING, RunStatus, SESSION,
+        STOPPED_ENCRYPTED_PREFIX, check_docker_consistency, diff_nights, format_public_log,
+        lines_for, run_openssl, summarize,
     },
 };
 use std::{
@@ -124,16 +124,16 @@ fn kernel_stop_is_never_shown_in_public_log() {
         .lines()
         .find_map(|l| l.strip_prefix(STOPPED_ENCRYPTED_PREFIX))
         .expect("encrypted stopped line");
-    let raw = answer(
+    let raw = run_openssl(
         Command::new("openssl").args(["base64", "-d", "-A"]),
         enc_line.as_bytes(),
     )
     .expect("base64 decode");
-    let plain = answer(
+    let plain = run_openssl(
         Command::new("openssl")
             .args(["pkeyutl", "-decrypt", "-inkey"])
             .arg(&priv_key)
-            .args(PADDING),
+            .args(OAEP_PADDING),
         &raw,
     )
     .expect("decrypt");
