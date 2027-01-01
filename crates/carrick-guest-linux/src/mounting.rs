@@ -63,13 +63,27 @@ where
     }
     let root = me.process.paths.now(&mut by.cx.at).root;
     let mut mounts = root_for(by, me, &root.node(), asked.root)?;
-    let proc = mount_proc(by, me, &mut mounts)?;
-    mount_devices(by, me, &mut mounts)?;
-    mount_all(by, me, &mut mounts, asked.mounts)?;
-    let listed = Listed::of(by, &mounts)?;
-    proc.lists(&mut by.cx.at, listed);
+    fills(by, me, &mut mounts, asked.mounts)?;
     let mounts = Ref::new(&mut by.cx.at, &me.process.linux.mounts, mounts)?;
     me.process.paths.sees(&mut by.cx.at, mounts);
+    Ok(())
+}
+/// All that is mounted over the root. `/proc` lists it.
+#[inline(never)]
+fn fills<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    mounts: &mut Mounts<S>,
+    asked: MountList<'_>,
+) -> Result<(), StartError>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let proc = mount_proc(by, me, mounts)?;
+    mount_devices(by, me, mounts)?;
+    mount_all(by, me, mounts, asked)?;
+    let listed = Listed::of(by, mounts)?;
+    proc.lists(&mut by.cx.at, listed);
     Ok(())
 }
 /// What every container has in memory, and what this launch asks for.
