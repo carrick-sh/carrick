@@ -38,9 +38,10 @@ use Other::*;
 
 fn becomes(other: Other, all: &[Does]) {
     let listener = Tcp::listens(1);
-    let it = Tcp::new(NONBLOCKING);
-    say(b"  connect ", it.connect(listener.address()));
+    // It stops if that hasn't begun: nobody would ever come to the accept.
+    let it = Tcp::begins(listener.address());
     let there = listener.accept();
+    title(b"  a connect has begun:");
     match other {
         StaysThere => it.waits_for(OUT),
         Ends => {
