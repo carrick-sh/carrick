@@ -25,6 +25,8 @@ crate::scenarios! {
     nobody_reads_and_nobody_hears = nobody_reads_and_nobody_hears::<SHIPS>, Some(3);
     a_kill_beside_the_other_end = a_kill_beside_the_other_end::<SHIPS>, Some(3);
     one_goes_as_another_comes = one_goes_as_another_comes::<SHIPS>, None;
+    the_last_reader_goes_beside_an_open = the_last_reader_goes_beside_an_open::<SHIPS>, None;
+    two_wait_for_one_who_comes = two_wait_for_one_who_comes::<SHIPS>, Some(2);
     a_side_ends_twice = a_side_ends_twice::<SHIPS>, Some(2);
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -253,6 +255,46 @@ fn one_goes_as_another_comes<const SHIPS: bool>() {
         closes(second.expect("it's open"));
         assert_eq!(sees(&reader), Others::Gone, "both have gone");
         closes(reader);
+        goes_back::<SHIPS>()
+    })
+}
+/// Somebody opens it to write and mustn't wait, and beside that the last reader goes. Either nobody reads, or a reader was there and has gone. That
+/// nobody has come yet is no answer.
+fn the_last_reader_goes_beside_an_open<const SHIPS: bool>() {
+    with::<SHIPS>(|pipe, world| {
+        let reader = Pipe::reads(pipe, &mut top());
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            closes(reader);
+            goes_back::<SHIPS>()
+        });
+        let writer = Pipe::writes_if_read(pipe, &mut top());
+        join_all::<SHIPS>();
+        if let Some(writer) = writer {
+            let others = writer.look(&mut top()).others;
+            closes(writer);
+            assert_eq!(others, Others::Gone, "it was opened because somebody read")
+        }
+        goes_back::<SHIPS>()
+    })
+}
+/// Two open it to read and wait, and here a hold looks at one. Both hear of the one writer who comes, and who stays until they have.
+fn two_wait_for_one_who_comes<const SHIPS: bool>() {
+    with::<SHIPS>(|pipe, world| {
+        for who in [1, 2] {
+            let its = pipe.clone();
+            beside::<SHIPS>(move || {
+                runs(world.me(who));
+                let reader = Pipe::reads(&its, &mut top());
+                let reader = reader.waits_for_others(&mut top(), &world.me(who), Until::default());
+                closes(reader.expect("nobody ends it"));
+                drop(its);
+                goes_back::<SHIPS>()
+            })
+        }
+        let writer = Pipe::writes(pipe, &mut top());
+        join_all::<SHIPS>();
+        closes(writer);
         goes_back::<SHIPS>()
     })
 }

@@ -120,6 +120,12 @@ carrick_wire::mistakes! {
     WhoeverIsCutShortStaysThere => [
         "carrick-kernel model::named_pipes::many::a_kill_beside_the_other_end" says "somebody reads who has gone",
         "carrick-kernel model::named_pipes::ships::a_kill_beside_the_other_end" says "somebody reads who has gone"];
+    /// An open that mustn't wait looks whether somebody reads, and looks again for what its end notes. The last reader goes in between.
+    AnOpenLooksTwice => ["carrick-kernel model::named_pipes::many::the_last_reader_goes_beside_an_open" says "it was opened because somebody read",
+        "carrick-kernel model::named_pipes::ships::the_last_reader_goes_beside_an_open" says "it was opened because somebody read"];
+    /// More wait for the other end than one hold looks at. It comes, and the rest of them never hears of that.
+    AnOpenForgetsTheRest => ["carrick-kernel model::named_pipes::many::two_wait_for_one_who_comes" says "a thread sleeps for ever",
+        "carrick-kernel model::named_pipes::ships::two_wait_for_one_who_comes" says "a thread sleeps for ever"];
     /// Somebody mustn't wait, and nobody reads. It's refused, and for a moment it was there. So another open goes on for nobody.
     ARefusedOpenWasThere => [
         "carrick-kernel model::named_pipes::many::nobody_reads_and_nobody_hears" says "an open hears of a writer that was refused",

@@ -336,7 +336,10 @@ mod x86_impl {
                 Mistake::of_memory(va, why, Cause(cause.0 | IS_THERE))
             }
             Trouble::Memory { va, why, cause, .. } => Mistake::of_memory(va, why, cause),
-            Trouble::PastTheEnd { va, cause, .. } => Mistake::past_the_end(va, cause),
+            // Linux says the same of a tree that is full *(asked once, a tmpfs)*.
+            Trouble::PastTheEnd { va, cause, .. } | Trouble::NoRoom { va, cause, .. } => {
+                Mistake::past_the_end(va, cause)
+            }
             Trouble::Cpu(fault, cause) => match fault {
                 UserFault::OutOfReach { va, .. } => {
                     // The kernel's half always counts as there, whatever our own tables say.
@@ -679,7 +682,10 @@ mod arm64_impl {
                 };
                 Mistake::of_memory(va, why, cause)
             }
-            Trouble::PastTheEnd { va, cause, .. } => Mistake::past_the_end(va, cause),
+            // Linux says the same of a tree that is full *(asked once, a tmpfs)*.
+            Trouble::PastTheEnd { va, cause, .. } | Trouble::NoRoom { va, cause, .. } => {
+                Mistake::past_the_end(va, cause)
+            }
             Trouble::Cpu(fault, cause) => match fault {
                 // One fixed level for an address outside of the program's half, as Linux has it.
                 UserFault::OutOfReach { va, .. } => {
