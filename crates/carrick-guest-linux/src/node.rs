@@ -10,15 +10,15 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, Name,
-    PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MountAs, MountWord,
+    Name, PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Errno, Pid, Tid};
+use carrick_linux_abi::{Errno, FileSystemKind, Pid, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, Drain, Top, Until};
+use carrick_sync::{At, Current, Drain, PositionL, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -66,14 +66,9 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
-    pub(crate) fn is_made(&self) -> bool {
-        self.0.node().is_made()
-    }
-    pub(crate) fn is_image(&self) -> bool {
-        self.0.node().is_image()
-    }
-    pub(crate) fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
-        self.0.node().tree::<T>()
+    /// How its bytes are read.
+    pub(crate) fn data(&self) -> Data {
+        self.0.node().can().data
     }
     /// Checks whether a made-up node still exists for `asks`.
     pub(crate) fn alive<W: AtWait<S>>(
@@ -103,7 +98,7 @@ impl<S: Sys> Place<S> {
         bytes: &[u8],
     ) -> Result<(), NodeEnd> {
         wait_file(at, me, |tok, asker, _until| {
-            self.0.node().write(tok, asker, bytes)
+            self.0.node().write_text(tok, asker, bytes)
         })
     }
     /// Generates the full text of a made-up file into `shown`, swapping atomically on success.
@@ -193,7 +188,7 @@ impl<S: Sys> Place<S> {
         at: &mut W,
         me: &LinuxThread<S>,
         after: Mark,
-        each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
+        each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ListedEnd<B>, NodeEnd> {
         self.node().list(at, me, after, each)
     }
@@ -209,6 +204,13 @@ impl<S: Sys> Place<S> {
     }
 }
 
+/// What Linux mounts.
+const MOUNTED: [FileSystemKind; 2] = [FileSystemKind::Image, FileSystemKind::Proc];
+/// [`Mounts::kind_of`] is the other way.
+fn word_of(kind: FileSystemKind) -> MountWord {
+    MountWord(kind as u32)
+}
+
 /// Linux's handle on a container's mount table.
 #[repr(transparent)]
 pub(crate) struct Mounts<S: Sys>(carrick_files::Mounts<S>);
@@ -219,7 +221,11 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        Mounts(carrick_files::Mounts::new(root.0, writable))
+        let word = word_of(FileSystemKind::Image);
+        Mounts(carrick_files::Mounts::new(
+            root.0,
+            MountAs { writable, word },
+        ))
     }
     pub(crate) fn mount(
         &mut self,
@@ -228,10 +234,23 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         covered: Option<&Node<S>>,
         root: Node<S>,
-        writable: Writable,
+        (writable, kind): (Writable, FileSystemKind),
     ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
+        let how = MountAs {
+            writable,
+            word: word_of(kind),
+        };
         self.0
-            .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, writable)
+            .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, how)
+    }
+    /// Which file system a program sees there. Whoever has mounted it has said so.
+    pub(crate) fn kind_of(&self, place: &Place<S>) -> FileSystemKind {
+        let word = self.0.word(&place.0);
+        if wrong!(EachMountIsAnImage) {
+            return FileSystemKind::Image;
+        }
+        let kind = MOUNTED.into_iter().find(|kind| word_of(*kind) == word);
+        kind.unwrap_or(FileSystemKind::Image)
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())
@@ -369,7 +388,7 @@ impl<S: Sys> Node<S> {
         me: &LinuxThread<S>,
     ) -> Result<TreeSize, NodeEnd> {
         wait_file(at, me, |tok, asker, until| {
-            self.0.whole_tree(tok, asker.me, until)
+            self.0.whole_tree(tok, asker, until)
         })
     }
     pub(crate) fn target<W: AtWait<S>>(
@@ -386,7 +405,7 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
         after: Mark,
-        mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
+        mut each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ListedEnd<B>, NodeEnd> {
         wait_file(at, me, |tok, asker, until| {
             self.0.list(tok, asker, after, until, |tok, one| {

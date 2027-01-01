@@ -1,6 +1,8 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_files::{Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, TreeSize};
+use carrick_files::{
+    Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, Times, TreeSize,
+};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
@@ -25,6 +27,9 @@ use std::{
     os::unix::fs::FileExt,
     process,
 };
+
+#[path = "files/shelf.rs"]
+mod shelf;
 
 type Node = carrick_files::Node<Fake>;
 /// A thread of the kernel.
@@ -906,7 +911,7 @@ fn attr_says_what_was_packed() {
                 kind,
                 size,
                 links,
-                modified: WallTime(modified),
+                times: Times::all(WallTime(modified)),
                 runnable,
                 owner: OwnerBytes::of(&owner),
             };
@@ -954,7 +959,11 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
                 "" => root.clone(),
                 _ => cx.go(&root, path),
             };
-            let size = there.whole_tree(cx.at, cx.me, Until::default());
+            let size = there.whole_tree(
+                cx.at,
+                &carrick_files::Asker::nobody(cx.me),
+                Until::default(),
+            );
             assert_eq!(
                 size.expect("it's whole"),
                 want,
@@ -1010,6 +1019,76 @@ fn without_memory_nothing_is_damaged() {
     })
 }
 
+/// One function of the half that writes, on an image: it's read-only, or the wait before that has ended.
+#[cfg(carrick_planted)]
+fn writes(
+    at: &mut At<'_, Top>,
+    by: &carrick_files::Asker<'_, Fake>,
+    space: &Space<Fake>,
+    (dir, file): (&Node, &Node),
+    op: carrick_files::later::Op,
+) -> Result<(), FileEnd> {
+    use carrick_files::{
+        Change, ChangeEnd, IfThere, New, NewKind, NewTimes, Seen, SeenCut, SeenMove, Stamps,
+        SyncLevel, Target, WriteAt, WriteEnd, later::Op,
+    };
+    let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
+    let (stamps, times) = (Stamps::default(), NewTimes::default());
+    let look = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody looks at an image");
+    let look_at_move = &mut |_: &mut At<'_, _>, _: SeenMove<'_>| panic!("nobody moves anything");
+    let look_at_cut = &mut |_: &mut At<'_, _>, _: SeenCut| panic!("nobody cuts anything");
+    let to = Target {
+        folder: dir,
+        name,
+        there: IfThere::Replace,
+        stamps,
+    };
+    let end = match op {
+        Op::Make => {
+            let new = New {
+                name,
+                kind: NewKind::File,
+                runnable: false,
+                owner: OwnerBytes::ZERO,
+                stamps,
+            };
+            dir.make(at, by, new, until, look).map(drop)
+        }
+        Op::Ask => dir.ask(at, by, Some(name), until, look),
+        Op::Remove => dir.remove(at, by, (None, stamps), until, look),
+        Op::Rename => dir.rename(at, by, Some(name), to, until, look_at_move),
+        Op::Link => file.link(at, by, to, until, look_at_move),
+        Op::Change => file.change(at, by, Change::default(), until, look),
+        Op::Write => {
+            let mut from = Transfer::new(space, range(0, 0));
+            let written = file.write(at, by, (WriteAt::End, times), &mut from, until);
+            written.map(drop).map_err(|why| match why {
+                WriteEnd::Change(why) => why,
+                WriteEnd::Memory(why) => panic!("nothing is copied: {why:?}"),
+            })
+        }
+        Op::Cut => file.cut(at, by, (0, times), until, look_at_cut),
+        // There is nothing to do.
+        Op::Sync => match file.sync(at, by, SyncLevel::Data, until) {
+            Ok(()) => Err(ChangeEnd::ReadOnly),
+            Err(why) => Err(why),
+        },
+        Op::Attr
+        | Op::Lookup
+        | Op::Called
+        | Op::Parent
+        | Op::List
+        | Op::Read
+        | Op::LookAt
+        | Op::Target
+        | Op::WholeTree => panic!("{op:?} only reads"),
+    };
+    match end {
+        Err(ChangeEnd::ReadOnly) => Ok(()),
+        Err(ChangeEnd::File(why)) => Err(why),
+        other => panic!("{op:?} of an image says {other:?}"),
+    }
+}
 /// Every operation of `carrick-files` reaches its always-open wait gate in a planted build,
 /// parks when held, resumes cleanly when let go, and ends with `Ended::Killed` if killed there.
 #[cfg(carrick_planted)]
@@ -1024,7 +1103,7 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 9] = [
+    const OPS: [Op; 18] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
@@ -1034,6 +1113,15 @@ fn every_file_op_waits_and_hears_a_kill() {
         Op::LookAt,
         Op::Target,
         Op::WholeTree,
+        Op::Make,
+        Op::Ask,
+        Op::Remove,
+        Op::Rename,
+        Op::Link,
+        Op::Change,
+        Op::Write,
+        Op::Cut,
+        Op::Sync,
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
@@ -1106,11 +1194,21 @@ fn every_file_op_waits_and_hears_a_kill() {
                         Ok(())
                     }
                     Op::WholeTree => {
-                        let size = link.whole_tree(at, me, Until::default())?;
+                        let size = link.whole_tree(at, &asker, Until::default())?;
                         let bytes = image.file().metadata().expect("its length").len();
                         assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }
+                    // Nobody can write an image. So whoever has waited hears just that.
+                    Op::Make
+                    | Op::Ask
+                    | Op::Remove
+                    | Op::Rename
+                    | Op::Link
+                    | Op::Change
+                    | Op::Write
+                    | Op::Cut
+                    | Op::Sync => writes(at, &asker, space, (dir, file), op),
                 }
             };
 
@@ -1549,8 +1647,9 @@ fn a_mount_matches_folder_and_name() {
 mod made_up_tests {
     use super::*;
     use carrick_files::{
-        Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Mounts, Name, NameBuf,
-        Node as RawNode, OwnerBytes, Portion, RowNr, Shown, TreeId, WallTime, Writable,
+        AsTree, Asker, Attr, Can, Custody, Data, FileEnd, FileId, Key, Kind, Lasts, MadeUp, Mark,
+        More, Mounts, Name, NameBuf, Node as RawNode, OwnerBytes, Portion, RowNr, Shown, Times,
+        Tree, TreeId, WallTime, Writable,
     };
     use carrick_mem::{Array, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
     use carrick_sync::{At, ChangeL, Drain, Mutex, PositionL, Until};
@@ -1601,7 +1700,7 @@ mod made_up_tests {
                 kind,
                 size: 0,
                 links: 1,
-                modified: WallTime(0),
+                times: Times::all(WallTime(0)),
                 runnable: false,
                 owner: OwnerBytes::of(&[0u8; 24]),
             })
@@ -1750,19 +1849,19 @@ mod made_up_tests {
         }
     }
 
-    static TOY_POOL: Pool<ToyTree> = Pool::new::<Fake>();
+    static TOY_POOL: Pool<AsTree<ToyTree>> = Pool::new::<Fake>();
 
     pub fn make_toy_node(at: &mut At<'_, carrick_sync::Top>, key: Key) -> RawNode<Fake> {
         let tree = Ref::new(
             at,
             &TOY_POOL,
-            ToyTree {
+            AsTree(ToyTree {
                 tree: TreeId::new(9001),
                 reads: AtomicU64::new(0),
-            },
+            }),
         )
         .expect("toy pool room");
-        RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), key)
+        RawNode::of(as_dyn!(tree, dyn Tree<Fake>), key)
     }
 
     #[test]
@@ -1772,12 +1871,12 @@ mod made_up_tests {
         });
         in_the_kernel("made_up_tests::toy_made_up_tree_on_a_mount", |cx| {
             let outer_root = root_of(&outer);
-            assert!(outer_root.tree::<ToyTree>().is_none());
+            assert_eq!(outer_root.can(), Can::READ);
+            assert_eq!(outer_root.custody(), Custody::Frozen);
 
             let toy_root = make_toy_node(cx.at, Key::row(ROW_ROOT));
-            assert!(toy_root.is_made());
-            let (_, k) = toy_root.tree::<ToyTree>().expect("downcast ToyTree");
-            assert_eq!(k, Key::row(ROW_ROOT));
+            assert_eq!(toy_root.can().data, Data::AsAText);
+            assert_eq!(toy_root.lasts(), Lasts::AsLongAsItsTree);
 
             let mut mounts = Mounts::new(outer_root, Writable::No);
             let top = mounts.root();
@@ -2056,7 +2155,7 @@ mod made_up_tests {
                     kind,
                     size: 0,
                     links: 1,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2134,7 +2233,7 @@ mod made_up_tests {
         alone(
             "made_up_tests::slow_made_up_reader_does_not_block_another",
             || {
-                static POOL: Pool<PauseFirst> = Pool::new::<Fake>();
+                static POOL: Pool<AsTree<PauseFirst>> = Pool::new::<Fake>();
                 let setup = Setup {
                     cpus: 2,
                     ram: 32 << 20,
@@ -2142,23 +2241,23 @@ mod made_up_tests {
                 };
                 let ready = AtomicU64::new(0);
                 let done = AtomicU64::new(0);
-                let root_slot: std::sync::Mutex<Option<RawNode<Fake>>> =
-                    std::sync::Mutex::new(None);
+                type Slot = Option<(RawNode<Fake>, Ref<AsTree<PauseFirst>>)>;
+                let root_slot: std::sync::Mutex<Slot> = std::sync::Mutex::new(None);
                 Fake::run(setup, |cpu, at, me| {
                     if cpu == carrick_arch::CpuId(0) {
                         let tree = Ref::new(
                             at,
                             &POOL,
-                            PauseFirst {
+                            AsTree(PauseFirst {
                                 tree: TreeId::new(0x2_0010),
                                 paused: AtomicBool::new(false),
                                 release: AtomicBool::new(false),
-                            },
+                            }),
                         )
                         .expect("tree");
-                        let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
-                        let root = RawNode::made(dyn_tree, Key::row(ROW_ROOT));
-                        *root_slot.lock().unwrap() = Some(root.clone());
+                        let dyn_tree: Ref<dyn Tree<Fake>> = as_dyn!(tree.clone(), dyn Tree<Fake>);
+                        let root = RawNode::of(dyn_tree, Key::row(ROW_ROOT));
+                        *root_slot.lock().unwrap() = Some((root.clone(), tree));
                         ready.store(1, Ordering::Release);
 
                         let c1 = ToyCaller(1);
@@ -2180,8 +2279,7 @@ mod made_up_tests {
                         while ready.load(Ordering::Acquire) == 0 {
                             std::hint::spin_loop();
                         }
-                        let root = root_slot.lock().unwrap().as_ref().unwrap().clone();
-                        let (tree_ref, _) = root.tree::<PauseFirst>().expect("PauseFirst");
+                        let (root, tree_ref) = root_slot.lock().unwrap().clone().unwrap();
                         // Wait until Reader 1 is actually stopped inside `MadeUp::text`.
                         while !tree_ref.paused.load(Ordering::Acquire) {
                             std::hint::spin_loop();
@@ -2248,7 +2346,7 @@ mod made_up_tests {
                     kind: Kind::Folder,
                     size: 0,
                     links: 2,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2308,17 +2406,17 @@ mod made_up_tests {
         in_the_kernel(
             "made_up_tests::made_up_empty_portions_yield_to_caller_and_hear_kill",
             |cx| {
-                static POOL: Pool<SparseEmpty> = Pool::new::<Fake>();
+                static POOL: Pool<AsTree<SparseEmpty>> = Pool::new::<Fake>();
                 let tree = Ref::new(
                     cx.at,
                     &POOL,
-                    SparseEmpty {
+                    AsTree(SparseEmpty {
                         tree: TreeId::new(0x2_0020),
                         empties: 100,
-                    },
+                    }),
                 )
                 .expect("tree");
-                let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let root = RawNode::of(as_dyn!(tree, dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let asker = Asker::nobody(cx.me);
                 let mut mark = Mark(0);
                 let mut turns = 0u64;
@@ -2346,13 +2444,13 @@ mod made_up_tests {
                 let inf = Ref::new(
                     cx.at,
                     &POOL,
-                    SparseEmpty {
+                    AsTree(SparseEmpty {
                         tree: TreeId::new(0x2_0021),
                         empties: u64::MAX,
-                    },
+                    }),
                 )
                 .expect("inf");
-                let inf_root = RawNode::made(as_dyn!(inf, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let inf_root = RawNode::of(as_dyn!(inf, dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let mut mark = Mark(0);
                 let mut seen = 0u64;
                 let killed_at = 5u64;
@@ -2399,7 +2497,7 @@ mod made_up_tests {
                             kind: Kind::Folder,
                             size: 0,
                             links: 2,
-                            modified: WallTime(0),
+                            times: Times::all(WallTime(0)),
                             runnable: false,
                             owner: OwnerBytes::ZERO,
                         })
@@ -2455,11 +2553,14 @@ mod made_up_tests {
                         Err(FileEnd::OtherKind)
                     }
                 }
-                static ONE_POOL: Pool<OnePerPortion> = Pool::new::<Fake>();
-                let one_tree =
-                    Ref::new(cx.at, &ONE_POOL, OnePerPortion(TreeId::new(0x2_0022))).expect("one");
-                let one_root =
-                    RawNode::made(as_dyn!(one_tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                static ONE_POOL: Pool<AsTree<OnePerPortion>> = Pool::new::<Fake>();
+                let one_tree = Ref::new(
+                    cx.at,
+                    &ONE_POOL,
+                    AsTree(OnePerPortion(TreeId::new(0x2_0022))),
+                )
+                .expect("one");
+                let one_root = RawNode::of(as_dyn!(one_tree, dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let mut mark = Mark(0);
                 let mut yields = 0u64;
                 let mut count = 0u64;
@@ -2558,14 +2659,14 @@ mod made_up_tests {
                 let tree = Ref::new(
                     cx.at,
                     &TOY_POOL,
-                    ToyTree {
+                    AsTree(ToyTree {
                         tree: TreeId::new(0x2_0001),
                         reads: AtomicU64::new(0),
-                    },
+                    }),
                 )
                 .expect("toy tree");
-                let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
-                let b1 = RawNode::made(
+                let dyn_tree: Ref<dyn Tree<Fake>> = as_dyn!(tree, dyn Tree<Fake>);
+                let b1 = RawNode::of(
                     dyn_tree.clone(),
                     Key::new(
                         ROW_HELLO,
@@ -2573,7 +2674,7 @@ mod made_up_tests {
                         None,
                     ),
                 );
-                let b2 = RawNode::made(
+                let b2 = RawNode::of(
                     dyn_tree,
                     Key::new(
                         ROW_HELLO,
@@ -2619,7 +2720,7 @@ mod made_up_tests {
                     kind: Kind::Folder,
                     size: 0,
                     links: 2,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2681,18 +2782,18 @@ mod made_up_tests {
         in_the_kernel(
             "made_up_tests::made_up_multi_portion_and_break_resume",
             |cx| {
-                static POOL: Pool<ManyTree> = Pool::new::<Fake>();
+                static POOL: Pool<AsTree<ManyTree>> = Pool::new::<Fake>();
                 let want: Vec<String> = (0..25).map(|i| format!("entry-{i:02}")).collect();
                 let tree = Ref::new(
                     cx.at,
                     &POOL,
-                    ManyTree {
+                    AsTree(ManyTree {
                         tree: TreeId::new(0x2_0030),
                         items: std::sync::Mutex::new(want.clone()),
-                    },
+                    }),
                 )
                 .expect("tree");
-                let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let root = RawNode::of(as_dyn!(tree.clone(), dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let asker = Asker::nobody(cx.me);
 
                 // 1. Full multi-portion listing (> 16 entries): all 25 appear once, in order.
@@ -2725,9 +2826,8 @@ mod made_up_tests {
                 );
 
                 // Mutate entries between two portions (drop last, append "added-25").
-                let (tree_ref, _) = root.tree::<ManyTree>().expect("ManyTree");
                 {
-                    let mut items = tree_ref.items.lock().unwrap();
+                    let mut items = tree.items.lock().unwrap();
                     items.pop();
                     items.push("added-25".to_string());
                 }
@@ -2796,7 +2896,7 @@ mod made_up_tests {
                     kind,
                     size: 0,
                     links: 1,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2882,17 +2982,17 @@ mod made_up_tests {
         }
 
         in_the_kernel("made_up_tests::made_up_asker_identity_and_gone", |cx| {
-            static POOL: Pool<GuardedTree> = Pool::new::<Fake>();
+            static POOL: Pool<AsTree<GuardedTree>> = Pool::new::<Fake>();
             let tree = Ref::new(
                 cx.at,
                 &POOL,
-                GuardedTree {
+                AsTree(GuardedTree {
                     tree: TreeId::new(0x2_0040),
                     alive: AtomicBool::new(true),
-                },
+                }),
             )
             .expect("tree");
-            let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+            let root = RawNode::of(as_dyn!(tree.clone(), dyn Tree<Fake>), Key::row(ROW_ROOT));
             let ok_caller = ToyCaller(7);
             let bad_caller = ToyCaller(99);
             let good = Asker::new(cx.me, &ok_caller);
@@ -2974,8 +3074,7 @@ mod made_up_tests {
             }
 
             // Once the backing entity exits, even the authorized asker gets Gone on held nodes.
-            let (tree_ref, _) = root.tree::<GuardedTree>().expect("GuardedTree");
-            tree_ref.alive.store(false, Ordering::Release);
+            tree.alive.store(false, Ordering::Release);
             assert!(matches!(
                 file.attr(cx.at, &good, Until::default()),
                 Err(FileEnd::Gone)
@@ -3037,7 +3136,7 @@ mod made_up_tests {
                     kind,
                     size: 0,
                     links: 1,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -3128,10 +3227,11 @@ mod made_up_tests {
         }
 
         in_the_kernel("made_up_tests::made_up_target_and_text_contracts", |cx| {
-            static POOL: Pool<OddTree> = Pool::new::<Fake>();
-            let tree = Ref::new(cx.at, &POOL, OddTree(TreeId::new(0x2_0050))).expect("tree");
-            let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
-            let node = |row| RawNode::made(dyn_tree.clone(), Key::row(row));
+            static POOL: Pool<AsTree<OddTree>> = Pool::new::<Fake>();
+            let tree =
+                Ref::new(cx.at, &POOL, AsTree(OddTree(TreeId::new(0x2_0050)))).expect("tree");
+            let dyn_tree: Ref<dyn Tree<Fake>> = as_dyn!(tree, dyn Tree<Fake>);
+            let node = |row| RawNode::of(dyn_tree.clone(), Key::row(row));
             let asker = Asker::nobody(cx.me);
 
             let two = node(ROW_TWO_PART_LINK)
