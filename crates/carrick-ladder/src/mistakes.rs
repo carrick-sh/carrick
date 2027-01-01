@@ -828,6 +828,9 @@ carrick_wire::mistakes! {
     /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
     StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
         says "stopped early must not count as equal"];
+    /// Carrick's kernel stops, and a public log says with which seed and which steps.
+    EverybodyReadsOfAStop => ["carrick-ladder nobody_reads_how_the_kernel_stopped"
+        says "a public log has"];
     /// A public machine plays any list of random calls, and says which one stopped the kernel.
     AnySeedIsPlayedInPublic => ["carrick-ladder a_public_machine_plays_only_what_is_known"
         says "a public machine plays"];
