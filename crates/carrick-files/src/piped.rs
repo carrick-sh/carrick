@@ -55,7 +55,7 @@ impl<S: Sys> Node<S> {
         // Some has gone, and nobody had to wait for more.
         let end = match end {
             PipedEnd::Pipe(End::WouldWait) if bytes > 0 => PipedEnd::Done,
-            end => end,
+            PipedEnd::Done | PipedEnd::Pipe(_) | PipedEnd::File(_) => end,
         };
         Piped { bytes, end }
     }

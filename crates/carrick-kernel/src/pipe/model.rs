@@ -130,7 +130,7 @@ enum No {
     Fault,
     NobodyReads,
     /// The file can't get longer.
-    NoRoom,
+    TheTreeIsFull,
 }
 /// How many bytes, and why no more. Both, because some may have gone when nobody reads any more, and the caller has to hear of that.
 type Said = (usize, Result<(), No>);
@@ -530,7 +530,7 @@ impl Pipe {
                 self.free += 1
             }
             let nothing = self.programs[who].done == 0;
-            return self.ends(who, if nothing { Err(No::NoRoom) } else { Ok(()) });
+            return self.ends(who, if nothing { Err(No::TheTreeIsFull) } else { Ok(()) });
         }
         self.reads(
             who,

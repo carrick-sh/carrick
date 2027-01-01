@@ -952,7 +952,7 @@ impl<S: Sys> Data<S> {
 /// The turn of somebody who writes to a file. Nobody else writes to it or cuts it meanwhile.
 pub struct WriteTurn<'a, S: Sys> {
     data: &'a Data<S>,
-    /// Planted mistake `TheEndIsFoundBeforeTheTurn`: where the file ended by then.
+    /// Bare: a place in the file, where it ended by then. Planted mistake `TheEndIsFoundBeforeTheTurn`.
     early: Option<u64>,
 }
 impl<S: Sys> WriteTurn<'_, S> {
