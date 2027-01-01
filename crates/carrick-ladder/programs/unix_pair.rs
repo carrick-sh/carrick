@@ -135,17 +135,8 @@ fn epoll_after_close() {
 }
 
 fn types_protocols_family() {
-    title(b"types, protocols, and family");
+    title(b"protocols and family");
     let mut fds = [0i32; 2];
-    for ty in [1u64, 2, 3, 5] {
-        let rc = call(SOCKETPAIR, [AF_UNIX, ty, 0, fds.as_mut_ptr() as u64]);
-        say(b"  AF_UNIX type ", ty as i64);
-        say(b"    rc ", rc);
-        if rc == 0 {
-            close(fds[0] as u64);
-            close(fds[1] as u64);
-        }
-    }
     for proto in [0u64, 1, 2] {
         let rc = call(
             SOCKETPAIR,

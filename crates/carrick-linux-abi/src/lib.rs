@@ -23,6 +23,7 @@
 mod about;
 mod arm64_cpu;
 mod call;
+mod change;
 mod clock;
 mod clone;
 mod epoll;
@@ -68,6 +69,10 @@ pub use arm64_cpu::{arm64_can, arm64_id};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, WaitidBounds, X86_64, aarch64,
     x86_64,
+};
+pub use change::{
+    ChangeFlags, KindAndRights, NewDevice, NewGroup, NewTime, NewTimesOf, NewUser, Removes, Rights,
+    TwoSeconds, TwoTimeVals, TwoTimes,
 };
 pub use clock::{ClockId, CpuClock, CpuTime, Seconds, SleepTime, TimeVal, TimeZone, Worker};
 pub use clone::{
@@ -122,7 +127,11 @@ pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, R
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
-pub use socket::{SocketFamily, SocketKind};
+pub use socket::{
+    AcceptFlags, AddressLen, AnotherFamily, Backlog, EndIpv4, Linger, MessageFlags, OptionLen,
+    OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown, SockaddrIn, SocketFamily,
+    SocketKind, SocketOption, WireIpv4, WirePort,
+};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};
 pub use timerfd::{ItimerSpec, TimerCount, TimerFdFlags, TimerFdTime};

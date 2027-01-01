@@ -57,7 +57,7 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 10] = [
+const BY_CASE: [ByCase; 11] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -114,8 +114,14 @@ const BY_CASE: [ByCase; 10] = [
         tries: Tries::All,
     },
     ByCase {
-        test: "carrick-ladder cases_that_run_already_n_z",
-        cases: run_already_n_z,
+        test: "carrick-ladder cases_that_run_already_n_r",
+        cases: run_already_n_r,
+        names: Names::ACase,
+        tries: Tries::All,
+    },
+    ByCase {
+        test: "carrick-ladder cases_that_run_already_s_z",
+        cases: run_already_s_z,
         names: Names::ACase,
         tries: Tries::All,
     },
@@ -153,18 +159,25 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
 pub fn run_already(arch: TargetArch) -> Vec<&'static Case> {
     run_in(arch, |image| !matches!(image, Image::Official(_)))
 }
-/// The first half of [`run_already`], by case name (`name < "n"`).
+/// The first part of [`run_already`], by case name (`name < "n"`).
 pub fn run_already_a_m(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
         .filter(|case| case.name < "n")
         .collect()
 }
-/// The second half of [`run_already`], by case name (`name >= "n"`).
-pub fn run_already_n_z(arch: TargetArch) -> Vec<&'static Case> {
+/// The second part of [`run_already`], by case name (`"n" <= name < "s"`).
+pub fn run_already_n_r(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
-        .filter(|case| case.name >= "n")
+        .filter(|case| case.name >= "n" && case.name < "s")
+        .collect()
+}
+/// The third part of [`run_already`], by case name (`name >= "s"`).
+pub fn run_already_s_z(arch: TargetArch) -> Vec<&'static Case> {
+    run_already(arch)
+        .into_iter()
+        .filter(|case| case.name >= "s")
         .collect()
 }
 /// Those in these images: [`Early::run`](crate::early::Early::run).
@@ -626,12 +639,13 @@ mod tests {
         );
         // The kernel says so, in whichever case.
         assert_eq!(named(MANUAL, "two children have one turn"), None);
-        let already_n_z = "carrick-ladder cases_that_run_already_n_z";
+        let already_n_r = "carrick-ladder cases_that_run_already_n_r";
+        let already_s_z = "carrick-ladder cases_that_run_already_s_z";
         let stack = "other_stack: not as on Linux";
-        assert_eq!(named(already_n_z, stack), Some("other_stack"));
+        assert_eq!(named(already_n_r, stack), Some("other_stack"));
         let crash = "way_back: the kernel gives up: each program has one";
         assert_eq!(
-            named(already_n_z, crash),
+            named(already_s_z, crash),
             Some("way_back"),
             "all others run before the one that crashes"
         );
@@ -759,7 +773,7 @@ mod tests {
         let pass = pass.map(|case| (case, Some(MANUAL)));
         assert_eq!(have_to_pass(&new, arch), pass);
         // Its slice isn't done, and it has to pass all the same.
-        let alone = "carrick-ladder cases_that_run_already_n_z";
+        let alone = "carrick-ladder cases_that_run_already_n_r";
         assert_eq!(
             have_to_pass(&["other_stack"], arch),
             [("other_stack", Some(alone))],
@@ -768,23 +782,40 @@ mod tests {
     }
 
     #[test]
-    fn run_already_halves_cover_everything_and_stay_balanced() {
+    fn run_already_parts_cover_everything_once_and_stay_balanced() {
         use std::collections::BTreeSet;
         for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
             let all: BTreeSet<&str> = run_already(arch).into_iter().map(|c| c.name).collect();
-            let a_m: BTreeSet<&str> = run_already_a_m(arch).into_iter().map(|c| c.name).collect();
-            let n_z: BTreeSet<&str> = run_already_n_z(arch).into_iter().map(|c| c.name).collect();
-            let both: Vec<&str> = a_m.intersection(&n_z).copied().collect();
-            assert!(both.is_empty(), "{arch:?}: cases in both halves: {both:?}");
-            let union: BTreeSet<&str> = a_m.union(&n_z).copied().collect();
+            let parts = [
+                ("a_m", run_already_a_m(arch)),
+                ("n_r", run_already_n_r(arch)),
+                ("s_z", run_already_s_z(arch)),
+            ];
+            let sets: Vec<(&str, BTreeSet<&str>)> = parts
+                .into_iter()
+                .map(|(label, list)| (label, list.into_iter().map(|c| c.name).collect()))
+                .collect();
+            let mut union = BTreeSet::new();
+            for (i, (label, set)) in sets.iter().enumerate() {
+                for (other_label, other) in &sets[i + 1..] {
+                    let both: Vec<&str> = set.intersection(other).copied().collect();
+                    assert!(
+                        both.is_empty(),
+                        "{arch:?}: cases in both {label} and {other_label}: {both:?}"
+                    );
+                }
+                union.extend(set.iter().copied());
+            }
             assert_eq!(
                 union, all,
-                "{arch:?}: halves must cover every run_already case"
+                "{arch:?}: parts must cover every run_already case exactly once"
             );
-            let (a, b) = (a_m.len(), n_z.len());
+            let min = sets.iter().map(|(_, s)| s.len()).min().unwrap_or(0);
+            let max = sets.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
             assert!(
-                a <= 2 * b && b <= 2 * a,
-                "{arch:?}: run_already halves drifted too far apart: a_m has {a} cases, n_z has {b} cases"
+                min > 0 && max <= 3 * min,
+                "{arch:?}: run_already parts drifted too far apart: {:?}",
+                sets.iter().map(|(l, s)| (*l, s.len())).collect::<Vec<_>>()
             );
         }
     }

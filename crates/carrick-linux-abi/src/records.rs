@@ -745,6 +745,12 @@ pub struct Umask(u32);
 impl Umask {
     /// A program's first, unless whoever starts it says otherwise: only the owner may write.
     pub const USUAL: Umask = Umask(0o022);
+    pub(crate) fn leaves(self, Mode(mode): Mode) -> Mode {
+        if wrong!(NobodyAsksTheMask) {
+            return Mode(mode);
+        }
+        Mode(mode & !self.0)
+    }
 }
 impl OnlyHere for Umask {}
 impl FromAnyArg for Umask {

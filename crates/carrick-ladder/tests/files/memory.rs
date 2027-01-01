@@ -18,7 +18,7 @@ use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
-const NO_LIMIT: Limits = Limits {
+pub const NO_LIMIT: Limits = Limits {
     files: None,
     bytes: None,
 };
@@ -52,7 +52,7 @@ fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
     grows_for(cx, by, limits)
 }
-fn grows_for(
+pub fn grows_for(
     cx: &mut Cx<'_, '_, '_>,
     by: Ref<Tally<Fake>>,
     limits: Limits,
@@ -76,7 +76,7 @@ fn grows_with(
     Ok(TREES.grow(cx.at, new)?)
 }
 impl Cx<'_, '_, '_> {
-    fn tree(&mut self) -> Node {
+    pub fn tree(&mut self) -> Node {
         grows(self, NO_LIMIT).expect("there is memory")
     }
     fn makes(
@@ -96,20 +96,20 @@ impl Cx<'_, '_, '_> {
             Err(why) => panic!("{called}: {why:?}"),
         }
     }
-    fn file(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn file(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::File)
     }
-    fn folder(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn folder(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::Folder)
     }
     /// A name in a folder, or the entry by which something was opened.
-    fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
+    pub fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
         let by = &Asker::nobody(self.me);
         let called = called.map(|called| name(called.as_bytes()));
         let what = (called, Stamps::default());
         of.remove(self.at, by, what, Until::default(), &mut may)
     }
-    fn renames(
+    pub fn renames(
         &mut self,
         (of, called): (&Node, &str),
         (folder, new): (&Node, &str),
@@ -126,7 +126,7 @@ impl Cx<'_, '_, '_> {
         all.into_iter().map(text).collect()
     }
     /// What has been let go ends now, all of it.
-    fn settles(&mut self) {
+    pub fn settles(&mut self) {
         own_errands(&mut self.at.lend());
         finishes::<Fake>(&mut self.at.lend());
         own_errands(&mut self.at.lend())
@@ -503,6 +503,47 @@ fn a_tree_has_no_more_files_than_it_may() {
     })
 }
 
+/// An open file says where its name is now, whoever has changed that since. So does a folder. When the name has gone, both say so.
+#[test]
+fn an_open_file_knows_its_name() {
+    in_the_kernel("memory::an_open_file_knows_its_name", |cx| {
+        let root = cx.tree();
+        let (dir, file) = (cx.folder(&root, "dir"), cx.file(&root, "file"));
+        let is = |cx: &mut Cx<'_, '_, '_>, file: &Node| {
+            let called = cx.called(file).expect("a file knows what it's called");
+            let called = called.expect("it isn't the root");
+            (
+                called.above,
+                String::from_utf8_lossy(&called.name).into_owned(),
+            )
+        };
+        let (above, name) = is(cx, &file);
+        assert!(
+            above.same(&root) && name == "file",
+            "as it was made: {name}"
+        );
+        cx.renames((&root, "file"), (&dir, "moved"), IfThere::Refuse)
+            .expect("the name is free");
+        let (above, name) = is(cx, &file);
+        assert!(above.same(&dir) && name == "moved", "after a move: {name}");
+        // Its folder gets another name, and the file is still in that one.
+        cx.renames((&root, "dir"), (&root, "other"), IfThere::Refuse)
+            .expect("the name is free");
+        let (above, name) = is(cx, &file);
+        assert!(
+            above.same(&dir) && name == "moved",
+            "its folder moved: {name}"
+        );
+        assert_eq!(is(cx, &above).1, "other");
+        // Somebody else gets its name, and it has none any more.
+        cx.file(&root, "new");
+        cx.renames((&root, "new"), (&dir, "moved"), IfThere::Replace)
+            .expect("it's replaced");
+        let gone = cx.called(&file);
+        assert!(matches!(gone, Err(FileEnd::Gone)), "a name that has gone");
+    })
+}
+
 /// How much fits goes by the limit, and by how much the machine still has.
 #[test]
 fn a_limit_is_no_more_than_there_is() {
@@ -694,7 +735,8 @@ fn what_goes_later_is_looked_at_for_its_own() {
 }
 
 /// A personality with a table of its own writes down who has a new file open before anybody else can find it. So the look that says yes hears both
-/// numbers, and they are true. After a no, the file's number is lost and the entry's isn't. Nobody hears of numbers where nothing is made.
+/// numbers, and they are true. After a no, the file's number is lost and the entry's isn't. Nobody hears of numbers where nothing is made. The look also
+/// decides whose the new one is, because only there its folder is as it is.
 #[test]
 fn a_look_knows_what_is_made() {
     in_the_kernel("memory::a_look_knows_what_is_made", |cx| {
@@ -703,10 +745,15 @@ fn a_look_knows_what_is_made() {
         let by = &Asker::nobody(cx.me);
         let until = Until::default();
         let mut heard = Vec::new();
+        let theirs = OwnerBytes::of(&Owner::new(Device::NONE, Uid(7), Gid(8), Mode(0o640)));
         let mut makes = |cx: &mut Cx<'_, '_, '_>, called: &str, says: Result<(), Refused>| {
             let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
                 assert_eq!(seen.new.is_some(), seen.node.is_none(), "{called}");
-                heard.extend(seen.new.map(|new| (new.file, new.entry)));
+                if let Some(new) = seen.new {
+                    assert_eq!(*new.owner, OwnerBytes::ZERO, "whose it was to be");
+                    *new.owner = theirs;
+                    heard.push((new.file, new.entry))
+                }
                 says
             };
             let new = new(called.as_bytes(), NewKind::Folder);
@@ -722,12 +769,15 @@ fn a_look_knows_what_is_made() {
         let mut is = None;
         let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
             assert_eq!(seen.new, None, "nothing is made");
-            is = seen.node.map(|node| (node.attr.id, node.entry));
+            is = seen
+                .node
+                .map(|node| (node.attr.id, node.entry, node.attr.owner));
             Ok(())
         };
         root.ask(cx.at, by, Some(name(b"new")), Keeps::File, until, looks)
             .expect("it's there");
-        let (file, entry) = is.expect("it's there");
+        let (file, entry, owner) = is.expect("it's there");
+        assert_eq!(owner, theirs, "whose the look made it");
         assert_eq!(
             Some(made),
             entry.map(|entry| (file, entry)),

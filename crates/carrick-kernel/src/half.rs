@@ -12,7 +12,7 @@ use carrick_mem::{
     AccessError, Array, Counted, Held, Ref, Sys, TakeError, Tally, Transfer, UserRange,
 };
 use carrick_sync::{
-    At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, SizeL, Top, Until,
+    At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, SizeL, Until,
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::{mem::take, ops::Range};
@@ -140,6 +140,15 @@ pub enum Of {
     Readers,
     Writers,
 }
+impl Of {
+    /// The other side.
+    pub(crate) fn others(self) -> Of {
+        match self {
+            Of::Readers => Of::Writers,
+            Of::Writers => Of::Readers,
+        }
+    }
+}
 /// The pages, and who may look at them. Whoever has one of its two lines is the first there, and the only one of its side who sleeps to read or write.
 pub struct Half<S: Sys> {
     /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Shows::sleeps`].
@@ -172,8 +181,8 @@ pub enum Turn<E> {
 pub const UNTIL_A_PAUSE: usize = if cfg!(test) { 1 } else { 256 * PAGE };
 impl<S: Sys> Half<S> {
     /// What is in it counts for `by`.
-    pub fn new(
-        at: &mut At<'_, Top>,
+    pub fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
         room: Pages,
         pieces: Pieces,
         by: Ref<Tally<S>>,
@@ -379,8 +388,8 @@ impl<S: Sys> Ring<S> {
         })
     }
     /// For [`Pieces::Any`]. It begins with a few places.
-    fn that_grows(
-        at: &mut At<'_, Top>,
+    fn that_grows<H: MayAllocate>(
+        at: &mut At<'_, H>,
         most: Pages,
         by: Ref<Tally<S>>,
     ) -> Result<Ring<S>, TakeError> {
