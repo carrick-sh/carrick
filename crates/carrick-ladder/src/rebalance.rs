@@ -125,7 +125,7 @@ pub fn parse_workflow_limits(workflow_yaml: &str) -> BTreeMap<String, Duration> 
         }
         if let Some(job) = &current_job
             && let Some(val) = line.strip_prefix("    timeout-minutes:")
-            && let Ok(mins) = val.trim().parse::<u64>()
+            && let Ok(mins) = val.split('#').next().unwrap_or("").trim().parse::<u64>()
         {
             limits.insert(job.clone(), Duration::from_secs(mins * 60));
         }
@@ -369,8 +369,10 @@ pub fn analyze(
 
 fn recommend(shares: &[JobShare], threshold_pct: u32) -> Vec<Suggestion> {
     let mut by_family: BTreeMap<&str, Vec<&JobShare>> = BTreeMap::new();
+    let mut projected: BTreeMap<&str, u64> = BTreeMap::new();
     for s in shares {
         by_family.entry(s.base_job.as_str()).or_default().push(s);
+        projected.insert(s.name.as_str(), s.duration.as_secs());
     }
 
     let mut suggestions = Vec::new();
@@ -381,7 +383,13 @@ fn recommend(shares: &[JobShare], threshold_pct: u32) -> Vec<Suggestion> {
             continue;
         }
         let limit_secs = job.limit.as_secs();
-        let dur_secs = job.duration.as_secs();
+        let dur_secs = projected
+            .get(job.name.as_str())
+            .copied()
+            .unwrap_or(job.duration.as_secs());
+        if (dur_secs as f64 / limit_secs.max(1) as f64) * 100.0 < f64::from(threshold_pct) {
+            continue;
+        }
         // Target 55% of limit so the rebalanced jobs stay safely below the 60% warning line.
         let target_secs = (limit_secs * 55) / 100;
 
@@ -408,15 +416,28 @@ fn recommend(shares: &[JobShare], threshold_pct: u32) -> Vec<Suggestion> {
         let shortest_other = siblings.and_then(|list| {
             list.iter()
                 .filter(|other| other.name != job.name)
-                .min_by_key(|other| other.duration)
+                .min_by_key(|other| {
+                    (
+                        projected
+                            .get(other.name.as_str())
+                            .copied()
+                            .unwrap_or(other.duration.as_secs()),
+                        other.name.as_str(),
+                    )
+                })
                 .copied()
         });
 
         if let Some(short) = shortest_other {
-            let short_secs = short.duration.as_secs();
+            let short_secs = projected
+                .get(short.name.as_str())
+                .copied()
+                .unwrap_or(short.duration.as_secs());
             let avg_secs = dur_secs.midpoint(short_secs);
             if avg_secs < (limit_secs * u64::from(threshold_pct)) / 100 {
                 let move_secs = dur_secs.saturating_sub(avg_secs);
+                projected.insert(short.name.as_str(), short_secs + move_secs);
+                projected.insert(job.name.as_str(), dur_secs - move_secs);
                 suggestions.push(Suggestion::MoveToSibling {
                     from: job.name.clone(),
                     from_secs: dur_secs,
