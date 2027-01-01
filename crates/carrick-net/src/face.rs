@@ -113,7 +113,7 @@ impl Shows {
             Waits::ToRead => {
                 self.bytes == There::Something
                     || self.comes != Direction::Open
-                    || self.reads_no_more
+                    || self.reads_no_more && !wrong!(AnEndedReadingLeavesItsSleepers)
                     || self.phase.is_over()
                     || is_sent_away
             }
@@ -121,7 +121,7 @@ impl Shows {
                 self.room == There::Something
                     || self.goes != Direction::Open
                     || self.phase.is_over()
-                    || is_sent_away
+                    || is_sent_away && !wrong!(AClosedNumberLeavesItsWriters)
             }
             Waits::AnAnswer => self.phase != Phase::Connecting,
             Waits::SomebodySince(change) => {

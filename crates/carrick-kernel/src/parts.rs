@@ -5,7 +5,7 @@
 use crate::lookout::{InParts, goes_on, goes_on_later};
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, NextPart, WatchL};
-use carrick_wire::wrong;
+use carrick_wire::{check, wrong};
 use core::{
     mem::{offset_of, replace},
     ops::Deref,
@@ -41,9 +41,12 @@ impl<S: Sys> Rest<S> {
         let whose = self
             .whose
             .with(at, |whose, _| replace(whose, Whose::Somebodys));
-        whose == Whose::Nobodys
+        whose == Whose::Nobodys || wrong!(TwoHaveOneRest)
     }
     /// One more part, by the thread that has the rest. True if it has to go on once more.
+    ///
+    /// It looks whether somebody has it. If two threads had it, both would have put it on a list, and a list with one thing twice never ends. Whoever
+    /// comes second here finds that it's nobody's.
     pub(crate) fn does_a_part(
         &self,
         at: &mut At<'_, Drain>,
@@ -51,13 +54,19 @@ impl<S: Sys> Rest<S> {
     ) -> bool {
         let says_so_late = wrong!(ABoardSaysLateThatItLooks);
         if !says_so_late {
-            self.whose.with(at, |whose, _| *whose = Whose::Nobodys)
+            self.is_nobodys_now(at)
         }
         let has_more = part(at);
         if says_so_late {
-            self.whose.with(at, |whose, _| *whose = Whose::Nobodys)
+            self.is_nobodys_now(at)
         }
         has_more && self.is_mine(at)
+    }
+    fn is_nobodys_now(&self, at: &mut At<'_, Drain>) {
+        let whose = self
+            .whose
+            .with(at, |whose, _| replace(whose, Whose::Nobodys));
+        check(whose == Whose::Somebodys, "two threads have one rest")
     }
 }
 

@@ -45,7 +45,24 @@ carrick_wire::mistakes! {
     ABreakTakesThePlaceOfAnEnd => ["carrick-ladder each_way_to_end_says_the_right_word" says "nobody can read it"];
     /// The other end has sent some bytes and then closed. Whoever reads hears of the end, and never gets them.
     TheEndHidesTheBytes => ["carrick-ladder each_way_to_end_says_the_right_word" says "before the break",
-        "carrick-ladder both_ways_at_once_and_more_than_has_room" says "what has come before the end"];
+        "carrick-net ways::many::a_reader_beside_the_last_byte" says "the end came before the last byte",
+        "carrick-net ways::ships::a_reader_beside_the_last_byte" says "the end came before the last byte"];
+    /// Bytes come, and more watch than one hold looks at. The others never hear of them.
+    OnlyTheFirstReadersHear => ["carrick-net ways::many::two_watch_for_bytes" says "a thread sleeps for ever",
+        "carrick-net ways::ships::two_watch_for_bytes" says "a thread sleeps for ever"];
+    /// A full connection has room again, and only the first of those who watch for that hear of it.
+    OnlyTheFirstWritersHear => ["carrick-net ways::many::two_watch_for_room" says "a thread sleeps for ever",
+        "carrick-net ways::ships::two_watch_for_room" says "a thread sleeps for ever"];
+    /// A thread sleeps in a read, and another one ends the reading there. Nobody tells the first one.
+    AnEndedReadingLeavesItsSleepers => ["carrick-net ways::many::an_ended_reading_beside_a_reader" says "a thread sleeps for ever",
+        "carrick-net ways::ships::an_ended_reading_beside_a_reader" says "a thread sleeps for ever"];
+    /// The number of a socket closes, on a system where that ends the waits. A thread that waits for room there sleeps on.
+    AClosedNumberLeavesItsWriters => ["carrick-net ways::many::a_close_that_ends_a_full_write" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_close_that_ends_a_full_write" says "a thread sleeps for ever"];
+    /// A program writes a lot, and somebody reads as fast. Its thread never comes back from that call, also if it should end.
+    AWriterNeverPauses => ["carrick-ladder a_long_write_pauses_if_it_may_wait" says "it may wait, so it pauses"];
+    /// A program writes a lot and mustn't wait. It hears that it would have to, although there is room.
+    WhoeverMustntWaitPausesToo => ["carrick-ladder a_long_write_pauses_if_it_may_wait" says "there is room for all of it"];
     /// One thread ends the sending as another one writes. The other end hears of the end, and then bytes come.
     AnEndTakesNoTurn => ["carrick-net ways::many::a_write_beside_an_end" says "a byte comes after the end",
         "carrick-net ways::ships::a_write_beside_an_end" says "a byte comes after the end"];
