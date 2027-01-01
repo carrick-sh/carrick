@@ -62,6 +62,10 @@ carrick_wire::mistakes! {
     AFileIsItsOwnFolder => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "NoFolder"];
     /// A change of attributes is made from a look in a hold of its own. What somebody else has changed meanwhile is lost.
     AChangeIsMadeFromAnEarlierLook => ["carrick-ladder shelf::two_who_change_other_parts_lose_nothing" says "both are there"];
+    /// A program maps a file of an image to write, and gets the pages that every other container of that image has too.
+    AnImageMayBeWritten => ["carrick-ladder an_image_hears_a_question_and_keeps_nothing" says "a file of an image is mapped to write"];
+    /// Whoever looks at a name in an image sees what its folder is. So a file passes for a folder.
+    ALookSeesItsFolder => ["carrick-ladder an_image_hears_a_question_and_keeps_nothing" says "the look sees another node"];
     // From here on they are in the sketch of a tree in memory: `tests/model/names.rs`.
     /// A rename takes the name out of one folder in one hold, and puts it into the other in the next. Somebody who looks into both finds it nowhere.
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
