@@ -20,6 +20,8 @@ const SYMLINKAT: u64 = number(266, 36);
 const UTIMENSAT: u64 = number(280, 88);
 const RENAMEAT2: u64 = number(316, 276);
 const GETCWD: u64 = number(79, 17);
+const STATFS: u64 = number(137, 43);
+const CLOCK_NANOSLEEP: u64 = number(230, 115);
 const AT_REMOVEDIR: u64 = 0x200;
 const NOREPLACE: u64 = 1;
 
@@ -403,6 +405,60 @@ fn what_moves() {
     must(rmdir(c"two"));
 }
 
+/// So many files still fit into the tree: statfs(2).
+fn places() -> i64 {
+    let mut says = [0_i64; 16];
+    must(call(STATFS, [at(c"/a"), says.as_mut_ptr() as u64]));
+    says[6]
+}
+/// A file by one of its names onto another one. Nothing at all changes, neither for the file nor for the two folders.
+fn no_need() {
+    title(b"two names of one file:");
+    go(c"/a");
+    mkdir(c"one");
+    mkdir(c"two");
+    makes(c"one/f");
+    link(c"one/f", c"two/g");
+    for path in [c"one", c"two", c"one/f"] {
+        long_ago(path);
+    }
+    let changed = |path| {
+        of(path, |stat| {
+            stat.changed[0] * 1_000_000 + stat.changed[1] / 1_000
+        })
+    };
+    let before = [c"one", c"two", c"one/f"].map(changed);
+    let free = places();
+    // Linux's times move with its clock, and that only from one of its ticks to the next.
+    let pause = [0_i64, 50_000_000];
+    must(call(CLOCK_NANOSLEEP, [0, 0, pause.as_ptr() as u64, 0]));
+    say(b"  one onto the other ", rename(c"one/f", c"two/g", 0));
+    say(
+        b"  never over anything ",
+        rename(c"one/f", c"two/g", NOREPLACE),
+    );
+    say(b"  onto the very same name ", rename(c"one/f", c"one/f", 0));
+    say(b"  its names ", of(c"one/f", |stat| stat.links as i64));
+    say(
+        b"  it's the same by both ",
+        (inode(c"one/f") == inode(c"two/g")).into(),
+    );
+    for path in [c"one", c"two", c"one/f"] {
+        say(b"  written long ago ", is_old(path));
+    }
+    let now = [c"one", c"two", c"one/f"].map(changed);
+    say(b"  none of the three has changed ", (now == before).into());
+    say(b"  as many places are free ", (places() == free).into());
+    makes(c"one/other");
+    say(b"  over another file ", rename(c"one/f", c"one/other", 0));
+    say(b"  and then one more is free ", places() - free);
+    for path in [c"one/other", c"two/g"] {
+        must(unlink(path));
+    }
+    must(rmdir(c"one"));
+    must(rmdir(c"two"));
+}
+
 /// Each CPU has `renameat` and `renameat2`. The oldest one is only here.
 #[cfg(target_arch = "x86_64")]
 fn older() {
@@ -425,6 +481,7 @@ pub fn main(_: Start) {
     elsewhere();
     mounts();
     what_moves();
+    no_need();
     older();
     must(unlink(c"/dev/shm/f"));
 }

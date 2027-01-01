@@ -190,6 +190,8 @@ fn goes<S: Sys>(
     };
     done.map_err(|stays| (stays, why))
 }
+/// Whoever builds a layer over an image asks this look too: two names of one file can both come from the image there, and then both stay as here.
+///
 /// In this order *(records: `moves_names` and `renames`)*. What has no such name, and a new one that may not be replaced, the tree has said before.
 fn may_move(seen: SeenMove<'_>, asked: Asked) -> Result<(), No> {
     let SeenMove {
