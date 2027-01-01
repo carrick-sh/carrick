@@ -1,0 +1,59 @@
+{
+  "program": "dentrycache",
+  "arch": "aarch64",
+  "program_sha256": "e21ce69bcf5bd79d6cd51786fadbe333438ec72dc0f1ac3c4cfb164313221f46",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1472,
+  "stdout_sha256": "097fcd6b180066e9c30bf74fb98d9c812531bed58cad4ce5fe09763727b2860f",
+  "stdout": "link1_stat_ok=true\nlink1_stat_size=5\nlink1_stat_is_reg=true\nlink1_lstat_is_lnk=true\nlink3_stat_ok=true\nlink3_stat_size=5\nlink3_stat_is_reg=true\nnonexistent_first_errno=2\nnonexistent_second_errno=2\nto_unlink_stat_before=true\nunlink_rc_ok=true\nunlink_stat_after_errno=2\ncreated_later_stat_before_enoent=true\ncreated_later_stat_after_ok=true\nmkdir_ok=true\nsubdir_is_dir=true\nchild_stat_before_enoent=true\nchild_stat_after_ok=true\nrmdir_ok=true\nrmdir_stat_after_errno=2\nrename_src_stat_before=true\nrename_rc_ok=true\nrename_old_stat_errno=2\nrename_new_stat_ok=true\nchmod_600_rc_ok=true\nchmod_stat_mode_0600=true\nchmod_644_rc_ok=true\nchmod_stat_mode_0644=true\nreg_trailing_slash_errno=20\nsymlink_to_reg_trailing_slash_errno=20\nsymlink_loop_errno=40\nreadlink_target_match=true\nreadlink_reg_errno=22\nfd_write5_size=5\nfd_write6_more_size=11\ntruncate3_size=3\nftruncate1_size=1\nlink_nlink=2\nappend3_size=4\npwrite_size=14\nwritev_size=20\nfchmod_mode=0o600\nfchown_uid=1000\nfchown_gid=1000\nfutimens_mtime=123456789\nfallocate_size=4096\nhardlink_write_other_name_size=8\nhardlink_write_other_name_nlink=2\nwrite_after_rename_size=9\nimg_initial_nonempty=true\nimg_create_type=REG\nimg_create_count_delta=1\nimg_create_occurrences=1\nimg_mkdir_type=DIR\nimg_symlink_type=LNK\nimg_rename_old=ABSENT\nimg_rename_new=REG\nimg_unlink_gone=ABSENT\nimg_recreate_type=DIR\nimg_lower_entry_before=REG\nimg_lower_unlink_ok=true\nimg_lower_entry_after=ABSENT\nimg_lower_stat_errno=2\nimg_dirent_ino_matches_stat=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "45187cf8b9976eeb2d15d2a368a5df5fc5f9661052925c98351e0de8a326282d",
+    "noticed": [
+      25,
+      34,
+      35,
+      36,
+      37,
+      38,
+      45,
+      46,
+      47,
+      52,
+      53,
+      55,
+      56,
+      57,
+      61,
+      62,
+      64,
+      66,
+      68,
+      73,
+      78,
+      79,
+      80,
+      88,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
