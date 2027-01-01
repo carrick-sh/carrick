@@ -49,6 +49,8 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+#[expect(dead_code, reason = "its calls come next (#5819, 6.7)")]
+mod fifo;
 mod file_systems;
 mod files;
 mod folders;

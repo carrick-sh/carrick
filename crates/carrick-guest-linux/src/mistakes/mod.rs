@@ -13,6 +13,7 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+mod fifo;
 mod file_systems;
 mod files;
 mod folders;
@@ -59,6 +60,7 @@ carrick_wire::mistakes_of!(
     exec,
     family,
     farewell,
+    fifo,
     file_systems,
     files,
     folders,
