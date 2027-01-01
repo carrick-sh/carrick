@@ -2,6 +2,8 @@
 //! only a fake one can force.
 #[path = "../kernel/cx.rs"]
 mod cx;
+#[path = "../kernel/file_tests.rs"]
+mod file_tests;
 #[path = "fake_memory/forgets.rs"]
 mod forgets;
 #[path = "../kernel/memory_tests.rs"]
@@ -127,6 +129,7 @@ mod rows {
             shared_tests::row,
             move_tests::row,
             object_tests::row,
+            file_tests::row,
             new_pages_tests::row,
         ];
         let known = rows.iter().any(|row| row(cx, name));
@@ -236,6 +239,15 @@ mod rows {
         a_read_stays_in_its_mapping: 20;
         a_read_leaves_what_has_an_entry: 20;
         a_read_beside_a_read: 50;
+        a_file_does_what_bytes_do: 20;
+        a_longer_file_shows_zeros: 2;
+        nobody_maps_one_yet: 5;
+        a_full_tree_says_how_much_is_in: 20;
+        all_files_leave_some_memory: 1;
+        where_a_file_ends: 5;
+        bytes_come_before_the_length: 5;
+        a_kill_ends_a_long_write: 1;
+        two_at_the_end_lose_nothing: 200;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;
         a_new_page_takes_few_holds: 2;

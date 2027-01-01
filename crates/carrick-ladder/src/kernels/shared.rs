@@ -1,4 +1,4 @@
-//! The rows of `kernel/shared_tests.rs`, and then those of `kernel/object_tests.rs`.
+//! The rows of `kernel/shared_tests.rs`, and then those of `kernel/object_tests.rs` and `kernel/file_tests.rs`.
 use super::each_cpu;
 use carrick_bare::TestSpec;
 
@@ -58,4 +58,13 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_read_stays_in_its_mapping"),
     each_cpu("a_read_leaves_what_has_an_entry"),
     each_cpu("a_read_beside_a_read"),
+    each_cpu("a_file_does_what_bytes_do"),
+    each_cpu("a_longer_file_shows_zeros"),
+    each_cpu("nobody_maps_one_yet"),
+    each_cpu("a_full_tree_says_how_much_is_in"),
+    each_cpu("all_files_leave_some_memory"),
+    each_cpu("where_a_file_ends"),
+    each_cpu("bytes_come_before_the_length"),
+    each_cpu("a_kill_ends_a_long_write"),
+    each_cpu("two_at_the_end_lose_nothing"),
 ];

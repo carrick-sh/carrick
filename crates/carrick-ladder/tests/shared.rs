@@ -1,5 +1,5 @@
 //! Pages that two spaces share, on this machine's real CPUs: `kernel/shared_tests.rs` says what each test does, and
-//! `kernel/object_tests.rs` for memory that they share on purpose.
+//! `kernel/object_tests.rs` for memory that they share on purpose, and `kernel/file_tests.rs` for files in memory.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -251,4 +251,40 @@ fn a_read_leaves_what_has_an_entry() {
 #[test]
 fn a_read_beside_a_read() {
     passes("a_read_beside_a_read", 1000);
+}
+#[test]
+fn a_file_does_what_bytes_do() {
+    passes("a_file_does_what_bytes_do", 300);
+}
+#[test]
+fn a_full_tree_says_how_much_is_in() {
+    passes("a_full_tree_says_how_much_is_in", 500);
+}
+#[test]
+fn all_files_leave_some_memory() {
+    passes("all_files_leave_some_memory", 1);
+}
+#[test]
+fn where_a_file_ends() {
+    passes("where_a_file_ends", 500);
+}
+#[test]
+fn bytes_come_before_the_length() {
+    passes("bytes_come_before_the_length", 500);
+}
+#[test]
+fn a_kill_ends_a_long_write() {
+    passes("a_kill_ends_a_long_write", 1);
+}
+#[test]
+fn two_at_the_end_lose_nothing() {
+    passes("two_at_the_end_lose_nothing", 1000);
+}
+#[test]
+fn a_longer_file_shows_zeros() {
+    passes("a_longer_file_shows_zeros", 200);
+}
+#[test]
+fn nobody_maps_one_yet() {
+    passes("nobody_maps_one_yet", 200);
 }
