@@ -23,16 +23,17 @@ const SIGUSR1: u32 = 10;
 /// Where a call puts its answer.
 const TO: u32 = DATA + PAGE as u32;
 
-/// A child with these flags that ends at once. The parent goes on behind it, also if there is no child.
-fn a_child(flags: u32, its_descriptor: u32) -> [Step; 3] {
-    [
+/// A child with these flags that does this and ends. The parent goes on behind it, also if there is no child.
+fn a_child(flags: u32, its_descriptor: u32, does: &[Step]) -> Vec<Step> {
+    let over = does.len() as u64 + 2;
+    let begins = [
         call(SYS_CLONE, [flags | SIGCHLD, 0, its_descriptor]),
         Step::Until {
-            back: 2u64.wrapping_neg(),
+            back: over.wrapping_neg(),
             n: 0,
         },
-        call(SYS_EXIT_GROUP, [0]),
-    ]
+    ];
+    [&begins, does, &[call(SYS_EXIT_GROUP, [0])]].concat()
 }
 /// wait4(2) for any child.
 const WAITS: Step = Step::Call([SYS_WAIT4 as u64, u32::MAX as u64, 0]);
@@ -87,7 +88,7 @@ fn a_child_that_ends_takes_nobody_with_it() {
             let mut texts = Texts::default();
             let steps = [
                 &makes_two(&mut texts)[..],
-                &a_child(CLONE_FS, 0),
+                &a_child(CLONE_FS, 0, &[]),
                 &[WAITS, call(SYS_GETCWD, [TO, PAGE as u32])],
                 &ends_there(&mut texts),
             ]
@@ -96,6 +97,52 @@ fn a_child_that_ends_takes_nobody_with_it() {
             let (_, answers) = runs_in(&mut host, image(), 1, &what);
             let is_there = b"/folder\0".len() as i64;
             assert!(answers.ends_with(&[is_there, 0, 0, 0]), "{answers:?}");
+            stop(host)
+        },
+    )
+}
+
+/// Somebody goes into a folder, makes a child, removes the folder and ends. The child is the last one there. It still stands in a folder, which has no name any
+/// more, and lets go of it as it ends.
+#[test]
+fn a_child_stays_where_its_parent_was() {
+    alone(
+        "paths::tests::stands::a_child_stays_where_its_parent_was",
+        || {
+            // The child waits on one of them.
+            let mut host = boot_on(2);
+            for (job, flags) in [(1, CLONE_FS), (2, 0)] {
+                let mut texts = Texts::default();
+                let waits_for = DATA + 1032;
+                let child = [
+                    Step::Load(waits_for.into()),
+                    call(SYS_GETCWD, [TO, PAGE as u32]),
+                ];
+                let steps = [&makes_two(&mut texts)[..], &{
+                    let [goes, removes @ ..] = ends_there(&mut texts);
+                    let parent = [&[goes][..], &a_child(flags, 0, &child), &removes].concat();
+                    forks(&parent, &[WAITS, WAITS])
+                }]
+                .concat();
+                let what = mounted(&[at(c"/folder")], c"/folder", &steps, &texts);
+                host.hold(waits_for.into());
+                let _ = mem::take(&mut *ANSWERS.lock().unwrap());
+                let mut slow = Slow::new(ROOM);
+                launch_linux_in(&mut host, image(), job, [0, 1, 0], &what);
+                slow.serve(&mut host, |_, _| ());
+                // Two CPUs write down their answers, in any order.
+                let mut before = mem::take(&mut *ANSWERS.lock().unwrap());
+                before.sort();
+                host.let_go(waits_for.into());
+                slow.serve(&mut host, |_, _| ());
+                let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+                assert_eq!(
+                    before,
+                    [0, 0, 0, 0, 0, 0, 0, 2, 2, 3],
+                    "both folders go, and then its parent"
+                );
+                assert_eq!(answers, [no(Errno::ENOENT), 3], "its folder has no name");
+            }
             stop(host)
         },
     )
@@ -113,7 +160,7 @@ fn a_fork_that_begins_again_counts_one_child() {
             let (kills, descriptor) = (DATA + 1032, TO);
             let killer = [Step::Load(kills.into()), call(SYS_KILL, [0, SIGUSR1])];
             let parent = [
-                &a_child(CLONE_FS | CLONE_PIDFD, descriptor)[..],
+                &a_child(CLONE_FS | CLONE_PIDFD, descriptor, &[])[..],
                 &[WAITS, WAITS],
                 &ends_there(&mut texts),
             ]

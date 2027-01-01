@@ -937,7 +937,11 @@ impl<S: Sys> OfProcess<S> {
             true => self.stand.clone(),
             false => {
                 let mut now = self.stand.0.with(at, |now, _| Now {
-                    processes: 0,
+                    processes: if wrong!(ACopyIsCountedTwice) {
+                        now.processes
+                    } else {
+                        0
+                    },
                     mounts: now.mounts.clone(),
                     location: now.location.clone(),
                     mask: now.mask,

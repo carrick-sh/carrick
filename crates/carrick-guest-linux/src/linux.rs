@@ -227,7 +227,9 @@ impl<S: Sys> LinuxThread<S> {
             rseq,
         };
         let process = Ref::new(at, &linux.processes, process)?;
-        process.paths.comes(at);
+        if !wrong!(AChildIsNotCounted) {
+            process.paths.comes(at)
+        }
         Ok(linux.roles(at, process, thread)?)
     }
     /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
@@ -324,15 +326,13 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
         features: Features,
-    ) -> Result<(Ref<LinuxProcess<S>>, Ref<Member<S>>), StartError> {
+    ) -> Result<Ref<LinuxProcess<S>>, StartError> {
         let root = Self::root_of(what)?;
         let member = self.families.first(at)?;
         let process = LinuxProcess {
             linux: self,
             features,
-            family: process::OfProcess {
-                member: member.clone(),
-            },
+            family: process::OfProcess { member },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
             paths: paths::OfProcess::new(at, &self.stands, root)?,
@@ -340,7 +340,7 @@ where
         };
         let process = Ref::new(at, &self.processes, process)?;
         process.paths.comes(at);
-        Ok((process, member))
+        Ok(process)
     }
     fn admit_inner(
         &'static self,
@@ -353,7 +353,8 @@ where
         } else {
             payload.first().features
         };
-        let (process, member) = self.first_process(at, what, features)?;
+        let process = self.first_process(at, what, features)?;
+        let member = process.family.member.clone();
         let family = process::OfThread::of_the_first(&process.family.member);
         let thread = |process| LinuxThread {
             process,
