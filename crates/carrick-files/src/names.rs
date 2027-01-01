@@ -591,7 +591,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         &self,
         at: &mut At<'_, TreeL>,
         folder: &Folder<N, S>,
-        node: Result<(&Opened<S>, HasNames), SeenNew>,
+        node: Result<(&Opened<S>, HasNames), SeenNew<'_>>,
         whose: Whose,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
@@ -650,6 +650,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let share = room()?;
             const UNUSED: &str = "nobody has used it";
             let file = &must(needs.as_ref(), UNUSED).file;
+            let mut owner = new.owner;
             let will_be = SeenNew {
                 file: file.id(self.id),
                 entry: if wrong!(ALookHearsTheEntryBefore) {
@@ -657,10 +658,16 @@ impl<N: Called, S: Sys> Names<N, S> {
                 } else {
                     all.next_entry
                 },
+                owner: &mut owner,
             };
             self.shows(at, its, Err(will_be), whose, look)?;
             let new_one = must(needs.take(), UNUSED);
-            new_one.file.changes(at, |kept| kept.share = share);
+            new_one.file.changes(at, |kept| {
+                kept.share = share;
+                if !wrong!(ALookDecidesForNobody) {
+                    *kept.owner(whose) = owner
+                }
+            });
             Ok((Was::Made, all.adds(at, folder, new_one, new.stamps)))
         })
     }
