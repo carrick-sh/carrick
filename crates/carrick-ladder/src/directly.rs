@@ -75,10 +75,10 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         return Some(Container::Otherwise(NO_FACTS));
     };
     match its.case.files {
-        Files::Of(Image::Official(_)) => {
+        Files::Of(Image::Official(_)) if its.container.is_none() => {
             return Some(Container::Official);
         }
-        Files::NotAsked | Files::Of(Image::Small | Image::Yardstick) => {}
+        Files::NotAsked | Files::Of(Image::Small | Image::Yardstick | Image::Official(_)) => {}
     }
     if case.form == Form::Child
         && its.container.is_none()

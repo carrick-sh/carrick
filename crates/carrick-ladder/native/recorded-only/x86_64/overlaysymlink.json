@@ -1,0 +1,49 @@
+{
+  "program": "overlaysymlink",
+  "arch": "x86_64",
+  "program_sha256": "c151de40877ed54153eac534bf68c4170e6d95d05b0425597c443377aacf7228",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 184,
+  "stdout_sha256": "b1adab4f9031cd2bcb12bb89fcb94f53e14c61406d7efed8189ec63305a7be7a",
+  "stdout": "link_to_image_file_same=true\nlink_to_image_file_same_bytes=true\nlink_to_image_file_access_x=0\nlink_to_image_binary_execs=exit:0\ndangling_link_stat_enoent=true\ndangling_link_lstat=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1d01e0aa91ea2639f1297e67a2dbfc826300384e62971f07ce6faf07a601a29c",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      6,
+      7,
+      9,
+      10,
+      13,
+      21,
+      57,
+      59,
+      61,
+      87,
+      88,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

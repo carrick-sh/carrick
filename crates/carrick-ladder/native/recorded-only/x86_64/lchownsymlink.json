@@ -1,0 +1,49 @@
+{
+  "program": "lchownsymlink",
+  "arch": "x86_64",
+  "program_sha256": "7b97784aeca839e52829bf63f805df08b114291a638b8a69351c103e8dc40966",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 96,
+  "stdout_sha256": "ab30c3cf064d66dbcb95c2858a47271ae75093a0c0e7f93f51edb91ac19ec0a7",
+  "stdout": "link=(4242, 4243) target=(0, 0)\nlink=(4242, 4243) target=(17, 0)\nlink=(4242, 18) target=(17, 0)\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "85cdf3abffa29930c8d6264d0c83c53018cdcea9aba9cf3bb90263a7cae93515",
+    "noticed": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      7,
+      9,
+      10,
+      13,
+      80,
+      83,
+      84,
+      87,
+      88,
+      92,
+      94,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

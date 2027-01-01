@@ -1,0 +1,47 @@
+{
+  "program": "filetofile",
+  "arch": "x86_64",
+  "program_sha256": "f90da35a984b141ee4b260d909ba6e636fa2707fa8860f7db4757792224424af",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3960,
+  "stdout_sha256": "d96d6727392b400f621ecb5baa08e7d330604b1cc84bf18e406cd3f691eca8c7",
+  "stdout": "copy_file_range from a file of 10000 bytes:\n  4000 bytes 4000\n    the first file's position 4000\n    the second one's 4000\n    it's as long as 4000\n  more than there is 6000\n    all of it is right 1\n  at its end 0\n  0 bytes 0\n  as many as a number can say 10000\n  with places of its own:\n    100 bytes 100\n    the first place 5100\n    the second 20100\n    the first position 7\n    the second 8\n    they are right 1\n    where nobody has written 0\n    from behind the end 0\n    its place 20000\n  from a file to itself:\n    side by side 100\n    the places 100\n    200\n    they are right 1\n    one over the other -22\n    both the same -22\n    over each other only behind the end -22\n    to its end, and more than there is 10000\n    it's as long as 20000\ncopy_file_range, and what it can't copy:\n  to a file that is open to append -9\n  to one that is open to read -9\n  from one that is open to write -9\n  from one that is open with O_PATH -9\n  from a folder -21\n  to a folder -21\n  from a pipe -22\n  to a pipe -22\n  from /dev/zero -22\n  to /dev/null -22\n  from a made-up file -18\n  from what isn't open -9\n  with a flag -22\n  from a place below 0 -75\n  to a place below 0 -75\n  from nearly the largest place 0\n  a place that nobody can read -14\n  and the other one -14\n  nothing was written 0\nfrom one tree to another:\n  copy_file_range -18\n  sendfile 100\n  they are right 1\nfrom a file of the image:\n  copy_file_range -18\n  sendfile 10\nsendfile from a file of 10000 bytes to another one:\n  4000 bytes 4000\n    the first file's position 4000\n    the second one's 4000\n  more than there is 6000\n    all of it is right 1\n  at its end 0\n  0 bytes 0\n  from a place of its own 100\n    the place 5100\n    the position 7\n    they are right 1\n  from a place behind the end 0\n  from a file to itself:\n    30000 bytes to its end 30000\n    it's as long as 40000\n    so many more times it has what it had 3\n    one over the other 100\nsendfile, and what it can't send:\n  to a file that is open to append -22\n  to one that is open to read -9\n  from one that is open to write -9\n  from one that is open with O_PATH -9\n  from a folder -22\n  to a folder -9\n  from a pipe -22\n  from a made-up file -22\n  from /dev/null -22\n  from what isn't open -9\n  from a place below 0 -22\n  a place that nobody can read -14\n  a count below 0 -22\n  nothing was written 0\nand what it can:\n  from /dev/zero 10\n  that is 0\n  to /dev/null 10\na tree that has room for 25 more pages:\n  sendfile of 300000 bytes 102400\n    the position 102400\n    they are right 1\n  once more -28\n    the position 102400\n  one page more:\n    copy_file_range of three 4096\n    the first position 4096\n    the second 4096\n    once more -28\nto nearly the largest place:\n  copy_file_range of 100 bytes 15\n  and no file is longer than this one 1\n  sendfile at the largest one -22\nsync_file_range:\n  a file 0\n  one that is open to read 0\n  a folder 0\n  O_PATH -9\n  a pipe -29\n  /dev/null -29\n  what isn't open -9\n  no flag 0\n  all three flags 0\n  a flag that nobody knows -22\n  behind the end 0\n  a place below 0 -22\n  a length below 0 -22\n  an end above the largest place -22\nmlock:\n  a page that nobody has touched is in 0\n  one of two pages 0\n    it's in 1\n    and the other one 0\n  ten bytes, and not from a page's beginning 0\n    that page is in 1\n  over a hole -12\n    the page before it is in 0\n    the page behind it 0\n  0 bytes in the hole 0\n  a length that wraps to 0 0\n  memory that one may only read 0\n  memory without rights -12\n  two pages of a file of 100 bytes, shared -12\n    only the first one 0\n    it's in 1\n  the same, for oneself -12\n    only the first one 0\n    it's in 1\nmunlock:\n  both pages 0\n  once more 0\n    they are in still 1\n  over a hole -12\n  memory without rights 0\n  a length that wraps -22\nsomebody who may lock 16 pages:\n  17 pages -12\n    the first one is in 0\n  16 pages 0\n  the same again 0\n  one more -12\n  one goes 0\n  and then one more 0\n  nobody may lock any more -1\n  and unlock 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e58ac2313bec7af13f5947bf7a329ce50d8d6f3cb7b86dadd3e8b871f953ef02",
+    "noticed": [
+      1,
+      3,
+      5,
+      8,
+      9,
+      11,
+      17,
+      27,
+      40,
+      56,
+      61,
+      77,
+      117,
+      119,
+      149,
+      150,
+      257,
+      277,
+      293,
+      302,
+      326
+    ],
+    "unnoticed": []
+  }
+}

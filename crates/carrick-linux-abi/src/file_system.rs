@@ -25,7 +25,7 @@ pub enum FileSystemKind {
     Image,
     /// Where all pipes are. An input and an output are pipes too: pipe(7).
     Pipes,
-    /// Where the null device is that comes with no image. In Docker that is `/dev`, a tmpfs.
+    /// `/dev`, a tree in memory in which devices open. The null device that a program begins with is there too, as in Docker.
     Devices,
     /// `/proc` (statfs(2): `PROC_SUPER_MAGIC`).
     Proc,
@@ -104,10 +104,11 @@ impl From<FileSystem> for Statfs {
                     Programs::NeverRun | Programs::MayRun => all,
                 }
             }
-            FileSystemKind::Image
-            | FileSystemKind::Pipes
-            | FileSystemKind::Devices
-            | FileSystemKind::Proc => 0,
+            FileSystemKind::Devices if !wrong!(NoDeviceOpensInDev) => {
+                Statfs::NO_SUID | Statfs::ACCESS_TIMES_SOMETIMES
+            }
+            FileSystemKind::Devices => Statfs::NO_SUID | Statfs::NO_DEVICES,
+            FileSystemKind::Image | FileSystemKind::Pipes | FileSystemKind::Proc => 0,
         };
         // No more than whole ones, or a program would be told of room that it can't have.
         let free = its.free / BLOCK;
