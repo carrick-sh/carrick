@@ -299,9 +299,42 @@ pub fn sleep() -> ! {
 /// This process asks about a child of its own, or about one of its threads.
 pub fn until_it_sleeps_in(process: u64, thread: u64, wanted: u64) {
     table().waits_until(|| match sleeps_in(process, thread) {
-        Ok(its) => its == Some(wanted),
+        Ok(its) => its == Some(wanted) && !may_be_at_the_door(process, thread),
         Err(why) => stop(b"  nobody says where a thread is: ", why),
     })
+}
+/// Whether a thread that sleeps may still be at its call's door, with somebody who listens there: seccomp_unotify(2). Then the call hasn't begun,
+/// and has no file yet. `/proc` names the call already, and says that the thread sleeps. Only proc_pid_wchan(5) says where: at the door that
+/// has `seccomp` in its name. 0 is a thread that doesn't sleep any more, so it may just have come through.
+fn may_be_at_the_door(process: u64, thread: u64) -> bool {
+    if IS_HEARD.load(SeqCst) == 0 {
+        return false;
+    }
+    let mut path = [0u8; 64];
+    let mut digits = [[0u8; 20]; 2];
+    let [first, second] = &mut digits;
+    let mut len = 0;
+    for part in [
+        b"/proc/",
+        decimal(process, first),
+        b"/task/",
+        decimal(thread, second),
+        b"/wchan",
+    ] {
+        path[len..][..part.len()].copy_from_slice(part);
+        len += part.len()
+    }
+    let file = at_once(|| call(OPENAT, [0, path.as_ptr() as u64, 0]));
+    if file < 0 {
+        // There is no such file where nobody can listen.
+        return false;
+    }
+    let mut place = [0u8; 64];
+    let args = [file as u64, place.as_mut_ptr() as u64, place.len() as u64];
+    let len = at_once(|| call(READ, args));
+    at_once(|| call(CLOSE, [file as u64]));
+    let place = &place[..len.max(0) as usize];
+    matches!(place, b"" | b"0") || place.windows(7).any(|part| part == b"seccomp")
 }
 
 pub struct Scenario {

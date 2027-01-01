@@ -31,7 +31,14 @@ const fn facts(name: &'static str, args: &'static [&'static str]) -> Facts {
 pub const PROGRAM: Program = Program::manual(
     "stress_files",
     &[
-        facts("stress_files", &plays("/dev/shm")),
+        // `F9` runs programs from there, and Docker's `/dev/shm` lets none run.
+        Facts {
+            container: Some(Container::WithMounts(
+                &[Mounted::new("/plays", Mib(64)).may_run()],
+                "it plays in a tree in memory from which programs may run",
+            )),
+            ..facts("stress_files", &plays("/plays"))
+        },
         Facts {
             container: Some(Container::WithARootToWrite(
                 "it plays the same in a folder on its root",
