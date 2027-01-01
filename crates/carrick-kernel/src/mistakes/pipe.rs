@@ -8,6 +8,8 @@ carrick_wire::mistakes! {
     NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
     /// Somebody may wait only so long, and stands behind another one. They hear of their time only once they are the first.
     OnlyTheFirstHearsOfItsTime => ["carrick-ladder whoever_stands_behind_hears_of_its_time" says "every CPU is idle"];
+    /// A program sends short pieces over a connection, and comes back for that after a pause. Each piece takes a whole page.
+    EachPieceHasItsPage => ["carrick-ladder short_pieces_share_a_page" says "both pieces fit into one page"];
     /// A turn has many to tell, and goes on with that before it's over. Everybody else waits for the turn meanwhile.
     TheRestIsToldInTheTurn => ["carrick-ladder the_rest_is_told_without_the_turn" says "the turn isn't free"];
     /// Whoever comes to the front of the line sleeps, and doesn't look whether it can go.

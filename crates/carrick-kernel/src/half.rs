@@ -389,8 +389,8 @@ impl<S: Sys> Ring<S> {
         ring.list = Some(Held::nothing(by));
         Ok(ring)
     }
-    /// It gets twice as many places, if it may and there is memory. If there is none, it stays as long as it is. So whoever waits for room waits only
-    /// for a reader.
+    /// It gets twice as many places, if it may and there is memory. If there is none, it stays as long as it is, and for good, also if memory comes
+    /// back. So whoever waits for room waits only for a reader.
     fn grows<H: MayAllocate>(&mut self, at: &mut At<'_, H>) -> Result<(), TakeError> {
         let places = Pages(self.slots.len().saturating_mul(2)).min(self.most);
         if places.0 == self.slots.len() {
@@ -565,7 +565,8 @@ impl<S: Sys> Ring<S> {
         };
         let room = self.has_room();
         let is_new = matches!(begins, Begins::New) || wrong!(WhoGoesOnFillsAPage);
-        let may_join = is_new && *done == 0 || self.pieces == Pieces::Any;
+        let fills_each = self.pieces == Pieces::Any && !wrong!(EachPieceHasItsPage);
+        let may_join = is_new && *done == 0 || fills_each;
         if may_join
             && odd > 0
             && let Some(page) = self.last()

@@ -81,9 +81,15 @@ impl Shows {
             Waits::ToRead => {
                 self.bytes == There::Something
                     || self.comes != Direction::Open
-                    || self.reads_no_more
+                    || self.reads_no_more && !wrong!(AnEndedReadingLeavesItsSleepers)
             }
-            Waits::ToWrite => self.room == There::Something || self.goes != Direction::Open,
+            Waits::ToWrite => {
+                let is_closed = self.ends_waits && wrong!(AClosedNumberLeavesItsWriters);
+                if is_closed {
+                    return false;
+                }
+                self.room == There::Something || self.goes != Direction::Open
+            }
         };
         something || self.ends_waits && !wrong!(AClosedNumberLeavesItsSleepers)
     }
@@ -275,8 +281,12 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
     }
     fn tells_the_rest<H: MayAllocate>(&self, at: &mut At<'_, H>, rounds: [Round; 2]) {
         let [to_readers, to_writers] = rounds;
-        self.face(Of::Readers).goes_on(at, to_readers);
-        self.face(Of::Writers).goes_on(at, to_writers)
+        if !wrong!(OnlyTheFirstReadersHear) {
+            self.face(Of::Readers).goes_on(at, to_readers)
+        }
+        if !wrong!(OnlyTheFirstWritersHear) {
+            self.face(Of::Writers).goes_on(at, to_writers)
+        }
     }
     fn sleeps(
         &self,
@@ -411,7 +421,7 @@ impl<S: Sys> Connected<S> {
         };
         let half = self.way.halves.of(sends.writer);
         let all = half.call(at, me, (&sends, Of::Readers), begins, |ring, at| {
-            // Before the look at the bytes: whoever sent the last ones did so before it went.
+            // Whoever sent the last bytes did that before it went, and nobody sends any during this turn. So if this says the end, all of them are here.
             let face = self.looks(at);
             let is_lost = face.comes == Direction::Broken && before == BeforeABreak::AreLost;
             let is_hidden = face.comes != Direction::Open && wrong!(TheEndHidesTheBytes);
@@ -434,8 +444,8 @@ impl<S: Sys> Connected<S> {
         let (Ok(why) | Err(why)) = all;
         self.leaves(at, bytes, why)
     }
-    /// Waits until all of it is on its way. Once it finds no room it asks how long it may wait, and asks again whenever some of it has gone in. With `None`
-    /// it mustn't wait.
+    /// Waits until all of it is on its way. Once it finds no room it asks how long it may wait, and asks again whenever some of it has gone in. So for a
+    /// limit of the whole call, `until` gives the same end each time. With `None` it mustn't wait.
     pub fn writes<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -455,7 +465,12 @@ impl<S: Sys> Connected<S> {
                 Direction::Broken => return Ok(Turn::Over(Why::Broken)),
             }
             let before = bytes;
-            ring.write(at, me, from, (begins, UNTIL_A_PAUSE), &mut bytes)?;
+            let most = if wrong!(AWriterNeverPauses) {
+                usize::MAX
+            } else {
+                UNTIL_A_PAUSE
+            };
+            ring.write(at, me, from, (begins, most), &mut bytes)?;
             if from.left() == 0 {
                 return Ok(Turn::Over(Why::Done));
             }
@@ -463,7 +478,7 @@ impl<S: Sys> Connected<S> {
                 asked = None
             }
             let until = *asked.get_or_insert_with(|| until(at));
-            if until.is_none() {
+            if until.is_none() && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
                 ring.write(at, me, from, (begins, usize::MAX), &mut bytes)?;
                 if from.left() == 0 {

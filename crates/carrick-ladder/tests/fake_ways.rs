@@ -61,6 +61,20 @@ impl<'a> Program<'a, '_> {
         let range = UserRange::new(self.start, len);
         Transfer::new(self.space, range.expect("an address"))
     }
+    /// The first `len` bytes of its memory, so often.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test says itself where its bytes are"
+    )]
+    fn memory_so_often(
+        &self,
+        len: usize,
+        often: usize,
+    ) -> Transfer<'a, Fake, impl Iterator<Item = UserRange> + use<'a>> {
+        let start = self.start;
+        let ranges = (0..often).map(move |_| UserRange::new(start, len).expect("an address"));
+        Transfer::of_pieces(self.space, ranges, len * often)
+    }
     fn tries_to_connect(&mut self, room: usize) -> Option<[End; 2]> {
         let [first, second] = [0, 1].map(|nth| By {
             bytes: &self.tallies[nth],
@@ -228,6 +242,55 @@ const MANY: usize = 100 * PAGE + 123;
 /// The byte at that place of what this end sends. No two pages are the same, and neither are the two ends.
 fn byte(end: usize, place: usize) -> u8 {
     (place / PAGE * 7 + place % PAGE * 3 + end * 101) as u8
+}
+/// A write of 300 pages into a connection that has room for them. If it may wait, it pauses after 256. If it mustn't, it does it all: it would hear "no
+/// room" otherwise, and there is some. What goes on after a pause fills the page that is there.
+#[test]
+fn a_long_write_pauses_if_it_may_wait() {
+    const LONG: usize = 300;
+    on("a_long_write_pauses_if_it_may_wait", 1, |program| {
+        for waits in [Waits::Forever, Waits::Never] {
+            let [one, other] = program.connects(640);
+            program.has(vec![b'x'; PAGE]);
+            let mut its = program.memory_so_often(PAGE, LONG);
+            let Moved { bytes, why } =
+                one.writes(program.at, program.me, &mut its, Begins::New, waits.until());
+            match waits {
+                Waits::Forever => assert!(
+                    bytes == 256 * PAGE && matches!(why, Why::Pause),
+                    "it may wait, so it pauses: {bytes}, {why:?}"
+                ),
+                Waits::Never => assert!(
+                    bytes == LONG * PAGE && matches!(why, Why::Done),
+                    "there is room for all of it: {bytes}, {why:?}"
+                ),
+            }
+            program.lets_go(one);
+            program.lets_go(other)
+        }
+    })
+}
+/// Short pieces go into one page, whoever brings them, and also if a call goes on with them after a pause.
+#[test]
+fn short_pieces_share_a_page() {
+    on("short_pieces_share_a_page", 1, |program| {
+        let [one, other] = program.connects(4);
+        program.has(vec![b'x'; 10]);
+        for begins in [Begins::New, Begins::GoesOn(FOREVER)] {
+            let mut its = program.memory(10);
+            let Moved { bytes, .. } = one.writes(
+                program.at,
+                program.me,
+                &mut its,
+                begins,
+                Waits::Never.until(),
+            );
+            assert_eq!(bytes, 10)
+        }
+        assert_eq!(program.pages(&one), 1, "both pieces fit into one page");
+        program.lets_go(one);
+        program.lets_go(other)
+    })
 }
 /// Two ends, and a thread for each direction at both. Each sends more than has room, in pieces of any length, and ends its sending. Each reads the other's
 /// bytes in their order, and then the end.

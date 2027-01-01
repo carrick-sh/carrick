@@ -25,6 +25,11 @@ use std::{
 carrick_kernel::scenarios! {
     a_close_beside_a_write = a_close_beside_a_write::<SHIPS>, None, None;
     a_write_beside_an_end = a_write_beside_an_end::<SHIPS>, None, None;
+    a_reader_beside_the_last_byte = a_reader_beside_the_last_byte::<SHIPS>, Some(3), Some(3);
+    two_watch_for_bytes = || two_watch::<SHIPS>(Waits::ToRead), Some(2), Some(2);
+    two_watch_for_room = || two_watch::<SHIPS>(Waits::ToWrite), Some(2), Some(2);
+    an_ended_reading_beside_a_reader = an_ended_reading::<SHIPS>, None, None;
+    a_close_that_ends_a_full_write = a_close_that_ends_a_full_write::<SHIPS>, Some(3), Some(3);
     a_break_beside_an_end = a_break_beside_an_end::<SHIPS>, None, None;
     a_close_beside_a_reader = || a_close_beside_a_reader::<SHIPS>(Close::Alone), Some(3), Some(3);
     a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaitsInSilence), None, None;
@@ -204,6 +209,97 @@ fn a_write_beside_an_end<const SHIPS: bool>() {
         }
         assert_eq!(read, went_in, "what has gone in");
         goes_back::<SHIPS>((first, third, one, other))
+    });
+    nothing_is_left::<SHIPS>()
+}
+/// One end writes a byte and closes, as the other one reads and mustn't wait. That one gets the byte, or hears "nothing yet". It never hears of the end
+/// before it has the byte.
+fn a_reader_beside_the_last_byte<const SHIPS: bool>() {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            let why = second.writes(&other, 1);
+            assert!(matches!(why, Why::Done), "{why:?}");
+            goes_back::<SHIPS>((second, other))
+        });
+        let to = &mut first.memory(0, PAGE);
+        let how = (Begins::New, BeforeABreak::CanBeRead);
+        let Moved { bytes, why } = one.reads(&mut top(), &first.me, to, how, |_| None);
+        match (bytes, why) {
+            (1, Why::Done) | (0, Why::WouldWait) => {}
+            (bytes, why) => panic!("the end came before the last byte: {bytes}, {why:?}"),
+        }
+        join_all::<SHIPS>();
+        goes_back::<SHIPS>((first, third, one))
+    });
+    nothing_is_left::<SHIPS>()
+}
+/// Two threads watch one end, and each hold looks at one of them. One byte comes, or a full connection is read. Both hear of it.
+fn two_watch<const SHIPS: bool>(waits: Waits) {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        if waits == Waits::ToWrite {
+            let why = first.writes(&one, PAGE);
+            assert!(matches!(why, Why::Done), "{why:?}")
+        }
+        for who in [1, 2] {
+            let its = one.clone();
+            beside::<SHIPS>(move || {
+                let me = world.me(who);
+                runs(world.me(who));
+                {
+                    let watch = pin!(its.watch(&me, waits));
+                    let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+                    let came = wait_any(&mut top(), &me, &set, Until::default());
+                    assert_eq!(came.expect("nobody is killed"), 0)
+                }
+                goes_back::<SHIPS>(its)
+            })
+        }
+        if waits == Waits::ToWrite {
+            assert_eq!(first.reads(&other).bytes, PAGE)
+        } else {
+            let why = first.writes(&other, 1);
+            assert!(matches!(why, Why::Done), "{why:?}")
+        }
+        join_all::<SHIPS>();
+        goes_back::<SHIPS>((first, second, third, one, other))
+    });
+    nothing_is_left::<SHIPS>()
+}
+/// A thread sleeps in a read, and another one ends the reading of that end.
+fn an_ended_reading<const SHIPS: bool>() {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        let its = one.clone();
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            let Moved { bytes, why } = second.reads(&its);
+            assert!(bytes == 0 && matches!(why, Why::Ended), "{bytes}, {why:?}");
+            goes_back::<SHIPS>((second, its))
+        });
+        one.ends_reading(&mut top());
+        join_all::<SHIPS>();
+        goes_back::<SHIPS>((first, third, one, other))
+    });
+    nothing_is_left::<SHIPS>()
+}
+/// The connection is full, and a thread writes more there. Its number closes, and that ends the waits.
+fn a_close_that_ends_a_full_write<const SHIPS: bool>() {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        let why = first.writes(&one, PAGE);
+        assert!(matches!(why, Why::Done), "{why:?}");
+        let its = one.clone();
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            let why = second.writes(&its, 1);
+            assert!(matches!(why, Why::Closed), "{why:?}");
+            goes_back::<SHIPS>((second, its))
+        });
+        one.ends_waits(&mut top());
+        goes_back::<SHIPS>(one);
+        join_all::<SHIPS>();
+        let comes = looks(&other).comes;
+        assert_eq!(comes, Direction::Broken, "somebody was sent away");
+        goes_back::<SHIPS>((first, third, other))
     });
     nothing_is_left::<SHIPS>()
 }
