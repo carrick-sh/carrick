@@ -19,4 +19,8 @@ carrick_wire::mistakes! {
     TheOptionCountsOnlyBeforeTheBind => ["carrick-ladder cases_that_run_already_s_z" says "tcp_meets: not as on Linux"];
     /// A stream goes to 127.255.255.255, which is everybody, and somebody listens there.
     SomebodyListensForEverybody => ["carrick-ladder cases_that_run_already_s_z" says "tcp_meets: not as on Linux"];
+    /// A server sleeps in `poll` until a client comes, and one comes. It sleeps on.
+    ASleeperHearsOfNobodyWhoComes => ["carrick-guest-linux calls::a_process_sleeps_in_poll_until_a_client_comes" says "it waits, after"];
+    /// A client sleeps in `poll` until it's connected, and somebody lets it in. It sleeps on.
+    ASleeperHearsOfNoRoom => ["carrick-guest-linux calls::a_process_sleeps_in_poll_until_it_is_connected" says "it waits, after"];
 }

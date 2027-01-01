@@ -2,6 +2,7 @@
 use super::{
     Phase,
     a_listener_goes::{come, is_whole},
+    face::Signs,
     listener::{Began, CantListen, IfFull, No},
     server::{Close, Fate, Here, Server, all, closes, fate, goes_back, looks, most, this},
 };
@@ -19,6 +20,7 @@ carrick_kernel::scenarios! {
     a_stop_beside_the_last_close = a_stop_beside_the_last_close::<SHIPS>, Some(3), Some(3);
     a_late_word_beside_the_next_listener = a_late_word::<SHIPS>, None, None;
     a_listener_after_a_refused_connect = after_a_refused_connect::<SHIPS>, None, None;
+    a_watcher_beside_a_refused_connect = a_watcher_beside_a_refusal::<SHIPS>, None, None;
     a_client_beside_the_first_listen = a_client_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
     a_stop_beside_the_first_listen = a_stop_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
     a_close_beside_the_first_listen = a_close_beside_the_first_listen::<SHIPS>, Some(1), Some(2);
@@ -154,6 +156,30 @@ fn after_a_refused_connect<const SHIPS: bool>() {
         server.says_what_is_there();
         goes_back::<SHIPS>(face);
         here.stops(server)
+    })
+}
+/// Nobody listens where a socket connects. Its thread hears that, and the socket is as good as new. Another one polls it, and has seen that it connects.
+/// As `poll` does on Linux, it finds something to say of a new socket. So it mustn't sleep there, whenever it comes.
+fn a_watcher_beside_a_refusal<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let client = here.client();
+        let (face, its) = (client.face.clone(), client.face.clone());
+        here.beside(move |here| {
+            if looks(&its).phase == Phase::Connecting {
+                let asked = Signs {
+                    is_new: true,
+                    ..Signs::default()
+                };
+                let shows = here.waits_for_any_of(1, &its, asked);
+                assert_ne!(shows.phase, Phase::Connecting, "it wakes too early")
+            }
+            goes_back::<SHIPS>(its)
+        });
+        let refused = here.connects(client, IfFull::SaysSo);
+        assert!(matches!(refused, Err(No::NobodyListens)), "nobody listens");
+        face.is_new_again(&mut top());
+        join_all::<SHIPS>();
+        goes_back::<SHIPS>(face)
     })
 }
 /// A socket's connect was refused, and then it listens. A client comes at that very moment, and whoever watches the socket hears of it.

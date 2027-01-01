@@ -843,9 +843,13 @@ impl<S: Sys> Socket<S> {
         counts: PollEvents,
     ) -> impl Watched<S> + use<'a, S> {
         let asked = Signs {
-            bytes: counts.has(PollEvent::IN) || counts.has(PollEvent::RDNORM),
+            bytes: (counts.has(PollEvent::IN) || counts.has(PollEvent::RDNORM))
+                && !wrong!(ASleeperHearsOfNobodyWhoComes),
             no_more_bytes: counts.has(PollEvent::RDHUP),
-            room: counts.has(PollEvent::OUT) || counts.has(PollEvent::WRNORM),
+            room: (counts.has(PollEvent::OUT) || counts.has(PollEvent::WRNORM))
+                && !wrong!(ASleeperHearsOfNoRoom),
+            // `says` has HUP for it, and nobody has to ask for that.
+            is_new: true,
         };
         self.face.watched(me, Waits::AnyOf(asked))
     }

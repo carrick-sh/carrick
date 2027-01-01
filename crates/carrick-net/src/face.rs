@@ -158,6 +158,7 @@ impl Shows {
         asked.bytes && self.has(Waits::ToRead)
             || asked.no_more_bytes && self.reads_to_an_end() && !wrong!(NobodyHearsOfAnEndAlone)
             || asked.room && self.has(Waits::ToWrite)
+            || asked.is_new && self.phase == Phase::New && !wrong!(ANewOneKeepsItsWatcher)
             || self.is_over() && !wrong!(WhoeverAsksForNothingSleepsOn)
     }
     pub(crate) fn hears_of_what_comes(&mut self, what: Direction) {
@@ -262,6 +263,9 @@ pub struct Signs {
     pub no_more_bytes: bool,
     /// Room, or that nobody wants any more.
     pub room: bool,
+    /// It doesn't even connect. A socket is new again once its refused connect has been heard of, which another thread may do just before this one sleeps.
+    /// Nobody may come for a new one, so whoever finds something to say of it has to ask for this.
+    pub is_new: bool,
 }
 impl State for Shows {
     type Shared = Rounds;

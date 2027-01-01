@@ -217,6 +217,10 @@ carrick_wire::mistakes! {
     WhoeverAsksForNothingSleepsOn => [
         "carrick-net ways::many::one_watches_for_nothing_beside_a_break" says "a thread sleeps for ever",
         "carrick-net ways::ships::one_watches_for_nothing_beside_a_break" says "a thread sleeps for ever"];
+    /// A connect is refused, and another thread hears of that. The socket is as good as new, and a `poll` that was about to sleep there sleeps for ever.
+    ANewOneKeepsItsWatcher => [
+        "carrick-net a_listener_begins_again::many::a_watcher_beside_a_refused_connect" says "a thread sleeps for ever",
+        "carrick-net a_listener_begins_again::ships::a_watcher_beside_a_refused_connect" says "a thread sleeps for ever"];
     /// A longer queue lets somebody in, and whoever waits for clients with `epoll` doesn't hear of it.
     ALongerQueueIsNoNews => [
         "carrick-net a_queue_and_a_door::many::a_longer_queue" says "a listener's face says something else than its queue",
