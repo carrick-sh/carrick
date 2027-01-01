@@ -210,6 +210,7 @@ fn makes<S: Sys>(
     Ok(is_new)
 }
 /// Whatever its rights say, who has made it has it open as they asked. Nobody asks for more than that it's a file.
+#[inline(never)]
 fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> OpenFile<S> {
     let access = match how {
         How::File { access, .. } => access,
@@ -240,6 +241,7 @@ fn empties<S: Sys>(
     Ok(())
 }
 /// The file that open(2) opens, once the walk has come to its end.
+#[inline(never)]
 fn opened<S: Sys, C: Cpu>(
     found: Found<S>,
     how: How,
