@@ -169,6 +169,7 @@ struct Folder<N: Called, B: Below, S: Sys> {
     above: Option<(FileNr, N)>,
     names: Map<N, Entry<S>, S>,
     list: Map<Mark, N, S>,
+    /// Only the order of marks means anything. Some may be left out, and nobody counts on them being one after the other.
     next: Mark,
     /// Bare: so many entries have a file.
     own: u64,
@@ -305,7 +306,8 @@ impl<N: Called, B: Below, S: Sys> Keeper<N, B, S> {
     pub fn file(&self) -> FileNr {
         must(self.counted(), "who has it was counted")
     }
-    /// For [`Over::removes_now`]. It's for an entry that the tree below has. Another one that is there by now needs nothing.
+    /// For [`Over::removes_now`]. It's for an entry that the tree below has. Another one that is there by now needs nothing. Keeping what belongs to another
+    /// entry would change nothing but memory: the removal compares the entry, and never uses it then.
     pub fn removes_later<H: Level>(
         &self,
         at: &mut At<'_, H>,
