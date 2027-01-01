@@ -25,7 +25,7 @@ const NO_LIMIT: Limits = Limits {
 fn name(name: &[u8]) -> Name<'_> {
     Name::new(name).expect("a name")
 }
-fn new<'a>(called: &'a [u8], kind: NewKind<'a>) -> New<'a> {
+pub fn new<'a>(called: &'a [u8], kind: NewKind<'a>) -> New<'a> {
     New {
         name: name(called),
         kind,
@@ -79,7 +79,7 @@ impl Cx<'_, '_, '_> {
     fn tree(&mut self) -> Node {
         grows(self, NO_LIMIT).expect("there is memory")
     }
-    fn makes(
+    pub fn makes(
         &mut self,
         folder: &Node,
         called: &str,
@@ -89,21 +89,21 @@ impl Cx<'_, '_, '_> {
         let new = new(called.as_bytes(), kind);
         folder.make(self.at, by, new, Until::default(), &mut may)
     }
-    fn has(&mut self, folder: &Node, called: &str, kind: NewKind<'_>) -> Node {
+    pub fn has(&mut self, folder: &Node, called: &str, kind: NewKind<'_>) -> Node {
         match self.makes(folder, called, kind) {
             Ok(Made::New(node)) => node,
             Ok(Made::There(_)) => panic!("{called} is there already"),
             Err(why) => panic!("{called}: {why:?}"),
         }
     }
-    fn file(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn file(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::File)
     }
-    fn folder(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn folder(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::Folder)
     }
     /// A name in a folder, or the entry by which something was opened.
-    fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
+    pub fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
         let by = &Asker::nobody(self.me);
         let called = called.map(|called| name(called.as_bytes()));
         let what = (called, Stamps::default());
@@ -120,13 +120,13 @@ impl Cx<'_, '_, '_> {
         let target = to(folder, new.as_bytes(), there);
         of.rename(self.at, by, called, target, Until::default(), &mut may_move)
     }
-    fn names(&mut self, folder: &Node) -> Vec<String> {
+    pub fn names(&mut self, folder: &Node) -> Vec<String> {
         let (all, _) = (self.list(folder, Mark::default(), usize::MAX)).expect("it's there");
         let text = |(name, _, _)| String::from_utf8(name).expect("a test's own");
         all.into_iter().map(text).collect()
     }
     /// What has been let go ends now, all of it.
-    fn settles(&mut self) {
+    pub fn settles(&mut self) {
         own_errands(&mut self.at.lend());
         finishes::<Fake>(&mut self.at.lend());
         own_errands(&mut self.at.lend())
@@ -598,7 +598,7 @@ fn a_long_way_up_ends_in_parts() {
 fn changed(cx: &mut Cx<'_, '_, '_>, of: &Node) -> i64 {
     cx.attr(of).expect("somebody has it").times.changed.0
 }
-fn at(folder: i64, node: i64) -> Stamps {
+pub fn at(folder: i64, node: i64) -> Stamps {
     let changed = |at| NewTimes {
         changed: Some(WallTime(at)),
         ..NewTimes::default()

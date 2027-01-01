@@ -151,6 +151,8 @@ impl Mark {
     pub const FIRST: Mark = Mark(0);
     /// Nothing comes behind it, in any folder.
     pub const LAST: Mark = Mark((1 << 62) - 1);
+    /// For a tree over another one: its own begin here, and those of the tree below are all less.
+    pub const SECOND_HALF: Mark = Mark(1 << 61);
     /// What a program gives back. `None` if nobody can have got that.
     ///
     /// Bare: a number that programs keep, and give back.

@@ -1,0 +1,1593 @@
+//! The names of a layer over a tree that nobody changes, and who keeps which file (plan of 6.6 on #5819, sections 1, 2 and 4).
+//!
+//! **Only what differs from the tree below is here.** A file, a folder or a name without a record is as it is below.
+//!
+//! **One lock has all of it,** and each change is one hold. Memory and nearly all questions to the tree below come before a hold. What a hold takes out
+//! goes after it.
+//!
+//! **Files and entries go by number:** the one from below, or a new one above all of those. No number comes twice. So whoever looks something up gets only
+//! that, which takes no memory and leaves nothing.
+//!
+//! **Whoever keeps a file has a small object of their own,** a [`Keeper`]. To get it counts one more, in the hold that looks. Its end at a drain point
+//! counts one less, and the last one takes the record out in that same hold. So the last user and the next one are two holds of one lock, and nothing is
+//! ever half gone. Somebody who was refused goes the same way.
+//!
+//! **A name of the tree below that is removed leaves "gone" in its folder, and a file that has lost its last name is gone by its number too.** Otherwise
+//! whoever has looked it up before would still find it.
+//!
+//! **A list has two halves:** the names that the tree below has in the folder, where it has them, and then the layer's own, in the order in which they came.
+//! A name that was gone and is made again is one of the layer's own. Somebody may have passed its old place already, and would miss a file that is there.
+//!
+//! The model in `tests/model` runs this file, with names of one letter.
+use super::{
+    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, Mapped, Mark,
+    NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId, WallTime, Whose,
+    names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
+    wrong,
+};
+use carrick_kernel::parts::{Ends, Portions};
+use carrick_mem::{Array, Map, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
+use carrick_sync::{At, AtomU64, Drain, Law, Level, Locked, MayAllocate, ObjectL, TreeL};
+use carrick_wire::must;
+use core::sync::atomic::Ordering::Relaxed;
+
+/// What is asked of the tree below in a hold, because it depends on what is found there: [`Frozen`](super::Frozen) has the rules.
+pub trait Below: Send + Sync + 'static {
+    fn free_numbers(&self) -> Found;
+    fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd>;
+    /// Bare: how many names a folder has.
+    fn count(&self, folder: FileNr) -> Result<u64, FileEnd>;
+}
+/// What the tree below has by a name. Its number there is in the attributes, and the tree in those is the layer.
+#[derive(Clone, Copy)]
+pub struct Before {
+    pub entry: EntryNr,
+    pub attr: Attr,
+}
+impl Before {
+    fn file(&self) -> FileNr {
+        FileNr(self.attr.id.nr)
+    }
+}
+/// A name in a folder, with all that the tree below says of both. That comes before the hold.
+#[derive(Clone, Copy)]
+pub struct Place<'a, N: Called> {
+    pub folder: FileNr,
+    /// `None` for a folder of the layer's own.
+    pub its: Option<&'a Attr>,
+    pub name: N::Asked<'a>,
+    pub below: Option<&'a Before>,
+}
+/// Who asks about a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Has {
+    /// They have looked it up. Once it has no name, they find nothing.
+    ItsNumber,
+    /// They keep it.
+    TheFile,
+}
+/// Which entry somebody means.
+#[derive(Clone, Copy)]
+pub enum Aim<'a, N: Called> {
+    Name(Place<'a, N>),
+    /// The one by which something was opened. If the tree below has it, that's where.
+    Entry(EntryNr, Option<Place<'a, N>>),
+}
+/// What somebody wants to keep.
+#[derive(Clone, Copy)]
+pub enum Wants<'a, N: Called> {
+    Name(Place<'a, N>),
+    /// One that they have looked up, and what the tree below says of it.
+    Looked(FileNr, Option<&'a Attr>),
+}
+
+/// What the layer says of a file itself, if that's something else than the tree below does.
+struct Own<S: Sys> {
+    kind: Kind,
+    times: Times,
+    /// Bare: as in [`Attr`].
+    size: u64,
+    /// Bare: as in [`Attr`]. 0 once it has no name.
+    links: u32,
+    runnable: bool,
+    /// Of each personality.
+    owners: [OwnerBytes; 2],
+    _share: Share<S>,
+}
+impl<S: Sys> Own<S> {
+    fn of(below: &Attr, share: Share<S>) -> Self {
+        Own {
+            kind: below.kind,
+            times: below.times,
+            size: below.size,
+            links: below.links,
+            runnable: below.runnable,
+            owners: [below.owner; 2],
+            _share: share,
+        }
+    }
+    fn new(its: &Begins, whose: Whose, share: Share<S>) -> Self {
+        let mut owners = [OwnerBytes::ZERO; 2];
+        let [first, second] = &mut owners;
+        match whose {
+            Whose::First => *first = its.owner,
+            Whose::Second => *second = its.owner,
+        }
+        Own {
+            kind: its.kind,
+            times: Times::all(WallTime(0)).with(its.stamps.node),
+            size: 0,
+            links: if its.kind == Kind::Folder { 2 } else { 1 },
+            runnable: its.runnable,
+            owners,
+            _share: share,
+        }
+    }
+    fn attr(&self, id: FileId, whose: Whose) -> Attr {
+        let [first, second] = self.owners;
+        Attr {
+            id,
+            kind: self.kind,
+            size: self.size,
+            links: self.links,
+            times: self.times,
+            runnable: self.runnable,
+            owner: match whose {
+                Whose::First => first,
+                Whose::Second => second,
+            },
+        }
+    }
+    fn stamp(&mut self, new: NewTimes) {
+        self.times = self.times.with(new)
+    }
+    /// A name goes. It's the last one of a folder.
+    fn loses_a_name(&mut self) {
+        self.links = match self.kind {
+            Kind::Folder => 0,
+            Kind::File | Kind::Link | Kind::Special => self.links.saturating_sub(1),
+        }
+    }
+}
+enum Is {
+    /// `mark` is its place in the layer's half of the list.
+    There {
+        entry: EntryNr,
+        file: FileNr,
+        mark: Mark,
+    },
+    Gone,
+}
+struct Entry<S: Sys> {
+    is: Is,
+    /// The tree below has this name here too. So if it goes, "gone" stays.
+    covers: bool,
+    _share: Share<S>,
+}
+struct Folder<N: Called, B: Below, S: Sys> {
+    /// Where one of the layer's own is, and what it's called there. `None` for one that is where the tree below has it.
+    above: Option<(FileNr, N)>,
+    names: Map<N, Entry<S>, S>,
+    list: Map<Mark, N, S>,
+    next: Mark,
+    /// Bare: so many entries have a file.
+    own: u64,
+    /// Bare: so many names of the tree below have an entry here, whatever that says.
+    covered: u64,
+    /// What its end needs. One of the layer's own has it from its first day.
+    rest: Option<ItsRest<N, B, S>>,
+    _share: Share<S>,
+}
+impl<N: Called, B: Below, S: Sys> Folder<N, B, S> {
+    fn new(above: Option<(FileNr, N)>, rest: Option<ItsRest<N, B, S>>, share: Share<S>) -> Self {
+        Folder {
+            above,
+            names: Map::new(),
+            list: Map::new(),
+            next: Mark::SECOND_HALF,
+            own: 0,
+            covered: 0,
+            rest,
+            _share: share,
+        }
+    }
+}
+/// Somebody keeps the file.
+struct Known<N: Called, B: Below, S: Sys> {
+    /// Bare: how many do. Only a hold changes that.
+    users: u32,
+    notes: Notes,
+    /// For a folder that has been removed.
+    rest: Option<ItsRest<N, B, S>>,
+}
+/// A name in a folder.
+type Named<N> = (FileNr, N);
+struct All<N: Called, B: Below, S: Sys> {
+    /// All records count here, from the hold in which they come.
+    purse: Ref<Purse<S>>,
+    kept: Map<FileNr, Known<N, B, S>, S>,
+    own: Map<FileNr, Own<S>, S>,
+    /// Files and folders of the tree below that have no name any more.
+    gone: Map<FileNr, Share<S>, S>,
+    folders: Map<FileNr, Folder<N, B, S>, S>,
+    /// Where the layer's own entries are.
+    places: Map<EntryNr, Named<N>, S>,
+    /// The first numbers that are the layer's own.
+    first: Found,
+    next: Found,
+    /// Bare: so many files have been made, and so many have lost their last name.
+    made: u64,
+    /// Bare: see [`made`](Self::made).
+    lost: u64,
+}
+impl<N: Called, B: Below, S: Sys> Law for All<N, B, S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+
+/// What a removed folder leaves. Both may be long: an empty folder can have "gone" for 100,000 names, and the folder above may have been removed too, and the
+/// one above that. So it goes in portions, and each such folder is a part of its own.
+///
+/// It's made with a folder, or before the hold that removes one of the tree below, because a folder's end can't ask for memory.
+pub struct Rest<N: Called, B: Below, S: Sys>(Locked<ItsNames<N, B, S>, ObjectL, S>);
+type ItsRest<N, B, S> = Ref<Portions<Rest<N, B, S>, S>>;
+struct ItsNames<N: Called, B: Below, S: Sys> {
+    /// Keeps the folder above for whoever works in this one. On Linux `..` goes on there, also if that one has been removed since.
+    above: Option<Keeps<N, B, S>>,
+    /// For the record of that one.
+    room: Room<FileNr, Known<N, B, S>, S>,
+    folder: Option<Folder<N, B, S>>,
+    few: usize,
+}
+impl<N: Called, B: Below, S: Sys> Law for ItsNames<N, B, S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<N: Called, B: Below, S: Sys> Ends<S> for Rest<N, B, S> {
+    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
+        let few = self.0.with(at, |rest, _| rest.few);
+        for _ in 0..few {
+            let (_name, _folder, _above, left) = self.0.with(at, |rest, _| {
+                let name = rest.folder.as_mut().and_then(|folder| {
+                    let name = folder.names.first()?.0.clone();
+                    folder.names.take(&name)
+                });
+                if name.is_some() {
+                    return (name, None, None, Left::More);
+                }
+                (None, rest.folder.take(), rest.above.take(), Left::Nothing)
+            });
+            if left == Left::Nothing {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Somebody keeps a file, until this goes: an open one, a program that runs, a working folder.
+pub struct Keeper<N: Called, B: Below, S: Sys> {
+    of: Names<N, B, S>,
+    /// Bare: an atom has only numbers. 0 until a hold has counted it, and that is before anybody else has it.
+    file: S::U64,
+    /// Where it was found by a name.
+    pub folder: Option<FileNr>,
+    later: Locked<Later<N, B, S>, ObjectL, S>,
+    _share: Share<S>,
+}
+/// What somebody has who keeps a file.
+pub type Keeps<N, B, S> = Ref<Keeper<N, B, S>>;
+/// What has a name now, and whether it was there before.
+pub type MadeHere<N, B, S> = (Was, EntryNr, Keeps<N, B, S>);
+/// The names of one layer. Each keeper keeps them.
+pub type Names<N, B, S> = Ref<Portions<Over<N, B, S>, S>>;
+/// What a removal at a drain point needs.
+struct Later<N: Called, B: Below, S: Sys>(Removals<N, B, S>);
+impl<N: Called, B: Below, S: Sys> Law for Later<N, B, S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<N: Called, B: Below, S: Sys> Pooled for Keeper<N, B, S> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if let Some(file) = self.counted() {
+            self.of.loses(at, file)
+        }
+    }
+}
+impl<N: Called, B: Below, S: Sys> Keeper<N, B, S> {
+    /// Each of them counts for a record too, though those of one file share it. So nobody has to say who had it first.
+    ///
+    /// Bare: so many bytes of its own, and so many of the record.
+    pub const SIZES: [usize; 2] = [
+        size_of::<Keeper<N, B, S>>(),
+        size_of::<(FileNr, Known<N, B, S>)>(),
+    ];
+    fn counted(&self) -> Option<FileNr> {
+        Some(FileNr(self.file.load(Relaxed))).filter(|nr| nr.0 != 0)
+    }
+    pub fn file(&self) -> FileNr {
+        must(self.counted(), "who has it was counted")
+    }
+    /// For [`Over::removes_now`]. It's for an entry that the tree below has. Another one that is there by now needs nothing.
+    pub fn removes_later<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        entry: EntryNr,
+        mut needs: Removals<N, B, S>,
+    ) {
+        if needs.first().is_some_and(|it| it.below.entry == entry) {
+            (self.later).with(at, |later, _| core::mem::swap(&mut later.0, &mut needs))
+        }
+    }
+}
+
+/// Room for a record. It's taken once it's used, and what is left goes after the hold.
+type Room<K, V, S> = Option<Vacant<K, V, S>>;
+/// Who keeps a file, and room for its record.
+#[cfg(carrick_planted)]
+type KeepsIn<N, B, S> = (Keeps<N, B, S>, Room<FileNr, Known<N, B, S>, S>);
+/// A record that was taken out, and its room.
+type Taken<K, V, S> = Option<(Vacant<K, V, S>, V)>;
+/// What the record of a folder needs that has none yet.
+struct FolderRoom<N: Called, B: Below, S: Sys> {
+    folder: Room<FileNr, Folder<N, B, S>, S>,
+    own: Room<FileNr, Own<S>, S>,
+}
+/// All that something new needs.
+struct Needs<N: Called, B: Below, S: Sys> {
+    name: N,
+    names: Room<N, Entry<S>, S>,
+    list: Room<Mark, N, S>,
+    place: Room<EntryNr, Named<N>, S>,
+    own: Room<FileNr, Own<S>, S>,
+    folder: Room<FileNr, Folder<N, B, S>, S>,
+    rest: Option<ItsRest<N, B, S>>,
+    /// Of the folder that it goes into.
+    its_room: FolderRoom<N, B, S>,
+}
+/// All that a name of the tree below needs to go. One of the layer's own needs nothing.
+pub struct Rooms<N: Called, B: Below, S: Sys> {
+    name: N,
+    names: Room<N, Entry<S>, S>,
+    gone: Room<FileNr, Share<S>, S>,
+    own: Room<FileNr, Own<S>, S>,
+    rest: Option<ItsRest<N, B, S>>,
+    /// Of the folder that it's in.
+    its_room: FolderRoom<N, B, S>,
+}
+/// That, and all that the tree below says: [later](Keeper::removes_later) nobody can ask it.
+pub struct Removal<N: Called, B: Below, S: Sys> {
+    folder: FileNr,
+    its: Attr,
+    below: Before,
+    pub rooms: Rooms<N, B, S>,
+    _share: Share<S>,
+}
+/// One of them or none. It has a piece of the heap, because it's large, and few of those who keep a file want it.
+pub type Removals<N, B, S> = Array<Removal<N, B, S>, S>;
+/// An entry that is there.
+struct Here<N> {
+    folder: FileNr,
+    /// As the layer's own map has it. `None` for a name that only the tree below has.
+    name: Option<N>,
+    entry: EntryNr,
+    file: FileNr,
+}
+/// What a look sees.
+struct Sees {
+    folder: Option<Attr>,
+    attr: Attr,
+    entry: Option<EntryNr>,
+    names: HasNames,
+}
+impl Sees {
+    fn file(&self) -> FileNr {
+        FileNr(self.attr.id.nr)
+    }
+}
+/// What has left the maps. Whoever took it out drops it after the hold.
+struct Out<N: Called, B: Below, S: Sys> {
+    _name: Taken<N, Entry<S>, S>,
+    _listed: Taken<Mark, N, S>,
+    _place: Taken<EntryNr, Named<N>, S>,
+    _own: Taken<FileNr, Own<S>, S>,
+    _gone: Option<Share<S>>,
+    _folder: Option<Folder<N, B, S>>,
+    /// Of a folder that nobody keeps.
+    rest: Option<ItsRest<N, B, S>>,
+}
+impl<N: Called, B: Below, S: Sys> Out<N, B, S> {
+    const fn nothing() -> Self {
+        Out {
+            _name: None,
+            _listed: None,
+            _place: None,
+            _own: None,
+            _gone: None,
+            _folder: None,
+            rest: None,
+        }
+    }
+}
+/// The folder above one.
+pub enum Above<N: Called, B: Below, S: Sys> {
+    Is(FileNr),
+    /// It was there when it was removed, and somebody still works in it.
+    Was(Keeps<N, B, S>),
+}
+/// One of the layer's own names.
+pub struct Lists<'a, N> {
+    pub name: &'a N,
+    pub file: FileNr,
+    pub kind: Kind,
+    pub owner: OwnerBytes,
+    /// Behind this name.
+    pub mark: Mark,
+}
+/// Where keepers and what folders leave come from.
+pub struct Parts<N: Called, B: Below, S: Sys> {
+    keepers: Pool<Keeper<N, B, S>>,
+    rests: Pool<Portions<Rest<N, B, S>, S>>,
+}
+impl<N: Called, B: Below, S: Sys> Parts<N, B, S> {
+    pub const fn new() -> Self {
+        Parts {
+            keepers: Pool::new::<S>(),
+            rests: Pool::new::<S>(),
+        }
+    }
+}
+
+/// What the tree below says of what has this name, if that is what it has there.
+fn of_this<'a, N: Called>(here: &Here<N>, place: Option<&Place<'a, N>>) -> Option<&'a Attr> {
+    let below = place.and_then(|place| place.below);
+    below.filter(|it| it.file() == here.file).map(|it| &it.attr)
+}
+
+fn its_record(file: FileNr) -> FileNr {
+    if wrong!(AllFilesHaveOneRecord) {
+        FileNr(7)
+    } else {
+        file
+    }
+}
+
+const ROOM: &str = "the room came before the hold";
+const BELOW: &str = "what has no record was asked below";
+
+impl<N: Called, B: Below, S: Sys> All<N, B, S> {
+    fn share<K, V>(&self) -> Share<S> {
+        Purse::also(&self.purse, size_of::<(K, V)>())
+    }
+    fn is_below(&self, file: FileNr) -> bool {
+        file < self.first.file
+    }
+    /// Has a file a name, and a folder too? Somebody may still keep it if not.
+    fn is_there(&self, file: FileNr) -> bool {
+        let has_a_name = if self.is_below(file) {
+            self.gone.get(&file).is_none()
+        } else {
+            self.own.get(&file).is_some_and(|own| own.links > 0)
+        };
+        has_a_name || wrong!(AKeptFolderTakesAName) && self.kept.get(&its_record(file)).is_some()
+    }
+    /// What has no record here is the tree below's, and whoever asks has heard from that what it is.
+    fn may_have_names(&self, file: FileNr) -> Result<(), FileEnd> {
+        match self.own.get(&file).map(|own| own.kind) {
+            Some(Kind::File | Kind::Link | Kind::Special) => Err(FileEnd::OtherKind),
+            Some(Kind::Folder) | None => Ok(()),
+        }
+    }
+    fn is_a_folder(&self, folder: FileNr) -> Result<(), ChangeEnd> {
+        (self.may_have_names(folder)).map_err(|_| ChangeEnd::NoFolder)?;
+        if self.is_there(folder) || wrong!(AGoneFolderTakesAName) {
+            Ok(())
+        } else {
+            Err(ChangeEnd::FolderGone)
+        }
+    }
+    /// What has this name. It doesn't ask whether the folder is there.
+    fn named(&self, folder: FileNr, name: N::Asked<'_>, below: Option<Found>) -> Option<Here<N>> {
+        let its = self.folders.get(&folder);
+        match its.and_then(|its| its.names.find(|it| it.against(name))) {
+            Some((name, one)) => match one.is {
+                Is::There { entry, file, .. } => Some(Here {
+                    folder,
+                    name: Some(name.clone()),
+                    entry,
+                    file,
+                }),
+                Is::Gone => None,
+            },
+            None => below.map(|Found { entry, file }| Here {
+                folder,
+                name: None,
+                entry,
+                file,
+            }),
+        }
+    }
+    fn at(&self, place: &Place<'_, N>) -> Result<Here<N>, ChangeEnd> {
+        let below = place.below.map(|it| Found {
+            entry: it.entry,
+            file: it.file(),
+        });
+        let here = self.named(place.folder, place.name, below);
+        here.ok_or(ChangeEnd::Missing)
+    }
+    fn aimed(&self, what: &Aim<'_, N>) -> Result<Here<N>, ChangeEnd> {
+        match what {
+            Aim::Name(place) => {
+                if !wrong!(ARemoveDoesntAskTheFolder) {
+                    self.is_a_folder(place.folder)?
+                }
+                self.at(place)
+            }
+            Aim::Entry(entry, place) => {
+                if let Some((folder, name)) = self.places.get(entry) {
+                    let its = self.folders.get(folder).and_then(|its| its.names.get(name));
+                    if let Some(Is::There { file, .. }) = its.map(|one| &one.is) {
+                        return Ok(Here {
+                            folder: *folder,
+                            name: Some(name.clone()),
+                            entry: *entry,
+                            file: *file,
+                        });
+                    }
+                }
+                let here = self.at(place.as_ref().ok_or(ChangeEnd::Missing)?)?;
+                if here.entry == *entry {
+                    Ok(here)
+                } else {
+                    Err(ChangeEnd::Missing)
+                }
+            }
+        }
+    }
+    fn attr(&self, tree: TreeId, file: FileNr, below: Option<&Attr>, whose: Whose) -> Attr {
+        match self.own.get(&file) {
+            Some(own) => own.attr(FileId { tree, nr: file.0 }, whose),
+            None => *must(below, BELOW),
+        }
+    }
+    fn has_names(&self, below: &B, folder: FileNr) -> Result<HasNames, FileEnd> {
+        let many = if self.is_below(folder) && !wrong!(NobodyCountsWhatTheImageHas) {
+            below.count(folder)?
+        } else {
+            0
+        };
+        let (own, covered) =
+            (self.folders.get(&folder)).map_or((0, 0), |its| (its.own, its.covered));
+        Ok(if own > 0 || covered < many {
+            HasNames::Yes
+        } else {
+            HasNames::No
+        })
+    }
+    /// One more keeps it. Its record is there, or comes now.
+    fn counts(
+        &mut self,
+        file: FileNr,
+        keeper: &Keeper<N, B, S>,
+        room: &mut Room<FileNr, Known<N, B, S>, S>,
+    ) {
+        self.has_a_record(file, room);
+        self.one_more(file);
+        keeper.file.store(file.0, Relaxed)
+    }
+    fn has_a_record(&mut self, file: FileNr, room: &mut Room<FileNr, Known<N, B, S>, S>) {
+        if self.kept.get(&its_record(file)).is_none() {
+            let known = Known {
+                users: 0,
+                notes: Notes::new(),
+                rest: None,
+            };
+            (self.kept).insert(must(room.take(), ROOM), its_record(file), known);
+        }
+    }
+    fn known(&mut self, file: FileNr) -> &mut Known<N, B, S> {
+        must(
+            self.kept.get_mut(&its_record(file)),
+            "somebody keeps it, and nobody finds its record",
+        )
+    }
+    fn one_more(&mut self, file: FileNr) {
+        let known = self.known(file);
+        known.users = must(known.users.checked_add(1), "a file has too many users")
+    }
+    /// True if that was the last one.
+    fn one_less(&mut self, file: FileNr) -> bool {
+        let known = self.known(file);
+        known.users = must(known.users.checked_sub(1), "each user counts once");
+        known.users == 0
+    }
+    /// The layer's own record of a file. One that has none gets it, and is as below.
+    fn own(
+        &mut self,
+        file: FileNr,
+        room: &mut Room<FileNr, Own<S>, S>,
+        below: Option<&Attr>,
+    ) -> &mut Own<S> {
+        if self.own.get(&file).is_none() {
+            let own = Own::of(must(below, BELOW), self.share::<FileNr, Own<S>>());
+            self.own.insert(must(room.take(), ROOM), file, own);
+        }
+        must(self.own.get_mut(&file), "it has one now")
+    }
+    fn folder(
+        &mut self,
+        nr: FileNr,
+        room: &mut Room<FileNr, Folder<N, B, S>, S>,
+    ) -> &mut Folder<N, B, S> {
+        if self.folders.get(&nr).is_none() {
+            let its = Folder::new(None, None, self.share::<FileNr, Folder<N, B, S>>());
+            self.folders.insert(must(room.take(), ROOM), nr, its);
+        }
+        must(self.folders.get_mut(&nr), "it has one now")
+    }
+    /// What becomes of the folder in which a name has come or gone.
+    fn changes_in(
+        &mut self,
+        (folder, its): (FileNr, Option<&Attr>),
+        room: &mut Room<FileNr, Own<S>, S>,
+        links: impl FnOnce(u32) -> u32,
+        stamp: NewTimes,
+    ) {
+        let own = self.own(folder, room, its);
+        own.links = links(own.links);
+        own.stamp(stamp)
+    }
+    /// Something new. The name is free, and the folder is there.
+    fn adds(
+        &mut self,
+        place: &Place<'_, N>,
+        new: &mut Needs<N, B, S>,
+        (begins, whose): (&Begins, Whose),
+        Found { entry, file }: Found,
+    ) {
+        let name = new.name.clone();
+        // Its place in the list and where its entry is count with it.
+        let share = self.share::<(FileNr, Own<S>), (Mark, N, EntryNr, Named<N>)>();
+        let own = Own::new(begins, whose, share);
+        (self.own).insert(must(new.own.take(), ROOM), file, own);
+        if let Some(room) = new.folder.take() {
+            let share = self.share::<FileNr, Folder<N, B, S>>();
+            let above = Some((place.folder, name.clone()));
+            let its = Folder::new(above, new.rest.take(), share);
+            self.folders.insert(room, file, its);
+        }
+        let its_place = (place.folder, name.clone());
+        (self.places).insert(must(new.place.take(), ROOM), entry, its_place);
+        let share = self.share::<N, Entry<S>>();
+        let its = self.folder(place.folder, &mut new.its_room.folder);
+        its.own = its.own.saturating_add(1);
+        let mark = its.next;
+        its.next = behind(mark);
+        (its.list).insert(must(new.list.take(), ROOM), mark, name.clone());
+        let is = Is::There { entry, file, mark };
+        match its.names.get_mut(&name) {
+            // It was gone. The record of that is this one's now.
+            Some(one) => one.is = is,
+            None => {
+                let room = must(new.names.take(), ROOM);
+                let one = Entry {
+                    is,
+                    covers: false,
+                    _share: share,
+                };
+                its.names.insert(room, name, one);
+            }
+        }
+        let more = u32::from(begins.kind == Kind::Folder);
+        let links = |links: u32| links.saturating_add(more);
+        let its = (place.folder, place.its);
+        self.changes_in(its, &mut new.its_room.own, links, begins.stamps.folder);
+        self.made = self.made.saturating_add(1)
+    }
+    /// An entry goes for good. One of the tree below needs `rooms`.
+    fn forgets(
+        &mut self,
+        at: &mut At<'_, TreeL>,
+        here: Here<N>,
+        (its, below): (Option<&Attr>, Option<&Attr>),
+        rooms: &mut Option<&mut Rooms<N, B, S>>,
+        stamps: Stamps,
+    ) -> Out<N, B, S> {
+        let Here {
+            folder,
+            name,
+            entry,
+            file,
+        } = here;
+        let mut out = Out::nothing();
+        out._place = self.places.take(&entry);
+        match name {
+            Some(name) => {
+                let its = must(self.folders.get_mut(&folder), "it has the entry");
+                its.own = its.own.saturating_sub(1);
+                let one = must(its.names.get_mut(&name), "it was found there");
+                if let Is::There { mark, .. } = one.is {
+                    out._listed = its.list.take(&mark)
+                }
+                if one.covers {
+                    one.is = Is::Gone
+                } else {
+                    out._name = its.names.take(&name)
+                }
+            }
+            None => {
+                let rooms = must(rooms.as_mut(), ROOM);
+                let room = must(rooms.names.take(), ROOM);
+                let share = self.share::<N, Entry<S>>();
+                let its = self.folder(folder, &mut rooms.its_room.folder);
+                its.covered = its.covered.saturating_add(1);
+                let one = Entry {
+                    is: Is::Gone,
+                    covers: true,
+                    _share: share,
+                };
+                its.names.insert(room, rooms.name.clone(), one);
+            }
+        }
+        let (kind, is_last) = self.loses_a_name(file, below, rooms, (stamps.node, &mut out));
+        if kind == Kind::Folder {
+            let rest = rooms.as_mut().and_then(|rooms| rooms.rest.take());
+            self.leaves(at, (file, folder), rest, &mut out)
+        }
+        if is_last {
+            self.lost = self.lost.saturating_add(1)
+        }
+        let less = u32::from(kind == Kind::Folder);
+        let links = |links: u32| links.saturating_sub(less);
+        let mut none = None;
+        let room = match rooms {
+            Some(rooms) => &mut rooms.its_room.own,
+            None => &mut none,
+        };
+        self.changes_in((folder, its), room, links, stamps.folder);
+        out
+    }
+    /// What becomes of a file with that. True if it was its last name.
+    fn loses_a_name(
+        &mut self,
+        file: FileNr,
+        below: Option<&Attr>,
+        rooms: &mut Option<&mut Rooms<N, B, S>>,
+        (stamp, out): (NewTimes, &mut Out<N, B, S>),
+    ) -> (Kind, bool) {
+        let is_kept = self.kept.get(&its_record(file)).is_some();
+        let has_others = below.is_some_and(|it| it.kind != Kind::Folder && it.links > 1);
+        let (kind, links) = if self.own.get(&file).is_some() || is_kept || has_others {
+            let mut none = None;
+            let room = match rooms {
+                Some(rooms) => &mut rooms.own,
+                None => &mut none,
+            };
+            let own = self.own(file, room, below);
+            own.loses_a_name();
+            own.stamp(stamp);
+            (own.kind, own.links)
+        } else {
+            (must(below, BELOW).kind, 0)
+        };
+        if links > 0 {
+            return (kind, false);
+        }
+        if self.is_below(file) && !wrong!(OnlyTheNameIsGone) {
+            let gone = rooms.as_mut().and_then(|rooms| rooms.gone.take());
+            let share = self.share::<FileNr, Share<S>>();
+            out._gone = self.gone.insert(must(gone, ROOM), file, share)
+        }
+        if !is_kept {
+            out._own = self.own.take(&file)
+        }
+        (kind, true)
+    }
+    /// What a folder leaves. Whoever keeps it also keeps the folder above.
+    fn leaves(
+        &mut self,
+        at: &mut At<'_, TreeL>,
+        (file, above): (FileNr, FileNr),
+        room: Option<ItsRest<N, B, S>>,
+        out: &mut Out<N, B, S>,
+    ) {
+        let mut folder = self.folders.remove(&file);
+        let its = folder.as_mut().and_then(|folder| folder.rest.take());
+        let rest = must(its.or(room), ROOM);
+        let is_kept = self.kept.get(&its_record(file)).is_some();
+        rest.0.with(at, |its, _| {
+            if wrong!(AGoneFolderEndsInOneStep) {
+                out._folder = folder
+            } else {
+                its.folder = folder
+            }
+            if let Some(keeper) = &its.above
+                && is_kept
+                && !wrong!(AKeptFolderForgetsItsPlace)
+            {
+                self.counts(above, keeper, &mut its.room)
+            }
+        });
+        if is_kept {
+            self.known(file).rest = Some(rest)
+        } else {
+            out.rest = Some(rest)
+        }
+    }
+}
+
+/// The names of one layer, and who keeps which file.
+pub struct Over<N: Called, B: Below, S: Sys> {
+    id: TreeId,
+    below: B,
+    all: Locked<All<N, B, S>, TreeL, S>,
+    parts: &'static Parts<N, B, S>,
+    /// All that the layer has counts here.
+    purse: Ref<Purse<S>>,
+    few: Few,
+}
+impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
+    pub fn new(
+        id: TreeId,
+        below: B,
+        parts: &'static Parts<N, B, S>,
+        purse: Ref<Purse<S>>,
+        few: Few,
+    ) -> Self {
+        let first = below.free_numbers();
+        let all = All {
+            purse: purse.clone(),
+            kept: Map::new(),
+            own: Map::new(),
+            gone: Map::new(),
+            folders: Map::new(),
+            places: Map::new(),
+            first,
+            next: first,
+            made: 0,
+            lost: 0,
+        };
+        Over {
+            id,
+            below,
+            all: Locked::new(all),
+            parts,
+            purse,
+            few,
+        }
+    }
+    pub fn below(&self) -> &B {
+        &self.below
+    }
+    /// Bare: so many bytes, of something of the layer's.
+    fn share(&self, bytes: usize) -> Share<S> {
+        Purse::also(&self.purse, bytes)
+    }
+    #[inline(never)]
+    fn folder_room<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        its: Option<&Attr>,
+    ) -> Result<FolderRoom<N, B, S>, TakeError> {
+        let mut room = FolderRoom {
+            folder: None,
+            own: None,
+        };
+        // The layer's own have both already.
+        if its.is_some() {
+            room.folder = Some(Vacant::new(at)?);
+            room.own = Some(Vacant::new(at)?)
+        }
+        Ok(room)
+    }
+    /// It keeps nothing until a hold has counted it.
+    #[inline(never)]
+    fn keeper<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        folder: Option<FileNr>,
+    ) -> Result<Keeps<N, B, S>, TakeError> {
+        let [theirs, record] = Keeper::<N, B, S>::SIZES;
+        let bytes = if wrong!(ARecordCountsForNobody) {
+            theirs
+        } else {
+            theirs.saturating_add(record)
+        };
+        let bytes = if wrong!(AnOpenFileCountsForNobody) {
+            0
+        } else {
+            bytes
+        };
+        let keeper = Keeper {
+            of: this.clone(),
+            file: S::U64::new(0),
+            folder,
+            later: Locked::new(Later(Array::new())),
+            _share: this.share(bytes),
+        };
+        Ref::new(at, &this.parts.keepers, keeper)
+    }
+    #[inline(never)]
+    fn rest<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+    ) -> Result<ItsRest<N, B, S>, TakeError> {
+        let rest = ItsNames {
+            above: Some(Self::keeper(this, at, None)?),
+            room: Some(Vacant::new(at)?),
+            folder: None,
+            few: this.few.ends,
+        };
+        Ref::new(
+            at,
+            &this.parts.rests,
+            Portions::new(Rest(Locked::new(rest))),
+        )
+    }
+
+    /// The number of what has this name. `below` is what the tree below has there. In a folder that has gone is nothing.
+    pub fn find<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        folder: FileNr,
+        name: N::Asked<'_>,
+        below: Option<Found>,
+    ) -> Result<Option<FileNr>, FileEnd> {
+        self.all.with(at, |all, _| {
+            all.may_have_names(folder)?;
+            if !all.is_there(folder) && !wrong!(AGoneFolderIsLookedInto) {
+                return Ok(None);
+            }
+            Ok(all.named(folder, name, below).map(|here| here.file))
+        })
+    }
+    /// What is known of a file. `below` is what the tree below says.
+    pub fn attr<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (file, has): (FileNr, Has),
+        below: Option<&Attr>,
+        whose: Whose,
+    ) -> Result<Attr, FileEnd> {
+        self.all.with(at, |all, _| {
+            if has == Has::ItsNumber && !all.is_there(file) {
+                return Err(FileEnd::Gone);
+            }
+            Ok(all.attr(self.id, file, below, whose))
+        })
+    }
+    pub fn is_there<H: Level>(&self, at: &mut At<'_, H>, file: FileNr) -> Result<(), FileEnd> {
+        let is_there = self.all.with(at, |all, _| all.is_there(file));
+        if is_there { Ok(()) } else { Err(FileEnd::Gone) }
+    }
+    /// Bare: how many files there are more than below, and how many of those have gone.
+    pub fn files<H: Level>(&self, at: &mut At<'_, H>) -> (u64, u64) {
+        self.all.with(at, |all, _| (all.made, all.lost))
+    }
+
+    /// What a look sees of an entry, or of a file by itself.
+    #[inline(never)]
+    fn sees(
+        &self,
+        all: &All<N, B, S>,
+        (file, entry): (FileNr, Option<EntryNr>),
+        below: Option<&Attr>,
+        folder: Option<(FileNr, Option<&Attr>)>,
+        whose: Whose,
+    ) -> Result<Sees, FileEnd> {
+        let attr = all.attr(self.id, file, below, whose);
+        let mut folder = folder.map(|(nr, its)| all.attr(self.id, nr, its, whose));
+        if let Some(folder) = &mut folder
+            && wrong!(ALookSeesTheImagesFolder)
+        {
+            folder.id.tree = TreeId::new(1)
+        }
+        Ok(Sees {
+            folder: folder.filter(|_| !wrong!(ALookSeesNoFolder)),
+            entry,
+            names: match attr.kind {
+                Kind::Folder => all.has_names(&self.below, file)?,
+                Kind::File | Kind::Link | Kind::Special => HasNames::No,
+            },
+            attr,
+        })
+    }
+    fn sees_here(
+        &self,
+        all: &All<N, B, S>,
+        here: &Here<N>,
+        place: Option<&Place<'_, N>>,
+        whose: Whose,
+    ) -> Result<Sees, FileEnd> {
+        let below = of_this(here, place);
+        let its = place.and_then(|place| place.its);
+        self.sees(
+            all,
+            (here.file, Some(here.entry)),
+            below,
+            Some((here.folder, its)),
+            whose,
+        )
+    }
+    fn shows(
+        at: &mut At<'_, TreeL>,
+        sees: &Sees,
+        notes: &mut Notes,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let node = SeenNode {
+            attr: &sees.attr,
+            entry: sees.entry,
+            names: sees.names,
+            // Nobody counts who has one of the image's pages mapped, and nothing else can be mapped yet.
+            mapped: Mapped::No,
+            notes: Some(notes),
+        };
+        let seen = Seen {
+            folder: sees.folder.as_ref(),
+            node: Some(node),
+            new: None,
+        };
+        Ok(look(at, seen)?)
+    }
+    fn finds(
+        &self,
+        all: &All<N, B, S>,
+        what: &Wants<'_, N>,
+        whose: Whose,
+    ) -> Result<Sees, ChangeEnd> {
+        match what {
+            Wants::Name(place) => {
+                all.is_a_folder(place.folder)?;
+                let here = match all.at(place) {
+                    Err(ChangeEnd::Missing) if wrong!(AMissingNameIsReadOnly) => {
+                        return Err(ChangeEnd::ReadOnly);
+                    }
+                    here => here?,
+                };
+                Ok(self.sees_here(all, &here, Some(place), whose)?)
+            }
+            Wants::Looked(file, below) => {
+                let has_a_name = all.is_there(*file)
+                    || wrong!(ANamelessFileIsFound) && all.own.get(file).is_some();
+                if !has_a_name {
+                    return Err(FileEnd::Gone.into());
+                }
+                Ok(self.sees(all, (*file, None), *below, None, whose)?)
+            }
+        }
+    }
+    /// From now on somebody keeps the file. **The record, its user and the note come in one hold.** If the look says no, whoever asked lets go again.
+    pub fn ask<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        what: &Wants<'_, N>,
+        whose: Whose,
+        look: &mut Look<'_>,
+    ) -> Result<(EntryNr, Keeps<N, B, S>), ChangeEnd> {
+        let folder = match what {
+            Wants::Name(place) => Some(place.folder),
+            Wants::Looked(..) => None,
+        };
+        let keeper = Self::keeper(this, at, folder)?;
+        // What isn't used goes back after the hold.
+        let mut room = Some(Vacant::new(at)?);
+        #[cfg(carrick_planted)]
+        if wrong!(TheUserCountsInALaterHold) || wrong!(TheNoteComesInALaterHold) {
+            return this.asks_in_two_holds(at, what, whose, (keeper, room), look);
+        }
+        let entry = this.all.with(at, |all, at| {
+            let sees = this.finds(all, what, whose)?;
+            all.counts(sees.file(), &keeper, &mut room);
+            Self::shows(at, &sees, &mut all.known(sees.file()).notes, look)?;
+            Ok::<_, ChangeEnd>(sees.entry)
+        })?;
+        Ok((entry.unwrap_or(NO_ENTRY), keeper))
+    }
+    #[cfg(carrick_planted)]
+    fn asks_in_two_holds<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        what: &Wants<'_, N>,
+        whose: Whose,
+        (keeper, mut room): KeepsIn<N, B, S>,
+        look: &mut Look<'_>,
+    ) -> Result<(EntryNr, Keeps<N, B, S>), ChangeEnd> {
+        let mut notes = Notes::new();
+        let sees = self.all.with(at, |all, at| {
+            let sees = self.finds(all, what, whose)?;
+            let file = sees.file();
+            if wrong!(TheNoteComesInALaterHold) {
+                all.counts(file, &keeper, &mut room);
+                notes = core::mem::take(&mut all.known(file).notes)
+            } else {
+                all.has_a_record(file, &mut room);
+                Self::shows(at, &sees, &mut all.known(file).notes, look)?
+            }
+            Ok::<_, ChangeEnd>(sees)
+        })?;
+        let file = sees.file();
+        if wrong!(TheNoteComesInALaterHold) {
+            let alone = Locked::<_, TreeL, S>::new(Later::<N, B, S>(Array::new()));
+            alone.with(at, |_, at| Self::shows(at, &sees, &mut notes, look))?;
+            let _before = self.all.with(at, |all, _| {
+                core::mem::replace(&mut all.known(file).notes, notes)
+            });
+        } else {
+            self.all.with(at, |all, _| {
+                all.one_more(file);
+                keeper.file.store(file.0, Relaxed)
+            })
+        }
+        Ok((sees.entry.unwrap_or(NO_ENTRY), keeper))
+    }
+    /// The same for what somebody keeps already. `aim` is the entry by which they opened it, and the look sees it as long as it's there.
+    pub fn ask_open<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (file, below): (FileNr, Option<&Attr>),
+        aim: &Aim<'_, N>,
+        whose: Whose,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        self.all.with(at, |all, at| {
+            let entry = all.aimed(aim).ok().map(|here| here.entry);
+            let sees = self.sees(all, (file, entry), below, None, whose)?;
+            if wrong!(AnOpenFileShowsNoNotes) {
+                return Self::shows(at, &sees, &mut Notes::new(), look);
+            }
+            Self::shows(at, &sees, &mut all.known(file).notes, look)
+        })
+    }
+    /// What a look-up must never do.
+    #[cfg(carrick_planted)]
+    pub fn leaves_a_record<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        file: FileNr,
+    ) -> Result<(), TakeError> {
+        let mut room = Some(Vacant::new(at)?);
+        self.all
+            .with(at, |all, _| all.has_a_record(file, &mut room));
+        Ok(())
+    }
+    fn loses<H: Level>(&self, at: &mut At<'_, H>, file: FileNr) {
+        if wrong!(TheLastUserTakesTwoHolds) {
+            if self.all.with(at, |all, _| all.one_less(file)) {
+                let _gone = self.all.with(at, |all, _| all.kept.take(&its_record(file)));
+            }
+            return;
+        }
+        // All of it ends after the hold.
+        let (known, _own) = self.all.with(at, |all, _| {
+            if !all.one_less(file) {
+                return (None, None);
+            }
+            let has_a_name = all.is_there(file);
+            let own = if has_a_name {
+                None
+            } else {
+                all.own.take(&file)
+            };
+            (all.kept.take(&its_record(file)), own)
+        });
+        if let Some((
+            _room,
+            Known {
+                rest: Some(rest), ..
+            },
+        )) = known
+        {
+            Portions::ends_later(rest)
+        }
+    }
+
+    /// Opens what has the name, or makes something that has it. One hold decides.
+    #[inline(never)]
+    pub fn make<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        place: &Place<'_, N>,
+        (name, new, whose): (N, &Begins, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<MadeHere<N, B, S>, ChangeEnd> {
+        let keeper = Self::keeper(this, at, Some(place.folder))?;
+        let mut known = Some(Vacant::new(at)?);
+        let mut needs = Self::needs(this, at, place, (name, new.kind))?;
+        let (was, entry) = this.all.with(at, |all, at| {
+            all.is_a_folder(place.folder)?;
+            match all.at(place) {
+                Ok(here) => {
+                    let sees = this.sees_here(all, &here, Some(place), whose)?;
+                    all.counts(here.file, &keeper, &mut known);
+                    Self::shows(at, &sees, &mut all.known(here.file).notes, look)?;
+                    return Ok::<_, ChangeEnd>((Was::There, here.entry));
+                }
+                Err(ChangeEnd::Missing) => {}
+                Err(why) => return Err(why),
+            }
+            let mut free = all.next;
+            if wrong!(AFolderMadeAgainIsTheOldOne)
+                && let Some(old) = place.below.filter(|it| it.attr.kind == Kind::Folder)
+            {
+                free.file = old.file();
+                all.gone.remove(&free.file);
+            }
+            // After a no too, nobody else gets the file's number.
+            all.next.file = all.next.file.next();
+            this.shows_free(all, at, place, free, whose, look)?;
+            all.next.entry = EntryNr(free.entry.0.wrapping_add(1));
+            all.adds(place, &mut needs, (new, whose), free);
+            all.counts(free.file, &keeper, &mut known);
+            Ok((Was::Made, free.entry))
+        })?;
+        Ok((was, entry, keeper))
+    }
+    #[inline(never)]
+    fn shows_free(
+        &self,
+        all: &All<N, B, S>,
+        at: &mut At<'_, TreeL>,
+        place: &Place<'_, N>,
+        Found { entry, file }: Found,
+        whose: Whose,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let folder = all.attr(self.id, place.folder, place.its, whose);
+        let file = FileId {
+            tree: self.id,
+            nr: file.0,
+        };
+        let seen = Seen {
+            folder: Some(&folder),
+            node: None,
+            new: Some(SeenNew { file, entry }),
+        };
+        Ok(look(at, seen)?)
+    }
+    #[inline(never)]
+    fn needs<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        place: &Place<'_, N>,
+        (name, kind): (N, Kind),
+    ) -> Result<Needs<N, B, S>, TakeError> {
+        let mut needs = Needs {
+            name,
+            names: Some(Vacant::new(at)?),
+            list: Some(Vacant::new(at)?),
+            place: Some(Vacant::new(at)?),
+            own: Some(Vacant::new(at)?),
+            folder: None,
+            rest: None,
+            its_room: this.folder_room(at, place.its)?,
+        };
+        if kind == Kind::Folder {
+            needs.folder = Some(Vacant::new(at)?);
+            needs.rest = Some(Self::rest(this, at)?)
+        }
+        Ok(needs)
+    }
+    #[inline(never)]
+    fn rooms<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        name: N,
+        (its, below): (&Attr, &Before),
+    ) -> Result<Rooms<N, B, S>, TakeError> {
+        Ok(Rooms {
+            name,
+            names: Some(Vacant::new(at)?),
+            gone: Some(Vacant::new(at)?),
+            own: Some(Vacant::new(at)?),
+            rest: match below.attr.kind {
+                Kind::Folder => Some(Self::rest(this, at)?),
+                Kind::File | Kind::Link | Kind::Special => None,
+            },
+            its_room: this.folder_room(at, Some(its))?,
+        })
+    }
+    /// All that the removal of a name needs, also if that comes [later](Keeper::removes_later). Nothing for one of the layer's own.
+    #[inline(never)]
+    pub fn removal<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        place: &Place<'_, N>,
+        name: N,
+    ) -> Result<Removals<N, B, S>, TakeError> {
+        let mut needs = Array::new();
+        if let (Some(its), Some(below)) = (place.its, place.below) {
+            needs.reserve(at, 1)?;
+            let removal = Removal {
+                folder: place.folder,
+                its: *its,
+                below: *below,
+                rooms: Self::rooms(this, at, name, (its, below))?,
+                _share: this.share(size_of::<Removal<N, B, S>>()),
+            };
+            must(needs.push(removal).ok(), ROOM)
+        }
+        Ok(needs)
+    }
+    /// A name goes. A folder has to be empty.
+    pub fn remove<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        what: &Aim<'_, N>,
+        mut rooms: Option<&mut Rooms<N, B, S>>,
+        (stamps, whose): (Stamps, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let place = match what {
+            Aim::Name(place) | Aim::Entry(_, Some(place)) => Some(place),
+            Aim::Entry(_, None) => None,
+        };
+        let mut before = None;
+        if wrong!(ItWasEmptyBefore) {
+            let here =
+                (self.all).with(at, |all, at| self.goes(all, at, (what, place), whose, look));
+            before = Some(here?)
+        }
+        let its = place.and_then(|place| place.its);
+        let mut out = self.all.with(at, |all, at| {
+            let here = match before.take() {
+                Some(here) => here,
+                None => self.goes(all, at, (what, place), whose, look)?,
+            };
+            let below = of_this(&here, place);
+            Ok::<_, ChangeEnd>(all.forgets(at, here, (its, below), &mut rooms, stamps))
+        })?;
+        if let Some(rest) = out.rest.take() {
+            Portions::ends_later(rest)
+        }
+        Ok(())
+    }
+    /// The entry that is meant, if it may go.
+    #[inline(never)]
+    fn goes(
+        &self,
+        all: &mut All<N, B, S>,
+        at: &mut At<'_, TreeL>,
+        (what, place): (&Aim<'_, N>, Option<&Place<'_, N>>),
+        whose: Whose,
+        look: &mut Look<'_>,
+    ) -> Result<Here<N>, ChangeEnd> {
+        let here = all.aimed(what)?;
+        let sees = self.sees_here(all, &here, place, whose)?;
+        // If nobody keeps it, there are none, and what the look leaves goes with the name.
+        let mut none = Notes::new();
+        let notes = match all.kept.get_mut(&its_record(here.file)) {
+            Some(known) => &mut known.notes,
+            None => &mut none,
+        };
+        Self::shows(at, &sees, notes, look)?;
+        if sees.names == HasNames::Yes {
+            return Err(ChangeEnd::NotEmpty);
+        }
+        Ok(here)
+    }
+    /// The same at a drain point. Whoever keeps the file has [brought](Keeper::removes_later) all that it needs.
+    pub fn removes_now<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (entry, keeper): (EntryNr, &Keeper<N, B, S>),
+        stamps: (Stamps, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let mut needs = (keeper.later).with(at, |later, _| core::mem::take(&mut later.0));
+        let Some(removal) = needs.first_mut() else {
+            return self.remove(at, &Aim::Entry(entry, None), None, stamps, look);
+        };
+        let name = removal.rooms.name.clone();
+        let place = Place {
+            folder: removal.folder,
+            its: Some(&removal.its),
+            name: name.asked(),
+            below: Some(&removal.below),
+        };
+        let what = Aim::Entry(entry, Some(place));
+        self.remove(at, &what, Some(&mut removal.rooms), stamps, look)
+    }
+
+    /// The file that the list shows where the tree below has this name. `None` if it has gone, or is further on by now.
+    pub fn lists_below<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (folder, name): (FileNr, N::Asked<'_>),
+        below: FileNr,
+    ) -> Result<Option<FileNr>, FileEnd> {
+        self.all.with(at, |all, _| {
+            if !all.is_there(folder) && !wrong!(AListDoesntAskTheFolder) {
+                return Err(FileEnd::Gone);
+            }
+            let its = all.folders.get(&folder);
+            let one = its.and_then(|its| its.names.find(|it| it.against(name)));
+            Ok(match one.map(|(_, one)| &one.is) {
+                None => Some(below),
+                Some(Is::There { file, .. }) if wrong!(ANameThatWasGoneGetsItsOldPlace) => {
+                    Some(*file)
+                }
+                Some(Is::There { .. } | Is::Gone) => None,
+            })
+        })
+    }
+    /// The next few of the layer's own names behind a mark, and where to go on. `None` at the end.
+    pub fn list<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        folder: FileNr,
+        after: Mark,
+        whose: Whose,
+        each: &mut dyn FnMut(Lists<'_, N>),
+    ) -> Result<Option<Mark>, FileEnd> {
+        self.all.with(at, |all, _| {
+            all.may_have_names(folder)?;
+            if !all.is_there(folder) && !wrong!(AListDoesntAskTheFolder) {
+                return Err(FileEnd::Gone);
+            }
+            let Some(its) = all.folders.get(&folder) else {
+                return Ok(None);
+            };
+            let mut next = behind(after).max(Mark::SECOND_HALF);
+            let mut last = after;
+            for _ in 0..self.few.lists {
+                let Some((&mark, name)) = its.list.starting_at(&next) else {
+                    return Ok(None);
+                };
+                let one = must(its.names.get(name), "what is listed is there");
+                let Is::There { file, .. } = one.is else {
+                    return Ok(None);
+                };
+                let Attr { kind, owner, .. } = all.attr(self.id, file, None, whose);
+                each(Lists {
+                    name,
+                    file,
+                    kind,
+                    owner,
+                    mark,
+                });
+                last = mark;
+                next = behind(mark)
+            }
+            Ok(Some(last))
+        })
+    }
+    /// The mark of the newest name. Those that come later are behind it.
+    pub fn last_mark<H: Level>(&self, at: &mut At<'_, H>, folder: FileNr) -> Result<Mark, FileEnd> {
+        self.all.with(at, |all, _| {
+            all.may_have_names(folder)?;
+            if !all.is_there(folder) {
+                return Err(FileEnd::Gone);
+            }
+            if wrong!(AListOverAnImageHasNoEnd) {
+                return Ok(Mark::LAST);
+            }
+            let next = (all.folders.get(&folder)).map_or(Mark::SECOND_HALF, |its| its.next);
+            Ok(Mark::at(next.get().saturating_sub(1)))
+        })
+    }
+    /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. The root's is the root.
+    pub fn above<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (folder, has): (FileNr, Has),
+    ) -> Result<Above<N, B, S>, FileEnd> {
+        self.all.with(at, |all, at| {
+            all.may_have_names(folder)?;
+            if !all.is_there(folder) && !wrong!(TheWayUpDoesntAskTheFolder) {
+                if has == Has::ItsNumber {
+                    return Err(FileEnd::Gone);
+                }
+                let rest = all
+                    .kept
+                    .get(&its_record(folder))
+                    .and_then(|known| known.rest.as_ref());
+                let rest = rest.ok_or(FileEnd::Gone)?;
+                let above = rest.0.with(at, |rest, _| rest.above.clone());
+                let above = above.filter(|keeper| keeper.counted().is_some());
+                return above.map(Above::Was).ok_or(FileEnd::Gone);
+            }
+            let its = all.folders.get(&folder).and_then(|its| its.above.as_ref());
+            Ok(Above::Is(match its {
+                Some((above, _)) => *above,
+                None => self.below.folder_above(folder)?,
+            }))
+        })
+    }
+    /// The same with its name there, for one of the layer's own. `None` if the tree below says it.
+    pub fn called<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        folder: FileNr,
+    ) -> Result<Option<(FileNr, N)>, FileEnd> {
+        self.all.with(at, |all, _| {
+            all.may_have_names(folder)?;
+            if !all.is_there(folder) {
+                return Err(FileEnd::Gone);
+            }
+            let its = all.folders.get(&folder);
+            Ok(its.and_then(|its| its.above.clone()))
+        })
+    }
+
+    /// The next one of its end. The layer's last mount and last node have gone, so nobody asks any more. Some who kept a file may still be on their way out,
+    /// and they find their record.
+    fn ends_one<H: Level>(&self, at: &mut At<'_, H>) -> Left {
+        let (_out, left) = self.all.with(at, |all, _| {
+            let mut out = Out::nothing();
+            if let Some((&nr, its)) = all.folders.first() {
+                let name = its.names.first().map(|(name, _)| name.clone());
+                match (name, all.folders.get_mut(&nr)) {
+                    (Some(name), Some(its)) => {
+                        out._name = its.names.take(&name);
+                        if let Some((_, one)) = &out._name
+                            && let Is::There { entry, mark, .. } = &one.is
+                        {
+                            out._listed = its.list.take(mark);
+                            out._place = all.places.take(entry)
+                        }
+                    }
+                    (None, _) | (_, None) => out._folder = all.folders.remove(&nr),
+                }
+            } else if let Some(&nr) = all.own.first().map(|(nr, _)| nr) {
+                out._own = all.own.take(&nr)
+            } else if let Some(&nr) = all.gone.first().map(|(nr, _)| nr) {
+                out._gone = all.gone.remove(&nr)
+            } else {
+                return (out, Left::Nothing);
+            }
+            (out, Left::More)
+        });
+        left
+    }
+}
+impl<N: Called, B: Below, S: Sys> Ends<S> for Over<N, B, S> {
+    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
+        (0..self.few.ends).all(|_| self.ends_one(at) == Left::More)
+    }
+}
+
+#[cfg(test)]
+impl<N: Called, B: Below, S: Sys> All<N, B, S> {
+    /// For the model: is all of it as it should be?
+    fn check(&self) -> Result<(), &'static str> {
+        let mut after = FileNr(0);
+        while let Some((&nr, its)) = self.folders.starting_at(&after) {
+            if !self.is_there(nr) {
+                return Err("a folder has gone, and has a name in it");
+            }
+            let (mut own, mut behind_it) = (0_u64, Mark::FIRST);
+            while let Some((&mark, name)) = its.list.starting_at(&behind_it) {
+                let Some(Is::There {
+                    entry,
+                    file,
+                    mark: its_own,
+                }) = its.names.get(name).map(|one| &one.is)
+                else {
+                    return Err("a list has a name that has gone");
+                };
+                let is_here = self.places.get(entry) == Some(&(nr, name.clone()));
+                if !is_here || *its_own != mark {
+                    return Err("an entry is somewhere else");
+                }
+                if !self.is_there(*file) {
+                    return Err("a name leads to a file that has gone");
+                }
+                own = own.saturating_add(1);
+                behind_it = behind(mark)
+            }
+            if own != its.own {
+                return Err("a folder has counted its names wrong");
+            }
+            after = nr.next()
+        }
+        if self.kept.first().is_some() {
+            return Err("nobody has the file, and its record is there");
+        }
+        Ok(())
+    }
+}
+#[cfg(test)]
+impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
+    /// For the model, when nobody has anything any more.
+    pub fn check<H: Level>(&self, at: &mut At<'_, H>) -> Result<(), &'static str> {
+        self.all.with(at, |all, _| all.check())
+    }
+}

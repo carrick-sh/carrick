@@ -428,6 +428,9 @@ fn each_way_says(cx: &mut Cx<'_, '_, '_>, image: ImageBytes) -> Option<Vec<Strin
         let root = cx.root(image).ok()?;
         let own = format!("{:?}", root.id().tree);
         let says = everything(cx, &root).into_iter();
+        // There are thousands of images, and each root goes before the next one comes.
+        drop(root);
+        cx.settles();
         Some(says.map(|line| line.replace(&own, "its own")).collect())
     });
     let first = all.next().expect("the image itself");

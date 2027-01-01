@@ -37,6 +37,9 @@ const ONE: Few = Few {
 type Name = char;
 impl Called for Name {
     type Asked<'a> = Name;
+    fn asked(&self) -> Name {
+        *self
+    }
     fn against(&self, asked: Name) -> std::cmp::Ordering {
         asked.cmp(self)
     }

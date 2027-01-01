@@ -29,9 +29,7 @@ use std::{any::Any, fmt::Debug, sync::OnceLock};
 /// The plan has a level of its own just before this one, and it's a lock apart as this one is. Nothing here takes an object's lock behind it.
 pub type TreeL = ObjectL;
 
-/// A file or a folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FileNr(pub u64);
+pub use carrick_files::FileNr;
 /// Where a name stands in the list of its folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(u64);
@@ -343,7 +341,7 @@ impl<N: Called, S: Sys> All<N, S> {
     }
     fn is_there(&self, image: &Image<N>, folder: FileNr) -> Result<(), No> {
         let gone = match self.files.get(&folder) {
-            Some(State::Gone) => !wrong!(AGoneFolderTakesAName),
+            Some(State::Gone) => true,
             Some(State::Has(known)) => !known.has_a_name && !wrong!(AKeptFolderTakesAName),
             None => false,
         };
@@ -353,11 +351,7 @@ impl<N: Called, S: Sys> All<N, S> {
         Ok(())
     }
     fn has_names(&self, image: &Image<N>, folder: FileNr) -> bool {
-        let below = if wrong!(NobodyCountsWhatTheImageHas) {
-            0
-        } else {
-            image.names(folder)
-        };
+        let below = image.names(folder);
         match self.folders.get(&folder) {
             Some(its) => its.own > 0 || its.covered < below,
             None => below > 0,
@@ -581,9 +575,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
     pub fn finds<H: Level>(&self, at: &mut At<'_, H>, place: Place<N>) -> Result<FileNr, No> {
         let below = self.image.find(place);
         self.all.with(at, |all, _| {
-            if !wrong!(AGoneFolderIsLookedInto) {
-                all.is_there(&self.image, place.0)?
-            }
+            all.is_there(&self.image, place.0)?;
             let it = all.named(place, below).ok_or(No::NotThere)?;
             Ok(it.0)
         })
@@ -627,7 +619,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 all.files.insert(room, nr, State::Has(known));
             }
             match all.files.get(&nr) {
-                Some(State::Has(known)) if known.has_a_name || wrong!(ANamelessFileIsFound) => {
+                Some(State::Has(known)) if known.has_a_name => {
                     let is_new = new.is_none() || wrong!(ARefusedOneTakesTheRecordAlong);
                     let record = known.record.clone();
                     if let Err(why) = known.note.lets(what) {
@@ -710,17 +702,8 @@ impl<N: Called, S: Sys> Layer<N, S> {
             if let Some((file, ..)) = all.named(place, below) {
                 return Ok(Made::There(file));
             }
-            let nr = match below {
-                Some((old, Kind::Folder)) if wrong!(AFolderMadeAgainIsTheOldOne) => {
-                    trash.takes(all.files.take(&old));
-                    old
-                }
-                Some(_) | None => {
-                    let nr = all.next;
-                    all.next = FileNr(nr.0 + 1);
-                    nr
-                }
-            };
+            let nr = all.next;
+            all.next = FileNr(nr.0 + 1);
             let to = (place, below.is_some());
             all.puts(&mut rooms, &mut trash, to, (nr, kind));
             if kind == Kind::File {
@@ -733,24 +716,15 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let (mut rooms, mut trash) = (self.rooms(at, Need::REMOVE)?, Trash::default());
         let below = self.image.find(place);
         let looks = |all: &All<N, S>| {
-            if !wrong!(ARemoveDoesntAskTheFolder) {
-                all.is_there(&self.image, place.0)?
-            }
+            all.is_there(&self.image, place.0)?;
             let (file, kind, _) = all.named(place, below).ok_or(No::NotThere)?;
             if kind == Kind::Folder && all.has_names(&self.image, file) {
                 return Err(No::HasNames);
             }
             Ok(file)
         };
-        let before = self.all.with(at, |all, _| {
-            if wrong!(ItWasEmptyBefore) {
-                looks(all).map(Some)
-            } else {
-                Ok(None)
-            }
-        })?;
         self.all.with(at, |all, _| {
-            let file = before.map_or_else(|| looks(all), Ok)?;
+            let file = looks(all)?;
             all.takes(&mut rooms, &mut trash, (place, below.is_some()));
             all.forgets(&self.image, &mut rooms, &mut trash, file);
             Ok(())
@@ -858,9 +832,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 })
             }
             Some(State::Has(_) | State::Gone) | None => {
-                if !wrong!(TheWayUpDoesntAskTheFolder) {
-                    all.is_there(&self.image, folder)?
-                }
+                all.is_there(&self.image, folder)?;
                 Ok(all.above(&self.image, folder))
             }
         })
@@ -888,12 +860,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
         folder: FileNr,
         mut behind: Mark,
     ) -> Result<Option<(Mark, N, FileNr)>, No> {
-        let is_there = |all: &All<N, S>| {
-            if wrong!(AListDoesntAskTheFolder) {
-                return Ok(());
-            }
-            all.is_there(&self.image, folder)
-        };
+        let is_there = |all: &All<N, S>| all.is_there(&self.image, folder);
         while behind < Mark::SECOND_HALF {
             let Some((mark, name, file)) = self.image.behind(folder, behind) else {
                 behind = Mark(Mark::SECOND_HALF.0 - 1);

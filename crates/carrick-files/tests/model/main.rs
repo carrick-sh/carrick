@@ -28,14 +28,15 @@ use instead::wrong;
 mod a_file_is_kept;
 mod a_first_write;
 mod a_folder_over_another;
-#[path = "../../src/kept.rs"]
-#[expect(dead_code, reason = "the layer around it uses the rest")]
-mod kept;
 mod layers;
 mod machine;
 #[path = "../../src/names.rs"]
 #[expect(dead_code, reason = "the tree around it uses the rest")]
 mod names;
+#[path = "../../src/over.rs"]
+#[expect(dead_code, reason = "the layer around it uses the rest")]
+mod over;
+mod real;
 mod trees;
 // What that file takes from its crate.
 use carrick_files::*;

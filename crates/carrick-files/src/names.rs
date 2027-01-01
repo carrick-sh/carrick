@@ -33,6 +33,8 @@ pub const NO_ENTRY: EntryNr = EntryNr(0);
 /// A name as the maps have it. Whoever looks for one needn't have it in that form.
 pub trait Called: Ord + Clone + Send + Sync + 'static {
     type Asked<'a>: Copy;
+    /// Who looks for this very name asks for that.
+    fn asked(&self) -> Self::Asked<'_>;
     /// How what somebody asks for stands to this one, in the order of the maps.
     fn against(&self, asked: Self::Asked<'_>) -> Ordering;
     /// Can one name be written in more than one way, such as in small letters and large ones?
@@ -256,7 +258,7 @@ impl<N: Called, S: Sys> Folder<N, S> {
     }
 }
 /// A mark only grows, by one for each name that comes. So it never comes round.
-fn behind(mark: Mark) -> Mark {
+pub fn behind(mark: Mark) -> Mark {
     let next = mark.get().saturating_add(1);
     Mark::at(next.min(Mark::LAST.get()))
 }

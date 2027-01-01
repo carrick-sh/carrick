@@ -17,13 +17,13 @@ use carrick_wire::{image::PAGE, must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
 /// How many names, folders and records one hold or one part goes over. `no_change_of_a_name_is_a_long_hold` counts the steps of that.
-const FEW: Few = Few {
+pub(crate) const FEW: Few = Few {
     climbs: 64,
     lists: LISTS,
     ends: 32,
 };
 /// These lie on the stack between the hold and whoever gets them.
-const LISTS: usize = 8;
+pub(crate) const LISTS: usize = 8;
 
 /// Which names mean the same. Whoever makes a tree says so, and it holds for everybody who uses that.
 #[derive(Clone, Copy)]
@@ -100,12 +100,12 @@ impl SameNames {
 /// A name that the maps keep. All of them have the same bytes, and a hold never copies any.
 ///
 /// **They are ordered by a hash first.** So a look-up compares the bytes of one name, and not of twenty long ones that differ only at their end.
-struct LongName<S: Sys> {
+pub(crate) struct LongName<S: Sys> {
     /// Bare: it says nothing but the order.
     hash: u64,
     bytes: Ref<ItsBytes<S>>,
 }
-struct ItsBytes<S: Sys> {
+pub(crate) struct ItsBytes<S: Sys> {
     bytes: Bytes<S>,
     /// Its tree's.
     same: SameNames,
@@ -125,13 +125,13 @@ impl<S: Sys> Clone for LongName<S> {
 }
 /// A name that somebody looks for.
 #[derive(Clone, Copy)]
-struct Wanted<'a> {
+pub(crate) struct Wanted<'a> {
     /// Bare: as in [`LongName`].
     hash: u64,
     name: Name<'a>,
 }
 impl<'a> Wanted<'a> {
-    fn new((secret, same): (&Secret, SameNames), name: Name<'a>) -> Self {
+    pub(crate) fn new((secret, same): (&Secret, SameNames), name: Name<'a>) -> Self {
         let hash = if wrong!(NamesAreOrderedByTheirBytes) {
             0
         } else {
@@ -140,8 +140,40 @@ impl<'a> Wanted<'a> {
         Wanted { hash, name }
     }
 }
+impl<S: Sys> LongName<S> {
+    /// It comes before each hold.
+    pub(crate) fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        called: &'static Pool<ItsBytes<S>>,
+        purse: &Ref<Purse<S>>,
+        (wanted, same): (Wanted<'_>, SameNames),
+    ) -> Result<Self, TakeError> {
+        let Wanted { hash, name } = wanted;
+        let bytes = Bytes::new(at, name.bytes())?;
+        let all = size_of::<ItsBytes<S>>().saturating_add(name.bytes().len());
+        let its = ItsBytes {
+            bytes,
+            same,
+            _share: (!wrong!(ANameCountsNothing)).then(|| Purse::also(purse, all)),
+        };
+        Ok(LongName {
+            hash,
+            bytes: Ref::new(at, called, its)?,
+        })
+    }
+    pub(crate) fn name(&self) -> Name<'_> {
+        must(Name::new(&self.bytes.bytes).ok(), "it was one as it came")
+    }
+}
 impl<S: Sys> Called for LongName<S> {
     type Asked<'a> = Wanted<'a>;
+    fn asked(&self) -> Wanted<'_> {
+        let name = self.name();
+        Wanted {
+            hash: self.hash,
+            name,
+        }
+    }
     fn against(&self, asked: Wanted<'_>) -> Ordering {
         let ItsBytes { bytes, same, .. } = &*self.bytes;
         (asked.hash.cmp(&self.hash)).then_with(|| same.compare::<S>(asked.name.bytes(), bytes))
@@ -314,20 +346,9 @@ impl<S: Sys> MemoryTree<S> {
         let (secret, same) = &self.names_by;
         Wanted::new((secret, *same), name)
     }
-    /// It comes before each hold.
     fn name(&self, at: &mut At<'_, PositionL>, name: Name<'_>) -> Result<LongName<S>, TakeError> {
-        let hash = self.wanted(name).hash;
-        let bytes = Bytes::new(at, name.bytes())?;
-        let all = size_of::<ItsBytes<S>>().saturating_add(name.bytes().len());
-        let its = ItsBytes {
-            bytes,
-            same: self.names_by.1,
-            _share: (!wrong!(ANameCountsNothing)).then(|| Purse::also(&self.purse, all)),
-        };
-        Ok(LongName {
-            hash,
-            bytes: Ref::new(at, self.called, its)?,
-        })
+        let wanted = (self.wanted(name), self.names_by.1);
+        LongName::new(at, self.called, &self.purse, wanted)
     }
     /// For one more file.
     fn share(&self, kind: Kind) -> Result<Option<Share<S>>, Full> {
@@ -350,10 +371,10 @@ impl<S: Sys> MemoryTree<S> {
     }
 }
 /// One name between the hold that found it and whoever gets it.
-struct One<S: Sys> {
-    name: LongName<S>,
-    attr: (u64, Kind, OwnerBytes),
-    mark: Mark,
+pub(crate) struct One<S: Sys> {
+    pub(crate) name: LongName<S>,
+    pub(crate) attr: (u64, Kind, OwnerBytes),
+    pub(crate) mark: Mark,
 }
 impl<S: Sys> Tree<S> for MemoryTree<S> {
     fn can(&self) -> Can {
@@ -664,12 +685,15 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
 }
 impl<S: Sys> One<S> {
     #[inline(never)]
-    fn goes_to(self, at: &mut At<'_, PositionL>, each: &mut Each<'_>) -> ControlFlow<()> {
+    pub(crate) fn goes_to(
+        self,
+        at: &mut At<'_, PositionL>,
+        each: &mut Each<'_>,
+    ) -> ControlFlow<()> {
         let One { name, attr, mark } = self;
         let (nr, kind, owner) = attr;
-        let name = Name::new(&name.bytes.bytes).ok();
         let one = Listed {
-            name: must(name, "it was one as it came"),
+            name: name.name(),
             nr,
             kind,
             owner,

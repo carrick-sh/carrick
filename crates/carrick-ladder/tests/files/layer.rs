@@ -1,13 +1,17 @@
-//! An empty layer over an image (plan of 6.6 on #5819). It says what its image says: `files.rs` asks all of it through one too. Here is what the image
-//! hasn't, and what may not stay behind. What only some orders of two CPUs break is in the model of `carrick-files`.
-use super::{ABOUT, Cx, Node, at as path, here, in_the_kernel, one_of_each, packed, root_of};
+//! A layer over an image (plan of 6.6 on #5819). As long as nobody changes anything it says what its image says: `files.rs` asks all of it through one too.
+//! Here is what the image hasn't: who keeps a file, names that come and go, and what may not stay behind. What only some orders of two CPUs break is in the
+//! model of `carrick-files`.
+use super::{
+    ABOUT, Cx, Node, at as path, folder_of_links, here, in_the_kernel, memory, one_of_each, packed,
+    root_of,
+};
 use carrick_files::{
     Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
-    Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless, NewTimes,
-    NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode, Stamps,
-    TakesNotes, Target, TreeId, Whose,
+    Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless,
+    NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode,
+    Stamps, TakesNotes, Target, TreeId, Whose,
 };
-use carrick_kernel::{Secret, finishes};
+use carrick_kernel::Secret;
 use carrick_ladder::{
     fake_cpu::{Fake, Refuse},
     one_each::own_errands,
@@ -22,7 +26,11 @@ const ITS_NUMBER: TreeId = TreeId::new(9400);
 
 /// A new empty layer over this tree, which counts for `by`.
 pub fn layer(cx: &mut Cx<'_, '_, '_>, below: &Node, by: Ref<Tally<Fake>>) -> Result<Node, NoLayer> {
-    let new = NewLayer { id: ITS_NUMBER, by };
+    let new = NewLayer {
+        id: ITS_NUMBER,
+        by,
+        secret: Secret::new([3, 4]),
+    };
     LAYERS.over(cx.at, below, new)
 }
 /// The same for whoever doesn't ask what it takes.
@@ -35,12 +43,6 @@ fn name(name: &[u8]) -> Name<'_> {
 }
 fn may(_: &mut At<'_, TreeL>, _: Seen<'_>) -> Result<(), Refused> {
     Ok(())
-}
-/// What has been let go ends now, all of it.
-fn settles(cx: &mut Cx<'_, '_, '_>) {
-    own_errands(&mut cx.at.lend());
-    finishes::<Fake>(&mut cx.at.lend());
-    own_errands(&mut cx.at.lend())
 }
 /// How many pieces of the heap are out.
 fn pieces() -> u64 {
@@ -85,7 +87,7 @@ static RUNS: Pool<Runs> = Pool::new::<Fake>();
 fn a_look_up_takes_nothing() {
     in_the_kernel("layer::a_look_up_takes_nothing", |cx| {
         let root = over(cx, &root_of(&packed(one_of_each)));
-        settles(cx);
+        cx.settles();
         let before = taken();
         let ((), asked) = Refuse::nothing(|| {
             for path in ["a", "a/b", "a/b/c", "a/file", "a/link", "a/null", "z"] {
@@ -128,7 +130,7 @@ fn opens_leave_nothing_behind() {
             let again = cx.keeps(&folder, Some(called)).expect("it's there");
             let same = cx.keeps(&again, None).expect("it's open");
             drop((kept, again, same));
-            settles(cx)
+            cx.settles()
         };
         let after = |cx: &mut Cx<'_, '_, '_>, rounds| {
             (0..rounds).for_each(|n| round(cx, n));
@@ -187,10 +189,10 @@ fn a_note_stays_as_long_as_somebody_has_the_file() {
             assert!(has_one(cx, &root));
             assert!(!has_one(cx, &beside), "another container sees the note");
             drop(first);
-            settles(cx);
+            cx.settles();
             assert!(has_one(cx, &root), "somebody still has the file");
             drop(second);
-            settles(cx);
+            cx.settles();
             assert!(!has_one(cx, &root), "nobody has the file any more");
             assert_eq!(RUNS.live(), 0)
         },
@@ -230,11 +232,11 @@ fn each_file_has_its_own_note() {
         let again = again.expect("it's open");
         assert!(sees_it, "whoever has it open sees the note");
         drop(first);
-        settles(cx);
+        cx.settles();
         let is_there = cx.sees(&folder, "file", has_one);
         assert!(is_there, "who asked once more keeps it too");
         drop(again);
-        settles(cx);
+        cx.settles();
         assert_eq!(RUNS.live(), 0)
     })
 }
@@ -292,7 +294,7 @@ fn what_is_kept_is_what_was_looked_up() {
             cx.sees(&folder, called, |node| {
                 assert_eq!(*node.attr, want, "what a look sees");
                 assert_eq!(node.names == HasNames::Yes, want.kind == Kind::Folder);
-                assert!(node.entry.is_none(), "nobody can take a name away")
+                assert!(node.entry.is_some(), "its name can go")
             })
         }
         // What is open leads on as what is only a number does.
@@ -309,10 +311,10 @@ fn what_is_kept_is_what_was_looked_up() {
         assert!(is_other, "a folder has none")
     })
 }
-/// Nothing can be changed yet, as in the image itself.
+/// What isn't built yet says what the image says.
 #[test]
-fn nobody_changes_an_empty_layer() {
-    in_the_kernel("layer::nobody_changes_an_empty_layer", |cx| {
+fn all_other_changes_are_still_to_come() {
+    in_the_kernel("layer::all_other_changes_are_still_to_come", |cx| {
         let root = over(cx, &root_of(&packed(one_of_each)));
         let folder = cx.keeps(&root, Some("a")).expect("it's there");
         let file = cx.keeps(&folder, Some("file")).expect("it's there");
@@ -324,13 +326,6 @@ fn nobody_changes_an_empty_layer() {
             there: IfThere::Replace,
             stamps,
         };
-        let new = New {
-            name: name(b"new"),
-            kind: NewKind::File,
-            runnable: false,
-            owner: OwnerBytes::ZERO,
-            stamps,
-        };
         let nameless = NewNameless {
             runnable: false,
             owner: OwnerBytes::ZERO,
@@ -339,11 +334,7 @@ fn nobody_changes_an_empty_layer() {
         };
         let called = Some(name(b"file"));
         let all = [
-            (folder.make(cx.at, by, new, until, &mut may)).map(drop),
             (folder.make_nameless(cx.at, by, nameless, until, &mut may)).map(drop),
-            folder.remove(cx.at, by, (called, stamps), until, &mut may),
-            file.remove(cx.at, by, (None, stamps), until, &mut may),
-            file.remove_now(&mut cx.at.lend(), Whose::First, stamps, &mut may),
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
             file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
             file.change(cx.at, by, until, &mut |_, _| Ok(Change::default())),
@@ -399,7 +390,7 @@ fn an_open_file_counts_and_keeps_its_layer() {
         let image = root_of(&packed(one_of_each));
         // So that what stays for the machine's life is there already.
         drop(over(cx, &image));
-        settles(cx);
+        cx.settles();
         let before = pieces();
         let by = Tally::new(cx.at).expect("there is memory");
         let root = layer(cx, &image, by.clone()).expect("nobody changes an image");
@@ -414,16 +405,16 @@ fn an_open_file_counts_and_keeps_its_layer() {
         let (held, all_bytes) = (by.held().0, MANY * (theirs + record));
         assert_eq!(held, all_bytes.div_ceil(4096), "{MANY} opens count");
         drop(root);
-        settles(cx);
+        cx.settles();
         assert!(
             cx.attr(&all[0]).is_ok() && cx.lookup(&all[0], b"b").is_ok(),
             "an open file keeps its layer"
         );
         drop(all);
-        settles(cx);
+        cx.settles();
         assert_eq!(by.held().0, 0, "nobody has a file any more");
         drop(by);
-        settles(cx);
+        cx.settles();
         assert_eq!(pieces(), before, "pieces stayed behind")
     })
 }
@@ -433,7 +424,7 @@ fn without_memory_nobody_keeps_a_file() {
     in_the_kernel("layer::without_memory_nobody_keeps_a_file", |cx| {
         let image = root_of(&packed(one_of_each));
         drop(over(cx, &image));
-        settles(cx);
+        cx.settles();
         let before = pieces();
         let round = |cx: &mut Cx<'_, '_, '_>| -> Result<(), ChangeEnd> {
             // Many of each, because a page that has pieces to spare serves a few without a request.
@@ -453,11 +444,11 @@ fn without_memory_nobody_keeps_a_file() {
         };
         let (done, asked) = Refuse::nothing(|| round(cx));
         done.expect("there is memory");
-        settles(cx);
+        cx.settles();
         assert!(asked > 5, "only {asked} requests for memory");
         for which in 0..asked {
             let (done, refused) = Refuse::From(which).during(|| round(cx));
-            settles(cx);
+            cx.settles();
             if refused {
                 let is_none = matches!(done, Err(ChangeEnd::File(FileEnd::NoMemory)));
                 assert!(is_none, "without request {which}: {done:?}")
@@ -478,7 +469,7 @@ fn a_hold_is_short() {
         /// A map with so many levels has more than 2^32 entries: it's never higher than 1.44 times the logarithm.
         const HIGHEST: u64 = 47;
         let names: Vec<_> = (0..MANY).map(|n| n.to_string()).collect();
-        let image = packed(|packer| super::folder_of_links(packer, "/f", &names));
+        let image = packed(|packer| folder_of_links(packer, "/f", &names));
         let root = over(cx, &root_of(&image));
         let folder = cx.go(&root, "f");
         let all: Vec<_> = (names.iter())
@@ -488,7 +479,7 @@ fn a_hold_is_short() {
             let (_, steps) = Fake::longest_hold(|| {
                 cx.keeps(open, None).expect("it's open");
                 cx.keeps(&folder, Some(name)).expect("it's there");
-                settles(cx)
+                cx.settles()
             });
             steps
         });
@@ -500,5 +491,501 @@ fn a_hold_is_short() {
             at_most <= carrick_mem::STEPS_IN_ONE_HOLD.into(),
             "{at_most}"
         )
+    })
+}
+
+/// The names of one folder, in the order of the list.
+fn names_of(cx: &mut Cx<'_, '_, '_>, root: &Node, path: &str) -> Vec<String> {
+    let folder = cx.go(root, path);
+    cx.names(&folder)
+}
+/// Bare: what a tree says of how many files it has.
+fn files_in(cx: &mut Cx<'_, '_, '_>, root: &Node) -> u64 {
+    let by = &Asker::nobody(cx.me);
+    let size = root.whole_tree(cx.at, by, Until::default());
+    size.expect("it isn't damaged").files
+}
+fn links(cx: &mut Cx<'_, '_, '_>, of: &Node) -> u32 {
+    cx.attr(of).expect("it's there").links
+}
+fn is_gone<T>(end: &Result<T, FileEnd>) -> bool {
+    matches!(end, Err(FileEnd::Gone))
+}
+/// Files and folders are made and removed, those of the image too. The image and another container over it have what they had.
+#[test]
+fn names_come_and_go_in_a_layer() {
+    in_the_kernel("layer::names_come_and_go_in_a_layer", |cx| {
+        let image = root_of(&packed(one_of_each));
+        let [root, beside] = [(); 2].map(|()| over(cx, &image));
+        let before = files_in(cx, &root);
+        let a = cx.go(&root, "a");
+        // Something new comes behind the image's names, and has a number that the image hasn't.
+        let new = cx.file(&a, "0");
+        assert_eq!(names_of(cx, &root, "a"), ["b", "file", "link", "null", "0"]);
+        assert!(new.same(&cx.go(&a, "0")) && new.id().tree == ITS_NUMBER);
+        assert!(new.id().nr > before, "a number of the image's");
+        let attr = cx.attr(&new).expect("it's there");
+        assert_eq!((attr.kind, attr.size, attr.links), (Kind::File, 0, 1));
+        assert_eq!(cx.look_at(&new, 0, 9).expect("a file"), b"");
+        // What is there is opened.
+        let there = cx.makes(&a, "file", NewKind::File);
+        let Ok(Made::There(open)) = there else {
+            panic!("the image has that name")
+        };
+        let looked = cx.go(&a, "file");
+        assert!(open.same(&looked));
+        // It goes. Who has it open still has it, and who has only looked it up finds nothing.
+        cx.removes(&a, Some("file")).expect("it's there");
+        assert_eq!(names_of(cx, &root, "a"), ["b", "link", "null", "0"]);
+        assert!(cx.lookup(&a, b"file").expect("a folder").is_none());
+        assert!(is_gone(&cx.attr(&looked)), "its number finds it");
+        assert_eq!(links(cx, &open), 0);
+        assert_eq!(cx.look_at(&open, 5, 9).expect("it's open"), b"bytes");
+        let no = cx.removes(&a, Some("file"));
+        assert!(matches!(no, Err(ChangeEnd::Missing)), "{no:?}");
+        // It comes again, and is another file at the end of the list.
+        let again = cx.file(&a, "file");
+        assert!(!again.same(&open));
+        assert_eq!(names_of(cx, &root, "a"), ["b", "link", "null", "0", "file"]);
+        cx.removes(&a, Some("file")).expect("it's there");
+        cx.removes(&new, None)
+            .expect("by the entry that it was opened by");
+        assert_eq!(names_of(cx, &root, "a"), ["b", "link", "null"]);
+        // A folder goes only when it's empty, and a new one has nothing of the old one.
+        let b = cx.keeps(&a, Some("b")).expect("it's there");
+        let full = cx.removes(&a, Some("b"));
+        assert!(matches!(full, Err(ChangeEnd::NotEmpty)), "{full:?}");
+        cx.removes(&b, Some("c")).expect("it's empty");
+        assert_eq!((links(cx, &b), links(cx, &a)), (2, 3));
+        cx.removes(&a, Some("b")).expect("it's empty by now");
+        assert_eq!((links(cx, &b), links(cx, &a)), (0, 2));
+        let end = cx.makes(&b, "late", NewKind::File).map(drop);
+        assert!(matches!(end, Err(ChangeEnd::FolderGone)), "{end:?}");
+        let new = cx.folder(&a, "b");
+        assert!(cx.names(&new).is_empty(), "what the image had");
+        assert!(cx.lookup(&new, b"c").expect("a folder").is_none());
+        assert!(cx.parent(&new).expect("it's in `a`").same(&a));
+        assert_eq!(links(cx, &a), 3);
+        let inside = cx.file(&new, "inside");
+        let end = cx.makes(&inside, "x", NewKind::File).map(drop);
+        assert!(matches!(end, Err(ChangeEnd::NoFolder)), "{end:?}");
+        // Gone are `file`, `b` and `c`. `b` and `inside` are new.
+        drop((open, b));
+        cx.settles();
+        assert_eq!(files_in(cx, &root), before - 3 + 2);
+        for other in [&image, &beside] {
+            assert_eq!(names_of(cx, other, "a"), ["b", "file", "link", "null"]);
+            assert_eq!(names_of(cx, other, "a/b"), ["c"]);
+            let file = cx.go(other, "a/file");
+            assert_eq!(cx.look_at(&file, 0, 99).expect("a file"), b"some bytes")
+        }
+    })
+}
+/// A file of the image has two names, and one of them goes. It's the same file by the other one, and says that it has one name now.
+#[test]
+fn a_file_loses_one_of_two_names() {
+    in_the_kernel("layer::a_file_loses_one_of_two_names", |cx| {
+        let image = root_of(&packed(|packer| {
+            let one = path("/one");
+            packer.file(&one, ABOUT, here(b"bytes")).expect("new");
+            packer.same_file(&path("/other"), &one).expect("new")
+        }));
+        let root = over(cx, &image);
+        let other = cx.go(&root, "other");
+        assert_eq!(links(cx, &other), 2);
+        cx.removes(&root, Some("one")).expect("it's there");
+        assert_eq!(links(cx, &other), 1);
+        assert!(cx.go(&root, "other").same(&other));
+        assert!(cx.names(&root).contains(&"other".to_owned()));
+        assert!(!cx.names(&root).contains(&"one".to_owned()));
+        cx.removes(&root, Some("other")).expect("it's there");
+        assert!(is_gone(&cx.attr(&other)), "both names have gone");
+        assert!(!cx.names(&root).contains(&"other".to_owned()))
+    })
+}
+/// Somebody works in a folder of the image that goes, and then those above it go too. `..` still leads up, one after the other.
+#[test]
+fn the_way_up_out_of_folders_that_have_gone() {
+    in_the_kernel("layer::the_way_up_out_of_folders_that_have_gone", |cx| {
+        let image = root_of(&packed(one_of_each));
+        // After the first time, what stays for the machine's life is there.
+        let [first, second] = [(); 2].map(|()| {
+            let root = over(cx, &image);
+            goes_up_from_what_has_gone(cx, root);
+            cx.settles();
+            pieces()
+        });
+        assert_eq!(first, second, "pieces stayed behind")
+    })
+}
+fn goes_up_from_what_has_gone(cx: &mut Cx<'_, '_, '_>, root: Node) {
+    let a = cx.go(&root, "a");
+    for called in ["file", "link", "null"] {
+        cx.removes(&a, Some(called)).expect("it's there")
+    }
+    let b = cx.go(&a, "b");
+    let stands = cx.keeps(&b, Some("c")).expect("it's there");
+    let (nr_of_a, nr_of_b) = (a.id(), b.id());
+    cx.removes(&stands, None).expect("it's empty");
+    cx.removes(&a, Some("b")).expect("it's empty");
+    cx.removes(&root, Some("a")).expect("it's empty");
+    cx.settles();
+    let above = cx.parent(&stands).expect("where it was");
+    assert_eq!(above.id(), nr_of_b);
+    let above = cx.parent(&above).expect("where that one was");
+    assert_eq!(above.id(), nr_of_a);
+    assert!(cx.parent(&above).expect("that one is there").same(&root));
+    assert!(is_gone(&cx.parent(&b)), "a mere number leads nowhere");
+    let after = cx.names(&root);
+    assert!(!after.contains(&"a".to_owned()));
+}
+/// Of 2,000 rounds as much is left as of 1,000. In each of them names come and go, in folders of the image and in new ones, while somebody has them open.
+#[test]
+fn names_leave_nothing_behind() {
+    in_the_kernel("layer::names_leave_nothing_behind", |cx| {
+        let image = root_of(&packed(one_of_each));
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = layer(cx, &image, by.clone()).expect("nobody changes an image");
+        let round = |cx: &mut Cx<'_, '_, '_>| {
+            let a = cx.go(&root, "a");
+            let folder = cx.folder(&a, "new");
+            let file = cx.file(&folder, "file");
+            cx.removes(&file, None).expect("it's there");
+            let deep = cx.folder(&folder, "deep");
+            cx.removes(&folder, Some("deep")).expect("it's empty");
+            cx.removes(&folder, None).expect("it's empty by now");
+            drop((file, folder));
+            cx.parent(&deep).expect("somebody has it");
+            // The first time it's the image's, and then the one of the round before.
+            cx.removes(&a, Some("file")).expect("it's there");
+            cx.file(&a, "file");
+            drop(deep);
+            cx.settles()
+        };
+        let after = |cx: &mut Cx<'_, '_, '_>, rounds| {
+            (0..rounds).for_each(|_| round(cx));
+            (pieces(), by.held().0)
+        };
+        let rounds = if cfg!(miri) { 20 } else { 1000 };
+        let before = after(cx, rounds);
+        assert_eq!(after(cx, rounds), before, "pieces stayed behind");
+        assert_eq!(names_of(cx, &root, "a"), ["b", "link", "null", "file"])
+    })
+}
+/// Each request for memory finds none, one after the other. Then no name has come or gone, and nothing stays behind.
+#[test]
+fn without_memory_no_name_changes() {
+    in_the_kernel("layer::without_memory_no_name_changes", |cx| {
+        let many: Vec<_> = (0..20).map(|n| n.to_string()).collect();
+        let image = root_of(&packed(|packer| {
+            folder_of_links(packer, "/f", &many);
+            for n in &many {
+                packer
+                    .folder(&path(&format!("/f/d{n}")), ABOUT)
+                    .expect("new")
+            }
+        }));
+        drop(over(cx, &image));
+        cx.settles();
+        let before = pieces();
+        let round = |cx: &mut Cx<'_, '_, '_>| -> Result<(), ChangeEnd> {
+            let by = Tally::new(cx.at).map_err(FileEnd::from)?;
+            let root = layer(cx, &image, by).map_err(|why| match why {
+                NoLayer::Memory(why) => ChangeEnd::from(FileEnd::from(why)),
+                NoLayer::NotFrozen => panic!("nobody changes an image"),
+            })?;
+            let folder = cx.go(&root, "f");
+            for n in &many {
+                let (dir, new) = (format!("d{n}"), format!("new{n}"));
+                // Each of these changes the folder by one name, or not at all.
+                type Step<'a> = &'a dyn Fn(&mut Cx<'_, '_, '_>) -> Result<(), ChangeEnd>;
+                let steps: [Step<'_>; 5] = [
+                    &|cx| cx.makes(&folder, &new, NewKind::Folder).map(drop),
+                    &|cx| cx.removes(&folder, Some(n)),
+                    &|cx| cx.makes(&folder, n, NewKind::File).map(drop),
+                    &|cx| cx.removes(&folder, Some(&dir)),
+                    &|cx| cx.removes(&folder, Some(&new)),
+                ];
+                for step in steps {
+                    let was = cx.names(&folder).len();
+                    let done = step(cx);
+                    let is = cx.names(&folder).len();
+                    assert_eq!(was.abs_diff(is), usize::from(done.is_ok()), "half a change");
+                    done?
+                }
+            }
+            Ok(())
+        };
+        let (done, asked) = Refuse::nothing(|| round(cx));
+        done.expect("there is memory");
+        cx.settles();
+        assert!(asked > 10, "only {asked} requests for memory");
+        for which in 0..asked {
+            let (done, refused) = Refuse::From(which).during(|| round(cx));
+            cx.settles();
+            if refused {
+                let is_none = matches!(done, Err(ChangeEnd::File(FileEnd::NoMemory)));
+                assert!(is_none, "without request {which}: {done:?}")
+            }
+            assert_eq!(
+                pieces(),
+                before,
+                "pieces stayed behind, without request {which}"
+            )
+        }
+    })
+}
+/// As a program ends, there is no memory to ask for. So whoever keeps a file and its name has all that it takes, also for "gone". The name can go only once.
+#[test]
+fn a_name_goes_at_a_drain_point() {
+    in_the_kernel("layer::a_name_goes_at_a_drain_point", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let a = cx.go(&root, "a");
+        cx.file(&a, "new");
+        cx.removes(&a, Some("link")).expect("it's there");
+        cx.file(&a, "link");
+        for called in ["new", "link", "file", "null"] {
+            let asks = Some(name(called.as_bytes()));
+            let first = a.ask(cx.at, by, asks, Keeps::File, until, &mut may);
+            let first = first.expect("it's there");
+            // Only now they say that they want to remove it.
+            let kept = first.ask(cx.at, by, None, Keeps::FileAndName, until, &mut may);
+            let kept = kept.expect("it's open");
+            let goes = |cx: &mut Cx<'_, '_, '_>, look: &mut carrick_files::Look<'_>| {
+                let stamps = Stamps::default();
+                let mut at = cx.at.lend();
+                let what = || kept.remove_now(&mut at, Whose::First, stamps, look);
+                let (done, asked) = Refuse::nothing(what);
+                assert_eq!(asked, 0, "{called} asks for memory");
+                done
+            };
+            goes(cx, &mut may).expect("its name is there");
+            assert!(
+                cx.lookup(&a, called.as_bytes())
+                    .expect("a folder")
+                    .is_none()
+            );
+            let twice = goes(cx, &mut may);
+            assert!(matches!(twice, Err(ChangeEnd::Missing)), "{twice:?}");
+            let twice = cx.removes(&first, None);
+            assert!(matches!(twice, Err(ChangeEnd::Missing)), "{twice:?}")
+        }
+        assert_eq!(cx.names(&a), ["b"]);
+        // By the entry of one that has gone nobody removes the new one.
+        let old = cx.keeps(&a, Some("b")).expect("it's there");
+        cx.removes(&old, Some("c")).expect("it's empty");
+        cx.removes(&old, None).expect("it's empty");
+        cx.folder(&a, "b");
+        let no = cx.removes(&old, None);
+        assert!(matches!(no, Err(ChangeEnd::Missing)), "{no:?}");
+        assert_eq!(cx.names(&a), ["b"])
+    })
+}
+/// A look sees the folder and the numbers of what comes, and whether there are names in what goes. If it says no, nothing has happened. Otherwise the folder and
+/// the file get the times that somebody gives them.
+#[test]
+fn a_look_decides_over_a_name() {
+    in_the_kernel("layer::a_look_decides_over_a_name", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let a = cx.go(&root, "a");
+        let was = cx.attr(&a).expect("it's there");
+        let mut heard = Vec::new();
+        for says in [Err(Refused), Ok(())] {
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                assert_eq!(seen.folder, Some(&was), "the folder");
+                assert!(seen.node.is_none());
+                heard.extend(seen.new);
+                says
+            };
+            let new = New {
+                stamps: memory::at(20, 30),
+                ..memory::new(b"new", NewKind::Folder)
+            };
+            let made = a.make(cx.at, by, new, until, look).map(drop);
+            assert_eq!(made.is_ok(), says.is_ok());
+            assert_eq!(cx.names(&a).len(), 4 + usize::from(says.is_ok()))
+        }
+        let new = cx.keeps(&a, Some("new")).expect("it's there");
+        let [refused, made] = heard[..] else {
+            panic!("how often a look heard numbers: {heard:?}")
+        };
+        assert_eq!(made.file, new.id(), "what the look heard");
+        assert_ne!(refused.file, made.file, "nobody gets its number after a no");
+        assert_eq!(refused.entry, made.entry);
+        let changed =
+            |cx: &mut Cx<'_, '_, '_>, of: &Node| cx.attr(of).expect("it's there").times.changed.0;
+        assert_eq!((changed(cx, &a), changed(cx, &new)), (20, 30));
+        cx.file(&new, "inside");
+        for (called, full) in [("new", true), ("b", true), ("file", false)] {
+            let kept = cx.keeps(&a, Some(called)).expect("it's there");
+            for says in [Err(Refused), Ok(())] {
+                let mut saw = None;
+                let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                    saw = seen.node.map(|node| node.names == HasNames::Yes);
+                    says
+                };
+                let what = (Some(name(called.as_bytes())), memory::at(40, 50));
+                let done = a.remove(cx.at, by, what, until, look);
+                assert_eq!(saw, Some(full), "what a look sees of {called}");
+                match says {
+                    Err(Refused) => assert!(matches!(done, Err(ChangeEnd::Refused(Refused)))),
+                    Ok(()) if full => assert!(matches!(done, Err(ChangeEnd::NotEmpty))),
+                    Ok(()) => done.expect("nobody is in the way"),
+                }
+            }
+            let times = (changed(cx, &a), changed(cx, &kept));
+            assert_eq!(times == (40, 50), !full, "{called}: {times:?}")
+        }
+    })
+}
+/// The container pays for each new name and for each that has gone, also for a long one. When the layer has gone, it pays for nothing.
+#[test]
+fn names_count_for_the_container() {
+    in_the_kernel("layer::names_count_for_the_container", |cx| {
+        const MANY: usize = 200;
+        let names: Vec<_> = (0..MANY).map(|n| format!("{n:0>200}")).collect();
+        let image = root_of(&packed(|packer| folder_of_links(packer, "/f", &names)));
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = layer(cx, &image, by.clone()).expect("nobody changes an image");
+        let held = |cx: &mut Cx<'_, '_, '_>| {
+            cx.settles();
+            by.held().0
+        };
+        names.iter().for_each(|name| drop(cx.file(&root, name)));
+        let made = held(cx);
+        assert!(made >= MANY * 300 / 4096, "{MANY} new files: {made} pages");
+        for name in &names {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        // What the root has of its own stays.
+        assert!(held(cx) <= 1, "they have gone");
+        let folder = cx.go(&root, "f");
+        for name in &names {
+            cx.removes(&folder, Some(name)).expect("it's there")
+        }
+        let gone = held(cx);
+        assert!(
+            gone >= MANY * 250 / 4096,
+            "{MANY} names have gone: {gone} pages"
+        );
+        cx.removes(&root, Some("f")).expect("it's empty");
+        // Of each only that the file has gone is left.
+        assert!(held(cx) <= gone / 4, "the folder has gone");
+        drop((folder, root));
+        assert_eq!(held(cx), 0, "the layer has gone")
+    })
+}
+const MANY_NAMES: usize = if cfg!(miri) { 64 } else { 2048 };
+/// A layer over an image with very many names in `f`, and that folder.
+fn very_many(cx: &mut Cx<'_, '_, '_>) -> (Vec<String>, Node, Node) {
+    let names: Vec<_> = (0..MANY_NAMES).map(|n| n.to_string()).collect();
+    let image = packed(|packer| folder_of_links(packer, "/f", &names));
+    let root = over(cx, &root_of(&image));
+    let folder = cx.go(&root, "f");
+    (names, root, folder)
+}
+/// All names of a large folder have gone, and now it goes too. So does a layer with very many new files. Both take many parts, and in between others may have
+/// the CPU.
+#[test]
+fn a_folder_with_many_gone_names_ends_in_parts() {
+    in_the_kernel("layer::a_folder_with_many_gone_names_ends_in_parts", |cx| {
+        let (names, root, folder) = very_many(cx);
+        for name in &names {
+            cx.removes(&folder, Some(name)).expect("it's there")
+        }
+        assert!(cx.names(&folder).is_empty());
+        cx.settles();
+        // So many go in one part, each with at most four pieces.
+        const A_PART: u64 = 32 * 4;
+        let many = pieces();
+        cx.removes(&root, Some("f")).expect("it's empty");
+        own_errands(&mut cx.at.lend());
+        let gone = many.saturating_sub(pieces());
+        assert!(gone <= A_PART, "it ends in one go: {gone} pieces");
+        cx.settles();
+        let gone = many - pieces();
+        assert!(gone > MANY_NAMES as u64, "only {gone} pieces have gone");
+        for name in &names {
+            cx.file(&root, name);
+        }
+        cx.settles();
+        let many = pieces();
+        drop((folder, root));
+        own_errands(&mut cx.at.lend());
+        let gone = many.saturating_sub(pieces());
+        assert!(
+            gone <= 2 * A_PART,
+            "the layer ends in one go: {gone} pieces"
+        );
+        cx.settles();
+        assert!(pieces() < 32, "pieces stayed behind: {}", pieces())
+    })
+}
+/// However many names there are, a change, a list and each part of an end hold the lock for a few steps only.
+#[test]
+fn no_change_in_a_layer_is_a_long_hold() {
+    in_the_kernel("layer::no_change_in_a_layer_is_a_long_hold", |cx| {
+        /// As in `a_hold_is_short`.
+        const HIGHEST: u64 = 47;
+        let (names, root, folder) = very_many(cx);
+        let mut most: Vec<(&str, u64)> = Vec::new();
+        let mut counts = |what, steps| match most.iter_mut().find(|it| it.0 == what) {
+            Some(it) => it.1 = it.1.max(steps),
+            None => most.push((what, steps)),
+        };
+        for (n, name) in names.iter().enumerate() {
+            let long = format!("{name:x>250}");
+            let kind = if n % 2 == 0 {
+                NewKind::File
+            } else {
+                NewKind::Folder
+            };
+            let (_, steps) = Fake::longest_hold(|| cx.makes(&folder, &long, kind).map(drop));
+            counts("make", steps);
+            let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(name)));
+            done.expect("it's there");
+            counts("a name of the image goes", steps)
+        }
+        let (all, steps) = Fake::longest_hold(|| cx.names(&folder));
+        assert_eq!(all.len(), MANY_NAMES);
+        counts("list", steps);
+        for name in names.iter().step_by(2) {
+            let long = format!("{name:x>250}");
+            let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(&long)));
+            done.expect("it's there");
+            counts("a new name goes", steps)
+        }
+        let ((), steps) = Fake::longest_hold(|| {
+            drop((folder, root));
+            cx.settles()
+        });
+        counts("the end", steps);
+        let levels = u64::from(MANY_NAMES.ilog2());
+        for (what, steps) in most {
+            let at_most = (steps * HIGHEST).div_ceil(levels);
+            println!(
+                "{what}: {steps} steps with {MANY_NAMES} names, and never more than {at_most}"
+            );
+            assert!(
+                at_most <= carrick_mem::STEPS_IN_ONE_HOLD.into(),
+                "{what}: {at_most}"
+            )
+        }
+    })
+}
+/// Nobody hears of a name that has gone, and there may be very many of them in a row. Whoever is killed meanwhile goes no further.
+#[test]
+fn a_list_over_gone_names_hears_a_kill() {
+    in_the_kernel("layer::a_list_over_gone_names_hears_a_kill", |cx| {
+        let (names, _root, folder) = very_many(cx);
+        for name in &names {
+            cx.removes(&folder, Some(name)).expect("it's there")
+        }
+        Fake::kill(cx.at, carrick_arch::CpuId(0));
+        let end = cx.list(&folder, Mark::FIRST, usize::MAX);
+        let is_killed = matches!(end, Err(FileEnd::Ended(_)));
+        assert!(is_killed, "a list goes on after a kill: {end:?}")
     })
 }
