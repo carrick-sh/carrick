@@ -1190,26 +1190,24 @@ impl<S: Sys> AHold<S> {
     }
 }
 impl<S: Sys> Known<S> {
+    /// The place of a process in the container, which waits with it until it has left.
+    fn keeps_the_place(&mut self, who: &Member<S>, its: &mut Option<OneThread<S>>) {
+        if its.is_some()
+            && self.knows(who)
+            && let Some(number) = self.people.get_mut(&who.pid)
+            && let Person::Lives { place, .. } = &mut number.person
+        {
+            *place = its.take()
+        }
+    }
     /// One step for `who`, which has ended and leaves its family. It says whether that was the last one. Each step is a hold of the
     /// lock, and between two of them the caller does what others want of its CPU.
     ///
     /// Whoever ends while another one is still [`Leaving`] does the next step for that one, and the next, until it's its own turn. So whoever
     /// has seen a part of an end can't end before the whole of it, and nor can anybody whom it tells or kills. On real Linux too an end is
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
-    fn leaves(
-        &mut self,
-        at: &mut At<'_, FamilyL>,
-        who: &Member<S>,
-        (how, its_place): (Status, &mut Option<OneThread<S>>),
-    ) -> AHold<S> {
+    fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         let mut hold = AHold::BEGINS;
-        if its_place.is_some()
-            && self.knows(who)
-            && let Some(number) = self.people.get_mut(&who.pid)
-            && let Person::Lives { place, .. } = &mut number.person
-        {
-            *place = its_place.take()
-        }
         let process = match self.knows(who).then(|| self.found_one(who.pid)).flatten() {
             Some(Found::Lives { process, .. }) => process,
             Some(Found::Over) | None => None,
@@ -2964,7 +2962,7 @@ impl<S: Sys> Member<S> {
     ///
     /// The first hold takes its place in the container. That goes back once somebody has waited for it, or once nobody ever will.
     #[must_use = "until this says so, it hasn't left"]
-    pub(crate) fn leaves(
+    pub(crate) fn leaves_with(
         &self,
         at: &mut At<'_, Drain>,
         how: Status,
@@ -2974,9 +2972,17 @@ impl<S: Sys> Member<S> {
         if wrong!(AnEndIsSeenTooEarly) {
             known.with(at, |_, at| self.about.end.comes_to(at, Stage::ENDED))
         }
-        let mut hold = known.with(at, |known, at| known.leaves(at, self, (how, place)));
+        let mut hold = known.with(at, |known, at| {
+            known.keeps_the_place(self, place);
+            known.leaves(at, self, how)
+        });
         hold.finish(at, signal::goes_on_at_once);
         hold.is_done
+    }
+    /// The same for one that no container counts.
+    #[cfg(test)]
+    pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) -> bool {
+        self.leaves_with(at, how, &mut None)
     }
     /// Whether orphans from below come here from now on: PR_SET_CHILD_SUBREAPER(2const).
     pub(crate) fn gets_orphans(&self, at: &mut At<'_, Top>, orphans: Orphans) {
