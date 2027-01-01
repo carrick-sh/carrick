@@ -71,8 +71,8 @@ pub use call::{
     x86_64,
 };
 pub use change::{
-    ChangeFlags, LinkFlags, NewGroup, NewTime, NewTimesOf, NewUser, Removes, Rights, TwoSeconds,
-    TwoTimeVals, TwoTimes,
+    ChangeFlags, LinkFlags, MayReplace, NewGroup, NewTime, NewTimesOf, NewUser, Removes, Rights,
+    TwoSeconds, TwoTimeVals, TwoTimes,
 };
 pub use clock::{ClockId, CpuClock, CpuTime, Seconds, SleepTime, TimeVal, TimeZone, Worker};
 pub use clone::{

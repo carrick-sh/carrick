@@ -140,10 +140,10 @@ const SLICE: [&str; 18] = [
     "creat mkdir mkdirat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
      futimesat utimensat sync listxattr llistxattr flistxattr",
     // Slice 6: links, and more than one name (#5819, 6.5).
-    "symlink symlinkat link linkat",
+    "symlink symlinkat link linkat rename renameat renameat2",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 32] = [
+const ONLY_X86: [&str; 33] = [
     "access",
     "alarm",
     "arch_prctl",
@@ -166,6 +166,7 @@ const ONLY_X86: [&str; 32] = [
     "pipe",
     "poll",
     "readlink",
+    "rename",
     "rmdir",
     "select",
     "signalfd",

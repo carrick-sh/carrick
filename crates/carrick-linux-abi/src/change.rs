@@ -104,6 +104,25 @@ impl FromArg for LinkFlags {
         }))
     }
 }
+/// What `renameat2` is asked for: whether the new name may be one that is taken.
+///
+/// `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL, and that is what rename(2) says for a file system that can't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MayReplace {
+    Yes,
+    /// `RENAME_NOREPLACE`
+    No,
+}
+impl OnlyHere for MayReplace {}
+impl FromArg for MayReplace {
+    fn from_arg(raw: u64) -> Option<MayReplace> {
+        match low_half(raw) {
+            0 => Some(MayReplace::Yes),
+            1 => Some(MayReplace::No),
+            _ => None,
+        }
+    }
+}
 /// What `unlinkat` takes away.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Removes {
