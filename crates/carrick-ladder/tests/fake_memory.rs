@@ -224,6 +224,7 @@ mod rows {
         a_fork_leaves_shared_memory_open: 20;
         one_list_has_both: 2;
         the_last_one_frees_it: 20;
+        the_last_mapping_keeps_its_pages_until_the_flush: 20;
         what_is_left_shows_the_same_pages: 20;
         shared_memory_goes_elsewhere: 20;
         whose_a_place_is: 20;
