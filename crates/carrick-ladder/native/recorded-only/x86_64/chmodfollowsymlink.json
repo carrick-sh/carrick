@@ -1,0 +1,46 @@
+{
+  "program": "chmodfollowsymlink",
+  "arch": "x86_64",
+  "program_sha256": "3f67193927b0bce28d8806c96a591493972fc82af74d240b24ae2eca1f48c1eb",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 43,
+  "stdout_sha256": "af44e6e1cd34a51682992f4a5ace298347ac9d78bd05e5c175e6d5d732267edd",
+  "stdout": "chmod=40500\nfchmodat=40711\nthe_link=120777\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "28103458afcde54efff9d8326b5e70385e55f244c82b058ae1c15f523432e798",
+    "noticed": [
+      1,
+      4,
+      6,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      87,
+      88,
+      90,
+      158,
+      268
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
