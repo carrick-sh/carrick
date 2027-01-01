@@ -1,5 +1,5 @@
 //! Pages that two spaces share, on this machine's real CPUs: `kernel/shared_tests.rs` says what each test does, and
-//! `kernel/object_tests.rs` for memory that they share on purpose.
+//! `kernel/object_tests.rs` for memory that they share on purpose, and `kernel/file_tests.rs` and `kernel/mapped_file_tests.rs` for files in memory.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -201,6 +201,10 @@ fn the_last_one_frees_it() {
     passes("the_last_one_frees_it", 1_000);
 }
 #[test]
+fn the_last_mapping_keeps_its_pages_until_the_flush() {
+    passes("the_last_mapping_keeps_its_pages_until_the_flush", 200);
+}
+#[test]
 fn a_program_reads_a_page_of_the_kernel() {
     passes("a_program_reads_a_page_of_the_kernel", 1_000);
 }
@@ -251,4 +255,120 @@ fn a_read_leaves_what_has_an_entry() {
 #[test]
 fn a_read_beside_a_read() {
     passes("a_read_beside_a_read", 1000);
+}
+#[test]
+fn a_file_does_what_bytes_do() {
+    passes("a_file_does_what_bytes_do", 300);
+}
+#[test]
+fn a_full_tree_says_how_much_is_in() {
+    passes("a_full_tree_says_how_much_is_in", 500);
+}
+#[test]
+fn all_files_leave_some_memory() {
+    passes("all_files_leave_some_memory", 1);
+}
+#[test]
+fn where_a_file_ends() {
+    passes("where_a_file_ends", 500);
+}
+#[test]
+fn bytes_come_before_the_length() {
+    passes("bytes_come_before_the_length", 500);
+}
+#[test]
+fn a_kill_ends_a_long_write() {
+    passes("a_kill_ends_a_long_write", 1);
+}
+#[test]
+fn a_long_read_gives_way_and_ends() {
+    passes("a_long_read_gives_way_and_ends", 1);
+}
+#[test]
+fn a_list_takes_room_too() {
+    passes("a_list_takes_room_too", 1);
+}
+#[test]
+fn a_refusal_gives_room_back() {
+    passes("a_refusal_gives_room_back", 1);
+}
+#[test]
+fn a_cut_gives_room_back_last() {
+    passes("a_cut_gives_room_back_last", 1);
+}
+#[test]
+fn a_long_cut_in_a_block_takes_all() {
+    passes("a_long_cut_in_a_block_takes_all", 1);
+}
+#[test]
+fn a_cut_keeps_the_turn() {
+    passes("a_cut_keeps_the_turn", 200);
+}
+#[test]
+fn a_wait_for_the_turn_ends() {
+    passes("a_wait_for_the_turn_ends", 200);
+}
+#[test]
+fn two_at_the_end_lose_nothing() {
+    passes("two_at_the_end_lose_nothing", 1000);
+}
+#[test]
+fn a_longer_file_shows_zeros() {
+    passes("a_longer_file_shows_zeros", 200);
+}
+#[test]
+fn nobody_has_a_private_one_yet() {
+    passes("nobody_has_a_private_one_yet", 200);
+}
+#[test]
+fn a_mapping_ends_with_its_file() {
+    passes("a_mapping_ends_with_its_file", 200);
+}
+#[test]
+fn a_hole_needs_room() {
+    passes("a_hole_needs_room", 200);
+}
+#[test]
+fn a_cut_takes_pages_from_programs() {
+    passes("a_cut_takes_pages_from_programs", 10);
+}
+#[test]
+fn a_cut_finds_a_file_behind_many_others() {
+    passes("a_cut_finds_a_file_behind_many_others", 20);
+}
+#[test]
+fn a_files_pages_count_while_they_are_there() {
+    passes("a_files_pages_count_while_they_are_there", 200);
+}
+#[test]
+fn a_files_pages_move_and_fork() {
+    passes("a_files_pages_move_and_fork", 10);
+}
+#[test]
+fn a_write_of_nothing_leaves_nothing() {
+    passes("a_write_of_nothing_leaves_nothing", 200);
+}
+#[test]
+fn a_file_copies_from_itself() {
+    passes("a_file_copies_from_itself", 200);
+}
+#[test]
+fn a_cut_beside_another_cpu() {
+    passes("a_cut_beside_another_cpu", 200);
+}
+#[test]
+fn a_touch_beside_a_cut() {
+    passes("a_touch_beside_a_cut", 200);
+}
+#[test]
+fn a_touch_where_a_cut_has_been() {
+    passes("a_touch_where_a_cut_has_been", 200);
+}
+#[test]
+fn the_last_mapping_keeps_its_file() {
+    passes("the_last_mapping_keeps_its_file", 100);
+}
+#[test]
+fn a_memory_ends_after_the_cut() {
+    passes("a_memory_ends_after_the_cut", 200);
 }

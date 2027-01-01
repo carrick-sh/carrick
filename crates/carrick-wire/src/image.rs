@@ -92,6 +92,12 @@ impl NodeNr {
     pub fn get(self) -> u32 {
         self.0
     }
+    /// The one that [`get`](NodeNr::get) has given. Any other number is none's, or another's: whoever looks it up in a table hears that.
+    ///
+    /// Bare: this makes it a number of its own again.
+    pub const fn of(nr: u32) -> NodeNr {
+        NodeNr(nr)
+    }
 }
 impl NameNr {
     pub const FIRST: NameNr = NameNr(NonZeroU32::MIN);

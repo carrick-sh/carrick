@@ -1,0 +1,58 @@
+{
+  "program": "stress_files",
+  "arch": "aarch64",
+  "program_sha256": "fa2cb94328c361129e111fb83a0f0541156008d1a087a05ff1964ea45a58f347",
+  "args": [
+    "1",
+    "8",
+    "3",
+    "heard",
+    "/small",
+    "F8",
+    "alone"
+  ],
+  "brings": {
+    "stress_files": "fa2cb94328c361129e111fb83a0f0541156008d1a087a05ff1964ea45a58f347"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 174,
+  "stdout_sha256": "9d5f4abc16712d5c5c04d51d56918ee8116cb0aba836095ff16e6de4ce6ba6ce",
+  "stdout": "groups: 1\nseed 1, round 0\nseed 1, round 1\nseed 1, round 2\nseed 1, round 3\nseed 1, round 4\nseed 1, round 5\nseed 1, round 6\nseed 1, round 7\nrounds, and each was as on Linux: 8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "63f67916921d6feb978068561f5eb907ccfdf45c2aef9edd0c65efae27e3b5ad",
+    "noticed": [
+      34,
+      35,
+      43,
+      49,
+      50,
+      56,
+      57,
+      59,
+      63,
+      64,
+      67,
+      80,
+      124,
+      129,
+      167,
+      172,
+      173,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

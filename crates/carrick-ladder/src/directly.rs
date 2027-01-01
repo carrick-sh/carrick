@@ -17,7 +17,7 @@
 //!
 //! `src/bin/on-linux.rs` does the part that needs root.
 use crate::{
-    facts::{self, Container, Facts, Files, Form, Image},
+    facts::{self, Container, Facts, Files, Form, Image, Mounted, Tasks},
     folder::Folder,
     programs::{self, Case, TargetArch},
 };
@@ -99,7 +99,42 @@ pub fn may_write_its_root(case: &Case) -> bool {
     }
     match needs_a_container(case) {
         Some(Container::WithARootToWrite(_)) => true,
-        Some(Container::Never(_) | Container::Otherwise(_) | Container::Official) | None => false,
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithMounts(..)
+            | Container::WithAtMost(..)
+            | Container::Official,
+        )
+        | None => false,
+    }
+}
+/// The trees in memory that this case finds beside its root. Most have none.
+pub fn its_mounts(case: &Case) -> &'static [Mounted] {
+    match needs_a_container(case) {
+        Some(Container::WithMounts(all, _)) => all,
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithAtMost(..)
+            | Container::Official,
+        )
+        | None => &[],
+    }
+}
+/// How many threads and processes this case's container may have, if that is for it alone.
+pub fn its_limit(case: &Case) -> Option<Tasks> {
+    match needs_a_container(case) {
+        Some(Container::WithAtMost(most, _)) => Some(most),
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithMounts(..)
+            | Container::Official,
+        )
+        | None => None,
     }
 }
 /// Every case that has a container on every machine, and why. This is the whole list, wherever each of them stands in the facts.
@@ -113,9 +148,14 @@ pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)
 /// be one program, and compared with the record of a child if there is such a one.
 pub fn shows_whether_it_needs_one(case: &Case) -> bool {
     its_facts(case).is_some_and(|its| match its.container {
-        None | Some(Container::Never(_) | Container::WithARootToWrite(_) | Container::Official) => {
-            false
-        }
+        None
+        | Some(
+            Container::Never(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithMounts(..)
+            | Container::WithAtMost(..)
+            | Container::Official,
+        ) => false,
         Some(Container::Otherwise(_)) => match its.otherwise_in_a_child {
             Some(_) => case.form == Form::Child,
             None => case.form == Form::First,
@@ -324,6 +364,7 @@ impl Drop for Unpacked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::Mib;
 
     fn needs(name: &str, form: Form) -> Option<Container> {
         let its = facts::cases().find(|its| its.case.name == name);
@@ -422,6 +463,31 @@ mod tests {
         for form in [Form::Child, Form::Execed] {
             assert_eq!(writes(form), as_first, "{form:?}")
         }
+    }
+    /// The same for mounts: a case that has some is in a container in each form, and each has its limit. No other case gets any.
+    #[test]
+    fn who_has_mounts_has_a_container_in_each_form() {
+        for form in [Form::First, Form::Child, Form::Execed] {
+            let options = |name| {
+                let its = facts::cases()
+                    .find(|its| its.case.name == name)
+                    .expect("a case of ours");
+                let mounts = its_mounts(&its.case.as_a(form)).iter();
+                mounts.map(Mounted::option).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                options("mount_edges"),
+                [
+                    "--tmpfs=/a/in/b:size=1m,mode=1777",
+                    "--tmpfs=/a:size=1m,mode=1777"
+                ],
+                "what Docker gets for mount_edges, {form:?}"
+            );
+            assert!(options("hello").is_empty(), "hello has no mounts");
+            assert!(options("copyup").is_empty(), "copyup has no mounts");
+        }
+        let runs = Mounted::new("/a", Mib(2)).may_run();
+        assert_eq!(runs.option(), "--tmpfs=/a:size=2m,mode=1777,exec");
     }
     /// Whoever has a signal for process 1 may never be root beside the machine's own programs, in whatever form.
     #[test]

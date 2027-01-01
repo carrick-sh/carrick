@@ -22,4 +22,6 @@ carrick_wire::mistakes! {
     ATextIsMadeAtOpen => ["carrick-ladder programs_from_the_manuals" says "proc_stat: not as on Linux"];
     /// `fchdir` skips `place.alive`, allowing a process to enter a gone `/proc/<pid>` folder.
     FchdirSkipsAliveCheck => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "fchdir gone /proc/2"];
+    /// Whoever wants to make a file in a tree in memory hears that it isn't there, and nobody counts that it has no code yet.
+    ANewFileIsOnlyMissing => ["carrick-guest-linux mounting::tests::a_mount_covers_a_folder" says "a new file in a mount"];
 }

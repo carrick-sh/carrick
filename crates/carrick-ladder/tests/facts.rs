@@ -367,6 +367,37 @@ fn a_file_says_why_and_is_about_its_program() {
             ..PLAIN
         },
         Facts {
+            container: Some(facts::Container::WithMounts(
+                const { &[facts::Mounted::new("/a", facts::Mib(1))] },
+                "",
+            )),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::WithAtMost(
+                const { facts::Tasks::new(20) },
+                "",
+            )),
+            ..PLAIN
+        },
+        // None at all, and more than one case may have.
+        Facts {
+            container: Some(facts::Container::WithMounts(&[], "a reason")),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::WithMounts(
+                const {
+                    &[
+                        facts::Mounted::new("/a", facts::Mib(200)),
+                        facts::Mounted::new("/b", facts::Mib(56)),
+                    ]
+                },
+                "a reason",
+            )),
+            ..PLAIN
+        },
+        Facts {
             otherwise_on_arm64: nothing,
             ..PLAIN
         },

@@ -1,0 +1,40 @@
+{
+  "program": "tcp_halves",
+  "arch": "aarch64",
+  "program_sha256": "a73bbbcb21e0967ca9b27f77e5cb64572b82cdb1b4299117572b6b635b9c731a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1207,
+  "stdout_sha256": "2369b61c801f214b12498392bf3e8a2c6072c6184ae0a89fe3e46ed7e87fe171",
+  "stdout": "it ends its sending, after 4 bytes:\n  write 4\n  shutdown 0\n  poll here 4\n  and there 8197\n  write here -32\n  the error that it has kept 0\n  read here -11\n  read there 4\n  again 0\n  write there 4\n  read here 4\n  again -11\n  shutdown once more 0\nand the other one does the same:\n  shutdown there 0\n  poll here 8213\n  and there 8213\n  read here 0\n  write there -32\n  shutdown for reading -107\n  for writing -107\nit ends its reading:\n  shutdown 0\n  poll here 8197\n  and there 4\n  read 0\n  write there 4\n  write here 2\n  read there 2\n  after bytes have come all the same:\n  poll here 8197\n  and there 4\n  read 4\n  again 0\n  write there 4\n  write here 2\n  it closes, and hasn't read the next ones:\n  poll there 8221\n  read there 2\n  again -104\nit ends both, and something is unread:\n  write there 6\n  shutdown 0\n  poll here 8213\n  and there 8197\n  read here 6\n  again 0\n  write here -32\n  read there 0\n  write there 1\na socket that isn't connected:\n  poll 20\n  shutdown for reading -107\n  for writing -107\n  for both -107\n  for nothing that there is -22\none that listens:\n  poll 0\n  shutdown for writing 0\n  it still listens 0\n  shutdown for reading 0\n  poll 20\n  connect -111\n  its port 1\n  listen 0\n  connect 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f41a70af95be52f4932465fe6c689f70d741bf671fe503af262e1371427b9b1a",
+    "noticed": [
+      29,
+      57,
+      64,
+      73,
+      198,
+      200,
+      201,
+      203,
+      204,
+      206,
+      207,
+      209,
+      210,
+      242
+    ],
+    "unnoticed": []
+  }
+}

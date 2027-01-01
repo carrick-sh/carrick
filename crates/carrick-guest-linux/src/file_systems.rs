@@ -8,11 +8,11 @@ use crate::{
     attributes::device_of,
     linux::{Early, LinuxThread},
     node::Place as NodePlace,
-    paths::{Last, find, path_of},
+    paths::{Last, find_there, path_of},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Device, Errno, Fd, FileKind, FileSystem, FileSystemKind, RelativeTo, Statfs,
+    Device, Errno, Fd, FileKind, FileSystem, FileSystemKind, Programs, RelativeTo, Statfs,
 };
 use carrick_mem::Sys;
 use carrick_wire::wrong;
@@ -43,7 +43,7 @@ fn statfs_at_path<S: Sys>(
     path: &crate::paths::Path<S>,
     last: Last,
 ) -> Result<FileSystem, Early> {
-    let there = find(cx, me, RelativeTo::WorkingFolder, path, last)?.there()?;
+    let there = find_there(cx, me, RelativeTo::WorkingFolder, path, last)?;
     of_a_tree(cx, me, &there.place)
 }
 /// fstatfs(2). It also takes a descriptor that is only a place in the tree.
@@ -63,7 +63,9 @@ pub(crate) fn fstatfs<S: Sys>(
                 FileSystemKind::Devices
             },
             device: info.device,
+            programs: Programs::MayRun,
             bytes: 0,
+            free: 0,
             files: 0,
         },
     };
@@ -74,19 +76,19 @@ fn of_a_tree<S: Sys>(
     me: &LinuxThread<S>,
     node: &NodePlace<S>,
 ) -> Result<FileSystem, Early> {
-    if node.tree::<crate::proc::Proc<S>>().is_some() {
-        return Ok(crate::proc::Proc::<S>::file_system());
-    }
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
+    let mount = me.process.paths.mounts(&mut cx.at).kind_of(node);
     Ok(FileSystem {
-        kind: FileSystemKind::Image,
+        kind: mount.is,
+        programs: mount.programs,
         device: if wrong!(AnImageIsOnAnotherDevice) {
             Device::NONE
         } else {
             device_of(node.id())
         },
         bytes: tree.bytes,
+        free: tree.free,
         files: if wrong!(AnImageHasNoFiles) {
             0
         } else {

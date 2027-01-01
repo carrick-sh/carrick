@@ -1,0 +1,50 @@
+{
+  "program": "tcp_echo",
+  "arch": "aarch64",
+  "program_sha256": "edb9b98203c7111991299a8e1686cb7bfa161434b7932d8ffb6639b783084f21",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2103,
+  "stdout_sha256": "7871a8b0922d866187a4a1aa8d8a2537d13fb65eadb307045fa827289a9ad9ac",
+  "stdout": "who they are:\n  accept tells the client 1\n  in so many bytes 16\n  the server is where the listener is 1\n  the other one's address, with room for 16 bytes 0\n    its length 16\n  for 32 0\n    its length 16\n  for 5 0\n    its length 16\n  for none 0\n    its length 16\n  for -1 -22\n    its length -1\n  nothing is mapped there -14\n  a new socket's other one -107\n  a listener's -107\nan accept that can't write the address:\n  accept -14\n  poll at the client 8197\n  poll at the listener 0\n  another accept -11\n  a descriptor is lost 0\na length of -1:\n  accept -22\n  poll at the client 8197\nwhat an accepted one has from its listener:\n  the listener's flags 2050\n  accept:\n    its flags 2\n    closes at an exec 0\n    SO_KEEPALIVE 1\n    SO_REUSEADDR 1\n    TCP_NODELAY 1\n    SO_ACCEPTCONN 0\n    it breaks off 8221\n  accept4 with nothing:\n    its flags 2\n    closes at an exec 0\n    SO_KEEPALIVE 1\n    SO_REUSEADDR 1\n    TCP_NODELAY 1\n    SO_ACCEPTCONN 0\n    it breaks off 8221\n  accept4 with both:\n    its flags 2050\n    closes at an exec 1\n    SO_KEEPALIVE 1\n    SO_REUSEADDR 1\n    TCP_NODELAY 1\n    SO_ACCEPTCONN 0\n    it breaks off 8221\n  what they say about themselves:\n    SO_ACCEPTCONN 1\n    SO_TYPE 1\n    SO_DOMAIN 2\n    SO_PROTOCOL 6\nbytes come in other pieces than they were sent:\n  sent 3\n  sent 4\n  sent 2\n    it begins with 97\n  looks at 20 9\n    it begins with 97\n  takes 2 2\n    it begins with 99\n  looks at 1 1\n    it begins with 99\n  takes none 0\n    it begins with 99\n  takes 20 7\n    it begins with 99\n  and then -11\n    it begins with 99\n  looks at what isn't there -11\n  sends none 0\n  nothing comes of that 4\n  read and write, and several places at once:\n    writev 9\n    readv 9\n    the same 1\n    write 4\n    read 4\n    the same 1\n  places that aren't there:\n    send -14\n    sent 4\n    receive -14\n    they are still there 4\n  bytes that go unseen:\n    sent 6\n    received 4\n    written 0\n    left 2\nmore than fits, there and back:\n  so many pieces 1024\n  another one than was sent 0\n  and then 0\n  poll 8213\nit waits for 8, and 5 come before the end:\n  looks 5\n  takes 5\n  again 0\n  looks 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4cca6e15957c747ef88590a140858c007ce3d17873ab89edd6f74b879797df6d",
+    "noticed": [
+      23,
+      25,
+      29,
+      57,
+      63,
+      64,
+      65,
+      66,
+      73,
+      198,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210,
+      220,
+      242,
+      260
+    ],
+    "unnoticed": []
+  }
+}

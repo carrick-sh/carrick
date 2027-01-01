@@ -11,12 +11,12 @@ use crate::{
     load::Steps,
     node::{NodeEnd, Place},
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, find, may, path_of, place_of, walk_end,
-        way_to, what_is,
+        Found, Last, Path, There, Wanted, Wants, Who, find, find_there, may, path_of, place_of,
+        walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{FileEnd, Kind, Writable};
+use carrick_files::{Data, FileEnd, Kind, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
@@ -151,6 +151,10 @@ fn opened<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
     let kind = found.there.as_ref().map(|there| there.attr.kind);
+    // Nobody has written yet how a program makes a file.
+    if found.makes_files && makes_one(how, kind) && !wrong!(ANewFileIsOnlyMissing) {
+        return Err(Early::Unwritten);
+    }
     let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
     let there = found.there()?;
     #[cfg(carrick_planted)]
@@ -168,7 +172,7 @@ fn opened<S: Sys, C: Cpu>(
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
                 Kind::File => {
-                    if there.place.is_made() {
+                    if there.place.data() == Data::AsAText {
                         What::File(
                             there.place,
                             Reads::Text(Mutex::new(TextState {
@@ -193,6 +197,13 @@ fn opened<S: Sys, C: Cpu>(
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
     Ok(open)
+}
+fn makes_one(how: How, there: Option<Kind>) -> bool {
+    match how {
+        How::Place { .. } => false,
+        How::File { make, .. } => make.is_some() && there.is_none(),
+        How::Nameless { .. } => true,
+    }
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
@@ -302,8 +313,8 @@ pub(crate) fn chdir<S: Sys>(
     args: ChdirArgs,
 ) -> Result<(), Early> {
     let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
-    let found = find(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
-    goes_into(cx, me, found.there()?)
+    let there = find_there(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
+    goes_into(cx, me, there)
 }
 arguments! {
     pub(crate) struct FchdirArgs { fd: Fd | EBADF }
@@ -354,9 +365,9 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let location = me.process.paths.now(&mut cx.at);
-    let mounts = me.process.paths.mounts();
+    let mounts = me.process.paths.mounts(&mut cx.at);
     let way =
-        way_to(&mut Steps::new(cx, me), mounts, location).map_err(|why| walk_end(cx, me, why))?;
+        way_to(&mut Steps::new(cx, me), &mounts, location).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }

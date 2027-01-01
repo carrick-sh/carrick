@@ -5,6 +5,7 @@
 
 mod collections;
 mod counts;
+mod file;
 mod frames;
 mod free_list;
 mod heap;
@@ -27,6 +28,9 @@ mod tally;
 mod transfer;
 
 pub use collections::*;
+pub use file::{
+    Cut, CutEnd, Maps, NextBytes, NextPiece, Piece, TreeRoom, WriteAt, WriteEnd, Written,
+};
 pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
@@ -75,7 +79,7 @@ pub trait Sys: Platform {
     /// The running thread is in the middle of something long, such as a change of a gigabyte. This CPU does what others want of
     /// it, and then it's their turn. It may be another CPU on which this one goes on.
     ///
-    /// Whoever calls it may have the `change` of its space, and nothing else that others wait for. So first the pages go that every
+    /// Whoever calls it may have the `change` of its space, or the turn of a file that it writes, and nothing else that others wait for. So first the pages go that every
     /// CPU has let go of, and not after the wait. It says nothing of a kill: whoever goes on looks for one.
     fn pauses(at: &mut At<'_, ChangeL>);
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
