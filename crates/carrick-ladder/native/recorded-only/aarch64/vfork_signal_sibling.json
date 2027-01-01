@@ -1,7 +1,7 @@
 {
   "program": "vfork_signal_sibling",
   "arch": "aarch64",
-  "program_sha256": "8ed668a59b2662bbe5a553c385b6d041b84148c0a02a97ee57ff99603d74fd65",
+  "program_sha256": "e4b1c3826a5998d5cbbc77031454f199ec8451f17377c30cdb9841dd8d8958e5",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,22 +18,27 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2df2642afcb26b507b1d1b7223d99e33728774ed623975111642dccea851b2eb",
+    "by_sha256": "ae763daa55ce81aed3f362b3402f4461a74a632df313bce94da97c63d837ae07",
     "noticed": [
-      59,
+      56,
+      63,
       64,
-      73,
-      98,
       129,
       131,
       133,
       134,
+      135,
       172,
       178,
       220,
       222,
       260
     ],
-    "unnoticed": []
+    "unnoticed": [
+      57
+    ],
+    "sometimes": [
+      98
+    ]
   }
 }
