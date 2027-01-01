@@ -125,17 +125,27 @@ impl<S: Sys> Ways<S> {
         at: &mut At<'_, H>,
         client: &OneLife<S>,
         room: Pages,
-        [first, second]: [By<'_, S>; 2],
+        by: [By<'_, S>; 2],
     ) -> Result<Parts<S>, TakeError> {
-        let list = |at: &mut At<'_, H>, by: &By<'_, S>| {
-            ItsList::new(at, room, Pieces::Any, by.bytes.clone())
-        };
-        Ok(Parts {
-            lists: [list(at, &first)?, list(at, &second)?],
-            faces: Each(client.clone(), self.faces.connected(at)?),
-            shares: [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF)),
+        let faces = Each(client.clone(), self.faces.connected(at)?);
+        let shares = by
+            .each_ref()
+            .map(|by| Purse::also(by.itself, Way::<S>::HALF));
+        lists(at, room, &by).map(|lists| Parts {
+            lists,
+            faces,
+            shares,
         })
     }
+}
+fn lists<S: Sys, H: MayAllocate>(
+    at: &mut At<'_, H>,
+    room: Pages,
+    [first, second]: &[By<'_, S>; 2],
+) -> Result<[ItsList<S>; 2], TakeError> {
+    let first = ItsList::new(at, room, Pieces::Any, first.bytes.clone())?;
+    let second = ItsList::new(at, room, Pieces::Any, second.bytes.clone())?;
+    Ok([first, second])
 }
 
 /// All of a new [`Way`] that memory may be missing for. It's small.
