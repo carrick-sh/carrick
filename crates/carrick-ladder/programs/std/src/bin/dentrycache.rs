@@ -36,11 +36,7 @@ fn stat_full(path: &str) -> Result<libc::stat, i32> {
     let c = CString::new(path).unwrap();
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::stat(c.as_ptr(), &mut st) };
-    if rc == 0 {
-        Ok(st)
-    } else {
-        Err(errno())
-    }
+    if rc == 0 { Ok(st) } else { Err(errno()) }
 }
 
 fn lstat_mode(path: &str) -> Result<u32, i32> {
@@ -127,14 +123,20 @@ fn main() {
         Ok((mode, size)) => {
             println!("link1_stat_ok=true");
             println!("link1_stat_size={size}");
-            println!("link1_stat_is_reg={}", (mode & libc::S_IFMT as u32) == libc::S_IFREG as u32);
+            println!(
+                "link1_stat_is_reg={}",
+                (mode & libc::S_IFMT as u32) == libc::S_IFREG as u32
+            );
         }
         Err(e) => println!("link1_stat_ok=ERR:{e}"),
     }
 
     match lstat_mode(&link1) {
         Ok(mode) => {
-            println!("link1_lstat_is_lnk={}", (mode & libc::S_IFMT as u32) == libc::S_IFLNK as u32);
+            println!(
+                "link1_lstat_is_lnk={}",
+                (mode & libc::S_IFMT as u32) == libc::S_IFLNK as u32
+            );
         }
         Err(e) => println!("link1_lstat_is_lnk=ERR:{e}"),
     }
@@ -144,7 +146,10 @@ fn main() {
         Ok((mode, size)) => {
             println!("link3_stat_ok=true");
             println!("link3_stat_size={size}");
-            println!("link3_stat_is_reg={}", (mode & libc::S_IFMT as u32) == libc::S_IFREG as u32);
+            println!(
+                "link3_stat_is_reg={}",
+                (mode & libc::S_IFMT as u32) == libc::S_IFREG as u32
+            );
         }
         Err(e) => println!("link3_stat_ok=ERR:{e}"),
     }
@@ -166,7 +171,10 @@ fn main() {
         let mut f = File::create(&to_unlink).expect("create to_unlink");
         f.write_all(b"temp").expect("write temp");
     }
-    println!("to_unlink_stat_before={}", stat_mode_and_size(&to_unlink).is_ok());
+    println!(
+        "to_unlink_stat_before={}",
+        stat_mode_and_size(&to_unlink).is_ok()
+    );
     let c_to_unlink = CString::new(to_unlink.clone()).unwrap();
     let unlinked = unsafe { libc::unlink(c_to_unlink.as_ptr()) };
     println!("unlink_rc_ok={}", unlinked == 0);
@@ -177,12 +185,18 @@ fn main() {
 
     // 6. Create after negative hit
     let created_later = format!("{dir}/created_later");
-    println!("created_later_stat_before_enoent={}", stat_mode_and_size(&created_later) == Err(libc::ENOENT));
+    println!(
+        "created_later_stat_before_enoent={}",
+        stat_mode_and_size(&created_later) == Err(libc::ENOENT)
+    );
     {
         let mut f = File::create(&created_later).expect("create created_later");
         f.write_all(b"data").expect("write data");
     }
-    println!("created_later_stat_after_ok={}", stat_mode_and_size(&created_later).is_ok());
+    println!(
+        "created_later_stat_after_ok={}",
+        stat_mode_and_size(&created_later).is_ok()
+    );
 
     // 7. Mkdir / Rmdir directory generation bump and cache invalidation
     let subdir = format!("{dir}/subdir");
@@ -190,12 +204,18 @@ fn main() {
     let mk_rc = unsafe { libc::mkdir(c_subdir.as_ptr(), 0o755) };
     println!("mkdir_ok={}", mk_rc == 0);
     match stat_mode_and_size(&subdir) {
-        Ok((mode, _)) => println!("subdir_is_dir={}", (mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32),
+        Ok((mode, _)) => println!(
+            "subdir_is_dir={}",
+            (mode & libc::S_IFMT as u32) == libc::S_IFDIR as u32
+        ),
         Err(e) => println!("subdir_is_dir=ERR:{e}"),
     }
 
     let child = format!("{subdir}/child");
-    println!("child_stat_before_enoent={}", stat_mode_and_size(&child) == Err(libc::ENOENT));
+    println!(
+        "child_stat_before_enoent={}",
+        stat_mode_and_size(&child) == Err(libc::ENOENT)
+    );
     {
         let mut f = File::create(&child).expect("create child");
         f.write_all(b"c").expect("write child");
@@ -217,7 +237,10 @@ fn main() {
         let mut f = File::create(&rename_src).expect("create rename_src");
         f.write_all(b"move").expect("write move");
     }
-    println!("rename_src_stat_before={}", stat_mode_and_size(&rename_src).is_ok());
+    println!(
+        "rename_src_stat_before={}",
+        stat_mode_and_size(&rename_src).is_ok()
+    );
     let c_src = CString::new(rename_src.clone()).unwrap();
     let c_dst = CString::new(rename_dst.clone()).unwrap();
     let rn_rc = unsafe { libc::rename(c_src.as_ptr(), c_dst.as_ptr()) };
@@ -226,7 +249,10 @@ fn main() {
         Ok(_) => println!("rename_old_stat_errno=0"),
         Err(e) => println!("rename_old_stat_errno={e}"),
     }
-    println!("rename_new_stat_ok={}", stat_mode_and_size(&rename_dst).is_ok());
+    println!(
+        "rename_new_stat_ok={}",
+        stat_mode_and_size(&rename_dst).is_ok()
+    );
 
     // 9. Chmod metadata update
     let c_target1 = CString::new(target1.clone()).unwrap();
@@ -269,7 +295,11 @@ fn main() {
     let mut buf = [0u8; 128];
     let c_link1 = CString::new(link1.clone()).unwrap();
     let rl_n = unsafe {
-        libc::readlink(c_link1.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+        libc::readlink(
+            c_link1.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+        )
     };
     if rl_n > 0 {
         let s = String::from_utf8_lossy(&buf[..rl_n as usize]);
@@ -279,7 +309,11 @@ fn main() {
     }
 
     let rl_reg = unsafe {
-        libc::readlink(c_target1.as_ptr(), buf.as_mut_ptr() as *mut libc::c_char, buf.len())
+        libc::readlink(
+            c_target1.as_ptr(),
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+        )
     };
     if rl_reg < 0 {
         println!("readlink_reg_errno={}", errno());
