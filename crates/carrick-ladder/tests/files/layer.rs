@@ -2,8 +2,9 @@
 //! Here is what the image hasn't: who keeps a file, names that come and go, and what may not stay behind. What only some orders of two CPUs break is in the
 //! model of `carrick-files`.
 use super::{
-    ABOUT, Cx, Node, at as path, folder_of_links, here, in_the_kernel, memory, one_of_each, packed,
-    root_of,
+    ABOUT, Cx, Node, at as path, folder_of_links, here, in_the_kernel,
+    memory::{self, makes_links},
+    one_of_each, packed, root_of,
 };
 use carrick_files::{
     Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
@@ -578,6 +579,16 @@ fn names_come_and_go_in_a_layer() {
             let file = cx.go(other, "a/file");
             assert_eq!(cx.look_at(&file, 0, 99).expect("a file"), b"some bytes")
         }
+    })
+}
+/// The same as in a tree in memory.
+#[test]
+fn a_link_leads_somewhere() {
+    in_the_kernel("layer::a_link_leads_somewhere", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let image = root_of(&packed(one_of_each));
+        let root = layer(cx, &image, by.clone()).expect("nobody changes an image");
+        makes_links(cx, root, &by)
     })
 }
 /// A file of the image has two names, and one of them goes. It's the same file by the other one, and says that it has one name now.

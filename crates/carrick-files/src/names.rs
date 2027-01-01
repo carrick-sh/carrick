@@ -70,6 +70,15 @@ pub enum Inside<S: Sys> {
     /// A link leads somewhere, and always there.
     Way(Ref<Way<S>>),
 }
+impl<S: Sys> Clone for Inside<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Inside::Nothing => Inside::Nothing,
+            Inside::Bytes(bytes) => Inside::Bytes(bytes.clone()),
+            Inside::Way(way) => Inside::Way(way.clone()),
+        }
+    }
+}
 /// Where a link leads.
 pub struct Way<S: Sys> {
     pub way: Bytes<S>,

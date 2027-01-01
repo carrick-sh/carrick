@@ -372,6 +372,26 @@ fn data<S: Sys>(of: &Which) -> Result<&Ref<MemObject<S>>, FileEnd> {
 fn folder_to_change<S: Sys>(of: &Which) -> Result<&File<S>, ChangeEnd> {
     folder(of).map_err(|_| ChangeEnd::NoFolder)
 }
+/// Where a new link will lead. It comes before each hold, as all memory does.
+///
+/// Bare: only programs know what it means.
+#[inline(never)]
+pub(crate) fn way_to<S: Sys>(
+    at: &mut At<'_, PositionL>,
+    (ways, purse): (&'static Pool<Way<S>>, &Ref<Purse<S>>),
+    way: &[u8],
+) -> Result<Inside<S>, ChangeEnd> {
+    let fits = (1..=LONGEST_TARGET).contains(&way.len()) && !way.contains(&0);
+    if !fits && !wrong!(ALinkLeadsAnywhere) {
+        return Err(ChangeEnd::NotThisKind);
+    }
+    let all = size_of::<Way<S>>().saturating_add(way.len());
+    let its = Way {
+        way: Bytes::new(at, way)?,
+        _share: (!wrong!(AWayCountsNothing)).then(|| Purse::also(purse, all)),
+    };
+    Ok(Inside::Way(Ref::new(at, ways, its)?))
+}
 impl<S: Sys> MemoryTree<S> {
     fn aim<'a>(&self, what: What<'a>) -> Result<Aim<'a, LongName<S>>, ChangeEnd> {
         Ok(match what {
@@ -387,22 +407,6 @@ impl<S: Sys> MemoryTree<S> {
         let wanted = (self.wanted(name), self.names_by.1);
         LongName::new(at, self.called, &self.purse, wanted)
     }
-    /// Where a link will lead. It comes before each hold too.
-    ///
-    /// Bare: only programs know what it means.
-    #[inline(never)]
-    fn way(&self, at: &mut At<'_, PositionL>, way: &[u8]) -> Result<Inside<S>, ChangeEnd> {
-        let fits = (1..=LONGEST_TARGET).contains(&way.len()) && !way.contains(&0);
-        if !fits && !wrong!(ALinkLeadsAnywhere) {
-            return Err(ChangeEnd::NotThisKind);
-        }
-        let all = size_of::<Way<S>>().saturating_add(way.len());
-        let its = Way {
-            way: Bytes::new(at, way)?,
-            _share: (!wrong!(AWayCountsNothing)).then(|| Purse::also(&self.purse, all)),
-        };
-        Ok(Inside::Way(Ref::new(at, self.ways, its)?))
-    }
     /// What is in something new.
     #[inline(never)]
     fn inside(
@@ -415,7 +419,7 @@ impl<S: Sys> MemoryTree<S> {
                 let by = Some(&self.by).filter(|_| !wrong!(ATreesBytesCountForNobody));
                 Inside::Bytes(MemObject::of_bytes(at, self.room.clone(), by)?)
             }
-            NewKind::Link(way) => self.way(at, way)?,
+            NewKind::Link(way) => way_to(at, (self.ways, &self.purse), way)?,
             NewKind::Folder | NewKind::Special => Inside::Nothing,
         })
     }

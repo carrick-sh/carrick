@@ -617,58 +617,62 @@ fn a_link_leads_somewhere() {
     in_the_kernel("memory::a_link_leads_somewhere", |cx| {
         let by = Tally::new(cx.at).expect("there is memory");
         let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
-        let most = [b'x'; LONGEST_TARGET];
-        let ways: [(&str, &[u8]); 3] = [("short", b"a"), ("up", b"../b/"), ("long", &most)];
-        for (called, way) in ways {
-            let link = cx.has(&root, called, NewKind::Link(way));
-            let attr = cx.attr(&link).expect("it's there");
-            assert_eq!(attr.kind, Kind::Link);
-            assert_eq!(attr.links, 1);
-            assert_eq!(attr.size, way.len() as u64, "a link's size");
-            let found = cx.go(&root, called);
-            assert!(found.same(&link));
-            let target = cx.target(&found).expect("it's a link");
-            assert_eq!(&*target, way, "where a link leads");
-            let inside = cx.lookup(&link, b"x");
-            assert!(matches!(inside, Err(FileEnd::OtherKind)));
-        }
-        let taken = cx.makes(&root, "up", NewKind::Link(b"elsewhere"));
-        let Ok(Made::There(there)) = taken else {
-            panic!("the name is taken")
-        };
-        assert_eq!(&*cx.target(&there).expect("it's a link"), b"../b/");
-        let file = cx.file(&root, "file");
-        let of_a_file = cx.target(&file);
-        assert!(matches!(of_a_file, Err(FileEnd::OtherKind)));
-        for way in [&b""[..], b"a\0b", &[b'x'; LONGEST_TARGET + 1]] {
-            let link = cx.makes(&root, "wrong", NewKind::Link(way));
-            assert!(
-                matches!(link, Err(ChangeEnd::NotThisKind)),
-                "no link leads there"
-            );
-        }
-        drop((file, there));
-        cx.settles();
-        let before = by.held().0;
-        let names = ["1", "2", "3", "4"];
-        for name in names {
-            drop(cx.has(&root, name, NewKind::Link(&most)))
-        }
-        cx.settles();
-        let held = by.held().0;
-        assert!(
-            held >= before + 3,
-            "whose memory a link's way is: {before} pages, and {held}"
-        );
-        for name in names {
-            cx.removes(&root, Some(name)).expect("it's there")
-        }
-        cx.settles();
-        assert_eq!(by.held().0, before, "the links have gone");
-        drop(root);
-        cx.settles();
-        assert_eq!(by.held().0, 0, "the tree has gone")
+        makes_links(cx, root, &by)
     })
+}
+/// In a new tree, or in a new layer over an image.
+pub fn makes_links(cx: &mut Cx<'_, '_, '_>, root: Node, by: &Tally<Fake>) {
+    let most = [b'x'; LONGEST_TARGET];
+    let ways: [(&str, &[u8]); 3] = [("short", b"a"), ("up", b"../b/"), ("long", &most)];
+    for (called, way) in ways {
+        let link = cx.has(&root, called, NewKind::Link(way));
+        let attr = cx.attr(&link).expect("it's there");
+        assert_eq!(attr.kind, Kind::Link);
+        assert_eq!(attr.links, 1);
+        assert_eq!(attr.size, way.len() as u64, "a link's size");
+        let found = cx.go(&root, called);
+        assert!(found.same(&link));
+        let target = cx.target(&found).expect("it's a link");
+        assert_eq!(&*target, way, "where a link leads");
+        let inside = cx.lookup(&link, b"x");
+        assert!(matches!(inside, Err(FileEnd::OtherKind)));
+    }
+    let taken = cx.makes(&root, "up", NewKind::Link(b"elsewhere"));
+    let Ok(Made::There(there)) = taken else {
+        panic!("the name is taken")
+    };
+    assert_eq!(&*cx.target(&there).expect("it's a link"), b"../b/");
+    let file = cx.file(&root, "file");
+    let of_a_file = cx.target(&file);
+    assert!(matches!(of_a_file, Err(FileEnd::OtherKind)));
+    for way in [&b""[..], b"a\0b", &[b'x'; LONGEST_TARGET + 1]] {
+        let link = cx.makes(&root, "wrong", NewKind::Link(way));
+        assert!(
+            matches!(link, Err(ChangeEnd::NotThisKind)),
+            "no link leads there"
+        );
+    }
+    drop((file, there));
+    cx.settles();
+    let before = by.held().0;
+    let names = ["1", "2", "3", "4"];
+    for name in names {
+        drop(cx.has(&root, name, NewKind::Link(&most)))
+    }
+    cx.settles();
+    let held = by.held().0;
+    assert!(
+        held >= before + 3,
+        "whose memory a link's way is: {before} pages, and {held}"
+    );
+    for name in names {
+        cx.removes(&root, Some(name)).expect("it's there")
+    }
+    cx.settles();
+    assert_eq!(by.held().0, before, "the links have gone");
+    drop(root);
+    cx.settles();
+    assert_eq!(by.held().0, 0, "the tree has gone")
 }
 /// One file has several names, in several folders. It goes with the last of them, and with whoever has it open.
 #[test]

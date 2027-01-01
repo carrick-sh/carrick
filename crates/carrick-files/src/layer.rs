@@ -1,6 +1,6 @@
 //! A container's root: a layer over a tree that nobody changes (plan of 6.6 on #5819). Each container has its own, and together they have one tree below.
 //!
-//! **Files and folders can be made and removed.** What a file has in it isn't built yet, so a new one is empty, and every other change is
+//! **Files, folders and links can be made and removed, and a file can be written.** Every other change is still
 //! [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
 //! **A look-up gives a number:** the one that the tree below has for a file, or a new one above all of those. It takes no memory and leaves nothing.
@@ -13,8 +13,10 @@ use crate::{
     Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes, RowNr,
     SameNames, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
     Whose, WriteEnd, WriteTo, Written,
-    memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, writes},
-    names::{Begins, NO_ENTRY, Was},
+    memory::{
+        FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
+    },
+    names::{Begins, Inside, NO_ENTRY, Was, Way},
     over::{
         self, Above, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets,
         Wants,
@@ -40,19 +42,31 @@ impl<S: Sys> Under<S> {
         must(self.0.frozen(), "a layer lies over what never changes")
     }
 }
-impl<S: Sys> over::ItsBytes for Ref<MemObject<S>> {
+impl<S: Sys> over::ItsBytes for Inside<S> {
     fn length_at_a_glance(&self) -> u64 {
-        MemObject::length_at_a_glance(self)
+        match self {
+            Inside::Nothing => 0,
+            Inside::Bytes(bytes) => bytes.length_at_a_glance(),
+            Inside::Way(_) if wrong!(ANewLinkHasNoSize) => 0,
+            Inside::Way(way) => way.way.len() as u64,
+        }
     }
     fn mapped(&self) -> Mapped {
-        match self.is_mapped() {
-            Maps::Somebody => Mapped::Yes,
-            Maps::Nobody => Mapped::No,
+        match self {
+            Inside::Bytes(bytes) if bytes.is_mapped() == Maps::Somebody => Mapped::Yes,
+            Inside::Bytes(_) | Inside::Nothing | Inside::Way(_) => Mapped::No,
         }
     }
 }
+/// Only a file can be read, written, cut and mapped.
+fn object_of<S: Sys>(inside: Inside<S>) -> Result<Ref<MemObject<S>>, FileEnd> {
+    match inside {
+        Inside::Bytes(bytes) => Ok(bytes),
+        Inside::Nothing | Inside::Way(_) => Err(FileEnd::OtherKind),
+    }
+}
 impl<S: Sys> Below for Under<S> {
-    type Bytes = Ref<MemObject<S>>;
+    type Bytes = Inside<S>;
     fn free_numbers(&self) -> Found {
         self.frozen().free_numbers()
     }
@@ -92,6 +106,7 @@ pub struct Layers<S: Sys> {
     names: Pool<Portions<ItsNames<S>, S>>,
     parts: Parts<LongName<S>, Under<S>, S>,
     called: Pool<ItsBytes<S>>,
+    ways: Pool<Way<S>>,
     purses: Pool<Purse<S>>,
 }
 impl<S: Sys> Layers<S> {
@@ -114,6 +129,7 @@ impl<S: Sys> Layers<S> {
             names: Pool::new::<S>(),
             parts: Parts::new(),
             called: Pool::new::<S>(),
+            ways: Pool::new::<S>(),
             purses: Pool::new::<S>(),
         }
     }
@@ -139,6 +155,7 @@ impl<S: Sys> Layers<S> {
             id: new.id,
             names,
             called: &self.called,
+            ways: &self.ways,
             purse,
             room,
             by: new.by,
@@ -168,6 +185,7 @@ struct Layer<S: Sys> {
     id: TreeId,
     names: Names<LongName<S>, Under<S>, S>,
     called: &'static Pool<ItsBytes<S>>,
+    ways: &'static Pool<Way<S>>,
     purse: Ref<Purse<S>>,
     /// The pages of its files.
     room: Ref<TreeRoom<S>>,
@@ -216,7 +234,7 @@ fn has(of: &Which) -> Has {
 /// Bare: a file's length in bytes.
 type CutTo<'a, 'b> = (u64, &'a mut LookAtCut<'b>);
 /// How it begins, and the bytes of a file.
-type NewNode<'a, S> = (&'a mut Begins, Option<Ref<MemObject<S>>>);
+type NewNode<'a, S> = (&'a mut Begins, Option<Inside<S>>);
 /// A page of a copy. The file's bytes go there from the tree below.
 struct Into<'a> {
     to: Racy<'a>,
@@ -441,7 +459,7 @@ impl<S: Sys> Layer<S> {
         (of, mut cut): (&Which, Option<CutTo<'_, '_>>),
         times: (Sets, &SaysTimes<'_>),
         until: Until,
-    ) -> Result<Came<Ref<MemObject<S>>>, ChangeEnd> {
+    ) -> Result<Came<Inside<S>>, ChangeEnd> {
         let (_, keeper) = must(keeper::<S>(of), "whoever changes a file has it open");
         let file = keeper.file();
         let below = self.attr_below(at, by, file, until)?;
@@ -453,7 +471,8 @@ impl<S: Sys> Layer<S> {
         let copies = &mut |at: &mut At<'_, NameL>| {
             let which = must(self.is_below(file), "one of the layer's own has its bytes");
             let size = must(below.as_ref(), "it's below").size;
-            self.copies(at, by.me, (&which, size), cut.as_mut(), until)
+            let copy = self.copies(at, by.me, (&which, size), cut.as_mut(), until)?;
+            Ok::<_, ChangeEnd>(Inside::Bytes(copy))
         };
         let its = (file, below.as_ref());
         (self.names).gets_its_own(at, by.me, its, times, until, copies)
@@ -749,6 +768,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             makes: Makes {
                 files: true,
                 folders: true,
+                links: true,
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
@@ -899,7 +919,6 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<Mark, FileEnd> {
         self.names.last_mark(at, nr::<S>(folder))
     }
-    /// Only the tree below has links.
     fn target(
         &self,
         at: &mut At<'_, PositionL>,
@@ -907,8 +926,14 @@ impl<S: Sys> Tree<S> for Layer<S> {
         of: &Which,
         until: Until,
     ) -> Result<Bytes<S>, FileEnd> {
-        let which = self.is_below(nr::<S>(of)).ok_or(FileEnd::OtherKind)?;
-        self.below().target(at, by, &which, until)
+        let file = nr::<S>(of);
+        if let Some(which) = self.is_below(file) {
+            return self.below().target(at, by, &which, until);
+        }
+        match self.names.bytes(at, file) {
+            Some(Inside::Way(way)) => Ok(Bytes::new(at, &way.way)?),
+            Some(Inside::Bytes(_) | Inside::Nothing) | None => Err(FileEnd::OtherKind),
+        }
     }
     /// A new file has nothing yet.
     fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
@@ -932,6 +957,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<usize, ReadEnd> {
         let file = nr::<S>(of);
         if let Some(bytes) = self.names.bytes(at, file) {
+            let bytes = object_of(bytes)?;
             return reads(&bytes, at, me, (from, to));
         }
         let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
@@ -950,7 +976,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
         if let Some(bytes) = self.names.bytes(at, file)
             && !wrong!(AMappingTakesTheImagesPages)
         {
-            return Ok(bytes);
+            return Ok(object_of(bytes)?);
         }
         let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
         let object = self.below().object(at, by, &which, MayWrite::No, until)?;
@@ -989,6 +1015,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             bytes,
             "somebody writes to a file that nobody has opened for writing",
         );
+        let bytes = object_of(bytes).map_err(ChangeEnd::from)?;
         let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
         writes(&bytes, at, by.me, (to, from), until, &stamps)
     }
@@ -1007,6 +1034,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
         match self.gets_its_own(at, by, (of, cut), sets, until)? {
             Came::Now => Ok(()),
             Came::Before(bytes) => {
+                let bytes = object_of(bytes)?;
                 let file = nr::<S>(of);
                 let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
                 cuts(&bytes, at, by.me, (to, times), until, look, &stamps)
@@ -1049,7 +1077,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let kind = match new.kind {
             NewKind::File => Kind::File,
             NewKind::Folder => Kind::Folder,
-            NewKind::Link(_) | NewKind::Special => return Err(ChangeEnd::NotThisKind),
+            NewKind::Link(_) => Kind::Link,
+            NewKind::Special => return Err(ChangeEnd::NotThisKind),
         };
         let asked = self.asks_to_change(at, by, (nr::<S>(folder), new.name), until)?;
         let mut begins = Begins {
@@ -1058,9 +1087,13 @@ impl<S: Sys> Tree<S> for Layer<S> {
             owner: new.owner,
             stamps: new.stamps,
         };
-        let bytes = match kind {
-            Kind::File => Some(MemObject::of_bytes(at, self.room.clone(), self.whose())?),
-            Kind::Folder | Kind::Link | Kind::Special => None,
+        let bytes = match new.kind {
+            NewKind::File => {
+                let bytes = MemObject::of_bytes(at, self.room.clone(), self.whose())?;
+                Some(Inside::Bytes(bytes))
+            }
+            NewKind::Link(way) => Some(way_to(at, (self.ways, &self.purse), way)?),
+            NewKind::Folder | NewKind::Special => None,
         };
         self.makes(at, &asked, ((&mut begins, bytes), by.whose), look)
     }

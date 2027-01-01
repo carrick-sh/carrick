@@ -124,8 +124,10 @@ carrick_wire::mistakes! {
     AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
-    /// A link in a tree in memory says that it's empty.
-    ANewLinkHasNoSize => ["carrick-ladder memory::a_link_leads_somewhere" says "a link's size"];
+    /// A link in a tree in memory or in a layer says that it's empty.
+    ANewLinkHasNoSize => [
+        "carrick-ladder memory::a_link_leads_somewhere" says "a link's size",
+        "carrick-ladder layer::a_link_leads_somewhere" says "a link's size"];
     /// A link may lead to nothing at all, and its way may be longer than any program can read.
     ALinkLeadsAnywhere => ["carrick-ladder memory::a_link_leads_somewhere" says "no link leads there"];
     /// A file gets one more name, and says that it has as many as before. Its first name that goes takes it away.
