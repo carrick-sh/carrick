@@ -118,6 +118,16 @@ carrick_wire::mistakes! {
     ACutSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look at a cut sees"];
     /// The host brings what lies behind a file in its image, and nobody has asked for it.
     AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
+    /// Somebody copies from a file's end on. Nothing comes, and the other file has a new time.
+    ACopyOfNothingSetsTheTimes => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "the time after a copy of nothing"];
+    /// A copy takes the same bytes of the other file for each page.
+    ACopyReadsOnePlace => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "up to the end"];
+    /// The file that is copied can't be read, and whoever copies it hears that it's empty.
+    ADamagedFileIsAnEmptyOne => ["carrick-ladder shelf::a_copy_hears_of_damage" says "nothing of it can be read"];
+    /// The same for what has no bytes at all.
+    AFolderIsCopiedAsAnEmptyFile => ["carrick-ladder bytes::a_copy_says_which_file_is_at_fault" says "a folder has no bytes"];
+    /// Somebody copies a file of an image, and the host hears of no page before it's touched.
+    ACopyTellsTheHostNothing => ["carrick-ladder objects::soon::a_copy_says_what_it_will_read" says "the stretches of a copy"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// Nobody asks how many files a tree may have.

@@ -1,6 +1,6 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Gives, IfThere, Keeps, Lasts, Link, Look,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Data, Gives, IfThere, Keeps, Lasts, Link, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
     OwnerBytes, SaysTimes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd,
     WriteTo, Written,
@@ -722,6 +722,54 @@ impl<S: Sys> Node<S> {
         crate::later::wait(at, by.me, crate::later::Op::Write, until).map_err(ChangeEnd::File)?;
         self.ask_its_tree(|tree, which| tree.write(&mut at.lend(), by, which, to, from, until))
     }
+    /// Copies bytes out of another file into this one, in this one's turn, and says how much is in. Less than was asked for is in if the other file ends
+    /// before, or if something came in the way. An error only if nothing is in. The two may be one file. Each byte is copied once.
+    ///
+    /// The other one's turn nobody asks for. So it may change meanwhile, and a copy to a file's own end goes on through what it has just written.
+    ///
+    /// What begins at the other file's end or behind it writes nothing, and then the times stay as they are, as on Linux.
+    pub fn copies(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        to: WriteTo<'_>,
+        from: Part<'_, S>,
+        until: Until,
+    ) -> Result<Written, CopyEnd> {
+        let Part {
+            file,
+            at: place,
+            len,
+        } = from;
+        let is = file.attr(at, by, until).map_err(CopyEnd::Source)?;
+        // A text belongs to whoever has the file open, and here nobody has.
+        let in_place = is.kind == Kind::File && file.can().data == Data::InPlace;
+        if !in_place && !wrong!(AFolderIsCopiedAsAnEmptyFile) {
+            return Err(CopyEnd::Source(FileEnd::OtherKind));
+        }
+        let left = if place >= is.size && !wrong!(ACopyOfNothingSetsTheTimes) {
+            0
+        } else {
+            len
+        };
+        if !wrong!(ACopyTellsTheHostNothing) {
+            file.wanted_soon(at, place, left)
+        }
+        let mut from = FromAFile {
+            file,
+            place,
+            left,
+            until,
+            failed: None,
+        };
+        let written = self.write(at, by, to, &mut from, until);
+        match (written, from.failed) {
+            (Ok(Written { count: 0, .. }), Some(why)) if !wrong!(ADamagedFileIsAnEmptyOne) => {
+                Err(CopyEnd::Source(why))
+            }
+            (written, _) => written.map_err(CopyEnd::Target),
+        }
+    }
     /// [`Tree::cut`].
     ///
     /// Bare: a file's length in bytes.
@@ -762,6 +810,100 @@ pub struct Target<'a, S: Sys> {
     pub name: Name<'a>,
     pub there: IfThere,
     pub stamps: Stamps,
+}
+
+/// Which bytes of a file.
+pub struct Part<'a, S: Sys> {
+    pub file: &'a Node<S>,
+    /// Bare: a place in the file.
+    pub at: u64,
+    /// Bare: a count of bytes. There may be fewer.
+    pub len: usize,
+}
+/// Why nothing has been copied.
+#[derive(Debug)]
+pub enum CopyEnd {
+    /// The file that is read.
+    Source(FileEnd),
+    /// The one that is written.
+    Target(WriteEnd),
+}
+/// A file's bytes, for a write to another one.
+struct FromAFile<'a, S: Sys> {
+    file: &'a Node<S>,
+    /// Bare: a place in the file.
+    place: u64,
+    /// Bare: a count of bytes.
+    left: usize,
+    until: Until,
+    /// Why it gives no more. A write only hears that there is no more.
+    failed: Option<FileEnd>,
+}
+impl<S: Sys> Gives<S> for FromAFile<'_, S> {
+    fn left(&self) -> usize {
+        self.left
+    }
+    fn gives(
+        &mut self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        let mut page = APage { to, done: 0 };
+        let read = (self.file).read_in_a_turn(at, me, self.place, &mut page, self.until);
+        let done = page.done;
+        self.left = self.left.saturating_sub(done);
+        if !wrong!(ACopyReadsOnePlace) {
+            self.place = self.place.saturating_add(done as u64)
+        }
+        match read {
+            Ok(_) => Ok(()),
+            Err(ReadEnd::Memory(why)) => Err(why),
+            Err(ReadEnd::File(why)) => {
+                self.failed = Some(why);
+                Ok(())
+            }
+        }
+    }
+}
+/// A part of a file's page, which gets another file's bytes.
+struct APage<'a, 'b> {
+    to: &'a Racy<'b>,
+    /// Bare: a count of bytes.
+    done: usize,
+}
+impl<'b> APage<'_, 'b> {
+    /// Where the next ones go.
+    ///
+    /// Bare: a count of bytes.
+    fn next(&mut self, len: usize) -> Racy<'b> {
+        let to = self.to.part(self.done, len);
+        self.done = self.done.saturating_add(len);
+        must(to, "a tree gives no more than was asked for")
+    }
+}
+impl<S: Sys> Takes<S> for APage<'_, '_> {
+    fn left(&self) -> usize {
+        self.to.len().saturating_sub(self.done)
+    }
+    fn takes(
+        &mut self,
+        _: &mut At<'_, SizeL>,
+        _: &Current<'_, S>,
+        bytes: &[u8],
+    ) -> Result<(), AccessError> {
+        self.next(bytes.len()).copy_from(bytes);
+        Ok(())
+    }
+    fn takes_racy(
+        &mut self,
+        _: &mut At<'_, SizeL>,
+        _: &Current<'_, S>,
+        bytes: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        bytes.move_to(&self.next(bytes.len()));
+        Ok(())
+    }
 }
 
 /// The kernel's own memory, for [`Node::look_at`].
