@@ -44,7 +44,8 @@ fn in_accept() {
     listener.close();
     say(b"  it sleeps on ", one.waits().into());
     let client = Tcp::new(0);
-    say(b"  a client comes all the same ", client.connect(at));
+    must(client.connect(at));
+    title(b"  a client comes all the same");
     let accepted = one.answer();
     say(b"  accept gives a socket ", (accepted >= 0).into());
     Tcp(must(accepted)).close();
@@ -53,7 +54,7 @@ fn in_accept() {
     title(b"another one ends its reading:");
     let listener = Tcp::listens(1);
     let one = InCall::new(ACCEPT4, [listener.0]);
-    say(b"  shutdown ", call(SHUTDOWN, [listener.0, SHUT_RD]));
+    must(call(SHUTDOWN, [listener.0, SHUT_RD]));
     say(b"  accept ", one.answer());
     listener.close()
 }
@@ -63,7 +64,7 @@ fn in_receive() {
     let one = receives(here);
     here.close();
     say(b"  it sleeps on ", one.waits().into());
-    say(b"  the other end sends ", there.sends(b"hello"));
+    must(there.sends(b"hello"));
     say(b"  recv ", one.answer());
     // Nobody has the socket any more. So now it closes, and everything is read.
     there.waits_for(RDHUP);

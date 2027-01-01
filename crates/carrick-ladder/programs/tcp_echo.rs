@@ -29,7 +29,7 @@ fn who_they_are() {
     title(b"who they are:");
     let listener = Tcp::listens(4);
     let client = Tcp::new(0);
-    say(b"  connect ", client.connect(listener.address()));
+    must(client.connect(listener.address()));
     let (mut from, mut len) = (Address::new(SOMEWHERE, 0), 16u32);
     let to = [listener.0, &raw mut from as u64, &raw mut len as u64, 0];
     let server = Tcp(must(call(ACCEPT4, to)));
@@ -287,17 +287,15 @@ fn a_lot() {
                 stop(b"  a write that waits has taken less ", 0)
             }
         }
-        must(call(SHUTDOWN, [here.0, SHUT_WR]));
         exit(0)
     }
-    let mut pieces = 0;
-    let mut wrong = 0;
-    loop {
+    let (mut pieces, mut wrong) = (0, 0);
+    while pieces < PIECES as i64 {
         let mut bytes = [0u8; PIECE];
         let to = [here.0, bytes.as_mut_ptr() as u64, PIECE as u64, MSG_WAITALL];
         let got = must(call(RECVFROM, to));
         if got == 0 {
-            break;
+            stop(b"  the end has come too early. Pieces: ", pieces)
         }
         if got != PIECE as u64 || bytes.iter().any(|byte| *byte != pieces as u8 ^ 0x5a) {
             wrong += 1
@@ -305,9 +303,12 @@ fn a_lot() {
         pieces += 1
     }
     ended(writer, 0);
+    must(call(SHUTDOWN, [here.0, SHUT_WR]));
     ended(child, 0);
     say(b"  so many pieces ", pieces);
     say(b"  another one than was sent ", wrong);
+    here.waits_for(RDHUP);
+    say(b"  and then ", here.takes());
     here.waits_for(0);
     say(b"  poll ", here.signs());
     here.close()

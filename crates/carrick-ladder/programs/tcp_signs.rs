@@ -225,9 +225,12 @@ fn room() {
     static mut PIECES: Memory<PIECE> = Memory([0; PIECE]);
     let bytes = &raw mut PIECES as u64;
     let [here, there] = Tcp::pair();
+    let is_full = Pipe::new();
     let child = fork();
     if child == 0 {
         here.close();
+        // It reads nothing before the writer has found no room. So that happens, however fast this one is.
+        is_full.reader().wait();
         let mut got = 0;
         loop {
             match must(call(READ, [there.0, bytes, PIECE as u64])) {
@@ -238,12 +241,18 @@ fn room() {
         exit((got != ALL).into())
     }
     there.close();
+    let mut is_full = Some(is_full.writer());
     let edges = Edges::of(here);
-    let (mut sent, mut slept) = (0, 0);
+    let mut sent = 0;
     while sent < ALL {
         let rest = (ALL - sent).min(PIECE as u64);
         match call(SENDTO, [here.0, bytes, rest, MSG_DONTWAIT]) {
             -11 => {
+                if let Some(first) = is_full.take() {
+                    title(b"  there is no room");
+                    first.give(1);
+                    first.close()
+                }
                 // Ten seconds are for somebody who would never hear of it.
                 if edges.next(10_000) & i64::from(OUT) == 0 {
                     stop(
@@ -251,13 +260,11 @@ fn room() {
                         sent as i64,
                     )
                 }
-                slept += 1
             }
             answer => sent += must(answer),
         }
     }
     say(b"  all are sent ", is(sent as i64, ALL));
-    say(b"  it has had to wait ", (slept > 0).into());
     must(call(SHUTDOWN, [here.0, SHUT_WR]));
     ended(child, 0);
     title(b"  and all have come");
