@@ -1,0 +1,47 @@
+{
+  "program": "futexwakecount",
+  "arch": "x86_64",
+  "program_sha256": "c3e0e0b196d8faf850c6b5768e16fb0e6be00ab62bde60cd0b281fc6d2ab738f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 207,
+  "stdout_sha256": "b2cc41dadec106604060a9c23931a2c0f399a9a7cf97f1061eac9cbb26bc6a11",
+  "stdout": "of_1_woken=[1, 0, 0]\nof_1_child=exit:0\nof_2_woken=[1, 1, 0]\nof_2_child=exit:0\nof_2_child=exit:0\nof_5_woken=[1, 4, 0]\nof_5_child=exit:0\nof_5_child=exit:0\nof_5_child=exit:0\nof_5_child=exit:0\nof_5_child=exit:0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bab97383dede17fed0e8efafebf70a62f7329c44af37792d80b99770b675dbf0",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      57,
+      61,
+      77,
+      87,
+      158,
+      202
+    ],
+    "unnoticed": [
+      12,
+      14,
+      24,
+      131,
+      218
+    ]
+  }
+}

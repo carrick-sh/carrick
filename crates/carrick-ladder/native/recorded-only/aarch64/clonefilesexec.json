@@ -1,0 +1,44 @@
+{
+  "program": "clonefilesexec",
+  "arch": "aarch64",
+  "program_sha256": "ff5c58693958516cf8acb950544ab40492aefa2cd7e1a23e46d73ff2fc7d3fb5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 42,
+  "stdout_sha256": "c1b6ce27db055e7a0cd0c414bf8ba72020b5dad9dfa910f90e697f6cfb667157",
+  "stdout": "successor=exit:0\nkeep=Ok(0)\ncloexec=Ok(1)\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "96eeb31e32a418cbc4245220ec250b8d52cfe19ce56e259b02cbfb18699a4ad5",
+    "noticed": [
+      25,
+      35,
+      56,
+      57,
+      64,
+      73,
+      134,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
