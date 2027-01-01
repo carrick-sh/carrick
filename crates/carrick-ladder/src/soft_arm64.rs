@@ -212,12 +212,18 @@ pub const RUN: [Part; 15] = [
     // Split out of `slice3` so no part reaches 60% of its 15-minute limit on slower machines (#5935).
     Part {
         files: &[],
-        long: &[(ladder("slice3"), "restarts_is_right_second_17")],
+        long: &[
+            (ladder("slice3"), "cases_that_run_already_n_r"),
+            (ladder("slice3"), "restarts_is_right_second_17"),
+        ],
         libraries: &[],
     },
     Part {
         files: &[],
-        long: &[(ladder("slice3"), "restarts_is_right_third_16")],
+        long: &[
+            (ladder("slice3"), "cases_that_run_already_s_z"),
+            (ladder("slice3"), "restarts_is_right_third_16"),
+        ],
         libraries: &[],
     },
 ];

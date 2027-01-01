@@ -166,9 +166,15 @@ fn cases_that_run_already_a_m() {
     })
 }
 #[test]
-fn cases_that_run_already_n_z() {
+fn cases_that_run_already_n_r() {
     all_of(HostClock::AsItIs, |arch| {
-        named::asked(named::run_already_n_z(arch))
+        named::asked(named::run_already_n_r(arch))
+    })
+}
+#[test]
+fn cases_that_run_already_s_z() {
+    all_of(HostClock::AsItIs, |arch| {
+        named::asked(named::run_already_s_z(arch))
     })
 }
 /// A sleep until a time of the wall clock ends when that clock shows it. While the host's clock is corrected that is sooner or later than by a
