@@ -100,6 +100,9 @@ calls! {
     Mkdir,
     Mkdirat,
     /// Only x86-64 has it.
+    Mknod,
+    Mknodat,
+    /// Only x86-64 has it.
     Rmdir,
     /// Only x86-64 has it.
     Unlink,
@@ -354,6 +357,7 @@ pub mod x86_64 {
         SYS_RT_SIGSUSPEND = 130 => RtSigsuspend,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
         SYS_UTIME = 132 => Utime,
+        SYS_MKNOD = 133 => Mknod,
         SYS_STATFS = 137 => Statfs,
         SYS_FSTATFS = 138 => Fstatfs,
         SYS_PRCTL = 157 => Prctl,
@@ -384,6 +388,7 @@ pub mod x86_64 {
         SYS_WAITID = 247 => Waitid,
         SYS_OPENAT = 257 => Openat,
         SYS_MKDIRAT = 258 => Mkdirat,
+        SYS_MKNODAT = 259 => Mknodat,
         SYS_FCHOWNAT = 260 => Fchownat,
         SYS_FUTIMESAT = 261 => Futimesat,
         SYS_NEWFSTATAT = 262 => Newfstatat,
@@ -466,6 +471,7 @@ pub mod aarch64 {
         SYS_DUP3 = 24 => Dup3,
         SYS_FCNTL = 25 => Fcntl,
         SYS_IOCTL = 29 => Ioctl,
+        SYS_MKNODAT = 33 => Mknodat,
         SYS_MKDIRAT = 34 => Mkdirat,
         SYS_UNLINKAT = 35 => Unlinkat,
         SYS_STATFS = 43 => Statfs,

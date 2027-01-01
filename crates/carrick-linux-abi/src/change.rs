@@ -1,7 +1,7 @@
 //! What a program wants to change about a file: who may do what, whose it is, and its times.
 use crate::{
-    FileKind, FromAnyArg, FromArg, Gid, Mode, PathFlags, TimeSpec, TimeVal, Uid, Umask,
-    call::only_here::OnlyHere,
+    Device, Errno, FileKind, FromAnyArg, FromArg, Gid, Mode, PathFlags, TimeSpec, TimeVal, Uid,
+    Umask, call::only_here::OnlyHere,
 };
 use carrick_wire::{WallTime, low_half, record, wrong};
 
@@ -21,7 +21,11 @@ impl Rights {
     }
     /// For a new file: those that the umask leaves.
     pub fn of_a_file(self, mask: Umask) -> Mode {
-        mask.leaves(Mode(self.0)).of_a(FileKind::File)
+        self.of_a_new(FileKind::File, mask)
+    }
+    /// The same for whatever mknod(2) makes.
+    pub fn of_a_new(self, kind: FileKind, mask: Umask) -> Mode {
+        mask.leaves(Mode(self.0)).of_a(kind)
     }
     /// For a new folder. Its "set group ID" comes only from the folder that it's in, and "set user ID" means nothing there: mkdir(2).
     pub fn of_a_folder(self, mask: Umask) -> Mode {
@@ -80,6 +84,40 @@ impl OnlyHere for ChangeFlags {}
 impl FromArg for ChangeFlags {
     fn from_arg(raw: u64) -> Option<ChangeFlags> {
         PathFlags::only(raw).map(ChangeFlags)
+    }
+}
+/// Which kind of file mknod(2) makes, and who may do what with it. Linux looks at 16 bits *(record: `makes_special`)*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KindAndRights(u32);
+impl OnlyHere for KindAndRights {}
+impl FromAnyArg for KindAndRights {
+    fn from_any_arg(raw: u64) -> KindAndRights {
+        KindAndRights(low_half(raw) & 0o177_777)
+    }
+}
+impl KindAndRights {
+    /// Without a kind it's a file. A folder has a call of its own, and so has a link.
+    pub fn kind(self) -> Result<FileKind, Errno> {
+        match Mode(self.0).kind() {
+            Some(FileKind::Folder) => Err(Errno::EPERM),
+            Some(FileKind::Link) => Err(Errno::EINVAL),
+            Some(kind) => Ok(kind),
+            None if self.0 & !0o7777 == 0 => Ok(FileKind::File),
+            None => Err(Errno::EINVAL),
+        }
+    }
+    /// Those that the umask leaves.
+    pub fn rights(self) -> Rights {
+        Rights(self.0 & 0o7777)
+    }
+}
+/// Which device mknod(2) makes. It's a number of 32 bits there, with room for all that makedev(3) puts together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewDevice(pub Device);
+impl OnlyHere for NewDevice {}
+impl FromAnyArg for NewDevice {
+    fn from_any_arg(raw: u64) -> NewDevice {
+        NewDevice(Device(low_half(raw).into()))
     }
 }
 /// What `unlinkat` takes away.

@@ -172,7 +172,13 @@ where
         child_tid: args.child_tid.read(),
         tls: args.tls.read(),
     };
-    makes_one(cx, me, asked)
+    let made = makes_one(cx, me, asked);
+    if wrong!(RefusedForkHasAChild) && matches!(made, Err(Early::Refused(Errno::ENOMEM))) {
+        // There is memory again. Only here, where nothing of the first one is on the stack any more: two forks on top of each other go deeper than
+        // the kernel ever does.
+        return fork(cx, me).and(made);
+    }
+    made
 }
 arguments! {
     pub(crate) struct Clone3Args {
@@ -654,10 +660,6 @@ where
     }
     if wrong!(RefusedForkEndsItsCaller) {
         cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
-    }
-    if wrong!(RefusedForkHasAChild) {
-        // There is memory again.
-        return fork(cx, me).and(Err(Errno::ENOMEM.into()));
     }
     Err(why)
 }
