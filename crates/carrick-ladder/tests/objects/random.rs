@@ -530,7 +530,15 @@ fn something(
         1 => {
             // Now and then it ends in the middle of the mapping.
             let pages = [len, len, len.div_ceil(2)][cx.below(3)];
-            let object = MemObject::zeros(&mut cx.at, Pages(pages), None).expect("room");
+            // Shared memory and a file in memory look the same to whoever has them mapped.
+            let object = if cx.below(2) == 0 {
+                MemObject::zeros(&mut cx.at, Pages(pages), None).expect("room")
+            } else {
+                let room = file_tests::room(cx, None);
+                let file = file_tests::file(cx, &room, None);
+                file_tests::cut(cx, &file, (pages * PAGE) as u64);
+                file
+            };
             let what = Mapped::Shared(Source {
                 object,
                 first: PageNr(0),

@@ -19,7 +19,8 @@ use carrick_kernel::{
 use carrick_linux::Packer;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
-    FramePlaces, FrameView, LINUX, LastFault, Payload, RegVal, SegmentBase, Word, X86_64, frame,
+    FramePlaces, FrameView, LINUX, LastFault, MountList, Payload, RegVal, SegmentBase, Word,
+    X86_64, frame,
 };
 use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
@@ -410,6 +411,7 @@ fn told(features: Features, path: &CStr, env: &[&CStr]) -> Vec<u8> {
         path,
         folder: c"/",
         features,
+        mounts: MountList::default(),
     };
     linux_first(&first, &[c"it"], env, &[]).payload
 }
