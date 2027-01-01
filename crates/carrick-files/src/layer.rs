@@ -138,7 +138,14 @@ impl<S: Sys> Layer<S> {
         let attr = self.attr(at, by, which, until)?;
         let look = |at: &mut At<'_, TreeL>, notes: &mut Notes| -> Result<(), Refused> {
             let node = Some(SeenNode::that_stays(&attr, Some(notes)));
-            look(at, Seen { folder, node })
+            look(
+                at,
+                Seen {
+                    folder,
+                    node,
+                    new: None,
+                },
+            )
         };
         if let Some(keeper) = keeper::<S>(which) {
             self.kept.looks(at, keeper.file, look)?;

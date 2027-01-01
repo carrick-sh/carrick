@@ -299,7 +299,10 @@ fn a_layer_lies_over_what_nobody_changes() {
         let by = Tally::new(cx.at).expect("there is memory");
         let new = NewTree {
             id: TreeId::new(9401),
-            limits: Limits { files: None },
+            limits: Limits {
+                files: None,
+                bytes: None,
+            },
             by: by.clone(),
             secret: Secret::new([1, 2]),
             same: SameNames::Bytes,
