@@ -24,6 +24,7 @@ crates/carrick-ladder/tests/
 # But not the tests of the checks themselves: what they miss, no other line on GitHub shows.
 not crates/carrick-ladder/tests/ask_linux.rs
 not crates/carrick-ladder/tests/bare.rs
+not crates/carrick-ladder/tests/before_push.rs
 not crates/carrick-ladder/tests/d_scripts.rs
 not crates/carrick-ladder/tests/embedder.rs
 not crates/carrick-ladder/tests/fake_cpu.rs
