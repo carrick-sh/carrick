@@ -19,6 +19,8 @@ enum What {
     File(char, usize),
     /// Page number `.1` of that piece of shared memory.
     Shared(usize, usize),
+    /// Page number `.1` of that piece, which is a file in memory, until the program writes there.
+    Copy(usize, usize),
 }
 #[derive(Clone, Copy, Debug)]
 struct Page {
@@ -29,8 +31,13 @@ struct Page {
     /// It can have the right to write.
     may_write: bool,
 }
-/// The first byte of each page of each piece of shared memory.
-type Objects = Vec<Vec<u8>>;
+#[derive(Default)]
+struct Objects {
+    /// The first byte of each page of each piece of shared memory.
+    bytes: Vec<Vec<u8>>,
+    /// Those that are files in memory, with their numbers.
+    files: Vec<(usize, file_tests::File)>,
+}
 impl What {
     /// What comes so many pages behind it.
     fn behind(self, pages: usize) -> What {
@@ -38,6 +45,7 @@ impl What {
             What::Zeros => What::Zeros,
             What::File(name, page) => What::File(name, page + pages),
             What::Shared(object, page) => What::Shared(object, page + pages),
+            What::Copy(object, page) => What::Copy(object, page + pages),
         }
     }
 }
@@ -53,7 +61,7 @@ impl Page {
     /// Everybody has the same page there. Only a private one can be written to if it's a file's.
     fn is_shared(&self) -> bool {
         match self.what {
-            What::Zeros => false,
+            What::Zeros | What::Copy(..) => false,
             What::File(..) => !self.may_write,
             What::Shared(..) => true,
         }
@@ -72,7 +80,9 @@ impl Page {
                 let (_, len) = FILES.into_iter().find(|(file, _)| *file == name)?;
                 (page < len).then(|| text_at(name, page))
             }
-            What::Shared(object, page) => objects[object].get(page).copied(),
+            What::Shared(object, page) | What::Copy(object, page) => {
+                objects.bytes[object].get(page).copied()
+            }
         }
     }
 }
@@ -136,6 +146,8 @@ struct Met {
     forgotten: usize,
     /// A child hasn't got all of it.
     kept_back: usize,
+    /// A page of a program's own has gone, because its file is shorter.
+    cut: usize,
 }
 
 /// Up to four programs of one family do anything: they map zeros, files and shared memory over each other, unmap, move, change rights,
@@ -145,7 +157,7 @@ struct Met {
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn random_programs() {
-    const PROGRAMS: u32 = 120;
+    const PROGRAMS: u32 = 240;
     const STEPS: u32 = 60;
     alone_with_files("objects::random::random_programs", |cx| {
         let files = FILES.map(|(name, len)| (name, text(name, (len - 1) * PAGE + 100)));
@@ -154,7 +166,7 @@ fn random_programs() {
         for program in 0..PROGRAMS {
             cx.always_as(program);
             Fake::brings(Pages(1 << cx.below(7)));
-            let mut objects = Objects::new();
+            let mut objects = Objects::default();
             let space = Active::own(cx).leave();
             let mut all = vec![Program {
                 space,
@@ -188,7 +200,7 @@ fn random_programs() {
                     )
                 }
             }
-            drop(all);
+            drop((all, objects));
             cx.drain();
             finding(cx).expect("nothing is wrong with the memory")
         }
@@ -207,6 +219,7 @@ fn random_programs() {
             twice,
             forgotten,
             kept_back,
+            cut,
         } = met;
         for n in [
             forks,
@@ -222,6 +235,7 @@ fn random_programs() {
             twice,
             forgotten,
             kept_back,
+            cut,
         ] {
             assert!(n > 20, "some of that has hardly happened")
         }
@@ -243,7 +257,7 @@ fn a_step(
         0 => Refuse::Only(cx.below(2) as u32),
         _ => Refuse::Only(u32::MAX),
     };
-    let kind = cx.below(22);
+    let kind = cx.below(25);
     let name = format!("{name}, kind {kind}, {len} pages from {from} on, {refuse:?}");
     let count = all.len();
     let Program { space, has } = &mut all[who];
@@ -336,12 +350,68 @@ fn a_step(
                 met.forgotten += usize::from(page.own.take().is_some())
             }
         }
+        22 | 23 if !objects.files.is_empty() => a_cut(cx, all, objects, refuse, met, &name),
+        24 if !objects.files.is_empty() => a_write_to_a_file(cx, objects, refuse, met, &name),
         _ => {
             for _ in 0..1 + cx.below(6) {
                 a_touch(cx, &mut all[who], objects, refuse, met, &name)
             }
         }
     }
+}
+/// A file gets another length. That needs no memory, whoever has copies of its pages.
+fn a_cut(
+    cx: &mut Cx,
+    all: &mut [Program],
+    objects: &mut Objects,
+    refuse: Refuse,
+    met: &mut Met,
+    name: &str,
+) {
+    // Mostly one of which somebody has copies.
+    let mut pages = all.iter().flat_map(|program| program.has.iter().flatten());
+    let copied = pages.find_map(|page| match page.what {
+        What::Copy(object, _) if page.own.is_some() => Some(object),
+        What::Zeros | What::File(..) | What::Shared(..) | What::Copy(..) => None,
+    });
+    let any = objects.files[cx.below(objects.files.len())].0;
+    let nr = &copied.filter(|_| cx.below(4) > 0).unwrap_or(any);
+    let its = objects.files.iter().find(|(object, _)| object == nr);
+    let (_, file) = its.expect("only a file has copies");
+    // Long again each second time, or nobody would find a page there.
+    let pages = [cx.below(4), 14][cx.below(2)];
+    let ((), no) = refuse.during(|| file_tests::cut(cx, file, (pages * PAGE) as u64));
+    assert!(!no, "a cut asked for memory: {name}");
+    objects.bytes[*nr].resize(pages, 0);
+    for page in all
+        .iter_mut()
+        .flat_map(|program| program.has.iter_mut().flatten())
+    {
+        if matches!(page.what, What::Copy(object, page) if object == *nr && page >= pages) {
+            met.cut += usize::from(page.own.take().is_some())
+        }
+    }
+}
+/// Somebody writes a byte to a file by a call, also behind its end.
+fn a_write_to_a_file(
+    cx: &mut Cx,
+    objects: &mut Objects,
+    refuse: Refuse,
+    met: &mut Met,
+    name: &str,
+) {
+    let (nr, file) = &objects.files[cx.below(objects.files.len())];
+    let (page, byte) = (cx.below(14), 1 + cx.below(250) as u8);
+    let to = carrick_mem::WriteAt::Place((page * PAGE) as u64);
+    let (done, no) = refuse.during(|| file_tests::write(cx, file, to, &[byte]));
+    assert_eq!(done.is_err(), no, "a write to page {page}: {name}");
+    if no {
+        met.refused += 1;
+        return;
+    }
+    let bytes = &mut objects.bytes[*nr];
+    bytes.resize(bytes.len().max(page + 1), 0);
+    bytes[page] = byte
 }
 fn an_unmap(
     cx: &mut Cx,
@@ -509,9 +579,9 @@ fn a_touch(
     match page.what {
         What::Shared(object, n) => {
             met.writes_to_shared += 1;
-            objects[object][n] = byte
+            objects.bytes[object][n] = byte
         }
-        What::Zeros | What::File(..) => {
+        What::Zeros | What::File(..) | What::Copy(..) => {
             met.copies += usize::from(page.own.is_none());
             page.own = Some(byte)
         }
@@ -525,18 +595,20 @@ fn something(
     len: usize,
 ) -> (Mapped<OneEach>, bool, Vec<What>) {
     let first = cx.below(6);
-    match cx.below(4) {
+    match cx.below(7) {
         0 => (Mapped::Private(None), true, vec![What::Zeros; len]),
         1 => {
             // Now and then it ends in the middle of the mapping.
             let pages = [len, len, len.div_ceil(2)][cx.below(3)];
             // Shared memory and a file in memory look the same to whoever has them mapped.
+            let nr = objects.bytes.len();
             let object = if cx.below(2) == 0 {
                 MemObject::zeros(&mut cx.at, Pages(pages), None).expect("room")
             } else {
                 let room = file_tests::room(cx, None);
                 let file = file_tests::file(cx, &room, None);
                 file_tests::cut(cx, &file, (pages * PAGE) as u64);
+                objects.files.push((nr, file.clone()));
                 file
             };
             let what = Mapped::Shared(Source {
@@ -544,9 +616,25 @@ fn something(
                 first: PageNr(0),
                 most: ALL,
             });
-            objects.push(vec![0; pages]);
-            let nr = objects.len() - 1;
+            objects.bytes.push(vec![0; pages]);
             (what, true, (0..len).map(|n| What::Shared(nr, n)).collect())
+        }
+        // A file in memory that is there already.
+        kind @ 4.. if !objects.files.is_empty() => {
+            let (nr, file) = &objects.files[cx.below(objects.files.len())];
+            let source = Source {
+                object: file.clone(),
+                first: PageNr(first as u64),
+                most: ALL,
+            };
+            let pages = (0..len).map(|n| first + n);
+            if kind > 4 {
+                let shows = pages.map(|page| What::Copy(*nr, page)).collect();
+                (Mapped::Private(Some(source)), true, shows)
+            } else {
+                let shows = pages.map(|page| What::Shared(*nr, page)).collect();
+                (Mapped::Shared(source), true, shows)
+            }
         }
         kind => {
             let (name, _) = FILES[cx.below(2)];

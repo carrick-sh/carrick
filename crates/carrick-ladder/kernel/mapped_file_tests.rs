@@ -15,8 +15,8 @@ use carrick_arch::{PAGE, Pages, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Cut, Leaves, MapError, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Source,
-    TouchError, Transfer, TreeRoom, WriteAt,
+    AccessError, Cut, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Source, TouchError,
+    Transfer, TreeRoom, WriteAt,
 };
 use carrick_sync::{Until, finishes};
 use carrick_wire::Count;
@@ -24,7 +24,10 @@ use carrick_wire::Count;
 /// False if `test` isn't in this file.
 pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
-        "nobody_has_a_private_one_yet" => alone(cx, nobody_has_a_private_one_yet),
+        "a_private_write_is_a_copy" => alone(cx, a_private_write_is_a_copy),
+        "a_cut_takes_copies_too" => alone(cx, a_cut_takes_copies_too),
+        "a_childs_copies_stay" => alone(cx, a_childs_copies_stay),
+        "a_fork_beside_a_cut_of_copies" => a_fork_beside_a_cut_of_copies(cx),
         "a_mapping_ends_with_its_file" => alone(cx, a_mapping_ends_with_its_file),
         "a_hole_needs_room" => alone(cx, a_hole_needs_room),
         "a_cut_takes_pages_from_programs" => alone(cx, a_cut_takes_pages_from_programs),
@@ -90,19 +93,236 @@ fn finds(cx: &mut Cx, space: &Space, at: UserVa) -> Option<u8> {
     }
 }
 
-/// A cut can't take a program's copies away yet. So nobody gets any.
-fn nobody_has_a_private_one_yet(cx: &mut Cx) {
-    let room = room(cx, None);
+/// A private mapping of all its pages, from the first one on.
+fn private(cx: &mut Cx, space: &Space, at: UserVa, file: &File, pages: usize) {
     let source = Source {
-        object: file_of(cx, &room, 1),
+        object: file.clone(),
         first: PageNr(0),
         most: ALL,
     };
     let what = Mapped::Private(Some(source));
-    let (rights, mark) = (Some(READ), Mark::default());
+    let (rights, mark) = (Some(WRITE), Mark::default());
+    map_at(
+        cx,
+        space,
+        Some(at),
+        pages,
+        NewMapping { rights, mark, what },
+    )
+    .expect("room");
+}
+/// The first byte of a page of the file.
+fn has(cx: &mut Cx, file: &File, page: usize) -> u8 {
+    let mut byte = [0];
+    file_tests::read(cx, file, (page * PAGE) as u64, &mut byte);
+    byte[0]
+}
+
+/// Whoever writes to a private mapping has a copy of the page from then on, and the file never hears of it. Until then the program finds what the file
+/// has now.
+fn a_private_write_is_a_copy(cx: &mut Cx) {
+    let room = room(cx, None);
+    let file = file_of(cx, &room, 4);
+    file_tests::write(cx, &file, WriteAt::Place(0), &[3; 2 * PAGE]).expect("there is room");
     let space = Active::own(cx);
-    let end = map_at(cx, &space, None, 1, NewMapping { rights, mark, what });
-    assert!(matches!(end, Err(MapError::Refused)), "{end:?}")
+    private(cx, &space, place(0), &file, 4);
+    assert_eq!(finds(cx, &space, place(0)), Some(3));
+    file_tests::write(cx, &file, WriteAt::Place(0), &[4]).expect("there is room");
+    assert_eq!(finds(cx, &space, place(0)), Some(4), "nobody has copied it");
+    // One that was read before, one that wasn't, and a hole.
+    for page in [0, 1, 2] {
+        let before = has(cx, &file, page);
+        write(cx, &space, end_of(page), 9).expect("it may be written");
+        assert_eq!(
+            finds(cx, &space, place(page)),
+            Some(before),
+            "the rest of the page"
+        );
+        let mut last = [1];
+        file_tests::read(cx, &file, ((page + 1) * PAGE - 1) as u64, &mut last);
+        assert_ne!(last, [9], "the file has its own bytes: page {page}");
+        file_tests::write(cx, &file, WriteAt::Place((page * PAGE) as u64), &[5]).expect("room");
+        assert_eq!(
+            finds(cx, &space, place(page)),
+            Some(before),
+            "the copy stays as it was"
+        );
+    }
+    // Other rights, and the page is still the file's, which nobody may write to from here.
+    assert_eq!(finds(cx, &space, place(3)), Some(0));
+    protect(cx, &space, range(place(0), 4), Some(READ)).expect("it's mapped");
+    protect(cx, &space, range(place(0), 4), Some(WRITE)).expect("it's mapped");
+    write(cx, &space, place(3), 8).expect("it may be written");
+    assert_eq!(
+        has(cx, &file, 3),
+        0,
+        "the file has its own bytes after a change of rights"
+    );
+    assert_eq!(finds(cx, &space, place(3)), Some(8));
+    assert_eq!(finds(cx, &space, end_of(0)), Some(9), "a copy stays");
+    let pages = room.taken();
+    drop(space);
+    cx.drain();
+    assert_eq!(room.taken(), pages, "copies aren't the tree's")
+}
+
+/// A cut takes a program's copies behind the new end away, its child's too, and they don't come back as the file grows again. The page in which the file
+/// ends now keeps its copy, with all its bytes. So it is on Linux (`mmapprivfile`).
+fn a_cut_takes_copies_too(cx: &mut Cx) {
+    /// They lie in two blocks.
+    const PAGES: usize = 600;
+    const KEEPS: usize = 2;
+    cx.drain();
+    let before = frames_out();
+    let room = room(cx, None);
+    let file = file_of(cx, &room, PAGES);
+    let one = Active::own(cx).leave();
+    Active::with(cx, &one, |cx, space| {
+        private(cx, space, place(0), &file, PAGES);
+        // A page of the program's own is in the same block.
+        map(cx, space, Some(place(PAGES)), 1, WRITE).expect("room");
+        write(cx, space, place(PAGES), 77).expect("it may be written");
+        for page in 0..PAGES {
+            write(cx, space, end_of(page), 9).expect("it may be written");
+        }
+    });
+    let child = fork(cx, &one);
+    Active::with(cx, &child, |cx, space| {
+        // Only in the first block. So in the second one nothing but the fork has made it a list of its own.
+        for page in (0..512).step_by(7) {
+            write(cx, space, place(page), 6).expect("it may be written");
+        }
+    });
+    cut(cx, &file, ((KEEPS - 1) * PAGE + 5) as u64);
+    assert_eq!(
+        room.taken(),
+        Pages(KEEPS),
+        "pages of a file that is shorter"
+    );
+    for longer in [false, true] {
+        if longer {
+            cut(cx, &file, (PAGES * PAGE) as u64)
+        }
+        for space in [&one, &child] {
+            Active::with(cx, space, |cx, space| {
+                for page in [0, 1, 2, 3, 7, 511, 512, PAGES - 1] {
+                    let want = if page < KEEPS {
+                        Some(9)
+                    } else {
+                        longer.then_some(0)
+                    };
+                    let found = finds(cx, space, end_of(page));
+                    assert_eq!(found, want, "a copy behind the end: page {page}")
+                }
+                assert_eq!(finds(cx, space, place(PAGES)), Some(77), "its own page")
+            })
+        }
+    }
+    drop((one, child, file, room));
+    cx.drain();
+    assert_eq!(frames_out() - before, 0, "something stayed behind")
+}
+
+/// A child has the copies of its parent, each page for itself as soon as one of the two writes. And a page of the file that comes along with another one
+/// doesn't cover them.
+fn a_childs_copies_stay(cx: &mut Cx) {
+    const PAGES: usize = 32;
+    let room = room(cx, None);
+    let file = file_of(cx, &room, PAGES);
+    file_tests::write(cx, &file, WriteAt::Place(0), &[3; PAGES * PAGE]).expect("there is room");
+    let one = Active::own(cx).leave();
+    Active::with(cx, &one, |cx, space| {
+        private(cx, space, place(0), &file, PAGES);
+        for page in (1..PAGES).step_by(2) {
+            write(cx, space, place(page), 9).expect("it may be written");
+        }
+    });
+    let child = fork(cx, &one);
+    Active::with(cx, &one, |cx, space| {
+        write(cx, space, place(1), 5).expect("it may be written")
+    });
+    Active::with(cx, &child, |cx, space| {
+        // First only pages of the file, and then all.
+        for page in (0..PAGES).step_by(2).chain(0..PAGES) {
+            let want = if page % 2 == 0 { 3 } else { 9 };
+            assert_eq!(
+                finds(cx, space, place(page)),
+                Some(want),
+                "the child's own byte: page {page}"
+            )
+        }
+        write(cx, space, place(3), 6).expect("it may be written");
+    });
+    Active::with(cx, &one, |cx, space| {
+        assert_eq!(
+            [1, 3].map(|page| finds(cx, space, place(page))),
+            [Some(5), Some(9)]
+        )
+    });
+    assert_eq!(has(cx, &file, 1), 3, "the file has its own bytes");
+    // Without a copy the two share a list, for a page beside the mapping. The first write there makes one.
+    let one = Active::own(cx).leave();
+    Active::with(cx, &one, |cx, space| {
+        private(cx, space, place(0), &file, PAGES);
+        map(cx, space, Some(place(PAGES)), 1, WRITE).expect("room");
+        write(cx, space, place(PAGES), 7).expect("it may be written");
+    });
+    let child = fork(cx, &one);
+    for (space, byte) in [(&child, 5), (&one, 6)] {
+        Active::with(cx, space, |cx, space| {
+            assert_eq!(finds(cx, space, place(0)), Some(3), "nobody has copied it");
+            write(cx, space, place(0), byte).expect("it may be written");
+            write(cx, space, place(PAGES), byte).expect("it may be written");
+        })
+    }
+    for (space, byte) in [(&child, 5), (&one, 6)] {
+        Active::with(cx, space, |cx, space| {
+            let found = [0, PAGES].map(|page| finds(cx, space, place(page)));
+            assert_eq!(found, [Some(byte); 2], "each has its own")
+        })
+    }
+    assert_eq!(has(cx, &file, 0), 3, "the file has its own bytes")
+}
+
+/// While the first CPU forks a program with copies of a file, the second one cuts that. It waits for the parent, and by then it has been at the child,
+/// which had nothing yet. Neither has a copy afterwards, also not when the file is longer again.
+fn a_fork_beside_a_cut_of_copies(cx: &mut Cx) {
+    static FORKS: Meeting = Meeting::new("a file is cut while a program forks");
+    let rounds = cx.rounds();
+    file_tests::with_one_file(cx, |cx, file| {
+        let mut stays = (cx.cpu.0 == 0).then(|| FORKS.stays(rounds));
+        let mut comes = (cx.cpu.0 == 1).then(|| FORKS.comes(rounds));
+        for _ in 0..rounds {
+            if let Some(forks) = &mut stays {
+                cut(cx, file, 2 * PAGE as u64);
+                let one = Active::own(cx).leave();
+                Active::with(cx, &one, |cx, space| {
+                    private(cx, space, place(0), file, 2);
+                    write(cx, space, place(1), 9).expect("it may be written")
+                });
+                cx.meet();
+                let copied = Place::Counts(Count::ListCopied);
+                let child = OneEach::during(copied, || forks.stay(), || fork(cx, &one));
+                cx.meet();
+                cut(cx, file, 2 * PAGE as u64);
+                for space in [&one, &child] {
+                    Active::with(cx, space, |cx, space| {
+                        assert_eq!(finds(cx, space, place(1)), Some(0), "a copy has come back")
+                    })
+                }
+            } else {
+                cx.meet();
+                if let Some(forks) = &mut comes {
+                    forks.wait();
+                    let waits = || forks.come();
+                    OneEach::during(Place::HasToWait, waits, || cut(cx, file, PAGE as u64))
+                }
+                cx.meet()
+            }
+            cx.meet();
+            cx.round_done()
+        }
+    })
 }
 
 /// A program and the file's own calls see the same bytes. Behind the page in which the file ends there is nothing, and as soon as it's longer, there

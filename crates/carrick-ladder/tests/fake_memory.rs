@@ -245,7 +245,10 @@ mod rows {
         a_read_beside_a_read: 50;
         a_file_does_what_bytes_do: 20;
         a_longer_file_shows_zeros: 2;
-        nobody_has_a_private_one_yet: 5;
+        a_private_write_is_a_copy: 1;
+        a_cut_takes_copies_too: 1;
+        a_childs_copies_stay: 1;
+        a_fork_beside_a_cut_of_copies: 100;
         a_mapping_ends_with_its_file: 10;
         a_hole_needs_room: 10;
         a_cut_takes_pages_from_programs: 2;

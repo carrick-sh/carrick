@@ -442,7 +442,7 @@ impl<S: Sys> Tables<S> {
             let to = match to {
                 To::Gone => None,
                 To::ReadOnly if is_a_files => Some(had),
-                To::With(rights) if is_a_files => {
+                To::With(_, rights) if is_a_files => {
                     if rights.execute && !had.execute && !wrong!(AFilesCodeIsntPublished) {
                         S::A::publish_code(frame)
                     }
@@ -453,8 +453,8 @@ impl<S: Sys> Tables<S> {
                     write: false,
                     ..had
                 }),
-                To::With(rights) if wrong!(ProtectOpensSharedPages) => Some(rights),
-                To::With(rights) => Some(turn.rights_now(rights, page)),
+                To::With(rights, _) if wrong!(ProtectOpensSharedPages) => Some(rights),
+                To::With(rights, _) => Some(turn.rights_now(rights, page)),
             };
             let new = to.map_or(Entry::Absent, |to| Entry::Page(frame, to));
             if new != old || wrong!(WhatStaysIsFlushed) {
@@ -499,8 +499,8 @@ pub(crate) enum Old {
 #[derive(Clone, Copy)]
 pub(crate) enum To {
     Gone,
-    /// The rights of its mapping, or fewer.
-    With(Rights),
+    /// The rights of its mapping, or fewer. And what a file's own page may have there: [`Mapped::of_the_files`](crate::Mapped::of_the_files).
+    With(Rights, Rights),
     /// It may do what it could, but nobody writes through it, unless the page is everybody's.
     ReadOnly,
 }

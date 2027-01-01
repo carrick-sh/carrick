@@ -56,6 +56,14 @@ carrick_wire::mistakes! {
     ACutEndsItsTurnFirst => ["carrick-ladder rows::a_cut_keeps_the_turn" says "a write goes on beside a cut"];
     /// Somebody waits for a file's turn and hears nothing but a kill.
     AWaitForTheTurnIsDeaf => ["carrick-ladder rows::a_wait_for_the_turn_ends" says "it sleeps, and was called before"];
+    /// Somebody writes to a private mapping of a file, and everybody finds that in the file.
+    ACopyIsNeverMade => ["carrick-ladder rows::a_private_write_is_a_copy" says "the file has its own bytes"];
+    /// A child and its parent share a list with copies of a file, and a cut can't take them out of it.
+    AChildSharesCopiesOfAFile => ["carrick-ladder rows::a_cut_takes_copies_too" says "two programs have one list with copies of a file"];
+    /// A file is cut while a program forks, and the child gets copies that the cut has just missed.
+    AChildAsksNoFile => ["carrick-ladder rows::a_fork_beside_a_cut_of_copies" says "a copy has come back"];
+    /// A page of the file comes along with another one, and covers a copy that a child has and hasn't touched.
+    ANeighbourHidesACopy => ["carrick-ladder rows::a_childs_copies_stay" says "the child's own byte"];
     /// A cut takes only as many pages as go in one hold, and those behind them stay.
     ACutIsOneHold => ["carrick-ladder rows::a_long_cut_in_a_block_takes_all" says "pages that a long cut leaves"];
     /// A cut gives the room of its pages back first, and only then are their frames on their way.
