@@ -189,6 +189,7 @@ mod one_lookup {
         Arg, FcntlOne, Files, IoctlOne, Numbers, OpenFile, What, fcntl_one, ioctl_one,
     };
     use super::std::{collections::BTreeMap, sync::LazyLock, thread::yield_now};
+    use crate::devices::MemDevice;
     use crate::linux::Early;
     use crate::paths::tests::root_of;
     use carrick_ladder::{
@@ -246,9 +247,12 @@ mod one_lookup {
                         below: Limit(16),
                     };
                     if cpu == 0 {
-                        let null =
-                            Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
-                                .unwrap();
+                        let null = Ref::new(
+                            at,
+                            pool(),
+                            OpenFile::new(What::Device(MemDevice::Null, None), Access::Both),
+                        )
+                        .unwrap();
                         assert_eq!(shared.open(at, null, any, CloseOnExec(false)), Ok(fd(0)));
                         let mut met = false;
                         let meet = || {
@@ -309,9 +313,12 @@ mod one_lookup {
                         below: Limit(16),
                     };
                     if cpu == 0 {
-                        let null =
-                            Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
-                                .unwrap();
+                        let null = Ref::new(
+                            at,
+                            pool(),
+                            OpenFile::new(What::Device(MemDevice::Null, None), Access::Both),
+                        )
+                        .unwrap();
                         assert_eq!(shared.open(at, null, any, CloseOnExec(true)), Ok(fd(0)));
                         let mut met = false;
                         let meet = || {
@@ -366,9 +373,12 @@ mod one_lookup {
                         below: Limit(16),
                     };
                     if cpu == 0 {
-                        let null =
-                            Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
-                                .unwrap();
+                        let null = Ref::new(
+                            at,
+                            pool(),
+                            OpenFile::new(What::Device(MemDevice::Null, None), Access::Both),
+                        )
+                        .unwrap();
                         assert_eq!(shared.open(at, null, any, CloseOnExec(false)), Ok(fd(0)));
                         let mut met = false;
                         let meet = || {
@@ -432,19 +442,28 @@ mod one_lookup {
                             below: Limit(3),
                         };
                         if cpu == 0 {
-                            let a =
-                                Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
-                                    .unwrap();
-                            let b =
-                                Ref::new(at, pool(), OpenFile::new(What::Null(None), Access::Both))
-                                    .unwrap();
+                            let a = Ref::new(
+                                at,
+                                pool(),
+                                OpenFile::new(What::Device(MemDevice::Null, None), Access::Both),
+                            )
+                            .unwrap();
+                            let b = Ref::new(
+                                at,
+                                pool(),
+                                OpenFile::new(What::Device(MemDevice::Null, None), Access::Both),
+                            )
+                            .unwrap();
                             assert_eq!(shared.open(at, a, any, CloseOnExec(false)), Ok(fd(0)));
                             assert_eq!(shared.open(at, b, any, CloseOnExec(false)), Ok(fd(1)));
                             if pre_closed {
                                 let c = Ref::new(
                                     at,
                                     pool(),
-                                    OpenFile::new(What::Null(None), Access::Both),
+                                    OpenFile::new(
+                                        What::Device(MemDevice::Null, None),
+                                        Access::Both,
+                                    ),
                                 )
                                 .unwrap();
                                 assert_eq!(shared.open(at, c, any, CloseOnExec(false)), Ok(fd(2)));

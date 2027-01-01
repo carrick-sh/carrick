@@ -664,7 +664,7 @@ fn watch<'a, S: Sys>(
         What::Input(_) | What::Output(_) | What::Set(_) => return Err(Early::Unwritten),
         // Its signals have one gate for the whole call: `Kept::Signals`.
         What::Signals(_) => None,
-        What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => None,
+        What::Device(..) | What::File(..) | What::Folder(..) | What::Place(_) => None,
     })
 }
 

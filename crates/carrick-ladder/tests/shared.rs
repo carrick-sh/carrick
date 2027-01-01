@@ -317,8 +317,24 @@ fn a_longer_file_shows_zeros() {
     passes("a_longer_file_shows_zeros", 200);
 }
 #[test]
-fn nobody_has_a_private_one_yet() {
-    passes("nobody_has_a_private_one_yet", 200);
+fn a_private_write_is_a_copy() {
+    passes("a_private_write_is_a_copy", 1);
+}
+#[test]
+fn a_cut_takes_copies_too() {
+    passes("a_cut_takes_copies_too", 1);
+}
+#[test]
+fn a_childs_copies_stay() {
+    passes("a_childs_copies_stay", 1);
+}
+#[test]
+fn a_fork_looks_at_the_parents_mappings() {
+    passes("a_fork_looks_at_the_parents_mappings", 1);
+}
+#[test]
+fn a_fork_beside_a_cut_of_copies() {
+    passes("a_fork_beside_a_cut_of_copies", 200);
 }
 #[test]
 fn a_mapping_ends_with_its_file() {
