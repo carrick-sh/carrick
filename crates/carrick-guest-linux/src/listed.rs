@@ -16,7 +16,7 @@ use carrick_mem::{Array, Bytes, Ref, Sys, TakeError};
 use carrick_sync::{At, Law, Level, Top};
 use carrick_wire::{StartError, must, wrong};
 
-/// Bare: both are texts.
+/// Both are texts.
 pub(crate) struct Listed<S: Sys> {
     pub(crate) mounts: Ref<Bytes<S>>,
     pub(crate) info: Ref<Bytes<S>>,
@@ -87,6 +87,7 @@ struct One<'a> {
     can_write: bool,
 }
 impl One<'_> {
+    /// Bare: a part of the text.
     fn may(&self) -> &'static [u8] {
         if self.can_write || wrong!(EveryMountIsReadWrite) {
             b"rw"
