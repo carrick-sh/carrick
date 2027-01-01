@@ -90,6 +90,24 @@ carrick_wire::mistakes! {
     ARemovedFolderForgetsWhereItWas => ["carrick-ladder memory::names_come_and_go" says "where it was"];
     /// The folder above the one where a program stands has been removed too, and now it can't go up. On Linux it can.
     TheWayUpEndsAtTheNextGap => ["carrick-ladder memory::names_come_and_go" says "the way up from one that was in one that has gone too"];
+    /// Removed folders that keep each other all end at once, as the last one goes. However many there are, nobody else gets the CPU.
+    TheWayUpEndsAtOnce => ["carrick-ladder memory::a_long_way_up_ends_in_parts" says "the way up ends in one go"];
+    /// A name's own bytes count for nobody. A rename to a long one takes memory that nobody pays for.
+    ANameCountsNothing => ["carrick-ladder memory::every_byte_is_counted" says "a longer name after a rename"];
+    /// The record of a folder, with its two maps, counts for nobody.
+    AFolderIsNoMoreThanAFile => ["carrick-ladder memory::every_byte_is_counted" says "a folder takes more than a file"];
+    /// A name goes, and neither its folder nor its file has another time after that.
+    ARemoveSetsNoTimes => ["carrick-ladder memory::a_change_of_a_name_sets_the_times" says "a file has gone"];
+    /// The same for a rename.
+    ARenameSetsNoTimes => ["carrick-ladder memory::a_change_of_a_name_sets_the_times" says "a rename over a file"];
+    /// A folder needs a turn to move, and its personality is asked before that and again with it.
+    ATurnIsLookedAtToo => ["carrick-ladder memory::a_look_comes_once" says "how often a personality is asked"];
+    /// Something is removed at a drain point, and the look sees the other personality's bytes.
+    ALateRemoveAsksTheOther => ["carrick-ladder memory::what_goes_later_is_looked_at_for_its_own" says "whose bytes a late look sees"];
+    /// Somebody asks about an open file whose name has gone, and hears that there is none.
+    AskingNeedsAName => ["carrick-ladder memory::an_open_file_without_a_name" says "its name has gone, and it's open"];
+    /// An open file has lost its name, and a look still sees the entry by which it was opened.
+    AnOldEntryIsShown => ["carrick-ladder memory::an_open_file_without_a_name" says "no entry is left"];
     /// A folder has moved, and the way up from it is still the old one.
     AFolderIsStillWhereItWas => ["carrick-ladder memory::a_rename_takes_all_along" says "where it is now"];
     /// Two personalities have one place for the owner's bytes of a file.

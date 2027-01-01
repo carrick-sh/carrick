@@ -18,7 +18,7 @@ use super::{
     Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNode, SeenThere, Stamps, Times, TreeId,
     WallTime, Whose, wrong,
 };
-use carrick_kernel::parts::Ends;
+use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Map, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL, ObjectL,
@@ -61,8 +61,6 @@ pub struct File<S: Sys> {
     pub nr: FileNr,
     pub kind: Kind,
     kept: Locked<Kept<S>, ObjectL, S>,
-    /// It counts for its tree and its container until it goes.
-    _share: Option<Share<S>>,
 }
 struct Kept<S: Sys> {
     times: Times,
@@ -76,6 +74,25 @@ struct Kept<S: Sys> {
     /// For a folder that has been removed: where it was. On Linux `..` goes on there, also if that one has been removed since. So this keeps it, and
     /// that one in turn keeps the one above it.
     was_in: Option<Opened<S>>,
+    /// A folder has it from its first day, because its end can't ask for memory.
+    way_up: Option<Ref<WayUp<S>>>,
+    /// It counts for its tree and its container until it goes.
+    share: Option<Share<S>>,
+}
+/// What a removed folder has kept goes with it, and that may be the last one that keeps another removed folder. So each of them is a part of its own,
+/// however many there are.
+struct Above<S: Sys>(Locked<KeepsOne<S>, ObjectL, S>);
+struct KeepsOne<S: Sys>(Option<Opened<S>>);
+type WayUp<S> = Portions<Above<S>, S>;
+impl<S: Sys> Law for KeepsOne<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Ends<S> for Above<S> {
+    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
+        // It's dropped after the hold, and ends as this thread's next errand.
+        let _above = self.0.with(at, |it, _| it.0.take());
+        false
+    }
 }
 impl<S: Sys> Law for Kept<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -94,7 +111,30 @@ impl<S: Sys> Kept<S> {
     }
 }
 impl<S: Sys> Pooled for File<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        let (above, way_up) =
+            (self.kept).with(at, |kept, _| (kept.was_in.take(), kept.way_up.take()));
+        if let (Some(above), Some(way_up)) = (above, way_up)
+            && !wrong!(TheWayUpEndsAtOnce)
+        {
+            way_up.0.with(at, |it, _| it.0 = Some(above));
+            Portions::ends_later(way_up)
+        }
+    }
+}
+/// Where files come from.
+pub struct Files<S: Sys> {
+    files: Pool<File<S>>,
+    ways_up: Pool<WayUp<S>>,
+}
+impl<S: Sys> Files<S> {
+    #[expect(clippy::new_without_default, reason = "it's made once, in a `static`")]
+    pub const fn new() -> Self {
+        Files {
+            files: Pool::new::<S>(),
+            ways_up: Pool::new::<S>(),
+        }
+    }
 }
 /// What a new file is, before anybody knows of it.
 #[derive(Clone, Copy)]
@@ -105,7 +145,7 @@ pub struct Begins {
     pub stamps: Stamps,
 }
 impl<S: Sys> File<S> {
-    fn new(nr: FileNr, its: Begins, whose: Whose, share: Option<Share<S>>) -> File<S> {
+    fn new(nr: FileNr, its: Begins, whose: Whose, way_up: Option<Ref<WayUp<S>>>) -> File<S> {
         let mut kept = Kept {
             times: Times::all(WallTime(0)),
             links: if its.kind == Kind::Folder { 2 } else { 1 },
@@ -113,6 +153,8 @@ impl<S: Sys> File<S> {
             owners: [OwnerBytes::ZERO; 2],
             notes: Notes::new(),
             was_in: None,
+            way_up,
+            share: None,
         };
         *kept.owner(whose) = its.owner;
         kept.stamp(its.stamps.node);
@@ -120,7 +162,6 @@ impl<S: Sys> File<S> {
             nr,
             kind: its.kind,
             kept: Locked::new(kept),
-            _share: share,
         }
     }
     /// It needs no lock of the tree.
@@ -294,6 +335,11 @@ pub struct Moves<'a, N: Called> {
 /// The tree has as many files as it may have.
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
+impl From<Full> for ChangeEnd {
+    fn from(_: Full) -> ChangeEnd {
+        ChangeEnd::NoRoom
+    }
+}
 /// What one hold goes over.
 #[derive(Clone, Copy)]
 pub struct Few {
@@ -320,7 +366,7 @@ pub struct Names<N: Called, S: Sys> {
     all: Locked<All<N, S>, TreeL, S>,
     /// "A folder moves."
     moves: Mutex<(), NameL, S>,
-    files: &'static Pool<File<S>>,
+    files: &'static Files<S>,
     few: Few,
 }
 impl<N: Called, S: Sys> All<N, S> {
@@ -430,22 +476,30 @@ impl<N: Called, S: Sys> All<N, S> {
     }
 }
 impl<N: Called, S: Sys> Names<N, S> {
-    /// Bare: about how many bytes the maps have for each file, without its name.
-    pub const EACH: usize = size_of::<File<S>>()
-        .saturating_add(size_of::<(N, Entry<S>)>())
-        .saturating_add(size_of::<(Mark, N)>())
-        .saturating_add(size_of::<(EntryNr, Place<N>)>());
+    /// Bare: about how many bytes there are for each file, and in the maps for its name. The name's own bytes count for themselves.
+    pub fn each(kind: Kind) -> usize {
+        let any = size_of::<File<S>>()
+            .saturating_add(size_of::<(N, Entry<S>)>())
+            .saturating_add(size_of::<(Mark, N)>())
+            .saturating_add(size_of::<(EntryNr, Place<N>)>());
+        match kind {
+            Kind::Folder if !wrong!(AFolderIsNoMoreThanAFile) => any
+                .saturating_add(size_of::<(FileNr, Folder<N, S>)>())
+                .saturating_add(size_of::<WayUp<S>>()),
+            Kind::File | Kind::Folder | Kind::Link | Kind::Special => any,
+        }
+    }
 
     /// A tree with a root and nothing else.
     pub fn new<H: MayAllocate>(
         at: &mut At<'_, H>,
         id: TreeId,
-        files: &'static Pool<File<S>>,
+        files: &'static Files<S>,
         few: Few,
         (root, whose): (Begins, Whose),
     ) -> Result<(Self, Ref<File<S>>), TakeError> {
         let room = Vacant::new(at)?;
-        let file = Ref::new(at, files, File::new(FileNr::ROOT, root, whose, None))?;
+        let file = Ref::new(at, &files.files, File::new(FileNr::ROOT, root, whose, None))?;
         let itself = Opened {
             entry: NO_ENTRY,
             file: file.clone(),
@@ -517,20 +571,17 @@ impl<N: Called, S: Sys> Names<N, S> {
 
     /// Opens what has the name, or makes something that has it. One hold decides, so nobody ever hears "it's there" and then "it isn't".
     ///
-    /// Without a share there is no room for something new, but what is there can still be opened.
+    /// `room` is asked in the hold, and only for something new. So what is there can be opened in a full tree too, and nobody else ever finds it full
+    /// because of that.
     pub fn make<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         (folder, name): Place<N>,
         (new, whose): (Begins, Whose),
-        share: Result<Option<Share<S>>, Full>,
+        room: &dyn Fn() -> Result<Option<Share<S>>, Full>,
         look: &mut Look<'_>,
     ) -> Result<(Was, Opened<S>), ChangeEnd> {
-        let (has_room, share) = match share {
-            Ok(share) => (true, share),
-            Err(Full) => (false, None),
-        };
-        let needs = self.needs(at, name, (new, whose), share)?;
+        let needs = self.needs(at, name, (new, whose))?;
         if wrong!(ItsThereAndTheOpenAreTwoHolds) {
             let place = (folder, needs.name.clone());
             let is_there = self.all.with(at, |all, _| all.at(&place).is_some());
@@ -546,8 +597,8 @@ impl<N: Called, S: Sys> Names<N, S> {
         let mut needs = Some(needs);
         self.all.with(at, |all, at| {
             let its = all.folders.get(&folder).ok_or(ChangeEnd::FolderGone)?;
-            if !has_room && wrong!(WhatIsThereNeedsRoomToo) {
-                return Err(ChangeEnd::NoRoom);
+            if wrong!(WhatIsThereNeedsRoomToo) {
+                room()?;
             }
             let name = needs.as_ref().map(|needs| &needs.name);
             if let Some(entry) = name.and_then(|name| its.names.get(name)) {
@@ -555,11 +606,10 @@ impl<N: Called, S: Sys> Names<N, S> {
                 self.shows(at, its, Some((&entry.is, names)), whose, look)?;
                 return Ok((Was::There, entry.is.clone()));
             }
-            if !has_room {
-                return Err(ChangeEnd::NoRoom);
-            }
+            let share = room()?;
             self.shows(at, its, None, whose, look)?;
             let new_one = must(needs.take(), "nobody has used it");
+            new_one.file.changes(at, |kept| kept.share = share);
             Ok((Was::Made, all.adds(at, folder, new_one, new.stamps)))
         })
     }
@@ -570,16 +620,19 @@ impl<N: Called, S: Sys> Names<N, S> {
         at: &mut At<'_, H>,
         name: N,
         (new, whose): (Begins, Whose),
-        share: Option<Share<S>>,
     ) -> Result<Needs<N, S>, TakeError> {
         let room = Room {
             name: Vacant::new(at)?,
             list: Vacant::new(at)?,
         };
         let place = Vacant::new(at)?;
-        let folder = match new.kind {
-            Kind::Folder => Some(Vacant::new(at)?),
-            Kind::File | Kind::Link | Kind::Special => None,
+        let (folder, way_up) = match new.kind {
+            Kind::Folder => {
+                let none = Portions::new(Above(Locked::new(KeepsOne(None))));
+                let way_up = Ref::new(at, &self.files.ways_up, none)?;
+                (Some(Vacant::new(at)?), Some(way_up))
+            }
+            Kind::File | Kind::Link | Kind::Special => (None, None),
         };
         // A number that nobody gets in the end is no loss.
         let nr = self.all.with(at, |all, _| {
@@ -587,7 +640,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             all.next_file = nr.next();
             nr
         });
-        let file = Ref::new(at, self.files, File::new(nr, new, whose, share))?;
+        let file = Ref::new(at, &self.files.files, File::new(nr, new, whose, way_up))?;
         Ok(Needs {
             name,
             room,
@@ -613,15 +666,21 @@ impl<N: Called, S: Sys> Names<N, S> {
     pub fn ask<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        (what, root): (Aim<'_, N>, &File<S>),
+        (what, open): (Aim<'_, N>, &File<S>),
         whose: Whose,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         self.all.with(at, |all, at| {
             if let Aim::Entry(NO_ENTRY) = what {
-                return self.shows_alone(all, at, (NO_ENTRY, root), whose, look);
+                return self.shows_alone(all, at, (NO_ENTRY, open), whose, look);
             }
-            let place = all.place(&what)?;
+            let place = match (&what, all.place(&what)) {
+                // It's open, and its name has gone.
+                (Aim::Entry(_), Err(ChangeEnd::Missing)) if !wrong!(AskingNeedsAName) => {
+                    return self.shows_alone(all, at, (NO_ENTRY, open), whose, look);
+                }
+                (_, place) => place?,
+            };
             let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
             let names = all.has_names(&entry.is.file);
             self.shows(at, folder, Some((&entry.is, names)), whose, look)
@@ -652,7 +711,10 @@ impl<N: Called, S: Sys> Names<N, S> {
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         self.all.with(at, |all, at| {
-            self.shows_alone(all, at, of, whose, look)?;
+            // Its entry may have gone by now.
+            let has_a_name = all.places.get(&of.0).is_some() || wrong!(AnOldEntryIsShown);
+            let entry = if has_a_name { of.0 } else { NO_ENTRY };
+            self.shows_alone(all, at, (entry, of.1), whose, look)?;
             of.1.changes(at, |kept| {
                 kept.runnable = change.runnable.unwrap_or(kept.runnable);
                 let owner = kept.owner(whose);
@@ -670,6 +732,11 @@ impl<N: Called, S: Sys> Names<N, S> {
         (stamps, whose): (Stamps, Whose),
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
+        let stamps = if wrong!(ARemoveSetsNoTimes) {
+            Stamps::default()
+        } else {
+            stamps
+        };
         let mut looks = |all: &All<N, S>, at: &mut At<'_, TreeL>| {
             let place = all.place(&what)?;
             let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
@@ -813,7 +880,9 @@ impl<N: Called, S: Sys> Names<N, S> {
             Turn::IsNobodys if stays_inside && wrong!(ARenameInsideTakesNoTurn) => true,
             Turn::IsNobodys => wrong!(FoldersMoveWithoutATurn),
         };
-        if entry.is.file.kind == Kind::Folder && !is_free {
+        let needs_the_turn = entry.is.file.kind == Kind::Folder && !is_free;
+        // The personality is asked once, in the hold in which it happens.
+        if needs_the_turn && !wrong!(ATurnIsLookedAtToo) {
             return Err(Stays::NeedsTheTurn);
         }
         let to = all.folders.get(&what.folder);
@@ -828,6 +897,9 @@ impl<N: Called, S: Sys> Names<N, S> {
         let over = over.map(|over| (&over.is, all.has_names(&over.is.file)));
         let its = (&entry.is, all.has_names(&entry.is.file));
         self.shows_both(at, (from, to), (its, over), what.whose, look)?;
+        if needs_the_turn {
+            return Err(Stays::NeedsTheTurn);
+        }
         if over.is_some_and(|(over, _)| over.entry == entry.is.entry) {
             return Ok(None);
         }
@@ -921,15 +993,8 @@ impl<N: Called, S: Sys> Names<N, S> {
         })
     }
     /// The same with the name that it has there. `None` if it has none.
-    pub fn called<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        of: EntryNr,
-        nr: FileNr,
-    ) -> Option<(Opened<S>, N)> {
+    pub fn called<H: Level>(&self, at: &mut At<'_, H>, of: EntryNr) -> Option<(Opened<S>, N)> {
         self.all.with(at, |all, _| {
-            // By the folder's own entry, in case a node is older than that.
-            let of = all.folders.get(&nr).map_or(of, |its| its.itself.entry);
             let (folder, name) = all.places.get(&of)?;
             Some((all.folders.get(folder)?.itself.clone(), name.clone()))
         })
@@ -1017,7 +1082,11 @@ impl<N: Called, S: Sys> All<N, S> {
         (room, entry): (Room<N, S>, Entry<S>),
         what: &Moves<'_, N>,
     ) -> Option<Gone<N, S>> {
-        let Stamps { folder, node } = what.stamps;
+        let Stamps { folder, node } = if wrong!(ARenameSetsNoTimes) {
+            Stamps::default()
+        } else {
+            what.stamps
+        };
         let file = &entry.is.file;
         file.links(at, Links::Same, node);
         self.gets(at, what.folder, file.kind, folder);

@@ -5,7 +5,8 @@ use crate::{
     NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps, Takes, Tree, TreeId, TreeSize,
     What, Which, Whose, WriteEnd, WriteTo, Written,
     names::{
-        Aim, Begins, Called, Few, File, FileNr, Full, Lists, Moves, NO_ENTRY, Names, Opened, Was,
+        Aim, Begins, Called, Few, File, FileNr, Files, Full, Lists, Moves, NO_ENTRY, Names, Opened,
+        Was,
     },
 };
 use carrick_kernel::{Secret, parts::Portions};
@@ -31,7 +32,15 @@ const LISTS: usize = 8;
 struct LongName<S: Sys> {
     /// Bare: it says nothing but the order.
     hash: u64,
-    bytes: Ref<Bytes<S>>,
+    bytes: Ref<ItsBytes<S>>,
+}
+struct ItsBytes<S: Sys> {
+    bytes: Bytes<S>,
+    /// Each name counts from its first day to its last, so a longer one after a rename does too. How many there may be is for files to say.
+    _share: Option<Share<S>>,
+}
+impl<S: Sys> Pooled for ItsBytes<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> Clone for LongName<S> {
     fn clone(&self) -> Self {
@@ -71,7 +80,8 @@ fn compare<S: Sys>(one: &[u8], other: &[u8]) -> Ordering {
 impl<S: Sys> Called for LongName<S> {
     type Asked<'a> = Wanted<'a>;
     fn against(&self, asked: Wanted<'_>) -> Ordering {
-        (asked.hash.cmp(&self.hash)).then_with(|| compare::<S>(asked.name.bytes(), &self.bytes))
+        (asked.hash.cmp(&self.hash))
+            .then_with(|| compare::<S>(asked.name.bytes(), &self.bytes.bytes))
     }
 }
 impl<S: Sys> Ord for LongName<S> {
@@ -80,7 +90,7 @@ impl<S: Sys> Ord for LongName<S> {
             if core::ptr::eq(&raw const *self.bytes, &raw const *other.bytes) {
                 return Ordering::Equal;
             }
-            compare::<S>(&self.bytes, &other.bytes)
+            compare::<S>(&self.bytes.bytes, &other.bytes.bytes)
         })
     }
 }
@@ -122,7 +132,8 @@ pub struct NewTree<S: Sys> {
 pub struct MemoryTrees<S: Sys> {
     trees: Pool<MemoryTree<S>>,
     names: Pool<Portions<ItsNames<S>, S>>,
-    files: Pool<File<S>>,
+    files: Files<S>,
+    called: Pool<ItsBytes<S>>,
     purses: Pool<Purse<S>>,
 }
 impl<S: Sys> MemoryTrees<S> {
@@ -131,7 +142,8 @@ impl<S: Sys> MemoryTrees<S> {
         MemoryTrees {
             trees: Pool::new::<S>(),
             names: Pool::new::<S>(),
-            files: Pool::new::<S>(),
+            files: Files::new(),
+            called: Pool::new::<S>(),
             purses: Pool::new::<S>(),
         }
     }
@@ -157,6 +169,7 @@ impl<S: Sys> MemoryTrees<S> {
         let names = Ref::new(at, &self.names, Portions::new(names))?;
         let tree = MemoryTree {
             names,
+            called: &self.called,
             purse,
             secret: new.secret,
             limits: new.limits,
@@ -173,6 +186,7 @@ impl<S: Sys> MemoryTrees<S> {
 /// A tree of files in memory. It ends with its last mount and its last open file.
 pub struct MemoryTree<S: Sys> {
     names: Ref<Portions<ItsNames<S>, S>>,
+    called: &'static Pool<ItsBytes<S>>,
     /// What all its files take.
     purse: Ref<Purse<S>>,
     secret: Secret,
@@ -215,17 +229,24 @@ impl<S: Sys> MemoryTree<S> {
     /// It comes before each hold.
     fn name(&self, at: &mut At<'_, PositionL>, name: Name<'_>) -> Result<LongName<S>, TakeError> {
         let hash = Wanted::new(&self.secret, name).hash;
-        let bytes = Bytes::new(at, name.bytes())?.share(at)?;
-        Ok(LongName { hash, bytes })
+        let bytes = Bytes::new(at, name.bytes())?;
+        let all = size_of::<ItsBytes<S>>().saturating_add(name.bytes().len());
+        let its = ItsBytes {
+            bytes,
+            _share: (!wrong!(ANameCountsNothing)).then(|| Purse::also(&self.purse, all)),
+        };
+        Ok(LongName {
+            hash,
+            bytes: Ref::new(at, self.called, its)?,
+        })
     }
     /// For one more file.
-    fn share(&self, name: Name<'_>) -> Result<Option<Share<S>>, Full> {
+    fn share(&self, kind: Kind) -> Result<Option<Share<S>>, Full> {
         let most = match self.limits.files {
             Some(most) if !wrong!(ATreeHasNoLimit) => usize::try_from(most).unwrap_or(usize::MAX),
             Some(_) | None => usize::MAX,
         };
-        let bytes = ItsNames::<S>::EACH.saturating_add(name.bytes().len());
-        Purse::one_more(&self.purse, bytes, most)
+        Purse::one_more(&self.purse, ItsNames::<S>::each(kind), most)
             .map(Some)
             .ok_or(Full)
     }
@@ -330,9 +351,10 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         if entry == NO_ENTRY {
             return Ok(None);
         }
-        let called = self.names.called(at, entry, folder::<S>(of)?.nr);
+        folder::<S>(of)?;
+        let called = self.names.called(at, entry);
         let (above, name) = called.ok_or(FileEnd::Gone)?;
-        Ok(Some((which(above), Bytes::new(at, &name.bytes)?)))
+        Ok(Some((which(above), Bytes::new(at, &name.bytes.bytes)?)))
     }
     /// In the order in which they came.
     fn list(
@@ -410,8 +432,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             owner: new.owner,
             stamps: new.stamps,
         };
-        let share = self.share(new.name);
-        let (was, is) = (self.names).make(at, place, (begins, by.whose), share, look)?;
+        let room = &|| self.share(kind);
+        let (was, is) = (self.names).make(at, place, (begins, by.whose), room, look)?;
         Ok(match was {
             Was::Made => Made::New(which(is)),
             Was::There => Made::There(which(is)),
@@ -447,6 +469,10 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         stamps: Stamps,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
+        let whose = match whose {
+            Whose::Second if wrong!(ALateRemoveAsksTheOther) => Whose::First,
+            whose => whose,
+        };
         self.removes(at, what, (stamps, whose), look)
     }
     fn rename(
@@ -518,7 +544,7 @@ impl<S: Sys> One<S> {
     fn goes_to(self, at: &mut At<'_, PositionL>, each: &mut Each<'_>) -> ControlFlow<()> {
         let One { name, attr, mark } = self;
         let (nr, kind, owner) = attr;
-        let name = Name::new(&name.bytes).ok();
+        let name = Name::new(&name.bytes.bytes).ok();
         let one = Listed {
             name: must(name, "it was one as it came"),
             nr,

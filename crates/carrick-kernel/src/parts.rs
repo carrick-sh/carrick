@@ -1,6 +1,6 @@
 //! Something of another crate's whose end may be long, such as all names of a tree of files. The kernel's own things with such an end have
 //! [`InParts`] themselves.
-use crate::lookout::{InParts, ends_in_parts, goes_on};
+use crate::lookout::{InParts, ends_in_parts, ends_later, goes_on};
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, NextPart};
 use core::{marker::PhantomData, mem::offset_of, ops::Deref};
@@ -28,6 +28,11 @@ impl<T: Ends<S>, S: Sys> Portions<T, S> {
     /// calls this twice.
     pub fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
         ends_in_parts(this, at)
+    }
+    /// Nothing goes now. For something whose end ends another one like it, and so on: each of them is a part of its own then. As with
+    /// [`ends`](Self::ends), nobody else can reach it.
+    pub fn ends_later(this: Ref<Self>) {
+        ends_later(this)
     }
 }
 impl<T, S> Deref for Portions<T, S> {

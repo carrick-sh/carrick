@@ -47,6 +47,13 @@ fn may_move(_: &mut At<'_, TreeL>, _: SeenMove<'_>) -> Result<(), Refused> {
 }
 fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
+    grows_for(cx, by, limits)
+}
+fn grows_for(
+    cx: &mut Cx<'_, '_, '_>,
+    by: Ref<Tally<Fake>>,
+    limits: Limits,
+) -> Result<Node, FileEnd> {
     let new = NewTree {
         id: TreeId::new(9200),
         limits,
@@ -416,6 +423,170 @@ fn a_tree_has_no_more_files_than_it_may() {
         drop((one, full));
         cx.settles();
         cx.file(&root, "three");
+    })
+}
+
+/// Names and folders take memory too. Whoever owns the tree pays for all of it, and gets all of it back.
+#[test]
+fn every_byte_is_counted() {
+    in_the_kernel("memory::every_byte_is_counted", |cx| {
+        const MANY: usize = 200;
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
+        let names: Vec<_> = (0..MANY).map(|n| format!("{n:0>3}")).collect();
+        let held = |cx: &mut Cx<'_, '_, '_>| {
+            cx.settles();
+            by.held().0
+        };
+        let empty = held(cx);
+        names.iter().for_each(|name| drop(cx.file(&root, name)));
+        let short = held(cx);
+        let long = |name: &str| format!("{name:x<250}");
+        for name in &names {
+            cx.renames((&root, name), (&root, &long(name)), IfThere::Refuse)
+                .expect("the name is free")
+        }
+        let now = held(cx);
+        // 247 bytes more for each.
+        let more = MANY * 247 / 4096;
+        assert!(
+            now >= short + more,
+            "a longer name after a rename: {short} pages, and now {now}"
+        );
+        for name in &names {
+            cx.renames((&root, &long(name)), (&root, name), IfThere::Refuse)
+                .expect("the name is free")
+        }
+        assert_eq!(held(cx), short, "the old names have gone");
+        for name in &names {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        assert_eq!(held(cx), empty, "the files have gone");
+        names.iter().for_each(|name| drop(cx.folder(&root, name)));
+        let folders = held(cx);
+        // A folder has a record of its own beside that, with two maps in it.
+        assert!(
+            folders >= short + MANY * 128 / 4096,
+            "a folder takes more than a file: {short} pages, and {folders}"
+        );
+        drop(root);
+        assert_eq!(held(cx), 0, "the tree has gone")
+    })
+}
+
+/// Somebody stands at the bottom of many folders that have all been removed. As they leave, all of those end, one in each part.
+#[test]
+fn a_long_way_up_ends_in_parts() {
+    in_the_kernel("memory::a_long_way_up_ends_in_parts", |cx| {
+        let root = cx.tree();
+        cx.settles();
+        let before = pieces();
+        let mut here = root.clone();
+        let mut all = Vec::new();
+        for _ in 0..300 {
+            here = cx.folder(&here, "deep");
+            all.push(here.clone())
+        }
+        while let Some(folder) = all.pop() {
+            cx.removes(&folder, None).expect("it's empty")
+        }
+        cx.settles();
+        let kept = pieces();
+        assert!(kept >= before + 300, "the last one keeps all above it");
+        drop(here);
+        own_errands(&mut cx.at.lend());
+        let gone = kept - pieces();
+        assert!(gone < 10, "the way up ends in one go: {gone} pieces");
+        cx.settles();
+        assert_eq!(pieces(), before, "pieces stayed behind")
+    })
+}
+
+/// What a file and its folder say about when they were changed.
+fn changed(cx: &mut Cx<'_, '_, '_>, of: &Node) -> u64 {
+    cx.attr(of).expect("somebody has it").times.changed.0
+}
+fn at(folder: u64, node: u64) -> Stamps {
+    let changed = |at| NewTimes {
+        changed: Some(WallTime(at)),
+        ..NewTimes::default()
+    };
+    Stamps {
+        folder: changed(folder),
+        node: changed(node),
+    }
+}
+#[test]
+fn a_change_of_a_name_sets_the_times() {
+    in_the_kernel("memory::a_change_of_a_name_sets_the_times", |cx| {
+        let root = cx.tree();
+        let [a, b] = ["a", "b"].map(|name| cx.folder(&root, name));
+        let [one, two] = ["one", "two"].map(|name| cx.file(&a, name));
+        let by = &Asker::nobody(cx.me);
+        let until = Until::default();
+        let what = (Some(name(b"one")), at(5, 6));
+        a.remove(cx.at, by, what, until, &mut may)
+            .expect("it's there");
+        let after = [changed(cx, &a), changed(cx, &one)];
+        assert_eq!(after, [5, 6], "a file has gone: its folder's time, its own");
+        let three = cx.file(&b, "three");
+        let target = Target {
+            stamps: at(7, 8),
+            ..to(&b, b"three", IfThere::Replace)
+        };
+        a.rename(cx.at, by, Some(name(b"two")), target, until, &mut may_move)
+            .expect("both are there");
+        let after = [&a, &b, &two, &three].map(|it| changed(cx, it));
+        assert_eq!(
+            after,
+            [7, 7, 8, 8],
+            "a rename over a file: both folders' times, and both files'"
+        );
+    })
+}
+
+/// A folder's move takes two tries, and a personality hears only of the one in which it happens.
+#[test]
+fn a_look_comes_once() {
+    in_the_kernel("memory::a_look_comes_once", |cx| {
+        let root = cx.tree();
+        let [_a, b] = ["a", "b"].map(|name| cx.folder(&root, name));
+        let mut looks = 0;
+        let counts = &mut |_: &mut At<'_, TreeL>, _: SeenMove<'_>| {
+            looks += 1;
+            Ok(())
+        };
+        let by = &Asker::nobody(cx.me);
+        let target = to(&b, b"a", IfThere::Refuse);
+        root.rename(cx.at, by, Some(name(b"a")), target, Until::default(), counts)
+            .expect("the name is free");
+        assert_eq!(looks, 1, "how often a personality is asked")
+    })
+}
+
+/// At a drain point nobody asks for themselves. So the look gets the bytes of whoever they said.
+#[test]
+fn what_goes_later_is_looked_at_for_its_own() {
+    in_the_kernel("memory::what_goes_later_is_looked_at_for_its_own", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        let theirs = OwnerBytes::of(&Owner::new(Device::NONE, Uid(7), Gid(8), Mode(0o640)));
+        let second = Asker::of(Whose::Second, cx.me, &());
+        let change = carrick_files::Change {
+            owner: Some(theirs),
+            ..carrick_files::Change::default()
+        };
+        file.change(cx.at, &second, change, Until::default(), &mut may)
+            .expect("nobody refuses");
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen.node.map(|node| node.attr.owner);
+            Ok(())
+        };
+        file.remove_now(&mut cx.at.lend(), Whose::Second, NOW, looks)
+            .expect("it's there");
+        assert_eq!(saw, Some(theirs), "whose bytes a late look sees");
+        assert!(cx.names(&root).is_empty())
     })
 }
 

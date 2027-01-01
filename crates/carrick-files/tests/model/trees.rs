@@ -1,13 +1,15 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
-use super::names::{Aim, Begins, Called, Few, File, FileNr, Left, Moves, Names, Opened, Was};
+use super::names::{
+    Aim, Begins, Called, Few, File, FileNr, Files, Left, Moves, Names, Opened, Was,
+};
 use super::wrong;
 use carrick_files::{
     ChangeEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
-    platform::{Loom, World, drain, top, whole},
+    platform::{Loom, World, top, whole},
 };
 use carrick_mem::{Pool, Pooled, Ref, as_dyn};
 use carrick_sync::{At, Drain, TreeL};
@@ -90,6 +92,10 @@ const STAMPS: Stamps = {
     }
 };
 const WE: Whose = Whose::First;
+/// What this thread has let go ends, also what ends in parts.
+fn drains<const SHIPS: bool>() {
+    carrick_kernel::finishes::<Loom<SHIPS>>(&mut top().lend())
+}
 fn may(_: &mut At<'_, TreeL>, _: Seen<'_>) -> Result<(), Refused> {
     Ok(())
 }
@@ -124,7 +130,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
     fn starts() -> Self {
         let world = World::new();
         start::<SHIPS>(|_, _| Ok(()));
-        let files: &'static Pool<File<_>> = Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+        let files: &'static Files<Loom<SHIPS>> = Box::leak(Box::new(Files::new()));
         let new = Names::new(&mut top(), TreeId::new(9000), files, ONE, (NEW, WE));
         let (names, root) = new.expect("there is memory");
         let root = root.nr;
@@ -136,7 +142,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         let mut most = 0;
         loop {
             let (left, folders) = self.names.ends_a_little(&mut top());
-            drain();
+            drains::<SHIPS>();
             most = most.max(folders);
             if left == Left::Nothing {
                 return most;
@@ -145,8 +151,10 @@ impl<const SHIPS: bool> Tree<SHIPS> {
     }
     fn makes(&self, place: Place, kind: Kind) -> Result<(Was, Node<SHIPS>), No> {
         let new = (Begins { kind, ..NEW }, WE);
-        let made = self.names.make(&mut top(), place, new, Ok(None), &mut may);
-        drain();
+        let made = self
+            .names
+            .make(&mut top(), place, new, &|| Ok(None), &mut may);
+        drains::<SHIPS>();
         Ok(made?)
     }
     /// Before the others begin.
@@ -164,7 +172,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
     fn finds(&self, folder: FileNr, name: Name) -> Option<FileNr> {
         let node = self.names.open(&mut top(), folder, name);
         let nr = node.map(|node| node.file.nr);
-        drain();
+        drains::<SHIPS>();
         nr
     }
     fn renames(&self, who: usize, (folder, name): Place, to: Place) -> Did {
@@ -179,13 +187,13 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         };
         let until = Default::default();
         let done = (self.names).rename(&mut top(), &me, &what, until, &mut |_, _| Ok(()));
-        drain();
+        drains::<SHIPS>();
         Ok(done?)
     }
     fn removes(&self, (folder, name): Place) -> Did {
         let what = Aim::Name(folder, name);
         let done = (self.names).remove(&mut top(), what, (STAMPS, WE), &mut may);
-        drain();
+        drains::<SHIPS>();
         Ok(done?)
     }
     /// All names that a list of this folder has, one hold for each.
@@ -373,7 +381,7 @@ fn an_open_beside_a_remove<const SHIPS: bool>() {
             };
             let is_open = tree.names.ask(&mut top(), (place, &any.file), WE, opens);
             drop((note, any));
-            drain();
+            drains::<SHIPS>();
             Ok(is_open?)
         });
         let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
@@ -386,7 +394,7 @@ fn an_open_beside_a_remove<const SHIPS: bool>() {
         };
         let removed = tree.names.remove(&mut top(), place, (STAMPS, WE), looks);
         let removed = removed.map_err(No::from);
-        drain();
+        drains::<SHIPS>();
         join_all::<SHIPS>();
         let opened = other.lock().unwrap().take().expect("it has stopped");
         match (opened, removed) {
@@ -409,7 +417,7 @@ fn open_it_or_make_it<const SHIPS: bool>() {
         let (was, node) = got.unwrap_or_else(|why| panic!("it's neither opened nor made: {why:?}"));
         assert_eq!(was == Was::There, node.file.nr == old, "which file it is");
         drop(node);
-        drain();
+        drains::<SHIPS>();
         join_all::<SHIPS>();
         // It may have been made before the other one came, or after that.
         usize::from(tree.finds(tree.root, 'f').is_some())
@@ -433,7 +441,7 @@ fn an_open_file_goes_wherever_it_is<const SHIPS: bool>() {
                 (STAMPS, WE),
                 &mut may,
             );
-            drain();
+            drains::<SHIPS>();
             gone.map_err(No::from)
         };
         let (gone, again) = (goes(), goes());
@@ -442,7 +450,7 @@ fn an_open_file_goes_wherever_it_is<const SHIPS: bool>() {
         assert_eq!(left, [None, None], "it's still there: {gone:?}");
         assert_eq!((gone, again), (Ok(()), Err(No::NotThere)), "it goes once");
         drop(node);
-        drain();
+        drains::<SHIPS>();
         2
     })
 }
@@ -455,7 +463,7 @@ fn a_tree_ends_in_parts<const SHIPS: bool>() {
     let (_, node) = tree.makes((c, 'f'), Kind::File).expect("there is room");
     beside::<SHIPS>(move || {
         drop(node);
-        drain()
+        drains::<SHIPS>()
     });
     assert_eq!(tree.goes(), 1, "how many folders go in one part");
     join_all::<SHIPS>();
