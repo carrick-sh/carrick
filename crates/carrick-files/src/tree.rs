@@ -164,7 +164,7 @@ impl Notes {
 
 /// An entry of a folder: one name of one file. **It keeps its number when it gets another name or goes to another folder,** and nobody gets the
 /// number again while the tree lives. So a personality can mark one name of a file, and not all of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntryNr(
     /// Bare: it only tells entries of a tree apart.
     pub u64,
@@ -657,6 +657,19 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         until: Until,
         each: &mut Each<'_>,
     ) -> Result<ListedEnd<()>, FileEnd>;
+    /// The folder's last mark now. Each name that comes later is behind it.
+    ///
+    /// A name that somebody changes comes again at the end of the list, so a program that renames each name it gets would never be done. Whoever lists a
+    /// folder asks this at the first read after an open or a rewind, and goes no further. A tree that nobody changes has no such end.
+    fn last_mark(
+        &self,
+        _at: &mut At<'_, PositionL>,
+        _by: &Asker<'_, S>,
+        _folder: &Which,
+        _until: Until,
+    ) -> Result<Mark, FileEnd> {
+        Ok(Mark::LAST)
+    }
     /// Where a link leads, all of it.
     fn target(
         &self,
