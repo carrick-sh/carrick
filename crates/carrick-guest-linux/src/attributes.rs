@@ -35,7 +35,7 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
     // An image doesn't say how large a folder is, and `/proc` says 0.
     let size = match file.kind {
-        Kind::Folder if on == FileSystemKind::Image => PAGE.into(),
+        Kind::Folder if matches!(on, FileSystemKind::Image | FileSystemKind::Layer) => PAGE.into(),
         Kind::Folder | Kind::File | Kind::Link | Kind::Special => file.size,
     };
     Ok(FileInfo {

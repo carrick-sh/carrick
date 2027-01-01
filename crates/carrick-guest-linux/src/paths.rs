@@ -935,10 +935,15 @@ impl<S: Sys> OfProcess<S> {
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
         Ok(Self::at(stand))
     }
-    /// From now on these are its mounts. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
+    /// From now on these are its mounts, and it stands in their root. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
     /// finished.
     pub(crate) fn sees<H: Level>(&self, at: &mut At<'_, H>, mounts: Ref<Mounts<S>>) {
-        let before = (self.stand.0).with(at, |now, _| now.mounts.replace(mounts));
+        let [root, folder] = [(); 2].map(|()| mounts.root());
+        let at_the_root = Some(Location { root, folder });
+        let (before, _old) = (self.stand.0).with(at, |now, _| {
+            let old = replace(&mut now.location, at_the_root);
+            (now.mounts.replace(mounts), old)
+        });
         check(before.is_none(), "a container's mounts never change")
     }
     /// For a child: fork(2) and clone(2). It has the mount table with its parent.

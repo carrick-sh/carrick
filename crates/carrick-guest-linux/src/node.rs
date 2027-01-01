@@ -12,9 +12,9 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Look,
-    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, NewTimes, PlaceCalled,
-    ReadEnd, SeenCut, Stamps, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Layers, Listed, ListedEnd, Look,
+    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, NewLayer, NewTimes, NoLayer,
+    PlaceCalled, ReadEnd, SeenCut, Stamps, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -324,8 +324,9 @@ impl<S: Sys> Place<S> {
 }
 
 /// What Linux mounts.
-const MOUNTED: [FileSystemKind; 4] = [
+const MOUNTED: [FileSystemKind; 5] = [
     FileSystemKind::Image,
+    FileSystemKind::Layer,
     FileSystemKind::Proc,
     FileSystemKind::Memory,
     FileSystemKind::Devices,
@@ -364,7 +365,11 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        let word = word_of(FileSystemKind::Image.into());
+        let is = match writable {
+            Writable::Yes => FileSystemKind::Layer,
+            Writable::No => FileSystemKind::Image,
+        };
+        let word = word_of(is.into());
         Mounts(carrick_files::Mounts::new(
             root.0,
             MountAs { writable, word },
@@ -584,6 +589,15 @@ impl<S: Sys> Node<S> {
     }
     pub(crate) fn id(&self) -> FileId {
         self.0.id()
+    }
+    /// The root of an empty [layer](Layers) over the tree of this one.
+    pub(crate) fn with_a_layer<H: carrick_sync::MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        layers: &'static Layers<S>,
+        new: NewLayer<S>,
+    ) -> Result<Node<S>, NoLayer> {
+        layers.over(at, &self.0, new).map(Node)
     }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {

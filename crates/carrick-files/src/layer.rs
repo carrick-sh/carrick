@@ -785,6 +785,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
                 files: true,
                 folders: true,
                 links: true,
+                special: true,
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
@@ -1105,7 +1106,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             NewKind::File => Kind::File,
             NewKind::Folder => Kind::Folder,
             NewKind::Link(_) => Kind::Link,
-            NewKind::Special => return Err(ChangeEnd::NotThisKind),
+            NewKind::Special => Kind::Special,
         };
         let asked = self.asks_to_change(at, by, (nr::<S>(folder), new.name), until)?;
         let mut begins = Begins {

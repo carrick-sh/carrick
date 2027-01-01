@@ -1,6 +1,6 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
-    directly::{its_limit, its_mounts},
+    directly::{its_limit, its_mounts, may_write_its_root},
     facts::{Mounted, Tasks},
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
     packed::{tree, with_the_lines},
@@ -20,7 +20,7 @@ use carrick_linux::{
     About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
 use carrick_linux_abi::{
-    First, HEAD, MountAt, MountList, Parsed, Payload, Program, Status, TreeLimit,
+    First, HEAD, MountAt, MountList, Parsed, Payload, Program, RootIs, Status, TreeLimit,
 };
 use carrick_wire::{Writer, wrong};
 use std::{
@@ -307,11 +307,11 @@ pub(crate) fn by_its_name(
     args: &[CString],
     env: &[CString],
 ) -> LaunchSpec {
-    with_trees(&[], features, image, args, env)
+    with_trees((&[], RootIs::ReadOnly), features, image, args, env)
 }
 /// The same with these trees in memory. One that is in another comes after it, as Docker mounts them.
 pub(crate) fn with_trees(
-    trees: &[Mounted],
+    (trees, root): (&[Mounted], RootIs),
     features: Features,
     image: Image,
     args: &[CString],
@@ -330,6 +330,7 @@ pub(crate) fn with_trees(
         path: args.first().expect("a name"),
         folder: c"/",
         features,
+        root,
         mounts: MountList::write(&mounts, &mut bytes).expect("a few"),
     };
     start(image, &first, args, env)
@@ -383,13 +384,21 @@ fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
         most_threads: its_limit(case).and_then(Tasks::most),
         ..with_trees(
-            its_mounts(case),
+            (its_mounts(case), root_of(case)),
             Features::default(),
             image(&runs),
             &args,
             &env,
         )
     })
+}
+/// As [Docker](crate::native) has it for this case: most records come from a root that nobody can change.
+pub(crate) fn root_of(case: &Case) -> RootIs {
+    if may_write_its_root(case) {
+        RootIs::Writable
+    } else {
+        RootIs::ReadOnly
+    }
 }
 /// The form in which it really runs.
 fn runs_as(case: &Case) -> Case {

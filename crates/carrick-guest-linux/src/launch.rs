@@ -30,7 +30,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let mut by = Steps::new(cx, me);
-    mounting::mounts(&mut by, me, payload.first().mounts)?;
+    mounting::mounts(&mut by, me, &payload.first())?;
     goes_to(&mut by, me, payload.first().folder)?;
     let location = me.process.paths.now(&mut by.cx.at);
     let mounts = me.process.paths.mounts(&mut by.cx.at);
@@ -86,7 +86,7 @@ pub(crate) fn path_of<S: Sys>(
     let path = by.with(|at, _| Path::of(at, parts));
     path?.ok_or(StartError::BadProgram)
 }
-/// The folder that the launch names is the process's own from now on.
+/// The folder that the launch names is the process's own from now on. If it isn't there, it's made, as Docker does, unless the root can only be read.
 // In a function of its own, or `begin` would keep room for its walk while the program is loaded.
 #[inline(never)]
 fn goes_to<S: Sys>(
@@ -98,7 +98,12 @@ fn goes_to<S: Sys>(
     if !path.is_absolute() {
         return Err(StartError::BadProgram);
     }
-    let folder = folder_at(by, me, &path)?;
+    let folder = match folder_at(by, me, &path) {
+        Err(StartError::NotFound) if mounting::makes_way(by, me, folder)? => {
+            folder_at(by, me, &path)?
+        }
+        found => found?,
+    };
     if !wrong!(ItBeginsInTheRoot) {
         me.process.paths.goes_to(&mut by.cx.at, folder)
     }

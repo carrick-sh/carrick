@@ -7643,11 +7643,13 @@ fn proc_containers_leave_nothing_behind() {
 
 /// No mistake: regression guard for image file work counts before and after #5439.
 /// Measures `PieceOut`, `FrameOut`, `Copy`, `Request`, and `WantedSoon` for `open`, `stat`,
-/// `read`, `getdents64`, and `execve` on a packed image.
+/// `read`, `getdents64`, and `execve` on a packed image, and on a root of the container's own over it.
 #[test]
 fn image_operations_work_counts() {
     use carrick_ladder::hosted::{launch_in, linux_file as elf_bytes};
-    use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+    use carrick_linux::{
+        About, Contents, Gid, Image, Mode, Packer, RootIs, TreePath, Uid, WallTime,
+    };
     use carrick_wire::Gpa;
 
     const OPENAT: u64 = 257;
@@ -7706,21 +7708,25 @@ fn image_operations_work_counts() {
     let bytes64 = carrick_linux_abi::ByteCount::capped(64);
     let pos0 = carrick_linux_abi::Position::START;
 
-    let measure_launch =
-        |host: &mut Host, slow: &mut Slow, image: &Range<Gpa>, job: u32, path: &str| {
-            let c = carrick_linux::Container::new(
-                // Container only needs the command to build the launch payload bytes.
-                Image::of(Packer::new()).expect("empty"),
-            )
-            .command([path]);
-            let spec = c.launch().expect("launch spec");
-            let before = counts_of(&host.counts());
-            launch_in(host, LINUX, Some(image), job, [0; 3], &spec.payload);
-            slow.serve(host, |_, _| ());
-            assert_eq!(slow.news.last(), Some(&(job, EXITED)), "job {job} exited 0");
-            let after = counts_of(&host.counts());
-            std::array::from_fn::<u64, 5, _>(|i| after[i] - before[i])
-        };
+    let measure_launch = |host: &mut Host,
+                          slow: &mut Slow,
+                          (image, root): (&Range<Gpa>, RootIs),
+                          job: u32,
+                          path: &str| {
+        let c = carrick_linux::Container {
+            root,
+            // Container only needs the command to build the launch payload bytes.
+            ..carrick_linux::Container::new(Image::of(Packer::new()).expect("empty"))
+        }
+        .command([path]);
+        let spec = c.launch().expect("launch spec");
+        let before = counts_of(&host.counts());
+        launch_in(host, LINUX, Some(image), job, [0; 3], &spec.payload);
+        slow.serve(host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(job, EXITED)), "job {job} exited 0");
+        let after = counts_of(&host.counts());
+        std::array::from_fn::<u64, 5, _>(|i| after[i] - before[i])
+    };
 
     let make_rounds = |setup: &dyn Fn(&mut Family), op: &dyn Fn(&mut Family), n: usize| {
         let mut s = Family::new();
@@ -7923,39 +7929,47 @@ fn image_operations_work_counts() {
         let img = Image::of(packer).expect("pack image");
         let there = host.map_image(img.file());
 
-        // Warm up once.
-        let _ = measure_launch(&mut host, &mut slow, &there, 1, "/other");
+        for (root, first) in [(RootIs::ReadOnly, 0), (RootIs::Writable, 20)] {
+            // Warm up once.
+            let _ = measure_launch(&mut host, &mut slow, (&there, root), first + 1, "/other");
 
-        let c_open1 = measure_launch(&mut host, &mut slow, &there, 2, "/open1");
-        let c_open2 = measure_launch(&mut host, &mut slow, &there, 3, "/open2");
-        let open_delta: [u64; 5] = std::array::from_fn(|i| c_open2[i] - c_open1[i]);
+            let c_open1 = measure_launch(&mut host, &mut slow, (&there, root), first + 2, "/open1");
+            let c_open2 = measure_launch(&mut host, &mut slow, (&there, root), first + 3, "/open2");
+            let open_delta: [u64; 5] = std::array::from_fn(|i| c_open2[i] - c_open1[i]);
 
-        let c_stat1 = measure_launch(&mut host, &mut slow, &there, 4, "/stat1");
-        let c_stat2 = measure_launch(&mut host, &mut slow, &there, 5, "/stat2");
-        let stat_delta: [u64; 5] = std::array::from_fn(|i| c_stat2[i] - c_stat1[i]);
+            let c_stat1 = measure_launch(&mut host, &mut slow, (&there, root), first + 4, "/stat1");
+            let c_stat2 = measure_launch(&mut host, &mut slow, (&there, root), first + 5, "/stat2");
+            let stat_delta: [u64; 5] = std::array::from_fn(|i| c_stat2[i] - c_stat1[i]);
 
-        let c_read1 = measure_launch(&mut host, &mut slow, &there, 6, "/read1");
-        let c_read2 = measure_launch(&mut host, &mut slow, &there, 7, "/read2");
-        let read_delta: [u64; 5] = std::array::from_fn(|i| c_read2[i] - c_read1[i]);
+            let c_read1 = measure_launch(&mut host, &mut slow, (&there, root), first + 6, "/read1");
+            let c_read2 = measure_launch(&mut host, &mut slow, (&there, root), first + 7, "/read2");
+            let read_delta: [u64; 5] = std::array::from_fn(|i| c_read2[i] - c_read1[i]);
 
-        let c_dir1 = measure_launch(&mut host, &mut slow, &there, 8, "/dir1");
-        let c_dir2 = measure_launch(&mut host, &mut slow, &there, 9, "/dir2");
-        let dir_delta: [u64; 5] = std::array::from_fn(|i| c_dir2[i] - c_dir1[i]);
+            let c_dir1 = measure_launch(&mut host, &mut slow, (&there, root), first + 8, "/dir1");
+            let c_dir2 = measure_launch(&mut host, &mut slow, (&there, root), first + 9, "/dir2");
+            let dir_delta: [u64; 5] = std::array::from_fn(|i| c_dir2[i] - c_dir1[i]);
 
-        let c_base = measure_launch(&mut host, &mut slow, &there, 10, "/other");
-        let c_exec = measure_launch(&mut host, &mut slow, &there, 11, "/exec");
-        let exec_delta: [u64; 5] = std::array::from_fn(|i| c_exec[i] - c_base[i]);
+            let c_base = measure_launch(&mut host, &mut slow, (&there, root), first + 10, "/other");
+            let c_exec = measure_launch(&mut host, &mut slow, (&there, root), first + 11, "/exec");
+            let exec_delta: [u64; 5] = std::array::from_fn(|i| c_exec[i] - c_base[i]);
 
-        // [PieceOut, FrameOut, Copy, Request, WantedSoon]
-        // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
-        // execve compares /exec against /other, so it includes loading the second program, its page faults,
-        // and the 3 PieceOut allocations that record `/proc/<pid>/exe` (last-step name, `way_to`, shared `Bytes`).
-        // One more of the pieces is the count of who has the new memory.
-        assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
-        assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
-        assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
-        assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
-        assert_eq!(exec_delta, [20, 13, 11, 0, 0], "execve on image");
+            // [PieceOut, FrameOut, Copy, Request, WantedSoon]
+            // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
+            // execve compares /exec against /other, so it includes loading the second program, its page faults,
+            // and the 3 PieceOut allocations that record `/proc/<pid>/exe` (last-step name, `way_to`, shared `Bytes`).
+            // One more of the pieces is the count of who has the new memory.
+            // Whoever opens a file of a root that can be written has an object of their own, and the file has a record: two pieces more. An execve keeps no
+            // file, only its pages.
+            let open = match root {
+                RootIs::ReadOnly => 3,
+                RootIs::Writable => 5,
+            };
+            assert_eq!(open_delta, [open, 0, 1, 0, 0], "open(+close), {root:?}");
+            assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat, {root:?}");
+            assert_eq!(read_delta, [0, 0, 1, 0, 0], "read, {root:?}");
+            assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64, {root:?}");
+            assert_eq!(exec_delta, [20, 13, 11, 0, 0], "execve, {root:?}")
+        }
 
         stop(host)
     })

@@ -528,6 +528,10 @@ fn names_come_and_go_in_a_layer() {
         let attr = cx.attr(&new).expect("it's there");
         assert_eq!((attr.kind, attr.size, attr.links), (Kind::File, 0, 1));
         assert_eq!(cx.look_at(&new, 0, 9).expect("a file"), b"");
+        let device = cx.has(&a, "device", NewKind::Special);
+        let attr = cx.attr(&device).expect("it's there");
+        assert_eq!((attr.kind, attr.links), (Kind::Special, 1), "a device");
+        cx.removes(&a, Some("device")).expect("it's there");
         // What is there is opened.
         let there = cx.makes(&a, "file", NewKind::File);
         let Ok(Made::There(open)) = there else {

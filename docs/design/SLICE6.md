@@ -167,6 +167,7 @@ A tree of its own kind: memory above, any tree below. It holds only what differs
 - **A folder from the image may get another name.** Docker allows it on some machines and says EXDEV on others *(record, #5813)*.
 - **What earlier slices left for it:** each container has its own name and its own `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`; and a working folder that isn't there is made, as Docker does.
 - **It counts for the container,** and has no limit unless somebody sets one.
+- **Whoever starts a container says whether its root can only be read,** as with Docker's `--read-only`. Then there is no layer at all, and the image itself is the root.
 
 **Done when** the programs of 6.4 and 6.5 agree with their records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
 
@@ -205,7 +206,7 @@ So the order of an open is: its flags and the path's text, the descriptor's numb
 - **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
 - **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and stops it. So every way to a descriptor that may write goes through one place in the code. A test takes each line of the table above, and writes then or hears EBADF.
 
-*Open until programs can write:* `write` to a file of a tree isn't built yet, nor are `truncate`, `ftruncate` and a mapping for writing, and no program's root is a layer before commit 8. So the test of the table comes with the change that builds `write`, or with commit 8 if that is later. **Until then no program has gone through any of these:**
+*Open until programs can write:* `write` to a file of a tree isn't built yet, nor are `truncate`, `ftruncate` and a mapping for writing. A container's root is a layer now, unless whoever starts it says that it can only be read. So the test of the table comes with the change that builds `write`. **Until then no program has gone through any of these:**
 - `O_WRONLY` and `O_RDWR` of a file of the image, the same with `O_CREAT` that finds it, and through `/proc/self/fd/N`
 - `O_TRUNC` of a file of the image, with `O_RDONLY` too, and `truncate` by a path
 - what copies nothing: `O_RDONLY`, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, and `access` with `W_OK`

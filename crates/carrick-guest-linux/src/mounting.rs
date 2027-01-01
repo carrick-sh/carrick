@@ -16,27 +16,31 @@ use crate::{
 };
 use carrick_arch::Arch;
 use carrick_files::{
-    AsTree, FileEnd, Kind, Limits, MemoryTrees, MountError, Name, New, NewKind, NewTimes, NewTree,
-    OwnerBytes, SameNames, Stamps, TreeId, Whose, Writable,
+    AsTree, FileEnd, Kind, Layers, Limits, MemoryTrees, MountError, Name, New, NewKind, NewLayer,
+    NewTimes, NewTree, NoLayer, OwnerBytes, SameNames, Stamps, TreeId, Whose, Writable,
 };
 use carrick_kernel::Secret;
 use carrick_linux_abi::{
-    Device, Errno, FileKind, FileSystemKind, Gid, MOST_MOUNTS, Mode, MountAt, MountList, Owner,
-    Programs, TreeLimit, Uid,
+    Device, Errno, FileKind, FileSystemKind, First, Gid, MOST_MOUNTS, Mode, MountAt, Owner,
+    Programs, RootIs, TreeLimit, Uid,
 };
 use carrick_mem::{Ref, Sys, TakeError};
-use carrick_wire::{StartError, WallTime, builds_if, must, wrong};
-use core::num::NonZeroU64;
+use carrick_wire::{StartError, WallTime, builds_if, must, stop, wrong};
+use core::{ffi::CStr, num::NonZeroU64};
 
 /// Trees in memory, and a secret of this machine for all of them.
 pub(crate) struct Trees<S: Sys> {
     its: MemoryTrees<S>,
+    layers: Layers<S>,
     secret: Secret,
 }
 impl<S: Sys> Trees<S> {
     pub(crate) const fn new(secret: Secret) -> Trees<S> {
-        let its = MemoryTrees::new();
-        Trees { its, secret }
+        Trees {
+            its: MemoryTrees::new(),
+            layers: Layers::new(),
+            secret,
+        }
     }
 }
 
@@ -45,7 +49,7 @@ impl<S: Sys> Trees<S> {
 pub(crate) fn mounts<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
-    asked: MountList<'_>,
+    asked: &First<'_>,
 ) -> Result<(), StartError>
 where
     <S::A as Arch>::Regs: LinuxRegs,
@@ -58,13 +62,13 @@ where
         )
     }
     let root = me.process.paths.now(&mut by.cx.at).root;
-    let mut mounts = Mounts::new(root.node(), Writable::No);
+    let mut mounts = root_for(by, me, &root.node(), asked.root)?;
     let proc = mount_proc(by, me, &mut mounts)?;
     mount_devices(by, me, &mut mounts)?;
     if !wrong!(NothingIsSharedInMemory) {
         mount_memory(by, me, &mut mounts, SHARED)?
     }
-    for one in asked.iter() {
+    for one in asked.mounts.iter() {
         if wrong!(NoMountIsMade) {
             break;
         }
@@ -75,6 +79,31 @@ where
     let mounts = Ref::new(&mut by.cx.at, &me.process.linux.mounts, mounts)?;
     me.process.paths.sees(&mut by.cx.at, mounts);
     Ok(())
+}
+/// A table with nothing but the root. If programs may write there, that's a layer of this container's own over its image. It counts for the container, and has
+/// no limit of its own.
+#[inline(never)]
+fn root_for<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    image: &Node<S>,
+    is: RootIs,
+) -> Result<Mounts<S>, StartError> {
+    if is == RootIs::ReadOnly || wrong!(EveryRootIsTheImage) {
+        return Ok(Mounts::new(image.clone(), Writable::No));
+    }
+    let Trees { layers, secret, .. } = me.process.linux.trees;
+    let new = NewLayer {
+        id: TreeId::next::<S>(),
+        by: by.cx.process().container().tally().clone(),
+        secret: *secret,
+    };
+    let root = image.with_a_layer(&mut by.cx.at, layers, new);
+    let root = root.map_err(|why| match why {
+        NoLayer::Memory(why) => StartError::from(why),
+        NoLayer::NotFrozen => stop("nobody changes an image"),
+    })?;
+    Ok(Mounts::new(root, Writable::Yes))
 }
 #[inline(never)]
 fn mount_proc<S: Sys>(
@@ -195,7 +224,7 @@ fn leads<S: Sys>(
     let found = walk(by, mounts, Location { root, folder }, path, Last::Follow);
     found.and_then(|found| Ok(found.there()?))
 }
-/// Makes each folder on this path that isn't there. That works in a tree in memory, such as one that this launch has mounted
+/// Makes each folder on this path that isn't there. That works in a root where programs may write, and in a tree in memory that this launch has mounted
 /// before. An image can't be changed.
 ///
 /// Bare: a path as the launch has it.
@@ -219,6 +248,24 @@ fn make_all<S: Sys>(
         before = all
     }
     Ok(())
+}
+/// Makes the folder where the program begins, and says whether it may be there now. In a root that can only be read nobody makes one.
+#[inline(never)]
+pub(crate) fn makes_way<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    folder: &CStr,
+) -> Result<bool, StartError> {
+    let mounts = me.process.paths.mounts(&mut by.cx.at);
+    if mounts.writable(&mounts.root()) == Writable::No || wrong!(NobodyMakesTheFirstFolder) {
+        return Ok(false);
+    }
+    match make_all(by, &mounts, folder.to_bytes()) {
+        Ok(()) => Ok(true),
+        // A file is in the way, and that is no mount.
+        Err(StartError::BadMount) => Ok(false),
+        Err(why) => Err(why),
+    }
 }
 /// Bare: a path as the launch has it.
 #[inline(never)]
@@ -319,7 +366,7 @@ fn grow<S: Sys>(
         mode
     };
     let now = by.cx.kernel().now().wall;
-    let Trees { its, secret } = me.process.linux.trees;
+    let Trees { its, secret, .. } = me.process.linux.trees;
     let new = NewTree {
         id: TreeId::next::<S>(),
         limits: Limits {
