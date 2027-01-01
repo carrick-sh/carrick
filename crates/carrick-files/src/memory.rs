@@ -1,7 +1,7 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it isn't built yet, so each is empty.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Held, Keeps, Kind,
-    Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mark,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Held, Keeps,
+    Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mark,
     MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps,
     Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     names::{
@@ -365,6 +365,12 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
+            finds: match self.names_by.1 {
+                SameNames::Letters(_) if !wrong!(ATreeHidesThatItKnowsLetters) => {
+                    Finds::NamesInAnyLetters
+                }
+                SameNames::Letters(_) | SameNames::Bytes => Finds::TheExactName,
+            },
         }
     }
     fn custody(&self) -> Custody {
