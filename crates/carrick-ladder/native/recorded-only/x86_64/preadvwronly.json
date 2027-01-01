@@ -1,0 +1,42 @@
+{
+  "program": "preadvwronly",
+  "arch": "x86_64",
+  "program_sha256": "eb44af5783cd0b2492d323e18509552747477c1e3699e83edeb514a51c244830",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 51,
+  "stdout_sha256": "bdcab2fa637d6b5a74e83a4e97262676ec7afc36f4c697b0aebcf6e33ba04315",
+  "stdout": "preadv_wronly_ebadf=true\npreadv_rdonly_reads4=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "12595bde3929df47f69631e5531378814abc6edc5aed0e804fd5ee6bff5cef8d",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      87,
+      158,
+      295
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

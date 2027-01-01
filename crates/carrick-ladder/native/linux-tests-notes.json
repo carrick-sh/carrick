@@ -9,6 +9,9 @@
   "alarmretval": {
     "note": "Brought in by #5738 (`alarmretval`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`)."
   },
+  "aliassize": {
+    "note": "Brought in by #5843 (`aliassize`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "bridge_compose_client": {
     "slice": "later",
     "needs": [
@@ -145,6 +148,9 @@
   "cloneexithandled": {
     "note": "Brought in by #5716 (`cloneexithandled`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
   },
+  "cluster10errno": {
+    "note": "Brought in by #5843 (`cluster10errno`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "container_gate": {
     "slice": "later",
     "needs": [
@@ -196,10 +202,16 @@
     "lowers": "Slice 4 brings rseq, and nothing here needs it.",
     "note": "It starts a program with glibc, which asks for rseq once and goes on without it."
   },
+  "fallocatebig": {
+    "note": "Brought in by #5843 (`fallocatebig`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "fanotifyondir": {
     "slice": "later",
     "category": "linux",
     "note": "Calls fanotify_init(2), which needs CAP_SYS_ADMIN, which root in a container doesn't have, and fails with EPERM (errno 1); as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit."
+  },
+  "fchmoddir": {
+    "note": "Brought in by #5843 (`fchmoddir`, `std-slice6-files`, `Due::With(Slice(6))`)."
   },
   "fcntllease": {
     "slice": "later",
@@ -213,13 +225,31 @@
     "slice": "later",
     "note": "Tests pipe sizes (slice 2) and setuid (slice 7), but also requires fcntl(F_NOTIFY) directory notification, which is later."
   },
+  "fdio": {
+    "note": "Brought in by #5843 (`fdio`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "fdsemantics": {
     "slice": "7",
     "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6, and opens /proc/self/fd/<n> (slice 7)."
   },
+  "fdstat": {
+    "note": "Brought in by #5843 (`fdstat`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "fgetflcreate": {
+    "note": "Brought in by #5843 (`fgetflcreate`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "fileaccessmode": {
+    "note": "Brought in by #5843 (`fileaccessmode`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "forkcowwaitoutput": {
     "slice": "5",
     "note": "Asks `wait4` for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27."
+  },
+  "forkfault": {
+    "note": "Brought in by #5843 (`forkfault`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "forkfiletable": {
+    "note": "Brought in by #5843 (`forkfiletable`, `std-slice6-files`, `Due::With(Slice(6))`)."
   },
   "forkfpregs": {
     "slice": "2",
@@ -228,8 +258,20 @@
     ],
     "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
   },
+  "forkreadexitcow": {
+    "note": "Brought in by #5843 (`forkreadexitcow`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "forkshared": {
+    "note": "Brought in by #5843 (`forkshared`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "forksigwalk": {
     "note": "Brought in by #5767 (`forksigwalk`, `std-slice5-more`, `Due::AlreadyIn(Slice(5))`)."
+  },
+  "fsetfl": {
+    "note": "Brought in by #5843 (`fsetfl`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "fstatatflags": {
+    "note": "Brought in by #5843 (`fstatatflags`, `std-slice6-files`, `Due::With(Slice(6))`)."
   },
   "futexcheckpointexit": {
     "note": "Brought in by #5631 (`futexcheckpointexit`, `crates/carrick-ladder/programs/futexcheckpointexit.rs`, `Due::AlreadyIn(Slice(5))`)."
@@ -244,9 +286,15 @@
   "futexforkwakegroups": {
     "note": "Brought in by #5716 (`futexforkwakegroups`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
   },
+  "futexghost": {
+    "note": "Brought in by #5855 (`futexghost`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "futexpilock": {
     "slice": "later",
     "note": "Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for."
+  },
+  "futexpingpong": {
+    "note": "Brought in by #5855 (`futexpingpong`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "futexprivatewakeexact": {
     "action": "leave",
@@ -255,6 +303,9 @@
   "futexrequeue": {
     "action": "leave",
     "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
+  },
+  "futexsharedto": {
+    "note": "Brought in by #5855 (`futexsharedto`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "futexwaiterstates": {
     "note": "Brought in by #5716 (`futexwaiterstates`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
@@ -304,6 +355,9 @@
     "slice": "later",
     "note": "Tests ioprio_set/ioprio_get (no I/O scheduler in slices 1-8), so deferred to later."
   },
+  "iovecedge": {
+    "note": "Brought in by #5843 (`iovecedge`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "itimer": {
     "note": "Brought in by #5743 (`itimer`, `std-slice5-itimer`, `Due::AlreadyIn(Slice(5))`)."
   },
@@ -350,9 +404,21 @@
     "slice": "3",
     "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
   },
+  "memfdcreate": {
+    "note": "Brought in by #5855 (`memfdcreate`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "memfdsealmatrix": {
-    "slice": "6",
-    "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6."
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): memfd sealing (F_ADD_SEALS/F_GET_SEALS) is deferred (#5825)."
+  },
+  "memmap": {
+    "note": "Brought in by #5843 (`memmap`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "mincoreedge": {
+    "note": "Brought in by #5855 (`mincoreedge`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mkdirsetgid": {
+    "note": "Brought in by #5855 (`mkdirsetgid`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "mmapcluster": {
     "slice": "7",
@@ -360,12 +426,42 @@
     "action": "change",
     "note": "One line asks whether /proc/self/pagemap opens, and no slice brings that file. The rest needs /proc/self/maps (slice 7)."
   },
+  "mmapdevzero": {
+    "note": "Brought in by #5855 (`mmapdevzero`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapexecshared": {
+    "note": "Brought in by #5855 (`mmapexecshared`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapfile": {
+    "note": "Brought in by #5843 (`mmapfile`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "mmapfileforkwriteback": {
+    "note": "Brought in by #5855 (`mmapfileforkwriteback`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapmunmap": {
+    "note": "Brought in by #5855 (`mmapmunmap`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapprivfile": {
+    "note": "Brought in by #5843 (`mmapprivfile`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "mmapv8align": {
     "slice": "3",
     "needs": [
       "aarch64"
     ],
     "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. The one in crates/carrick-ladder calls through libc, and runs on both."
+  },
+  "mremapfixedshared": {
+    "note": "Brought in by #5855 (`mremapfixedshared`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mremapmove": {
+    "note": "Brought in by #5855 (`mremapmove`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mremapsharedshrink": {
+    "note": "Brought in by #5855 (`mremapsharedshrink`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "msyncalign": {
+    "note": "Brought in by #5855 (`msyncalign`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "mtidlesleep": {
     "slice": "4",
@@ -439,9 +535,25 @@
     ],
     "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5)."
   },
+  "oappendroundtrip": {
+    "note": "Brought in by #5843 (`oappendroundtrip`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "odirectory": {
+    "note": "Brought in by #5855 (`odirectory`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "openat2valid": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): openat2 is deferred (#5824)."
+  },
+  "openexcldir": {
+    "note": "Brought in by #5855 (`openexcldir`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "packetv3state": {
     "slice": "later",
     "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query."
+  },
+  "patherrno": {
+    "note": "Brought in by #5855 (`patherrno`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "pathflagmatrix": {
     "slice": "6",
@@ -510,6 +622,16 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "preadspecial": {
+    "note": "Brought in by #5855 (`preadspecial`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "preadv2flags": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): preadv2/pwritev2 flags are deferred (#5823)."
+  },
+  "preadvwronly": {
+    "note": "Brought in by #5843 (`preadvwronly`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
   "probeinit": {
     "action": "leave",
     "note": "A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none."
@@ -538,6 +660,16 @@
       "aarch64"
     ],
     "note": "Uses ptrace (later) and fails to link on x86-64 because carrick_ptrace_text_target is only defined under #[cfg(target_arch = \"aarch64\")]."
+  },
+  "readpasteof": {
+    "note": "Brought in by #5855 (`readpasteof`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "readwronly": {
+    "note": "Brought in by #5855 (`readwronly`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "renameexchange": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): RENAME_EXCHANGE is deferred (#5826)."
   },
   "ringclockchild": {
     "slice": "5",
@@ -573,6 +705,9 @@
   "seccompexec": {
     "slice": "later",
     "note": "Tests prctl(PR_SET_SECCOMP) and PR_SET_NO_NEW_PRIVS, which are already later."
+  },
+  "seekholedata": {
+    "note": "Brought in by #5855 (`seekholedata`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "selectnfds": {
     "note": "Covered on main by `select` and `select-old` (`select.rs`)."
@@ -637,6 +772,10 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "splicepipeempty": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): splice empty-pipe edge cases are deferred (#5822)."
+  },
   "syscallregpreserve": {
     "slice": "2",
     "needs": [
@@ -699,6 +838,10 @@
     "slice": "later",
     "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports."
   },
+  "vmsplicepipe": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): vmsplice is deferred (#5822)."
+  },
   "waitidcputime": {
     "slice": "5",
     "note": "Asks for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27."
@@ -722,5 +865,8 @@
   },
   "xsignal": {
     "note": "Covered on main by `who_sent` (`who_sent.rs`, child sends `SIGUSR1` to parent) and `cuts-masks` (`cuts.rs`)."
+  },
+  "zerolenio": {
+    "note": "Brought in by #5855 (`zerolenio`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   }
 }
