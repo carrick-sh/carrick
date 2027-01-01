@@ -30,8 +30,12 @@ scenarios! {
     two_ask_at_once = two_ask::<SHIPS>, None;
     two_work_and_two_times_come = two_times::<SHIPS>, None;
     a_turn_begins_beside_a_ring = turn_beside_a_ring::<SHIPS>, None;
+    a_new_time_beside_a_ring = new_time_beside_a_ring::<SHIPS>, None;
+    the_next_time_goes_beside_a_ring = next_time_goes::<SHIPS>, None;
 }
 
+/// A ring may set the next goal and call the others for that. No scenario has so many times that all are still busy after this.
+const ROUNDS: usize = 8;
 struct Machine<const SHIPS: bool> {
     queue: Mutex<RunQueue>,
     account: Account,
@@ -131,24 +135,47 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     }
     /// The CPU asks for a time.
     fn asks(&self, n: usize, who: &Ref<Waits<SHIPS>>, when: u64) {
+        who.set
+            .with(&mut top(), |set, at| self.sets(n, (who, set), at, when))
+    }
+    /// The CPU takes this time back, and asks for the new one in the same hold, if there is one. It says whether the old one was still to come.
+    fn takes_back(&self, n: usize, who: &Ref<Waits<SHIPS>>, new: Option<u64>) -> bool {
         who.set.with(&mut top(), |set, at| {
-            set.0 = Some(Ticks(when));
-            let gate = self.bells.gate(WhichWork::All);
-            let ask = gate.enrol_for::<Waits<SHIPS>, _>(
-                at,
-                who,
-                |who| &who.node,
-                Goal {
-                    of: WhichWork::All,
-                    when: Ticks(when),
-                },
-            );
-            sets(at, &self.on(n), &self.account, WhichWork::All, ask)
+            who.has_changed.set(true);
+            let was_to_come = set.0.take().is_some();
+            let _it_has_rung = self.bells.gate(WhichWork::All).withdraw(at, &who.node);
+            if let Some(when) = new {
+                self.sets(n, (who, set), at, when)
+            }
+            was_to_come
         })
+    }
+    fn sets(
+        &self,
+        n: usize,
+        (who, set): (&Ref<Waits<SHIPS>>, &mut Set),
+        at: &mut At<'_, SignalsL>,
+        when: u64,
+    ) {
+        set.0 = Some(Ticks(when));
+        let gate = self.bells.gate(WhichWork::All);
+        let ask = gate.enrol_for::<Waits<SHIPS>, _>(
+            at,
+            who,
+            |who| &who.node,
+            Goal {
+                of: WhichWork::All,
+                when: Ticks(when),
+            },
+        );
+        sets(at, &self.on(n), &self.account, WhichWork::All, ask)
     }
     /// All CPUs have done what they were about to. Now nothing comes but what somebody has been called for, and what a CPU has reckoned.
     fn is_at_rest(&self, waiting: &[&Ref<Waits<SHIPS>>]) {
+        let mut rounds = 0;
         while self.called.iter().any(|called| called.load(SeqCst)) {
+            assert!(rounds < ROUNDS, "the CPUs ring again and again");
+            rounds += 1;
             (0..2).for_each(|n| self.on(n).catches_up());
         }
         drain();
@@ -201,8 +228,10 @@ struct Waits<const SHIPS: bool> {
     set: Locked<Set, SignalsL, Loom<SHIPS>>,
     node: Node<Meter, TimerL, Loom<SHIPS>>,
     rung: Cell<u32>,
+    /// A time of it was taken back.
+    has_changed: Cell<bool>,
 }
-// SAFETY: loom runs one thread at a time, and `rung` changes under the lock.
+// SAFETY: loom runs one thread at a time, and both cells change under the lock.
 unsafe impl<const SHIPS: bool> Sync for Waits<SHIPS> {}
 impl<const SHIPS: bool> Waits<SHIPS> {
     fn new() -> Ref<Self> {
@@ -210,6 +239,7 @@ impl<const SHIPS: bool> Waits<SHIPS> {
             set: Locked::new(Set(None)),
             node: Node::new(),
             rung: Cell::new(0),
+            has_changed: Cell::new(false),
         })
     }
 }
@@ -217,8 +247,13 @@ impl<const SHIPS: bool> Observer<Meter> for Waits<SHIPS> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, rang: Rang) {
         this.set.with(at, |set, _| {
-            let when = set.0.take().expect("it rings twice");
-            assert!(when <= rang.used, "it rings too early");
+            let when = set.0.expect("it rings twice");
+            if when > rang.used {
+                // A call for a time that was taken back may still have been on its way.
+                assert!(this.has_changed.get(), "it rings too early");
+                return;
+            }
+            set.0 = None;
             this.rung.set(this.rung.get() + 1)
         })
     }
@@ -307,4 +342,48 @@ fn turn_beside_a_ring<const SHIPS: bool>() {
     machine.is_at_rest(&[&first, &second]);
     assert_eq!(first.rung.get(), 1, "its time has come");
     machine.is_over(&[&first, &second])
+}
+/// Both work, and the first CPU rings for a time that has come. The second one takes that time back just then, and sets a later one. Somebody else has
+/// waited for a time between the two all along. Whether the ring still finds anybody or not, theirs is the next.
+fn new_time_beside_a_ring<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new(&[0, 1]);
+    let (changes, stays) = (Waits::new(), Waits::new());
+    machine.asks(0, &changes, 10);
+    machine.asks(0, &stays, 30);
+    (0..2).for_each(|n| machine.on(n).catches_up());
+    machine.it_is(5);
+    let was_to_come = Arc::new(Mutex::new(false));
+    let other = go!([machine, changes, was_to_come] {
+        *was_to_come.lock().unwrap() = machine.takes_back(1, &changes, Some(40));
+        machine.on(1).catches_up()
+    });
+    machine.on(0).looks();
+    machine.on(0).catches_up();
+    join(other);
+    machine.is_at_rest(&[&changes, &stays]);
+    let rings = if *was_to_come.lock().unwrap() { 0 } else { 1 };
+    assert_eq!(changes.rung.get(), rings, "a time rings, or is taken back");
+    machine.is_over(&[&changes, &stays])
+}
+/// Both work. The first CPU rings, and has read which time is the next one. The second one takes that back before it's the goal. So there may be a goal
+/// that nobody waits for. A CPU rings for it once, and then there is none.
+fn next_time_goes<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new(&[0, 1]);
+    let (first, next) = (Waits::new(), Waits::new());
+    machine.asks(0, &first, 10);
+    machine.asks(0, &next, 30);
+    (0..2).for_each(|n| machine.on(n).catches_up());
+    machine.it_is(5);
+    let other = go!([machine, next] {
+        assert!(machine.takes_back(1, &next, None), "it rings too early");
+        machine.on(1).catches_up()
+    });
+    machine.on(0).looks();
+    machine.on(0).catches_up();
+    join(other);
+    assert_eq!(first.rung.get(), 1, "its time has come");
+    machine.it_is(15);
+    (0..2).for_each(|n| machine.on(n).looks());
+    machine.is_at_rest(&[&first, &next]);
+    machine.is_over(&[&first, &next])
 }

@@ -28,11 +28,17 @@ commit messages and the dated documents in `docs/design` still say it that way.
   never hopes for it or for a quiet machine. A new or changed test that needs two
   things to meet passes 10 times beside 16 busy processes before its review
   (owner, 2026-12-25).
+- **A model shows that it reaches the situation it is there for,** such as somebody who
+  sleeps, or another CPU that stands still. A planted mistake or a check says so. A model
+  that never gets there is green and says nothing.
 - **A new or changed program runs many times before it counts** (owner, 2026-12-31):
   `scripts/many-times.sh NAME...`, 50 rounds beside 16 busy processes. Its author does it
   on KVM. For the soft arm64 CPU, the director starts the workflow `many-times`. Put the
   last lines of both into the pull request. One red round is a defect, and is never run
   again until it's green.
+  - Not needed for a program in which no two things can meet (owner, 2027-01-01): one
+    thread, no child, no signal, no timer, and it waits for nobody. Its author says so in
+    the pull request, and the reader confirms it. If either isn't sure, it runs 50 times.
 - **A new test's pull request says how long the test takes.** A test or a
   job that needs more than 60% of its limit is named in a warning, before it's red
   (owner, 2026-12-27). A model in `checks` has no limit but its job's.
@@ -61,6 +67,10 @@ commit messages and the dated documents in `docs/design` still say it that way.
   `cargo run --locked -p carrick-ladder --bin take_records < log`.
   To add the first older-Linux record for a CPU, add the version and CPU to
   `otherwise_on_linux` first.
+- **Before a program asks real Linux, it has passed in Docker, and somebody else has read
+  it,** because it runs as root there. Whom does a signal reach, what does it write, and
+  does it end if a call is refused? Any call may be refused once, so a program checks what
+  `getpid` says before it sends a signal.
 - **A program asks real Linux without a container, unless its answer depends on one**
   (owner, 2026-12-28). It runs directly on GitHub's machines, which exist for one job.
   Everywhere else, also on a Mac or your own machine, all of them run in Docker: they are
@@ -92,6 +102,18 @@ commit messages and the dated documents in `docs/design` still say it that way.
   production-ready.
 - **Never force-push `main`.** Land through reviewed PRs against it. An
   author's own agent never counts as the reviewer.
+- **At most two open changes touch the same files,** and they land the same day if they
+  can. A stack counts as one. Nobody begins a third until one of them is on `main`, but
+  finished work is always opened as a draft. Each join asks for checks and a look again.
+- **A review says what it found, and what is enough.**
+  - Its first line is "Can land" or "Not yet: why", with the full commit, copied from git.
+  - Only a P0 or a red check holds a change up. All else is a list for later.
+  - The reader plants a few mistakes of their own, and says which ones nobody noticed, and
+    what wasn't checked. That is enough: nobody has to run again what GitHub runs.
+  - After a join the reader looks at the join alone, and at what the other side brought
+    that has to answer something new.
+  - Whoever waits for a reader comes before your own next piece.
+- **A red check:** say first whether the kernel, a test or a tool is at fault. Then mend it.
 - **A change that needs another open one goes on top of it, as a stack** (owner,
   2026-12-27). `gh stack` makes and mends it, as its own skill says
   (`gh skill install github/gh-stack`).

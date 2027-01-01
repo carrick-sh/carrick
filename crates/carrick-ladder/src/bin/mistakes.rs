@@ -168,6 +168,7 @@ fn main() -> ExitCode {
             for NewCase { test, case } in new_cases(&new, arch, Part::All).ours {
                 println!("new     {test}, {case}")
             }
+            wrong.iter().for_each(|error| eprintln!("{error}"));
             return ExitCode::from(u8::from(!wrong.is_empty()));
         }
         Some("list") => {

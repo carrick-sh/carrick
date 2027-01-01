@@ -27,7 +27,7 @@ use carrick_files::{Data, FileEnd, Kind, Made, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
-    Owner, Position, RelativeTo, Rights,
+    Owner, RelativeTo, Rights,
 };
 use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Locked, Mutex};
@@ -298,7 +298,7 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
     };
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let reads = Reads::InPlace(Locked::new(Next(Position::START)));
+    let reads = Reads::InPlace(Locked::new(Next::beginning()));
     let (now, kept) = remembered(flags);
     let open = OpenFile::opened(What::File(there.place, reads), access, now, kept);
     #[cfg(carrick_planted)]
@@ -362,7 +362,7 @@ fn opened<S: Sys, C: Cpu>(
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
                 Kind::File => what_a_file_is(there.place),
-                Kind::Folder => What::Folder(there.place, Mutex::new(Next(Position::START))),
+                Kind::Folder => What::Folder(there.place, Mutex::new(Next::beginning())),
                 Kind::Special
                     if there.attr.owner.read::<Owner>().mode.kind() == Some(FileKind::Pipe) =>
                 {
@@ -383,7 +383,7 @@ fn opened<S: Sys, C: Cpu>(
 }
 #[inline(never)]
 fn what_a_file_is<S: Sys>(place: Place<S>) -> What<S> {
-    let begin = Next(Position::START);
+    let begin = Next::beginning();
     let reads = if place.data() == Data::AsAText {
         Reads::Text(Mutex::new(TextState {
             shown: carrick_files::Shown::new(),

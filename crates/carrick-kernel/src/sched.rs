@@ -2624,7 +2624,7 @@ pub(crate) fn allowed<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) -> CpuSet
         .with(at, |queue, _| queue.allowed(seat))
 }
 /// What a process has used.
-pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
+pub(crate) fn usage<A: Arch, H: Level>(account: &Account, at: &mut At<'_, H>) -> Usage {
     (Desk::<A>::here().queue).with(at, |queue, _| queue.usage(account, A::now))
 }
 /// See [`bells::sets`].

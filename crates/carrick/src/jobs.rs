@@ -892,6 +892,8 @@ impl Now {
             payload: u32::try_from(spec.payload.len()).unwrap_or(u32::MAX),
             image: image.map_or(0, |image| image.at.0),
             image_len: image.map_or(0, |image| image.len),
+            most_threads: spec.most_threads.into(),
+            _spare: 0,
         };
         let new = Job {
             state: State::Launched,
