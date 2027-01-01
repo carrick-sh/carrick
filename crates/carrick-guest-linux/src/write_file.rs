@@ -22,7 +22,7 @@ use carrick_files::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, Errno, Fd, Offset, Position, RelativeTo, Resource, Signal};
-use carrick_mem::{AccessError, Space, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, NoMemory, Space, Sys, Transfer, UserRange};
 use carrick_sync::{Mutex, PositionL};
 use carrick_wire::{WallTime, wrong};
 use core::iter;
@@ -96,7 +96,7 @@ pub(crate) fn bytes<S: Sys>(
             let (process, thread, space) = (cx.process(), cx.thread(), &*cx.space);
             let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
             let done = once(&mut at, me, (file, space), to, how, (len, &buffers));
-            if let Ok(Written { end, .. }) = done {
+            if let Ok((Written { end, .. }, _)) = done {
                 let end = Position::new(end).unwrap_or(here);
                 in_turn(cx, me, next, |next, _| next.set(end))?;
             }
@@ -106,7 +106,7 @@ pub(crate) fn bytes<S: Sys>(
             let to = to_place(next.at())?;
             let space = turn.space();
             let done = once(&mut turn, me, (file, space), to, how, (len, &buffers));
-            if let Ok(Written { end, count: 1.. }) = done
+            if let Ok((Written { end, count: 1.. }, _)) = done
                 && !wrong!(AWriteStaysWhereItWas)
             {
                 // A write of nothing at the end leaves it where it was. And the tree writes nothing behind the last place.
@@ -119,7 +119,7 @@ pub(crate) fn bytes<S: Sys>(
             let (process, thread, space) = (cx.process(), cx.thread(), &*cx.space);
             let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
             let done = once(&mut at, me, (file, space), to, how, (len, &buffers));
-            if let Ok(Written { end, .. }) = done
+            if let Ok((Written { end, .. }, _)) = done
                 && wrong!(PwriteMovesThePosition)
             {
                 let end = Position::new(end).unwrap_or(place);
@@ -129,7 +129,10 @@ pub(crate) fn bytes<S: Sys>(
         }
     };
     match done {
-        Ok(Written { count, .. }) => Ok(ByteCount::capped(count)),
+        // A hole in the program's memory: what came before it is in.
+        Ok((Written { count, .. }, None)) => Ok(ByteCount::capped(count)),
+        // But a page that has no memory ends the program.
+        Ok((_, Some(NoMemory))) => Err(not_copied(cx, AccessError::NoMemory).into()),
         Err(Unwritten::Memory(why)) => Err(not_copied(cx, why).into()),
         Err(Unwritten::Stays(NodeStays::Because(ChangeEnd::TooLarge))) => {
             Err(too_long(cx, me, longest))
@@ -148,7 +151,7 @@ fn once<S: Sys, W: AtWait<S>>(
     to: WriteAt,
     (longest, now): (u64, &dyn Fn() -> WallTime),
     (len, buffers): (usize, &(impl Iterator<Item = UserRange> + Clone)),
-) -> Result<Written, Unwritten> {
+) -> Result<(Written, Option<NoMemory>), Unwritten> {
     let times = &|| written_at(now());
     // If nothing has come of it, the next try has all the bytes again.
     file.node().write(at, me, (to, longest, times), &mut || {
