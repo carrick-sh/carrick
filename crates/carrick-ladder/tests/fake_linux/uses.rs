@@ -84,6 +84,8 @@ const EXIT: u64 = 60;
 const FUTEX: u64 = 202;
 const SET_SIZE: u64 = 1031;
 const STACK: usize = KernelStack::PAGES;
+/// `/dev` is a tree in memory, and what is known of its files fits into one page. Each container has one.
+const DEV: usize = 1;
 /// A new pipe has these two, and the program has touched the page that they stand in.
 const READS: u32 = 3;
 const WRITES: u32 = 4;
@@ -271,7 +273,10 @@ fn an_exec_brings_a_memory_that_counts() {
         let [_, before, after] = heard[..] else {
             panic!("it asks three times: {heard:?}")
         };
-        assert!(before > STACK, "the other program has a memory: {heard:?}");
+        assert!(
+            before > STACK + DEV,
+            "the other program has a memory: {heard:?}"
+        );
         assert_eq!(
             after,
             before + 3,

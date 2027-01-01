@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// No program may run from a mount, and `statfs` says nothing of it.
     StatfsForgetsNoexec => ["carrick-linux-abi a_file_system_says_what_it_is" says "a tree in memory: NeverRun"];
+    /// `statfs` says of `/dev` that nobody can open a device there.
+    NoDeviceOpensInDev => ["carrick-linux-abi a_file_system_says_what_it_is" says "Devices with 0 bytes"];
     /// A handler puts the program counter into the kernel's half. The program hears that its frame is bad, and not where it has gone.
     NobodyGoesToTheKernelsHalf => ["carrick-linux-abi forged_x86_and_arm64_frames_are_rejected"
         says "the program goes to 0xffff800000000000"];

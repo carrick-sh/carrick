@@ -27,7 +27,7 @@ fn a_file_system_says_what_it_is() {
         (FileSystemKind::Image, 4096, image, 1, READ_ONLY),
         (FileSystemKind::Image, 4097, image, 2, READ_ONLY),
         (FileSystemKind::Pipes, 0, pipes, 0, 0x20),
-        (FileSystemKind::Devices, 0, devices, 0, 0x20),
+        (FileSystemKind::Devices, 0, devices, 0, 0x1022),
     ] {
         let all = [
             number, 4096, blocks, 0, 0, 11, 0, id, 255, 4096, flags, 0, 0, 0, 0,

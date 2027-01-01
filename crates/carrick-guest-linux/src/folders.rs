@@ -40,7 +40,7 @@ pub(crate) fn getdents64<S: Sys>(
     let (folder, next) = match file.what() {
         What::Folder(folder, next) => (folder, next),
         What::Place(_) => return Err(Errno::EBADF.into()),
-        What::Null(_)
+        What::Device(..)
         | What::File(..)
         | What::Input(_)
         | What::Output(_)

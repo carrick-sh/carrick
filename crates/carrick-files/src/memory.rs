@@ -383,6 +383,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             makes: Makes {
                 files: true,
                 folders: true,
+                special: true,
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
@@ -571,7 +572,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         let kind = match new.kind {
             NewKind::File => Kind::File,
             NewKind::Folder => Kind::Folder,
-            NewKind::Link(_) | NewKind::Special => return Err(ChangeEnd::NotThisKind),
+            NewKind::Special => Kind::Special,
+            NewKind::Link(_) => return Err(ChangeEnd::NotThisKind),
         };
         let place = (folder_to_change::<S>(of)?.nr, self.name(at, new.name)?);
         let begins = Begins {
