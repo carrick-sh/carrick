@@ -24,6 +24,12 @@ impl PathFlags {
     const EMPTY_PATH: u32 = 0x1000;
     /// Both together, because that is how statx(2) reads them: `AT_STATX_FORCE_SYNC` and `AT_STATX_DONT_SYNC`.
     const SYNC: u32 = 0x6000;
+    /// For a call that knows no other flags.
+    ///
+    /// Bare: a register, and this makes the type of it.
+    pub(crate) fn only(raw: u64) -> Option<PathFlags> {
+        PathFlags::of(raw, 0)
+    }
     /// Bare: a register, and this makes the type of it. And the flags that this call knows beside the two.
     fn of(raw: u64, more: u32) -> Option<PathFlags> {
         let flags = low_half(raw);
@@ -116,7 +122,9 @@ pub enum Control {
     Nonblocking,
     /// `FIONREAD`: how many bytes there are to read.
     Ready,
-    /// Linux knows it for some of these, and we don't yet: what blocks a file is made of, its attributes, a copy that shares them,
+    /// `FICLONE`: ioctl_ficlone(2). The file shall have another one's blocks, and not a copy of them.
+    SharesBlocks,
+    /// Linux knows it for some of these, and we don't yet: what blocks a file is made of, its attributes, whether two share them already,
     /// whom to signal, which file system it is on.
     Another,
 }
@@ -128,6 +136,7 @@ impl FromArg for Control {
             0x5450 => Control::CloseOnExec(CloseOnExec(false)),
             0x5421 => Control::Nonblocking,
             0x541b => Control::Ready,
+            0x4004_9409 => Control::SharesBlocks,
             // FIBMAP, FIGETBSZ, FIOASYNC, FIOQSIZE
             1 | 2 | 0x5452 | 0x5460
             // FS_IOC_GETFLAGS, FS_IOC_SETFLAGS: ioctl_iflags(2)
@@ -136,8 +145,8 @@ impl FromArg for Control {
             | 0x801c_581f | 0x401c_5820
             // FS_IOC_FIEMAP: ioctl_fiemap(2)
             | 0xc020_660b
-            // FICLONE, FICLONERANGE: ioctl_ficlone(2), and FIDEDUPERANGE: ioctl_fideduperange(2)
-            | 0x4004_9409 | 0x4020_940d | 0xc018_9436
+            // FICLONERANGE: ioctl_ficlone(2), and FIDEDUPERANGE: ioctl_fideduperange(2)
+            | 0x4020_940d | 0xc018_9436
             // FIFREEZE, FITHAW, FITRIM
             | 0xc004_5877 | 0xc004_5878 | 0xc018_5879
             // FS_IOC_GETFSUUID

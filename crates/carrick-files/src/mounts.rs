@@ -3,7 +3,7 @@
 //! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
-use crate::{Asker, Called, FileEnd, FileId, Lasts, Name, Node};
+use crate::{Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, Node};
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
@@ -80,6 +80,20 @@ impl<S: Sys> Place<S> {
     pub fn id(&self) -> FileId {
         self.node.id()
     }
+    /// [`Node::make`] in this folder. What is there then was reached through the same mount. Whoever calls this has looked first whether
+    /// [something is mounted](Mounts::is_mounted_on) on that name.
+    pub fn make<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        new: New<'_>,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Made<Place<S>>, ChangeEnd> {
+        let made = self.node.make(at, by, new, until, look)?;
+        let mount = self.mount;
+        Ok(made.map(|node| Place { mount, node }))
+    }
     /// Whether two places refer to the same node in the same mount.
     pub fn same(&self, other: &Place<S>) -> bool {
         if wrong!(PlaceSameIgnoresMount) {
@@ -107,6 +121,12 @@ struct Mount<S: Sys> {
     how: MountAs,
 }
 
+/// One of the mounts in a table.
+pub struct Mounted<S: Sys> {
+    pub root: Place<S>,
+    /// The mount that it's mounted in. `/` is in none.
+    pub on: Option<MountNr>,
+}
 /// Why [`Mounts::mount`] could not attach another tree.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MountError {
@@ -224,6 +244,17 @@ impl<S: Sys> Mounts<S> {
         Ok(nr)
     }
 
+    /// All of them, in the order in which they were mounted. `/` is the first.
+    pub fn all(&self) -> impl Iterator<Item = Mounted<S>> {
+        let all = core::iter::once(&self.root).chain(self.others.iter());
+        all.map(|mount| Mounted {
+            root: Place {
+                mount: mount.nr,
+                node: mount.root.clone(),
+            },
+            on: mount.on.as_ref().map(|on| on.parent.mount),
+        })
+    }
     /// Whether the mount of `place` permits writes.
     pub fn writable(&self, place: &Place<S>) -> Writable {
         self.find_mount(place.mount)
@@ -338,6 +369,12 @@ impl<S: Sys> Mounts<S> {
             },
             name,
         }))
+    }
+
+    /// Whether something is mounted on this name. A table never changes, so the answer stays true. Whoever wants to take the name away, or to give it
+    /// away, has to ask.
+    pub fn is_mounted_on(&self, folder: &Place<S>, name: Name<'_>) -> bool {
+        self.mounted_on(folder, name).is_some()
     }
 
     fn find_mount(&self, nr: MountNr) -> Option<&Mount<S>> {

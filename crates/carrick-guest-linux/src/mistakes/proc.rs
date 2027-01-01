@@ -1,5 +1,7 @@
 //! What can go wrong in `proc.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// With many mounts nobody can read the list of them, and `df` shows nothing at all.
+    AListOfMountsIsShort => ["carrick-guest-linux listed::tests::a_long_list_is_all_there" says "a list of all mounts"];
     /// A process name with `)` or a space is cut short in `/proc/.../stat`.
     TheNameEndsTheField => ["carrick-ladder programs_from_the_manuals" says "proc_stat: not as on Linux"];
     /// Listing `/proc` drops the process that didn't fit into a full `Portion`.

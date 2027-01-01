@@ -2,35 +2,36 @@
 //!
 //! Each has its memory before the CPUs begin. Otherwise most of the orders would be those of the heap.
 use super::{
-    listeners::{
-        self, Accepted, Awaits, Close, IfFull, ItsPort, Listener, Most, Net, No, Room, Shows,
-        Socket, Stands, Way,
+    Direction, Face, Faces, OneLife, Phase, Shows,
+    face::Waits,
+    listener::{
+        self, Accepted, Began, CantListen, IfFull, Listeners, Listening, Most, Net, No, Ready,
+        Stands, Stood, connects,
     },
     ports::{self, Lets, Network, NoPort, Pass, Wants, Which},
-    wrong,
+    way::{By, Ways},
 };
+use carrick_arch::Pages;
 use carrick_kernel::{
-    lookout::Times,
+    drain_here, finishes,
+    lookout::There,
     model::{
-        machine::{beside, join_all, nothing_is_left, start},
-        platform::{Loom, World, drain, top},
+        machine::{beside, join_all, nothing_is_left, runs, start_with},
+        platform::{Loom, World, top},
     },
 };
-use carrick_mem::{Pool, Pooled, Purse, Ref, Tally, Vacant};
-use carrick_net::{Host, Ours, Port};
-use carrick_sync::{Ended, Until, Watched, finishes, wait_any};
-use loom::sync::atomic::AtomicBool;
+use carrick_mem::{Pool, Pooled, Purse, Ref, Tally};
+use carrick_net::{End, Host, Ours, Port};
+use carrick_sync::{Ended, Until, Watched, wait_any};
 use std::{
-    ops::Deref,
+    cell::{Cell, RefCell},
     pin::{Pin, pin},
-    sync::Arc,
 };
 
 type Lo<const SHIPS: bool> = Loom<SHIPS>;
-pub type Face<const SHIPS: bool> = listeners::Face<Lo<SHIPS>>;
 pub type Its<const SHIPS: bool> = Accepted<Lo<SHIPS>>;
-type Need<const SHIPS: bool> = ports::Room<Ref<Listener<Lo<SHIPS>>>, Lo<SHIPS>>;
-type Claim<const SHIPS: bool> = listeners::Claim<Lo<SHIPS>>;
+pub type Claim<const SHIPS: bool> = listener::ItsClaim<Lo<SHIPS>>;
+type Need<const SHIPS: bool> = ports::Room<listener::Its<Lo<SHIPS>>, Lo<SHIPS>>;
 
 pub fn most(most: u32) -> Most {
     Most::new(most).expect("at least one")
@@ -47,51 +48,67 @@ pub fn this() -> Host {
 pub fn all() -> Host {
     Host::All(to().0.family())
 }
+/// This thread's call goes back, and it has let go of these.
+pub fn goes_back<const SHIPS: bool>(all: impl Sized) {
+    drop(all);
+    drain_here::<Lo<SHIPS>>(&mut top().lend());
+    finishes::<Lo<SHIPS>>(&mut top().lend());
+    drain_here::<Lo<SHIPS>>(&mut top().lend())
+}
 
 /// A client that hasn't connected yet.
 pub struct Client<const SHIPS: bool> {
-    pub way: Ref<Way<Lo<SHIPS>>>,
-    room: Room<Lo<SHIPS>>,
+    pub face: Face<Lo<SHIPS>>,
+    /// For the first listener that it finds.
+    ready: Ready<Lo<SHIPS>>,
 }
-/// A socket for a listener, and a handle on it.
-///
-/// Its clones are the test's own, and no count of the kernel's moves with them. Otherwise most of the orders would be theirs.
-pub struct Server<const SHIPS: bool>(Arc<Handle<SHIPS>>);
-pub struct Handle<const SHIPS: bool> {
-    pub socket: Ref<Socket<Lo<SHIPS>>>,
-    /// The next one that it will have. It's made before the CPUs begin.
-    next: Ref<Listener<Lo<SHIPS>>>,
+/// How a listener ends, or its handle goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    /// The handle goes. The listener goes on until the last of them has gone, as on Linux.
+    LetsThemWait,
+    /// The same, and before that it ends the waits, as on Windows.
+    EndsTheWaits,
+    /// As `shutdown` on Linux: it listens no more, and keeps its port for now.
+    Shutdown,
+}
+/// A socket that listens, and a handle of it.
+pub struct Server<const SHIPS: bool> {
+    pub listening: Ref<Listening<Lo<SHIPS>>>,
+    pub face: Face<Lo<SHIPS>>,
     host: Host,
 }
+/// It has its port, and doesn't listen yet.
+pub struct Bound<const SHIPS: bool> {
+    pub server: Server<SHIPS>,
+    pub claim: Claim<SHIPS>,
+}
+/// One more handle, or a call that is in it.
 impl<const SHIPS: bool> Clone for Server<SHIPS> {
     fn clone(&self) -> Self {
-        Server(self.0.clone())
-    }
-}
-impl<const SHIPS: bool> Deref for Server<SHIPS> {
-    type Target = Handle<SHIPS>;
-    fn deref(&self) -> &Handle<SHIPS> {
-        &self.0
+        Server {
+            listening: self.listening.clone(),
+            face: self.face.clone(),
+            host: self.host,
+        }
     }
 }
 impl<const SHIPS: bool> Server<SHIPS> {
-    pub fn face(&self) -> &Ref<Face<SHIPS>> {
-        &self.socket.face
-    }
-    /// The one that it has now.
-    pub fn listener(&self) -> Result<Ref<Listener<Lo<SHIPS>>>, No> {
-        self.socket.listener(&mut top()).ok_or(No::Stopped)
+    pub fn with(self, claim: Claim<SHIPS>) -> Bound<SHIPS> {
+        Bound {
+            server: self,
+            claim,
+        }
     }
     pub fn accepts_at_once(&self) -> Result<Option<Its<SHIPS>>, No> {
-        let it = self.listener()?.accepts_at_once(&mut top());
-        drain();
+        let it = self.listening.accepts_at_once(&mut top());
+        goes_back::<SHIPS>(());
         it
     }
     /// When nobody tells it anything any more, its face says what its queue has.
     pub fn says_what_is_there(&self) {
-        let listener = self.listener().expect("it listens");
         assert!(
-            listener.says_what_is_there(&mut top()),
+            self.listening.says_what_is_there(&mut top()),
             "a listener's face says something else than its queue"
         )
     }
@@ -101,13 +118,43 @@ impl<const SHIPS: bool> Server<SHIPS> {
         assert!(next.is_none(), "somebody comes whom nobody knows");
         self.says_what_is_there()
     }
+    /// It listens no more, and has its port. `None` if somebody else has ended it.
+    pub fn stops(&self) -> Option<Claim<SHIPS>> {
+        let claim = self.listening.stops(&mut top());
+        goes_back::<SHIPS>(());
+        claim
+    }
+}
+pub fn looks<const SHIPS: bool>(face: &Face<Lo<SHIPS>>) -> Shows {
+    face.looks(&mut top())
+}
+/// Bytes come to its client. They are only in what it sees, because here nobody reads them.
+pub fn sends<const SHIPS: bool>(it: &Its<SHIPS>) {
+    it.end.client().face().changes(&mut top(), |face| {
+        assert!(
+            face.phase == Phase::Connected,
+            "a client gets bytes before it is connected"
+        );
+        face.bytes = There::Something;
+        face.came.once_more()
+    })
+}
+/// Cleanly.
+pub fn closes<const SHIPS: bool>(it: Its<SHIPS>) {
+    goes_back::<SHIPS>(it)
+}
+pub fn is_one<const SHIPS: bool>(face: &Face<Lo<SHIPS>>, other: &Face<Lo<SHIPS>>) -> bool {
+    core::ptr::eq(&raw const **face, &raw const **other)
+}
+/// It's this client whom somebody has accepted.
+pub fn is<const SHIPS: bool>(it: &Its<SHIPS>, client: &Face<Lo<SHIPS>>) -> bool {
+    is_one(it.end.client().face(), client)
 }
 
 struct Pools<const SHIPS: bool> {
-    faces: &'static Pool<Face<SHIPS>>,
-    ways: &'static Pool<Way<Lo<SHIPS>>>,
-    listeners: &'static Pool<Listener<Lo<SHIPS>>>,
-    sockets: &'static Pool<Socket<Lo<SHIPS>>>,
+    faces: &'static Faces<Lo<SHIPS>>,
+    ways: &'static Ways<Lo<SHIPS>>,
+    listeners: &'static Listeners<Lo<SHIPS>>,
 }
 impl<const SHIPS: bool> Clone for Pools<SHIPS> {
     fn clone(&self) -> Self {
@@ -115,163 +162,186 @@ impl<const SHIPS: bool> Clone for Pools<SHIPS> {
     }
 }
 impl<const SHIPS: bool> Copy for Pools<SHIPS> {}
+fn one<T: Default>() -> &'static T {
+    Box::leak(Box::default())
+}
 fn pool<T: Pooled, const SHIPS: bool>() -> &'static Pool<T> {
     Box::leak(Box::new(Pool::new::<Lo<SHIPS>>()))
 }
 pub struct Here<const SHIPS: bool> {
     net: Ref<Net<Lo<SHIPS>>>,
+    tally: Ref<Tally<Lo<SHIPS>>>,
     purse: Ref<Purse<Lo<SHIPS>>>,
-    pub world: Arc<World<SHIPS>>,
+    pub world: &'static World<SHIPS>,
     pools: Pools<SHIPS>,
-    /// Each socket and each listener, until nobody runs beside the scenario any more. Who frees which memory isn't the question here.
-    keeps: Arc<std::sync::Mutex<Vec<Server<SHIPS>>>>,
+    /// So many are beside the first thread.
+    others: Cell<usize>,
 }
 impl<const SHIPS: bool> Clone for Here<SHIPS> {
     fn clone(&self) -> Self {
         Here {
             net: self.net.clone(),
+            tally: self.tally.clone(),
             purse: self.purse.clone(),
-            world: self.world.clone(),
+            world: self.world,
             pools: self.pools,
-            keeps: self.keeps.clone(),
+            others: Cell::new(0),
         }
     }
 }
 impl<const SHIPS: bool> Here<SHIPS> {
     /// At the end nobody is left: no listener, no connection and no port. Each of them looks at that as it goes.
     pub fn with(does: impl FnOnce(&Self)) {
-        let world = World::new();
-        start::<SHIPS>(|_, _| Ok(()));
+        start_with::<SHIPS>(1024, |_, _| Ok(()));
+        let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
+        runs(world.me(0));
         let at = &mut top();
         let tally = Tally::new(at).expect("there is memory");
-        let purse = Ref::new(at, pool::<_, SHIPS>(), Purse::new(tally));
+        let purse = Ref::new(at, pool::<_, SHIPS>(), Purse::new(tally.clone()));
         let net = Ref::new(at, pool::<_, SHIPS>(), Network::default());
         let here = Here {
             net: net.expect("there is memory"),
+            tally,
             purse: purse.expect("there is memory"),
             world,
             pools: Pools {
-                faces: pool::<_, SHIPS>(),
-                ways: pool::<_, SHIPS>(),
-                listeners: pool::<_, SHIPS>(),
-                sockets: pool::<_, SHIPS>(),
+                faces: one(),
+                ways: one(),
+                listeners: one(),
             },
-            keeps: Arc::default(),
+            others: Cell::new(0),
         };
         does(&here);
         join_all::<SHIPS>();
-        let keeps = core::mem::take(&mut *here.keeps.lock().expect("nobody has panicked"));
-        drop((keeps, here));
-        drain();
+        goes_back::<SHIPS>(here);
         nothing_is_left::<SHIPS>()
     }
+    /// The first one that comes beside is thread 1.
     pub fn beside(&self, does: impl FnOnce(&Self) + 'static) {
         let here = self.clone();
-        beside::<SHIPS>(move || does(&here))
+        let who = self.others.get() + 1;
+        self.others.set(who);
+        beside::<SHIPS>(move || {
+            runs(here.world.me(who));
+            does(&here);
+            goes_back::<SHIPS>(here)
+        })
     }
-    fn face(&self) -> Ref<Face<SHIPS>> {
-        let face = Ref::new(&mut top(), self.pools.faces, Face::default());
+    fn by(&self) -> By<'_, Lo<SHIPS>> {
+        By {
+            bytes: &self.tally,
+            itself: &self.purse,
+        }
+    }
+    pub fn face(&self) -> Face<Lo<SHIPS>> {
+        let face = self.pools.faces.new_one(&mut top());
         face.expect("there is memory")
     }
-    pub fn client(&self) -> Client<SHIPS> {
-        self.client_at(self.face())
+    fn ready(&self, connect: &OneLife<Lo<SHIPS>>, server: By<'_, Lo<SHIPS>>) -> Ready<Lo<SHIPS>> {
+        let (at, room) = (&mut top(), Pages(1));
+        let ends = self
+            .pools
+            .ways
+            .connects(at, connect, room, [self.by(), server]);
+        let ready = Ready::new(at, ends.expect("there is memory"), &self.purse);
+        ready.expect("there is memory")
     }
-    /// A connect of the socket that has this face.
-    pub fn client_at(&self, client: Ref<Face<SHIPS>>) -> Client<SHIPS> {
-        let way = Way {
-            client,
-            server: self.face(),
-            was_in: AtomicBool::new(false),
-        };
-        let way = Ref::new(&mut top(), self.pools.ways, way);
-        let room = Vacant::new(&mut top());
-        drain();
+    pub fn client(&self) -> Client<SHIPS> {
+        self.client_with(&self.face())
+    }
+    pub fn client_with(&self, face: &Face<Lo<SHIPS>>) -> Client<SHIPS> {
+        let ready = self.ready(&face.next_life(&mut top()), self.by());
+        goes_back::<SHIPS>(());
         Client {
-            way: way.expect("there is memory"),
-            room: room.expect("there is memory"),
+            face: face.clone(),
+            ready,
         }
     }
     /// What a claim needs.
     pub fn room(&self) -> Need<SHIPS> {
         let room = ports::Room::new(&mut top(), &self.purse);
-        drain();
+        goes_back::<SHIPS>(());
         room.expect("there is memory")
     }
     /// Somebody has the port there. Others may have it at another address.
     pub fn claims(&self, host: Host, room: Need<SHIPS>) -> Result<Claim<SHIPS>, NoPort> {
+        let lets = Lets {
+            same_address: Pass::Refused,
+            ..Lets::EVERYTHING
+        };
+        self.claims_with(host, lets, room)
+    }
+    fn claims_with(
+        &self,
+        host: Host,
+        lets: Lets,
+        room: Need<SHIPS>,
+    ) -> Result<Claim<SHIPS>, NoPort> {
         let wants = Wants {
             host,
             which: Which::This(to().1),
-            lets: Lets {
-                same_address: Pass::Refused,
-                ..Lets::EVERYTHING
-            },
+            lets,
         };
         let claim = Network::claims(&self.net, &mut top(), wants, room);
-        drain();
+        goes_back::<SHIPS>(());
         claim
     }
-    /// A socket that has all that it needs to listen, and doesn't yet.
-    pub fn binds(&self, most: Most) -> Server<SHIPS> {
-        self.binds_at(this(), most)
+    /// A socket with this face that will listen, and its claim. All the memory that it needs is there.
+    pub fn binds_with(&self, face: Face<Lo<SHIPS>>, host: Host, most: Most) -> Bound<SHIPS> {
+        let claim = self.claims(host, self.room()).expect("nobody has it");
+        self.next(face, host, most).with(claim)
     }
-    pub fn binds_at(&self, host: Host, most: Most) -> Server<SHIPS> {
-        let socket = Socket::new(self.face());
-        let socket = Ref::new(&mut top(), self.pools.sockets, socket);
-        let socket = socket.expect("there is memory");
-        let next = self.listener(&socket.face, most);
-        self.keeps(Handle { socket, next, host })
+    /// The same at an address that others may have too.
+    pub fn shares(&self, face: Face<Lo<SHIPS>>, host: Host, most: Most) -> Bound<SHIPS> {
+        let claim = self.claims_with(host, Lets::EVERYTHING, self.room());
+        let server = self.next(face, host, most);
+        server.with(claim.expect("they share it"))
     }
-    fn keeps(&self, handle: Handle<SHIPS>) -> Server<SHIPS> {
-        let server = Server(Arc::new(handle));
-        let mut keeps = self.keeps.lock().expect("nobody has panicked");
-        keeps.push(server.clone());
-        server
+    /// The same without a claim: it gets that of a socket that has stopped.
+    pub fn next(&self, face: Face<Lo<SHIPS>>, host: Host, most: Most) -> Server<SHIPS> {
+        let listening = self
+            .pools
+            .listeners
+            .new_one(&mut top(), &face, most, self.by());
+        goes_back::<SHIPS>(());
+        Server {
+            listening: listening.expect("there is memory"),
+            face,
+            host,
+        }
     }
-    fn listener(&self, face: &Ref<Face<SHIPS>>, most: Most) -> Ref<Listener<Lo<SHIPS>>> {
-        let own = wrong!(AListenerHasAFaceOfItsOwn).then(|| self.face());
-        let face = own.as_ref().unwrap_or(face);
-        let listener = Listener::new(&mut top(), self.pools.listeners, face, most);
-        drain();
-        listener.expect("there is memory")
+    /// It listens from now on, or gives its claim back. Nobody ends it meanwhile.
+    pub fn begins(&self, bound: Bound<SHIPS>) -> Result<Server<SHIPS>, CantListen> {
+        let (server, began) = self.begins_beside_an_end(bound)?;
+        assert!(
+            matches!(began, Began::Listens),
+            "it has ended, and nobody has ended it"
+        );
+        Ok(server)
     }
-    /// What it needs to listen once more.
-    pub fn another(&self, server: &Server<SHIPS>, most: Most) -> Server<SHIPS> {
-        self.keeps(Handle {
-            socket: server.socket.clone(),
-            next: self.listener(server.face(), most),
-            host: server.host,
-        })
-    }
-    /// It listens at the port that it has, or with a new claim.
-    pub fn begins_with(
+    /// The same if somebody may end it before its `listen` has returned.
+    pub fn begins_beside_an_end(
         &self,
-        who: usize,
-        server: &Server<SHIPS>,
-        new: Option<Claim<SHIPS>>,
-    ) -> Result<(), No> {
-        let me = self.world.me(who);
-        let listens = (server.socket).listens(&mut top(), &me, &server.next, new);
-        drain();
-        listens
+        bound: Bound<SHIPS>,
+    ) -> Result<(Server<SHIPS>, Began<Lo<SHIPS>>), CantListen> {
+        let Bound { server, claim } = bound;
+        let how = (claim, Lets::EVERYTHING);
+        let listens = server.listening.listens(&mut top(), how);
+        goes_back::<SHIPS>(());
+        match listens {
+            Ok(began) => Ok((server, began)),
+            Err((why, claim)) => {
+                self.gives_back(Ok(claim));
+                Err(why)
+            }
+        }
     }
-    pub fn begins(&self, server: &Server<SHIPS>) {
-        let claim = self.claims(server.host, self.room());
-        let claim = claim.expect("nobody has it");
-        let listens = self.begins_with(0, server, Some(claim));
-        listens.expect("nobody else listens there")
-    }
-    /// It doesn't listen any more when this returns, and each client has heard of it.
-    pub fn stops_listening(&self, who: usize, server: &Server<SHIPS>, port: ItsPort) {
-        let me = self.world.me(who);
-        let stops = server.socket.stops(&mut top(), &me, port);
-        self.goes_back();
-        stops.expect("nobody is killed")
+    pub fn listens_with(&self, face: Face<Lo<SHIPS>>, host: Host, most: Most) -> Server<SHIPS> {
+        let bound = self.binds_with(face, host, most);
+        self.begins(bound).expect("it's new, and nobody listens")
     }
     pub fn listens_at(&self, host: Host, most: Most) -> Server<SHIPS> {
-        let server = self.binds_at(host, most);
-        self.begins(&server);
-        server
+        self.listens_with(self.face(), host, most)
     }
     pub fn listens(&self, most: Most) -> Server<SHIPS> {
         self.listens_at(this(), most)
@@ -281,10 +351,25 @@ impl<const SHIPS: bool> Here<SHIPS> {
         client: Client<SHIPS>,
         if_full: IfFull,
     ) -> Result<Stands<Lo<SHIPS>>, No> {
-        let Client { way, room } = client;
-        let stands = Listener::connects(&self.net, &mut top(), to(), &way, (room, if_full));
-        drop(way);
-        drain();
+        let Client { face, ready } = client;
+        let ready = RefCell::new(Some(ready));
+        let (ip, port) = (to().0.ip(), Port::new(40_000).expect("a port"));
+        let way = (End { ip, port }, to());
+        let stands = connects(
+            &self.net,
+            &mut top(),
+            &face,
+            way,
+            if_full,
+            |_, connect, by| {
+                let ready = ready.take();
+                Ok(ready.unwrap_or_else(|| self.ready(connect, by)))
+            },
+        );
+        if let Some(ready) = ready.take() {
+            ready.goes(&mut top())
+        }
+        goes_back::<SHIPS>(face);
         stands
     }
     pub fn waits(
@@ -294,35 +379,60 @@ impl<const SHIPS: bool> Here<SHIPS> {
         until: Until,
     ) -> Result<Shows, Ended> {
         let shows = stands.waits(&mut top(), &self.world.me(who), until);
-        drain();
+        goes_back::<SHIPS>(());
         shows
+    }
+    pub fn gives_up(&self, stands: Stands<Lo<SHIPS>>) -> Stood {
+        let stood = stands.gives_up(&mut top().lend());
+        goes_back::<SHIPS>(());
+        stood
     }
     pub fn accepts(&self, who: usize, server: &Server<SHIPS>) -> Result<Its<SHIPS>, No> {
         let me = self.world.me(who);
-        let it = (server.listener()?).accepts(&mut top(), &me, Until::default());
-        drain();
+        let it = server.listening.accepts(&mut top(), &me, Until::default());
+        goes_back::<SHIPS>(());
         it
     }
-    /// This handle goes, or this call is over. Then the thread has nothing left to do for others.
+    /// As `epoll` does for an edge: it sleeps until there is news, and looks. True when it has seen what it wants.
+    pub fn hears(
+        &self,
+        who: usize,
+        face: &Face<Lo<SHIPS>>,
+        wants: impl Fn(Shows) -> bool,
+        heard: &mut Shows,
+    ) {
+        loop {
+            let shows = looks(face);
+            let is_news = shows.came > heard.came || shows.room_came > heard.room_came;
+            *heard = shows;
+            if is_news && wants(shows) {
+                return;
+            }
+            let me = self.world.me(who);
+            let watch = pin!(face.watched(&me, news(shows)));
+            let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+            let came = wait_any(&mut top(), &me, &set, Until::default());
+            assert_eq!(came.expect("nobody ends it"), 0)
+        }
+    }
+    /// Somebody watches from before, and hears of this. It has heard all that was before.
+    pub fn watches(&self, face: &Face<Lo<SHIPS>>, wants: impl Fn(Shows) -> bool + 'static) {
+        let (face, mut heard) = (face.clone(), looks(face));
+        let who = self.others.get() + 1;
+        self.beside(move |here| here.hears(who, &face, wants, &mut heard))
+    }
+    /// This handle goes, or this call is over.
     pub fn goes(&self, server: Server<SHIPS>, close: Close) {
-        self.goes_in_a_call(server, close);
-        self.goes_back()
-    }
-    /// A call is over, and its thread goes back to its program. Before that it finishes what it has left.
-    pub fn goes_back(&self) {
-        finishes::<_, Lo<SHIPS>>(&mut top())
-    }
-    /// A call that was in a socket is over.
-    pub fn leaves(&self, server: Server<SHIPS>) {
-        server.socket.leaves(&mut top().lend());
-        drop(server);
-        self.goes_back()
-    }
-    /// The same as [`goes`](Self::goes) in the middle of a call. What is left to do comes at its next sleep, or at the call's end.
-    pub fn goes_in_a_call(&self, server: Server<SHIPS>, close: Close) {
-        server.socket.goes(&mut top().lend(), close);
-        drop(server);
-        drain()
+        match close {
+            Close::LetsThemWait => {}
+            Close::EndsTheWaits => server.listening.ends_waits(&mut top()),
+            Close::Shutdown => {
+                if let Some(claim) = server.stops() {
+                    self.gives_back(Ok(claim))
+                }
+            }
+        }
+        goes_back::<SHIPS>(server)
     }
     /// Its only handle goes, and the port is free at once.
     pub fn stops(&self, server: Server<SHIPS>) {
@@ -337,38 +447,29 @@ impl<const SHIPS: bool> Here<SHIPS> {
     pub fn gives_back(&self, claim: Result<Claim<SHIPS>, NoPort>) {
         let claim = claim.unwrap_or_else(|_| panic!("the port isn't free after its listener"));
         drop(claim.closes(&mut top()));
-        drain()
+        goes_back::<SHIPS>(())
     }
-    pub fn is(&self, it: &Its<SHIPS>, way: &Ref<Way<Lo<SHIPS>>>) -> bool {
-        core::ptr::eq(&raw const *it.0, &raw const **way)
+}
+/// What a client hears in the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fate {
+    Accepted,
+    Breaks,
+    Refused,
+}
+/// Whoever accepts says so with a clean close. Nothing else makes one here.
+pub fn fate<const SHIPS: bool>(client: &Face<Lo<SHIPS>>) -> Fate {
+    let shows = looks(client);
+    match (shows.phase, shows.comes) {
+        (Phase::Connected, Direction::Ended) => Fate::Accepted,
+        (Phase::Connected, Direction::Broken) => Fate::Breaks,
+        (Phase::Refused, Direction::Open) => Fate::Refused,
+        other => panic!("nobody has told a client of the end: {other:?}"),
     }
-    pub fn is_one(&self, one: &Its<SHIPS>, other: &Its<SHIPS>) -> bool {
-        self.is(one, &other.0)
-    }
-    /// As `epoll` does for an edge: it sleeps until there is news, and looks. True when it has seen what it wants.
-    pub fn hears(
-        &self,
-        who: usize,
-        face: &Face<SHIPS>,
-        wants: impl Fn(Shows) -> bool,
-        (came, room): &mut (Times, Times),
-    ) {
-        loop {
-            let shows = face.looks(&mut top());
-            let is_news = shows.came > *came || shows.room > *room;
-            (*came, *room) = (shows.came, shows.room);
-            if is_news && wants(shows) {
-                return;
-            }
-            let me = self.world.me(who);
-            let news = Awaits::News {
-                came: *came,
-                room: *room,
-            };
-            let watch = pin!(face.watch(&me, news));
-            let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
-            let came = wait_any(&mut top(), &me, &set, Until::default());
-            assert_eq!(came.expect("nobody ends it"), 0)
-        }
+}
+pub fn news(shows: Shows) -> Waits {
+    Waits::News {
+        came: shows.came,
+        room_came: shows.room_came,
     }
 }
