@@ -18,13 +18,14 @@ use carrick_ladder::{
 use carrick_linux_abi::{
     ExitCode, FromArg, Group, SigAction, SigActionFlag, SigCode, SigInfo, SignalSet, Uid, WaitidOptions,
 };
-use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD, as_dyn};
+use carrick_mem::{Bytes, MostThreads, STEPS_IN_ONE_HOLD, Tally, as_dyn};
 use carrick_wire::End;
 use carrick_sync::{Node, Observer};
 use std::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     iter,
+    num::NonZeroU32,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -3108,6 +3109,28 @@ fn tkill_finds_a_thread_in_one_hold() {
 
             a_thread_goes(at, first, tid);
             assert_eq!(taken(at, first), []);
+        })
+    })
+}
+/// A program sees that its thread has gone, and there is room for a new one in its container: `task_limit`.
+#[test]
+fn a_threads_place_goes_with_its_number() {
+    alone("family::tests::a_threads_place_goes_with_its_number", || {
+        first_process(|at, first| {
+            let tally = Tally::<Fake>::new(at).expect("there is memory");
+            let most = NonZeroU32::new(1).map(MostThreads::of);
+            let mut place = Tally::one_more_thread(&tally, most);
+            assert!(place.is_some(), "there is room for one");
+            assert!(Tally::one_more_thread(&tally, most).is_none(), "and for no more");
+            let tid = has_a_thread(at, first);
+            let nth = first.find(at, tid).expect("it's there").nth;
+            let its = Called::new(pid(tid.get()), nth.expect("its process lives"));
+            first.takes_no_more(&mut at.lend(), its.nth);
+            let goes = first.thread_goes_with(&mut at.lend(), &its, Goes::ItAlone, &mut place);
+            assert_eq!(goes, Ok(()), "it has no children");
+            assert_eq!(first.find(at, tid), None, "its number has gone");
+            let new = Tally::one_more_thread(&tally, most);
+            assert!(new.is_some(), "a thread has gone, and its place is still taken");
         })
     })
 }
