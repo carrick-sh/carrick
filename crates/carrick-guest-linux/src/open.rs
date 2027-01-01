@@ -470,7 +470,7 @@ fn special<S: Sys, C: Cpu>(
     }
     Ok(What::Device(device, Some(place)))
 }
-/// It's in the walk's own order: all that can be wrong comes first, and then it waits for somebody at the other end.
+/// It's in the walk's own order: all that can be wrong comes first, and then it waits for somebody at the other end. Linux says EINVAL for `O_DIRECT` after that (docs/linux.md).
 #[inline(never)]
 fn named_pipe<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
