@@ -15,7 +15,7 @@ use carrick_linux::{Device, Gid, Mode, Uid};
 use carrick_linux_abi::Owner;
 use carrick_mem::{Pool, Pooled, Ref, Tally, as_dyn};
 use carrick_sync::{At, Drain, TreeL, Until};
-use carrick_wire::Count;
+use carrick_wire::{Count, image::LONGEST_TARGET};
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
 pub const NO_LIMIT: Limits = Limits {
@@ -152,8 +152,6 @@ fn names_come_and_go() {
         assert!(matches!(in_a_file, Err(FileEnd::OtherKind)));
         let in_a_file = cx.makes(&file, "x", NewKind::File);
         assert!(matches!(in_a_file, Err(ChangeEnd::NoFolder)));
-        let link = cx.makes(&dir, "link", NewKind::Link(b"file"));
-        assert!(matches!(link, Err(ChangeEnd::NotThisKind)));
         let device = cx.has(&root, "device", NewKind::Special);
         let attr = cx.attr(&device).expect("it's there");
         assert_eq!((attr.kind, attr.links), (Kind::Special, 1), "a device");
@@ -522,6 +520,65 @@ fn a_limit_is_no_more_than_there_is() {
     })
 }
 
+/// A link knows where it leads, and that is its size. It has no bytes, and no names.
+#[test]
+fn a_link_leads_somewhere() {
+    in_the_kernel("memory::a_link_leads_somewhere", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
+        let most = [b'x'; LONGEST_TARGET];
+        let ways: [(&str, &[u8]); 3] = [("short", b"a"), ("up", b"../b/"), ("long", &most)];
+        for (called, way) in ways {
+            let link = cx.has(&root, called, NewKind::Link(way));
+            let attr = cx.attr(&link).expect("it's there");
+            assert_eq!(attr.kind, Kind::Link);
+            assert_eq!(attr.links, 1);
+            assert_eq!(attr.size, way.len() as u64, "a link's size");
+            let found = cx.go(&root, called);
+            assert!(found.same(&link));
+            let target = cx.target(&found).expect("it's a link");
+            assert_eq!(&*target, way, "where a link leads");
+            let inside = cx.lookup(&link, b"x");
+            assert!(matches!(inside, Err(FileEnd::OtherKind)));
+        }
+        let taken = cx.makes(&root, "up", NewKind::Link(b"elsewhere"));
+        let Ok(Made::There(there)) = taken else {
+            panic!("the name is taken")
+        };
+        assert_eq!(&*cx.target(&there).expect("it's a link"), b"../b/");
+        let file = cx.file(&root, "file");
+        let of_a_file = cx.target(&file);
+        assert!(matches!(of_a_file, Err(FileEnd::OtherKind)));
+        for way in [&b""[..], b"a\0b", &[b'x'; LONGEST_TARGET + 1]] {
+            let link = cx.makes(&root, "wrong", NewKind::Link(way));
+            assert!(
+                matches!(link, Err(ChangeEnd::NotThisKind)),
+                "no link leads there"
+            );
+        }
+        drop((file, there));
+        cx.settles();
+        let before = by.held().0;
+        let names = ["1", "2", "3", "4"];
+        for name in names {
+            drop(cx.has(&root, name, NewKind::Link(&most)))
+        }
+        cx.settles();
+        let held = by.held().0;
+        assert!(
+            held >= before + 3,
+            "whose memory a link's way is: {before} pages, and {held}"
+        );
+        for name in names {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        cx.settles();
+        assert_eq!(by.held().0, before, "the links have gone");
+        drop(root);
+        cx.settles();
+        assert_eq!(by.held().0, 0, "the tree has gone")
+    })
+}
 /// Names and folders take memory too. Whoever owns the tree pays for all of it, and gets all of it back.
 #[test]
 fn every_byte_is_counted() {

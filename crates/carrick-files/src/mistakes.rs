@@ -104,6 +104,12 @@ carrick_wire::mistakes! {
     TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
+    /// A link in a tree in memory says that it's empty.
+    ANewLinkHasNoSize => ["carrick-ladder memory::a_link_leads_somewhere" says "a link's size"];
+    /// A link may lead to nothing at all, and its way may be longer than any program can read.
+    ALinkLeadsAnywhere => ["carrick-ladder memory::a_link_leads_somewhere" says "no link leads there"];
+    /// Nobody pays for where a link leads, and that may be as much as a page.
+    AWayCountsNothing => ["carrick-ladder memory::a_link_leads_somewhere" says "whose memory a link's way is"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
     /// `statfs` says that a whole limit is free, also if the machine hasn't as much.

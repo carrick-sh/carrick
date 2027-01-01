@@ -19,7 +19,7 @@ use super::{
     SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
-use carrick_mem::{Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
+use carrick_mem::{Bytes, Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL, ObjectL,
     TreeL, Until,
@@ -68,9 +68,26 @@ pub enum Aim<'a, N: Called> {
 pub struct File<S: Sys> {
     pub nr: FileNr,
     pub kind: Kind,
-    /// What is in it, if it's a file. It has locks of its own, and nobody asks for those before the others here.
-    pub data: Option<Ref<MemObject<S>>>,
+    pub has: Inside<S>,
     kept: Locked<Kept<S>, ObjectL, S>,
+}
+/// What is in it.
+pub enum Inside<S: Sys> {
+    /// It's a folder, whose names are elsewhere, or a device.
+    Nothing,
+    /// A file has bytes. They have locks of their own, and nobody asks for those before the others here.
+    Bytes(Ref<MemObject<S>>),
+    /// A link leads somewhere, and always there.
+    Way(Ref<Way<S>>),
+}
+/// Where a link leads.
+pub struct Way<S: Sys> {
+    pub way: Bytes<S>,
+    /// It counts as long as the link is there.
+    pub _share: Option<Share<S>>,
+}
+impl<S: Sys> Pooled for Way<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 struct Kept<S: Sys> {
     times: Times,
@@ -157,7 +174,7 @@ impl<S: Sys> File<S> {
     fn new(
         nr: FileNr,
         (its, whose): (Begins, Whose),
-        data: Option<Ref<MemObject<S>>>,
+        has: Inside<S>,
         way_up: Option<Ref<WayUp<S>>>,
     ) -> File<S> {
         let mut kept = Kept {
@@ -175,7 +192,7 @@ impl<S: Sys> File<S> {
         File {
             nr,
             kind: its.kind,
-            data,
+            has,
             kept: Locked::new(kept),
         }
     }
@@ -187,8 +204,11 @@ impl<S: Sys> File<S> {
     }
     /// It needs no lock of the tree. The length is one that the file has now, and a write or a cut that goes on may be in it or not.
     pub fn attr<H: Level>(&self, at: &mut At<'_, H>, tree: TreeId, whose: Whose) -> Attr {
-        let data = self.data.as_ref().filter(|_| !wrong!(ALookSeesNoSize));
-        let size = data.map_or(0, |data| data.length_at_a_glance());
+        let size = match &self.has {
+            Inside::Bytes(data) if !wrong!(ALookSeesNoSize) => data.length_at_a_glance(),
+            Inside::Way(way) if !wrong!(ANewLinkHasNoSize) => way.way.len() as u64,
+            Inside::Bytes(_) | Inside::Way(_) | Inside::Nothing => 0,
+        };
         self.kept.with(at, |kept, _| Attr {
             id: self.id(tree),
             kind: self.kind,
@@ -205,9 +225,12 @@ impl<S: Sys> File<S> {
     }
     /// Whether a program has a part of it mapped.
     fn mapped(&self) -> Mapped {
-        match self.data.as_ref().map(|data| data.is_mapped()) {
-            Some(Maps::Somebody) => Mapped::Yes,
-            Some(Maps::Nobody) | None => Mapped::No,
+        match &self.has {
+            Inside::Bytes(data) => match data.is_mapped() {
+                Maps::Somebody => Mapped::Yes,
+                Maps::Nobody => Mapped::No,
+            },
+            Inside::Way(_) | Inside::Nothing => Mapped::No,
         }
     }
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
@@ -563,7 +586,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         let file = Ref::new(
             at,
             &files.files,
-            File::new(FileNr::ROOT, (root, whose), None, None),
+            File::new(FileNr::ROOT, (root, whose), Inside::Nothing, None),
         )?;
         let itself = Opened {
             entry: NO_ENTRY,
@@ -643,11 +666,11 @@ impl<N: Called, S: Sys> Names<N, S> {
         &self,
         at: &mut At<'_, H>,
         (folder, name): Place<N>,
-        (new, whose, data): (Begins, Whose, Option<Ref<MemObject<S>>>),
+        (new, whose, has): (Begins, Whose, Inside<S>),
         room: &dyn Fn() -> Result<Option<Share<S>>, Full>,
         look: &mut Look<'_>,
     ) -> Result<(Was, Opened<S>), ChangeEnd> {
-        let needs = self.needs(at, name, (new, whose), data)?;
+        let needs = self.needs(at, name, (new, whose), has)?;
         if wrong!(ItsThereAndTheOpenAreTwoHolds) {
             let place = (folder, needs.name.clone());
             let is_there = self.all.with(at, |all, _| all.at(&place).is_some());
@@ -696,7 +719,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         at: &mut At<'_, H>,
         name: N,
         new: (Begins, Whose),
-        data: Option<Ref<MemObject<S>>>,
+        has: Inside<S>,
     ) -> Result<Needs<N, S>, TakeError> {
         let room = Room {
             name: Vacant::new(at)?,
@@ -717,7 +740,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             all.next_file = nr.next();
             nr
         });
-        let file = Ref::new(at, &self.files.files, File::new(nr, new, data, way_up))?;
+        let file = Ref::new(at, &self.files.files, File::new(nr, new, has, way_up))?;
         Ok(Needs {
             name,
             room,

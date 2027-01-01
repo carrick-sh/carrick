@@ -1,6 +1,8 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
-use super::names::{Aim, Begins, Called, Few, FileNr, Files, Left, Moves, Names, Opened, Was};
+use super::names::{
+    Aim, Begins, Called, Few, FileNr, Files, Inside, Left, Moves, Names, Opened, Was,
+};
 use super::wrong;
 use carrick_files::{
     ChangeEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
@@ -149,7 +151,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         }
     }
     fn makes(&self, place: Place, kind: Kind) -> Result<(Was, Node<SHIPS>), No> {
-        let new = (Begins { kind, ..NEW }, WE, None);
+        let new = (Begins { kind, ..NEW }, WE, Inside::Nothing);
         let made = self
             .names
             .make(&mut top(), place, new, &|| Ok(None), &mut may);
