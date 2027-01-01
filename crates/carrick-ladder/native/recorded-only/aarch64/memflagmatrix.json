@@ -1,0 +1,42 @@
+{
+  "program": "memflagmatrix",
+  "arch": "aarch64",
+  "program_sha256": "b689fcfa06ed95d93e255c7d417ad36165f7b05d7dc44853adb69139635546f2",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1856,
+  "stdout_sha256": "c82368b586c6b714b2d67b497c5fc18bf2020fc3d6d9965f2af51d18909e3647",
+  "stdout": "mmap_no_kind=EINVAL\nmmap_both_kinds=EINVAL\nmmap_no_length=EINVAL\nmmap_offset_of_1=EINVAL\nmmap_unknown_prot=fine\nmmap_fixed_at_an_odd_place=EINVAL\nmmap_noreplace_over_another=EEXIST\nmmap_noreplace_where_nobody_is=fine\nmmap_populate=Ok([true])\nmmap_without=Ok([false])\nmprotect_odd_place=EINVAL\nmprotect_no_length=fine\nmprotect_unknown_prot=EINVAL\nmprotect_nobodys=ENOMEM\nmprotect_none=[\"SIGSEGV\", \"SIGSEGV\", \"exit:0\"]\nmprotect_read=[\"exit:0\", \"SIGSEGV\", \"exit:0\"]\nmprotect_both=[\"exit:0\", \"exit:0\", \"exit:0\"]\nmprotect_keeps=[11, 22, 33]\nmadvise_odd_place=EINVAL\nmadvise_no_length=fine\nmadvise_unknown=EINVAL\nmadvise_nobodys=ENOMEM\nmadvise_normal=fine\nmadvise_random=fine\nmadvise_sequential=fine\nmadvise_willneed=fine\nmadvise_dontdump=fine\nmadvise_dodump=fine\nmadvise_dontneed=fine\nmadvise_dontneed_leaves=[0, 22]\nmadvise_first_child_page_0=exit:33\nmadvise_first_child_page_1=SIGSEGV\nmadvise_first_child_page_2=exit:0\nmadvise_first_child_page_3=exit:36\nmadvise_first_child_and_its_child=exit:0\nmadvise_first_parent=[21, 22, 23, 24]\nmadvise_first_taken_back=exit:0\nmadvise_second_child_page_0=exit:33\nmadvise_second_child_page_1=SIGSEGV\nmadvise_second_child_page_2=exit:0\nmadvise_second_child_page_3=exit:36\nmadvise_second_child_and_its_child=exit:0\nmadvise_second_parent=[21, 22, 23, 24]\nmadvise_second_taken_back=exit:0\nmincore_odd_place=EINVAL\nmincore_no_length=fine\nmincore_nowhere_to_write=EFAULT\nmincore_nobodys=ENOMEM\nmincore_new=Ok([false, false, false])\nmincore_written=Ok([true, false, true])\nmincore_after_dontneed=Ok([false, false, true])\nmremap_odd_place=EINVAL\nmremap_to_no_length=EINVAL\nmremap_from_no_length=EINVAL\nmremap_unknown_flag=EINVAL\nmremap_fixed_without_maymove=EINVAL\nmremap_fixed_to_an_odd_place=EINVAL\nmremap_nobodys=EFAULT\nmremap_over_another=fine\nmremap_has=0x44 left=Err(12)\nmremap_dontunmap=[33, 0]\nmremap_dontunmap_moves=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "02dfa95be71eef2c1cfab6ef9629bda044d92a73adf9de3a1edb4e1d80697926",
+    "noticed": [
+      64,
+      73,
+      134,
+      215,
+      216,
+      220,
+      222,
+      226,
+      232,
+      233,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}
