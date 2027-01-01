@@ -816,7 +816,8 @@ carrick_wire::mistakes! {
         says "frames for that"];
     /// A block goes whole, and lets go of its list before every CPU has forgotten the pages.
     AListGoesBeforeTheFlush => ["carrick-ladder rows::a_child_reads_before_it_has_flushed"
-        says "the child reads what its parent wrote"];
+        says "the child reads what its parent wrote",
+        "carrick-ladder rows::the_last_mapping_keeps_its_pages_until_the_flush" says "and 512 pages may be in use"];
     /// A heap that another space has too gets smaller only if there is memory for a list of its own.
     AShrinkNeedsMemory => [
         "carrick-ladder a_shared_heap_shrinks_without_memory" says "a smaller heap without memory",
@@ -963,7 +964,8 @@ carrick_wire::mistakes! {
         "carrick-ladder futexes::a_futex_copy_wakes_a_sleeper" says "a fault that never ends"];
     /// Somebody lets go of a page before every CPU has flushed it. So the other owner takes it for its own.
     CountGoesBeforeTheFlush => ["carrick-ladder rows::an_old_page_goes_after_the_flush"
-        says "the parent reads what its child wrote"];
+        says "the parent reads what its child wrote",
+        "carrick-ladder rows::the_last_mapping_keeps_its_pages_until_the_flush" says "and 64 pages may be in use"];
     /// The kernel repairs a page for its own copy, and lets go of the mappings before the bytes are there.
     RepairLetsGoBeforeTheBytes => ["carrick-ladder rows::a_fork_beside_a_copy"
         says "copies of two pages",
