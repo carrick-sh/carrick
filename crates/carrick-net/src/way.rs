@@ -278,7 +278,11 @@ impl<S: Sys> Pooled for Connected<S> {
     /// Nobody has this end any more. What the other end hears depends on whether anything is unread here.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         let was_never = self.way.faces.of(Nth::Second).looks(at).phase == Phase::Refused;
-        if was_never && !wrong!(ARefusedOneSaysThatItGoes) {
+        let speaks_all_the_same = match self.nth {
+            Nth::First => wrong!(AnOldEndOfAClientSaysThatItGoes),
+            Nth::Second => wrong!(ARefusedOneSaysThatItGoes),
+        };
+        if was_never && !speaks_all_the_same {
             return;
         }
         let mut breaks = false;

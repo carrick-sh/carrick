@@ -5,10 +5,11 @@
 //! |---|---|
 //! | ports: two binds, a search, a listen, a close, and a connect that still looks (`NETWORK.md`, section 10) | `who_has_the_port.rs` |
 //! | a connection: closes, ends, breaks, kills, and calls that sleep (`NETWORK.md`, sections 3, 4 and 6) | `way_sketch.rs`, and with the code itself `ways.rs` |
-//! | clients, the queue and the door, accepts, and whoever watches from before (sections 6 and 10, piece N4), before their code | `a_queue_and_a_door.rs`, and the sketch in `listeners.rs` |
-//! | a listener's end beside all of them, and the port after it | `a_listener_goes.rs`, and the same sketch |
+//! | clients, the queue and the door, accepts, and whoever watches from before (sections 6 and 10), with the code itself | `a_queue_and_a_door.rs` |
+//! | a listener's end beside all of them, and the port after it | `a_listener_goes.rs` |
+//! | a socket that listens or connects once more, and two threads that want the same one (section 4) | `one_socket_again.rs` |
 //!
-//! **It runs the library's own code:** `ports.rs` and `way.rs` are compiled in here by their paths. A file called `_sketch` comes before its code, and has
+//! **It runs the library's own code:** `face.rs`, `listener.rs`, `ports.rs` and `way.rs` are compiled in here by their paths. A file called `_sketch` comes before its code, and has
 //! only the protocol.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
@@ -31,11 +32,11 @@ use way::{By, Connected};
 mod a_listener_goes;
 mod a_queue_and_a_door;
 #[path = "../../src/face.rs"]
-#[expect(dead_code, reason = "no scenario needs all of it")]
 mod face;
 #[path = "../../src/listener.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod listener;
+mod one_socket_again;
 #[path = "../../src/ports.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod ports;

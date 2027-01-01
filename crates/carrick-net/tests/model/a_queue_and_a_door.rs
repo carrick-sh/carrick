@@ -15,20 +15,20 @@ use carrick_sync::{Alert, Alerts, Ended, Until, Watched, wait_any};
 use std::pin::{Pin, pin};
 
 carrick_kernel::scenarios! {
-    two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(2), Some(2);
-    an_accept_is_faster_than_the_connect = an_accept_is_faster::<SHIPS>, Some(2), Some(2);
-    an_accept_sleeps = an_accept_sleeps::<SHIPS>, Some(2), Some(2);
-    two_accepts_sleep = two_accepts_sleep::<SHIPS>, Some(2), Some(2);
-    an_accept_is_killed = an_accept_is_killed::<SHIPS>, Some(2), Some(2);
-    a_full_queue = a_full_queue::<SHIPS>, Some(2), Some(2);
-    a_longer_queue = a_longer_queue::<SHIPS>, Some(2), Some(2);
-    a_shorter_queue = a_shorter_queue::<SHIPS>, Some(2), Some(2);
-    two_tell_of_one_queue = two_tell_of_one_queue::<SHIPS>, Some(2), Some(2);
-    a_client_gives_up_beside_an_accept = a_client_gives_up::<SHIPS>, Some(2), Some(2);
-    a_client_is_killed_at_the_door = a_client_is_killed::<SHIPS>, Some(2), Some(2);
-    a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(2), Some(2);
-    a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(2), Some(2);
-    a_watcher_from_before_the_listen = a_watcher_from_before_the_listen::<SHIPS>, Some(2), Some(2);
+    two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(1), Some(1);
+    an_accept_is_faster_than_the_connect = an_accept_is_faster::<SHIPS>, None, None;
+    an_accept_sleeps = an_accept_sleeps::<SHIPS>, Some(3), Some(3);
+    two_accepts_sleep = two_accepts_sleep::<SHIPS>, Some(1), Some(2);
+    an_accept_is_killed = an_accept_is_killed::<SHIPS>, Some(1), Some(2);
+    a_full_queue = a_full_queue::<SHIPS>, None, None;
+    a_longer_queue = a_longer_queue::<SHIPS>, None, None;
+    a_shorter_queue = a_shorter_queue::<SHIPS>, None, None;
+    two_tell_of_one_queue = two_tell_of_one_queue::<SHIPS>, None, None;
+    a_client_gives_up_beside_an_accept = a_client_gives_up::<SHIPS>, Some(3), Some(3);
+    a_client_is_killed_at_the_door = a_client_is_killed::<SHIPS>, Some(3), Some(3);
+    a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(3), Some(3);
+    a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(1), Some(2);
+    a_watcher_from_before_the_listen = a_watcher_from_before_the_listen::<SHIPS>, None, None;
 }
 
 const SIGNAL: Alert = Alert::new(1);

@@ -531,7 +531,9 @@ impl<S: Sys> Listening<S> {
             let Some((says, is_done)) = says else {
                 return;
             };
-            self.its.shows(at, says);
+            if !wrong!(ALongerQueueIsNoNews) {
+                self.its.shows(at, says)
+            }
             if is_done {
                 return;
             }
@@ -566,7 +568,9 @@ impl<S: Sys> Listening<S> {
     fn is_over(&self, at: &mut At<'_, Drain>) {
         let says = self.its.queue.with(at, |it, _| {
             it.is_over = true;
-            it.counts.came.once_more();
+            if !wrong!(AStopIsNoNews) {
+                it.counts.came.once_more()
+            }
             it.says()
         });
         if !wrong!(AListenerHasAFaceOfItsOwn) {

@@ -78,7 +78,6 @@ carrick_wire::mistakes! {
     AClosedNumberLeavesItsSleepers => [
         "carrick-net ways::many::a_close_that_ends_the_waits" says "a thread sleeps for ever",
         "carrick-net ways::ships::a_close_that_ends_the_waits" says "a thread sleeps for ever"];
-    // From here on they are in the sketch of a listener: `tests/model/listeners.rs`.
     /// A server accepts, and a client that waited for room goes on waiting.
     AnAcceptLetsNobodyIn => [
         "carrick-net a_queue_and_a_door::many::two_connects_and_an_accept" says "somebody stands at the door, and there is room",
@@ -89,8 +88,8 @@ carrick_wire::mistakes! {
         "carrick-net a_queue_and_a_door::ships::an_accept_is_faster_than_the_connect" says "a client gets bytes before it is connected"];
     /// A client gets to a listener that has just ended. Nobody ever accepts it, and nobody tells it.
     AListenerTakesOneMore => [
-        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "a client is neither accepted nor told of the end",
-        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "a client is neither accepted nor told of the end"];
+        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "nobody has told a client of the end",
+        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "nobody has told a client of the end"];
     /// A client has given up, and its server still gets it later, as if it waited.
     WhoGaveUpStaysAtTheDoor => [
         "carrick-net a_queue_and_a_door::many::a_client_gives_up_beside_an_accept" says "somebody is let in who has given up",
@@ -137,7 +136,7 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_goes::many::a_close_ends_two_accepts" says "a thread sleeps for ever",
         "carrick-net a_listener_goes::ships::a_close_ends_two_accepts" says "a thread sleeps for ever"];
     /// On Linux a server closes its socket, and a thread is still in an accept. Once that has gone, nobody gets the port again.
-    OnlyACloseEndsIt => [
+    TheLastCallEndsNothing => [
         "carrick-net a_listener_goes::many::a_close_lets_an_accept_wait" says "the port isn't free after its listener",
         "carrick-net a_listener_goes::ships::a_close_lets_an_accept_wait" says "the port isn't free after its listener"];
     /// A signal comes while a client waits at a full queue, and its connect ends with the call.
@@ -156,4 +155,32 @@ carrick_wire::mistakes! {
     ALongerQueueOutlivesItsListener => [
         "carrick-net a_listener_goes::many::a_longer_queue_beside_the_end" says "somebody is let in after the end",
         "carrick-net a_listener_goes::ships::a_longer_queue_beside_the_end" says "somebody is let in after the end"];
+    /// Two threads connect one socket at once. Both get a connection, and its server sees two clients.
+    ASocketConnectsTwice => [
+        "carrick-net one_socket_again::many::two_connect_one_socket" says "one socket is connected twice",
+        "carrick-net one_socket_again::ships::two_connect_one_socket" says "one socket is connected twice"];
+    /// A server listens again after a shutdown. A client waits in its new queue, and nobody is told.
+    ANewQueueCountsFromNothing => [
+        "carrick-net one_socket_again::many::it_listens_again" says "a listener's face says something else than its queue",
+        "carrick-net one_socket_again::ships::it_listens_again" says "a listener's face says something else than its queue"];
+    /// A client was refused and has connected anew. The server's end of its first try goes only now, and the client hears that the new connection is over.
+    ARefusedOneSaysThatItGoes => [
+        "carrick-net one_socket_again::many::it_connects_anew_as_its_old_ends_go" says "an old end speaks for a new connection",
+        "carrick-net one_socket_again::ships::it_connects_anew_as_its_old_ends_go" says "an old end speaks for a new connection"];
+    /// The same with the client's own old end. Whoever writes to it hears that nobody is there.
+    AnOldEndOfAClientSaysThatItGoes => [
+        "carrick-net one_socket_again::many::it_connects_anew_as_its_old_ends_go" says "an old end speaks for a new connection",
+        "carrick-net one_socket_again::ships::it_connects_anew_as_its_old_ends_go" says "an old end speaks for a new connection"];
+    /// A connection breaks, or somebody is refused. A program that waits for news with `epoll` never hears of it.
+    AnEndIsNoNews => [
+        "carrick-net one_socket_again::many::each_end_is_news" says "it was no news for whoever watches",
+        "carrick-net one_socket_again::ships::each_end_is_news" says "it was no news for whoever watches"];
+    /// A server shuts its listener down. A program that waits for news with `epoll` never hears of it.
+    AStopIsNoNews => [
+        "carrick-net one_socket_again::many::each_end_is_news" says "it was no news for whoever watches",
+        "carrick-net one_socket_again::ships::each_end_is_news" says "it was no news for whoever watches"];
+    /// A server makes its queue longer, and somebody is let in from the door. Whoever waits for news never hears of it.
+    ALongerQueueIsNoNews => [
+        "carrick-net one_socket_again::many::a_longer_queue_is_news" says "it was no news for whoever watches",
+        "carrick-net one_socket_again::ships::a_longer_queue_is_news" says "it was no news for whoever watches"];
 }

@@ -1,4 +1,6 @@
 //! A listener ends, and each client hears of one end.
+//!
+//! Whoever is in a call there keeps the listener. So where somebody else should meet its end, a shutdown ends it, or a close that ends the waits.
 use super::{
     Face, Phase,
     listener::{IfFull, No, Stands, Stood},
@@ -12,16 +14,17 @@ use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 
 carrick_kernel::scenarios! {
-    a_connect_beside_the_end = a_connect_beside_the_end::<SHIPS>, Some(2), Some(2);
-    a_port_is_free_at_once = a_port_is_free_at_once::<SHIPS>, Some(2), Some(2);
-    an_accept_beside_the_end = an_accept_beside_the_end::<SHIPS>, Some(2), Some(2);
-    all_three_beside_each_other = all_three::<SHIPS>, Some(2), Some(2);
+    a_connect_beside_the_end = a_connect_beside_the_end::<SHIPS>, Some(3), Some(3);
+    a_port_is_free_at_once = a_port_is_free_at_once::<SHIPS>, Some(3), Some(3);
+    an_accept_beside_the_end = an_accept_beside_the_end::<SHIPS>, Some(3), Some(3);
+    all_three_beside_each_other = all_three::<SHIPS>, Some(1), Some(2);
     a_client_gives_up_beside_the_end = a_client_gives_up::<SHIPS>, Some(2), Some(2);
-    a_longer_queue_beside_the_end = a_longer_queue::<SHIPS>, Some(2), Some(2);
-    a_close_lets_an_accept_wait = a_close_lets_it_wait::<SHIPS>, Some(2), Some(2);
-    a_close_ends_an_accept = a_close_ends_it::<SHIPS>, Some(2), Some(2);
+    a_longer_queue_beside_the_end = a_longer_queue::<SHIPS>, None, None;
+    a_close_lets_an_accept_wait = a_close_lets_it_wait::<SHIPS>, Some(3), Some(3);
+    a_close_ends_an_accept = a_close_ends_it::<SHIPS>, Some(3), Some(3);
     a_close_ends_two_accepts = a_close_ends_two::<SHIPS>, Some(2), Some(2);
-    one_address_beside_all = one_address_beside_all::<SHIPS>, Some(2), Some(2);
+    a_shutdown_ends_an_accept = a_shutdown_ends_it::<SHIPS>, None, None;
+    one_address_beside_all = one_address_beside_all::<SHIPS>, Some(3), Some(3);
 }
 
 type Its<const SHIPS: bool> = Face<Loom<SHIPS>>;
@@ -82,7 +85,7 @@ fn an_accept_beside_the_end<const SHIPS: bool>() {
         let (its, count) = (server.clone(), Arc::new(AtomicU32::new(0)));
         let counts = count.clone();
         here.beside(move |_| accepts_one(&its, &counts));
-        here.goes(server, Close::LetsThemWait);
+        here.goes(server, Close::Shutdown);
         join_all::<SHIPS>();
         here.is_free(this());
         let fates = ways.each_ref().map(fate);
@@ -107,7 +110,7 @@ fn all_three<const SHIPS: bool>() {
             accepts_one(&its, &counts)
         });
         here.beside(move |here| drop(here.connects(client, IfFull::ToTheDoor)));
-        here.goes(server, Close::LetsThemWait);
+        here.goes(server, Close::Shutdown);
         join_all::<SHIPS>();
         here.is_free(this());
         let fates = [&first, &way].map(fate);
@@ -149,7 +152,7 @@ fn a_longer_queue<const SHIPS: bool>() {
             its.listening.has_room_for(&mut top(), most(3));
             drop(its);
         });
-        here.goes(server, Close::LetsThemWait);
+        here.goes(server, Close::Shutdown);
         join_all::<SHIPS>();
         here.is_free(this());
         let fates = ways.each_ref().map(fate);
@@ -218,6 +221,21 @@ fn a_close_ends_two<const SHIPS: bool>() {
             })
         }
         here.goes(server, Close::EndsTheWaits);
+        join_all::<SHIPS>();
+        here.is_free(this())
+    })
+}
+/// The same with a shutdown, as on Linux. The one that sleeps hears it, and the socket is still there.
+fn a_shutdown_ends_it<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let its = server.clone();
+        here.beside(move |here| {
+            let it = here.accepts(1, &its).map(|_| ());
+            assert!(matches!(it, Err(No::Stopped)), "nobody comes: {it:?}");
+            here.goes(its, Close::LetsThemWait)
+        });
+        here.goes(server, Close::Shutdown);
         join_all::<SHIPS>();
         here.is_free(this())
     })
