@@ -223,6 +223,20 @@ fn from_alone_to_shared<const SHIPS: bool>() {
     assert_eq!(it.tries(&open, Kind::Shared), Asked::HasIt, "its own lock");
     join_all::<SHIPS>();
     assert_eq!(it.tries(&open, Kind::Shared), Asked::HasIt, "once more");
+    // With `LOCK_NB`, and somebody else shares it: the answer is no, and the old lock has gone all the same.
+    let other = it.open();
+    assert_eq!(
+        it.tries(&other, Kind::Shared),
+        Asked::HasIt,
+        "both share it"
+    );
+    assert_eq!(it.tries(&open, Kind::Alone), Asked::IsHeld, "two share it");
+    assert_eq!(
+        it.tries(&other, Kind::Alone),
+        Asked::HasIt,
+        "a change that was refused has kept the old lock"
+    );
+    drop(other);
     drop(open);
     drains::<SHIPS>();
     it.ends()

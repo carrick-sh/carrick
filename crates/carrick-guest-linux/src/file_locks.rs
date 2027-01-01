@@ -23,6 +23,7 @@ use carrick_sync::{
     At, AtomU64, Current, Drain, Ended, Law, Level, Locked, MayAllocate, MayWaitForever, ObjectL,
     Until,
 };
+use carrick_wire::stop;
 use core::{num::NonZeroU32, sync::atomic::Ordering::Relaxed};
 
 /// Where the locks of all files come from.
@@ -57,12 +58,14 @@ pub(crate) enum Asked {
     /// Somebody else is in the way, and the call mustn't wait. What the open file had before is gone too.
     IsHeld,
 }
+/// So many open files share the lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sharers(NonZeroU32);
 /// Who has the file's lock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Held {
     ByNobody,
-    /// By so many open files.
-    Shared(NonZeroU32),
+    Shared(Sharers),
     Alone,
 }
 impl Held {
@@ -70,19 +73,24 @@ impl Held {
     fn without(self, has: Option<Kind>) -> Held {
         match (self, has) {
             (held, None) => held,
-            (Held::Shared(all), Some(Kind::Shared)) => match NonZeroU32::new(all.get() - 1) {
-                Some(rest) => Held::Shared(rest),
+            (Held::Shared(all), Some(Kind::Shared)) => match NonZeroU32::new(all.0.get() - 1) {
+                Some(rest) => Held::Shared(Sharers(rest)),
                 None => Held::ByNobody,
             },
-            (Held::ByNobody | Held::Shared(_) | Held::Alone, Some(_)) => Held::ByNobody,
+            (Held::Alone, Some(Kind::Alone)) => Held::ByNobody,
+            (Held::ByNobody | Held::Shared(_), Some(_)) | (Held::Alone, Some(Kind::Shared)) => {
+                stop("LOCK: an open file has what its file knows nothing of")
+            }
         }
     }
     /// With one more. `None` if somebody is in the way.
     fn with(self, kind: Kind) -> Option<Held> {
         match (self, kind) {
-            (Held::ByNobody, Kind::Shared) => Some(Held::Shared(NonZeroU32::MIN)),
+            (Held::ByNobody, Kind::Shared) => Some(Held::Shared(Sharers(NonZeroU32::MIN))),
             (Held::ByNobody, Kind::Alone) => Some(Held::Alone),
-            (Held::Shared(all), Kind::Shared) => all.checked_add(1).map(Held::Shared),
+            (Held::Shared(all), Kind::Shared) => {
+                all.0.checked_add(1).map(|all| Held::Shared(Sharers(all)))
+            }
             (Held::Shared(_), Kind::Alone) if wrong!(OneIsAloneBesideOthers) => Some(Held::Alone),
             (Held::Shared(_) | Held::Alone, _) => None,
         }
@@ -91,7 +99,7 @@ impl Held {
     fn how_many(self) -> u32 {
         match self {
             Held::ByNobody => 0,
-            Held::Shared(all) => all.get(),
+            Held::Shared(all) => all.0.get(),
             Held::Alone => 1,
         }
     }
@@ -192,9 +200,7 @@ impl<S: Sys> Locks<S> {
 /// What one open file has of its file's lock.
 pub(crate) struct Lock<S: Sys> {
     of: Ref<Locks<S>>,
-    /// Everybody reads and writes it under the lock of [`Locks`], and that is its partner.
-    ///
-    /// Bare: one of the three below.
+    /// Everybody reads and writes it under the lock of [`Locks`], and that is its partner. It's one of the three below.
     has: S::U64,
 }
 const NOTHING: u64 = 0;
