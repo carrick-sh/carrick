@@ -542,12 +542,28 @@ pub(crate) fn ask_where_nobody_writes<S: Sys>(
     let (folder, which) = match what {
         What::Name(folder, name) => {
             let found = tree.find(at, by, folder, name, until)?;
-            let which = found.ok_or(ChangeEnd::Missing)?;
-            (Some(tree.attr(at, by, folder, until)?), which)
+            (Some(folder), found.ok_or(ChangeEnd::Missing)?)
         }
         What::Opened(which) => (None, which.clone()),
     };
-    let attr = tree.attr(at, by, &which, until)?;
+    let folder = match folder {
+        Some(folder) => Some(tree.attr(at, by, folder, until)?),
+        None => None,
+    };
+    sees_what_stays(tree, at, by, (folder.as_ref(), &which), until, look)?;
+    Ok(which)
+}
+// In a function of its own, or there would be room for the attributes of both at each step.
+#[inline(never)]
+fn sees_what_stays<S: Sys>(
+    tree: &impl Tree<S>,
+    at: &mut At<'_, PositionL>,
+    by: &Asker<'_, S>,
+    (folder, which): (Option<&Attr>, &Which),
+    until: Until,
+    look: &mut Look<'_>,
+) -> Result<(), ChangeEnd> {
+    let attr = tree.attr(at, by, which, until)?;
     let node = SeenNode {
         attr: &attr,
         entry: None,
@@ -558,14 +574,11 @@ pub(crate) fn ask_where_nobody_writes<S: Sys>(
         mapped: Mapped::No,
         notes: None,
     };
-    let seen = Seen {
-        folder: folder.as_ref(),
-        node: Some(node),
-    };
+    let node = Some(node);
     // A look runs in a hold, so that it takes no lock there that it couldn't take elsewhere. Nobody else has this one.
     let hold = Locked::<Alone, TreeL, S>::new(Alone);
-    hold.with(at, |_, at| look(at, seen))?;
-    Ok(which)
+    hold.with(at, |_, at| look(at, Seen { folder, node }))?;
+    Ok(())
 }
 /// A tree of files.
 ///

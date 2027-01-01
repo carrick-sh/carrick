@@ -1234,10 +1234,11 @@ fn every_file_op_waits_and_hears_a_kill() {
                     }
                     Op::Object => {
                         let object = file.object(at, &asker, MayWrite::No, Until::default());
-                        object.map(drop).map_err(|why| match why {
-                            ChangeEnd::File(why) => why,
+                        match object.map(drop) {
+                            Ok(()) => Ok(()),
+                            Err(ChangeEnd::File(why)) => Err(why),
                             other => panic!("a mapping that reads says {other:?}"),
-                        })
+                        }
                     }
                     // Nobody can write an image. So whoever has waited hears just that.
                     Op::Make
