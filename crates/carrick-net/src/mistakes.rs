@@ -219,6 +219,10 @@ carrick_wire::mistakes! {
     TheServersEndSpeaksAtTheDoor => [
         "carrick-net a_listener_goes::many::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect",
         "carrick-net a_listener_goes::ships::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect"];
+    /// A connect finds memory for one end and not for the other, and the program tries again at once. The end that it did get says as it goes that nobody
+    /// is at the client's any more. So the next connection breaks at its first byte.
+    HalfAConnectionSpeaks => [
+        "carrick-ladder listeners::a_connect_that_found_no_memory_is_silent" says "an older connect has ended this one"];
     /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
     AListenerEndsInOneGo => [
         "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];

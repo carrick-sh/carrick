@@ -112,7 +112,13 @@ impl<S: Sys> Ways<S> {
             let way = way.clone();
             Ref::new(at, &self.ends, Connected { way, nth })
         };
-        Ok([end(at, Nth::First)?, end(at, Nth::Second)?])
+        let first = end(at, Nth::First)?;
+        let second = end(at, Nth::Second);
+        if second.is_err() && !wrong!(HalfAConnectionSpeaks) {
+            // The first one goes only when this call is over, and the client's socket may be in its next connect by then.
+            first.never_was(&mut at.lend())
+        }
+        Ok([first, second?])
     }
 }
 

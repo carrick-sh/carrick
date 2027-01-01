@@ -74,18 +74,39 @@ impl Program<'_, '_> {
         nr: u16,
         if_full: IfFull,
     ) -> Result<Stands<Fake>, No> {
+        let stands = self.tries_and_stays(net, face, nr, if_full);
+        self.goes_back();
+        stands
+    }
+    /// The same, and its call isn't over yet. So whatever it has let go of is still there.
+    fn tries_and_stays(
+        &mut self,
+        net: &Its,
+        face: &Face<Fake>,
+        nr: u16,
+        if_full: IfFull,
+    ) -> Result<Stands<Fake>, No> {
         let (tally, purse) = (self.tallies[0].clone(), self.purses[0].clone());
         let way = (from(nr), to());
-        let stands = connects(net, self.at, face, way, if_full, |at, its| {
+        connects(net, self.at, face, way, if_full, |at, its| {
             let by = By {
                 bytes: &tally,
                 itself: &purse,
             };
             let ends = WAYS.connects(at, face, Pages(4), [by, its])?;
             Ready::new(at, ends, &purse)
-        });
-        self.goes_back();
-        stands
+        })
+    }
+    /// The other end has gone already.
+    fn lone_end(&mut self) -> End {
+        let by = |which: usize| By {
+            bytes: &self.tallies[which],
+            itself: &self.purses[which],
+        };
+        let ends = WAYS.pair(self.at, Pages(4), [by(0), by(1)]);
+        let [one, other] = ends.expect("there is memory");
+        self.lets_go(other);
+        one
     }
     /// It sleeps until it's in.
     fn reaches(&mut self, net: &Its, nr: u16) -> End {
@@ -244,6 +265,54 @@ fn a_listen_and_a_connect_may_find_no_memory() {
         assert!(refusals.iter().all(|it| *it > 1), "{refusals:?}");
         let ((), refused) = Refuse::From(0).during(|| program.lets_all_go(all));
         assert!(!refused, "a close asks for memory")
+    })
+}
+/// A connect finds no memory, and before its call is over its socket connects again. What the first one has made by then goes only now, and the new
+/// connection hears nothing of it.
+#[test]
+fn a_connect_that_found_no_memory_is_silent() {
+    let name = "listeners::a_connect_that_found_no_memory_is_silent";
+    on(name, 1, |program| {
+        let (mut refusals, mut lone) = (0, vec![]);
+        let (mut all, mut servers) = (vec![], vec![]);
+        for nr in 1..=100 {
+            let net = program.network();
+            let server = program.listens(&net, 1);
+            if nr % 10 == 0 {
+                // Ends are made two at a time. With one more that stays, a new frame is now and then needed for the second one of two.
+                lone.push(program.lone_end())
+            }
+            for n in 0.. {
+                let face = program.face();
+                let tries = |program: &mut Program| {
+                    program.tries_and_stays(&net, &face, nr, IfFull::SaysSo)
+                };
+                let (first, refused) = Refuse::From(n).during(|| tries(program));
+                let stands = match first {
+                    Ok(stands) => stands,
+                    Err(No::OutOfMemory(_)) => tries(program).expect("there is memory now"),
+                    Err(why) => panic!("{why:?}"),
+                };
+                program.goes_back();
+                let Accepted { end, .. } = program.accepts(&server);
+                program.writes(&end, b"x");
+                let shows = end.looks(program.at);
+                assert_eq!(
+                    (shows.comes, shows.goes),
+                    (Direction::Open, Direction::Open),
+                    "an older connect has ended this one, place {n}"
+                );
+                all.push((end, stands.end()));
+                if !refused {
+                    break;
+                }
+                refusals += 1
+            }
+            servers.push((net, server))
+        }
+        println!("no memory for a connect: {refusals} times");
+        assert!(refusals > 1, "{refusals}");
+        program.lets_all_go((all, servers, lone))
     })
 }
 /// With no memory at the first place, then at the second, and so on.
