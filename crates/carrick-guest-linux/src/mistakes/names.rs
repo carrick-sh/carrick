@@ -11,6 +11,8 @@ carrick_wire::mistakes! {
     /// `rmdir` removes a file.
     ARmdirTakesAnything => ["carrick-guest-linux names::tests::each_takes_only_its_own_kind" says "rmdir of a file"];
     /// A process keeps its folder until nobody can ask about it any more, and by then no thread is there that could finish the folder's end.
-    AnEndKeepsItsFolder => ["carrick-guest-linux names::tests::what_has_no_name_goes_with_its_last_user"
-        says "REST: something ends in parts, and no thread is behind it"];
+    AnEndKeepsItsFolder => [
+        "carrick-guest-linux names::tests::what_has_no_name_goes_with_its_last_user" says "REST: something ends in parts, and no thread is behind it",
+        "carrick-guest-linux names::tests::a_tree_with_many_names_goes_with_who_stands_in_it" says "REST: something ends in parts, and no thread is behind it",
+    ];
 }

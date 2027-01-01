@@ -296,14 +296,25 @@ fn what_has_no_name_goes_with_its_last_user() {
                 ("b goes", call(SYS_RMDIR, [above]), 0),
                 ("a goes", call(SYS_RMDIR, [top]), 0),
             ];
-            // The tree ends with its container, and has more names than go in one part.
-            let many: std::vec::Vec<Row> = (0..100)
-                .map(|n| {
-                    let path = texts.at(&std::format!("/folder/{n}"));
-                    ("one of many", call(SYS_MKDIR, [path, 0o755]), 0)
-                })
-                .collect();
-            let rows = [&rows[..], &many].concat();
+            for job in 1..=3 {
+                each_says(&mut host, (image(), job), &rows, &texts);
+            }
+            stop(host)
+        },
+    )
+}
+/// A container ends whose tree has more names than go in one part, and its last process still stands in one of its folders.
+#[test]
+fn a_tree_with_many_names_goes_with_who_stands_in_it() {
+    alone(
+        "names::tests::a_tree_with_many_names_goes_with_who_stands_in_it",
+        || {
+            let mut host = boot_on(1);
+            let mut texts = Texts::default();
+            let paths: [u32; 90] = core::array::from_fn(|n| texts.at(&std::format!("/folder/{n}")));
+            let makes = paths.map(|path| ("makes one", call(SYS_MKDIR, [path, 0o755]), 0));
+            let stands = ("stands in it", call(SYS_CHDIR, [paths[50]]), 0);
+            let rows = [&makes[..], &[stands]].concat();
             for job in 1..=3 {
                 each_says(&mut host, (image(), job), &rows, &texts);
             }
