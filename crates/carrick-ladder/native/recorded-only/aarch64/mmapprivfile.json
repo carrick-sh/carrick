@@ -1,7 +1,7 @@
 {
   "program": "mmapprivfile",
   "arch": "aarch64",
-  "program_sha256": "d664d75294b845b1064cdfd1d6daa72ee1df08565d376d89351995f9c88436b6",
+  "program_sha256": "166a0798ea5f5c11871df2ba4fd268eac20ae5ab2498c3d5a60710092e8f8540",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -11,14 +11,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 178,
-  "stdout_sha256": "dae509cabaa6d75ba4db6b513eee8a23d92e5d6bf83721dcd04c603f7a65a67a",
-  "stdout": "content=true\nzeros_after_the_end=true\na_page_behind_the_end=SIGBUS\nstore_in_the_map=0x5a\nstore_not_in_the_file=true\nown_page_with_the_end_in_it=0x77\nsecond_page_after_close=true\n",
+  "stdout_bytes": 354,
+  "stdout_sha256": "21074580ef98287d85f8599e9ca63bdfe81915d3fc3990bb2937255f9abbf40e",
+  "stdout": "content=true\nzeros_after_the_end=true\na_page_behind_the_end=SIGBUS\nstore_in_the_map=0x5a\nstore_not_in_the_file=true\nbytes_left=1\nown_page_with_the_end_in_it=0x77\nown_page_behind_it=SIGBUS\nanother_page_behind_it=SIGBUS\ngrown_own_page_with_the_end_in_it=0x77\ngrown_own_page_behind_it=exit:0\ngrown_another_page_behind_it=exit:0\nsecond_page_after_close=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d62da6ef9ebf8bcfd0f20b70d91ca985dbe1861f85acd392ddbef38537ed556c",
+    "by_sha256": "75e3b7b7f92ea0d185d4e23981f96130e387e3b32c8804c023f4df468a8db8b5",
     "noticed": [
       35,
       46,

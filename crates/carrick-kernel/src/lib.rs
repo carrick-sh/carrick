@@ -36,6 +36,7 @@ mod picker;
 pub mod pipe;
 mod process;
 mod random;
+mod rest;
 mod role;
 mod sched;
 pub mod shown;

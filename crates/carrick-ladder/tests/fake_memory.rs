@@ -276,6 +276,8 @@ mod rows {
         a_cut_keeps_the_turn: 200;
         a_wait_for_the_turn_ends: 200;
         two_at_the_end_lose_nothing: 200;
+        two_write_with_one_position: 200;
+        a_file_is_written_from_a_file: 2;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;
         a_new_page_takes_few_holds: 2;

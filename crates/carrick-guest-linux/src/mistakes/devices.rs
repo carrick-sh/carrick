@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     /// `/dev/random` says that it is no terminal, and on Linux it knows no such question.
     EveryDeviceIsNoTerminal => ["carrick-guest-linux devices::tests::each_answers_as_on_linux"
         says "/dev/random: it's a terminal"];
+    /// Only its numbers say what a device is, and a block device with those of the null device opens as that one.
+    ABlockDeviceIsTheNullDevice => ["carrick-guest-linux devices::tests::what_doesnt_open" says "a block device"];
     /// `poll` says that there is room in `/dev/random`.
     RandomIsPolledAsAnyFile => ["carrick-guest-linux devices::tests::each_answers_as_on_linux"
         says "/dev/random: what poll finds"];

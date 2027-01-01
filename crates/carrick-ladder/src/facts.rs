@@ -37,6 +37,7 @@ pub mod gather;
 
 use crate::images;
 use carrick::MostThreads;
+use carrick_linux_abi::Programs;
 use carrick_wire::wrong;
 use core::num::NonZeroU32;
 
@@ -293,6 +294,12 @@ pub struct Mib(
     /// Bare: a count of MiB.
     pub u32,
 );
+impl Mib {
+    /// Bare: a count of bytes.
+    pub fn bytes(self) -> u64 {
+        u64::from(self.0) << 20
+    }
+}
 /// A tree in memory for a case: where it is, and how many bytes fit in. Nothing of the machine's is in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mounted {
@@ -336,6 +343,19 @@ impl Mounted {
         Mounted {
             may_run: true,
             ..self
+        }
+    }
+    pub fn at(&self) -> &'static str {
+        self.at
+    }
+    pub fn limit(&self) -> Mib {
+        self.limit
+    }
+    pub fn programs(&self) -> Programs {
+        if self.may_run {
+            Programs::MayRun
+        } else {
+            Programs::NeverRun
         }
     }
     /// What `docker create` gets for it.

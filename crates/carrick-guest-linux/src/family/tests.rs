@@ -6267,7 +6267,7 @@ fn proc_task_list_across_portions_keeps_all() {
     )
 }
 
-/// Listing `/proc` with more processes than fit into one `Portion` emits `"self"` and every PID
+/// Listing `/proc` with more processes than fit into one `Portion` emits each fixed name and every PID
 /// without losing any at a full portion boundary (#5480 P1.2).
 #[test]
 fn proc_root_list_portions() {
@@ -6288,7 +6288,7 @@ fn proc_root_list_portions() {
             expected.sort();
             let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
-            let mut seen_self = false;
+            let mut fixed = Vec::new();
             let mut listed = Vec::new();
             let mut mark = Mark::at(0);
             let mut po = Portion::new();
@@ -6297,10 +6297,9 @@ fn proc_root_list_portions() {
                 let more = MadeUp::list(&proc, &mut at.lend(), &by, root, mark, &mut po).unwrap();
                 for e in po.iter() {
                     let s = core::str::from_utf8(e.name.bytes()).unwrap();
-                    if s == "self" {
-                        seen_self = true;
-                    } else {
-                        listed.push(s.parse::<u32>().unwrap());
+                    match s {
+                        "self" | "mounts" => fixed.push(std::string::String::from(s)),
+                        number => listed.push(number.parse::<u32>().unwrap()),
                     }
                 }
                 match more {
@@ -6308,7 +6307,8 @@ fn proc_root_list_portions() {
                     More::No => break,
                 }
             }
-            assert!(seen_self, "self must appear in /proc listing");
+            fixed.sort();
+            assert_eq!(fixed, ["mounts", "self"], "each fixed name once");
             assert_eq!(listed, expected, "all processes listed through Portion");
 
             drop(proc);

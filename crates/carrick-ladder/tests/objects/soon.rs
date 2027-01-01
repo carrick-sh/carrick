@@ -1,6 +1,7 @@
 //! The host hears which stretches of an image will be wanted soon: each once, whoever comes first.
 use super::*;
-use carrick_mem::Transfer;
+use carrick_files::{Asker, Layers, NewLayer, TreeId};
+use carrick_mem::{Tally, Transfer};
 use carrick_wire::image::Soon;
 
 const STRETCH: usize = Soon::LEN as usize;
@@ -60,6 +61,15 @@ fn a_file_that_is_read_twice_is_wanted_once() {
                     assert!(done.is_ok(), "it may be read")
                 }
             };
+            let all = range_of(place(0), LONG).expect("in the user half");
+            let mut all = Transfer::new(&space, all);
+            let done = file.read_in_a_turn(&mut cx.at, &cx.me, 0, &mut all, Until::default());
+            assert!(done.is_ok(), "it may be read");
+            assert_eq!(
+                wishes(),
+                NONE,
+                "others may wait for whoever reads in a turn"
+            );
             reads_all(cx, LONG);
             let rest: Vec<_> = (number(0) + 1..=number(LONG - 1)).collect();
             assert_eq!(
@@ -74,6 +84,52 @@ fn a_file_that_is_read_twice_is_wanted_once() {
             }
         },
     )
+}
+
+/// Somebody reads a small file into much room. The host brings its stretch, and none of the large file behind it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_read_wants_no_more_than_the_file() {
+    alone_with_files("objects::soon::a_read_wants_no_more_than_the_file", |cx| {
+        FakeCpu::hears_wishes();
+        let files = Files::new(&[('a', text('a', PAGE)), ('b', text('b', LONG))]);
+        let file = files.node(cx, 'a');
+        let mut much = vec![0; 2 * STRETCH];
+        let got = file.look_at(&mut cx.at, &cx.me, 0, &mut much, Until::default());
+        assert_eq!(got.expect("it isn't damaged"), PAGE);
+        assert_eq!(wishes(), [0], "only the file's own");
+        file.wanted_soon(&mut cx.at, PAGE as u64, STRETCH);
+        assert_eq!(wishes(), NONE, "nothing is behind its end")
+    })
+}
+
+/// A container's root is a layer over an image. What a program reads there is named too, before the file's turn.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_file_under_a_layer_is_wanted_too() {
+    static LAYERS: Layers<Fake> = Layers::new();
+    alone_with_files("objects::soon::a_file_under_a_layer_is_wanted_too", |cx| {
+        FakeCpu::hears_wishes();
+        let (files, begins) = one_file();
+        let new = NewLayer {
+            id: TreeId::new(9500),
+            by: Tally::new(&mut cx.at).expect("there is memory"),
+        };
+        let root = LAYERS.over(&mut cx.at, &files.root, new);
+        let root = root.expect("nobody changes an image");
+        let asker = Asker::nobody(&cx.me);
+        let name = Name::new(b"a").expect("a name");
+        let file = root.lookup(&mut cx.at, &asker, name, Until::default());
+        let file = file.expect("it isn't damaged").expect("it's there");
+        let space = Active::own(cx);
+        map(cx, &space, Some(va(place(0))), LONG.div_ceil(PAGE), WRITE).expect("room");
+        let to = range_of(place(0), LONG).expect("in the user half");
+        let mut to = Transfer::new(&space, to);
+        let done = file.read(&mut cx.at, &cx.me, 0, &mut to, Until::default());
+        assert!(done.is_ok(), "it may be read");
+        let all: Vec<_> = (0..=((begins + LONG - 1) / STRETCH) as u32).collect();
+        assert_eq!(wishes(), all, "a layer says what its image says")
+    })
 }
 
 /// A program uses its files where they are mapped. The first fault in a stretch names it. After that a fork, another space and a

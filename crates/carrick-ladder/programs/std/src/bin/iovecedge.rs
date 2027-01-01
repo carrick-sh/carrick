@@ -17,7 +17,7 @@
 mod slice6;
 
 use conformance_probes::report;
-use slice6::{all_of, at, close, new, refused, remove};
+use slice6::*;
 
 #[repr(C)]
 struct Iovec {
@@ -51,6 +51,63 @@ fn main() {
         let from = [Iovec { base, len: 8 }, nowhere()];
         report!(good_then_bad_rc = writev(file, &from));
     }
+    // The same for reading, and a piece that is good only up to its middle.
+    let page = page();
+    let both = libc::PROT_READ | libc::PROT_WRITE;
+    let there = map(
+        -1,
+        0,
+        2 * page,
+        both,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+    );
+    let half = Iovec {
+        base: there as u64 + page as u64 - 4,
+        len: 8,
+    };
+    let edge = unsafe { core::slice::from_raw_parts_mut(there.add(page - 4), 4) };
+    edge.copy_from_slice(b"edge");
+    unmap(unsafe { there.add(page) }, page);
+    let to = [
+        Iovec {
+            base: there as u64,
+            len: 3,
+        },
+        Iovec { base: 0, len: 0 },
+        half,
+    ];
+    unsafe {
+        let from = [
+            Iovec { base, len: 2 },
+            Iovec {
+                base: to[2].base,
+                len: 8,
+            },
+        ];
+        let answer = writev(file, &from);
+        println!("good_then_half_bad_rc={answer}");
+        let end = must(libc::lseek(file, 0, libc::SEEK_CUR));
+        println!("the_place_is={end}");
+        must(libc::lseek(file, 0, libc::SEEK_SET));
+        let answer = libc::syscall(libc::SYS_readv, file, to.as_ptr(), 3i64);
+        let error = refused(answer);
+        let first = String::from_utf8_lossy(core::slice::from_raw_parts(there, 3));
+        println!(
+            "readv_rc={answer} errno={error} first={first} edge={}",
+            String::from_utf8_lossy(edge)
+        );
+        println!(
+            "then_the_place_is={}",
+            must(libc::lseek(file, 0, libc::SEEK_CUR))
+        );
+        let nowhere = [Iovec {
+            base: 0x10,
+            len: 64,
+        }];
+        let answer = libc::syscall(libc::SYS_readv, file, nowhere.as_ptr(), 1i64);
+        report!(readv_bad_ptr_errno_efault = refused(answer) == libc::EFAULT);
+    }
+    unmap(there, page);
     close(file);
     report!(file_has = String::from_utf8_lossy(&all_of(&path)));
     remove(&path);

@@ -1,0 +1,44 @@
+{
+  "program": "copyrangeflags",
+  "arch": "x86_64",
+  "program_sha256": "59568b35f6fe2d7aed5621c8c13df773ecdd74bedc8a0d25209a8b58897e32c7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 674,
+  "stdout_sha256": "0aae12e2cd6bf08ffa1d9b625e6c07912baa01b2f2a9905373afd45317a49d02",
+  "stdout": "flags_0x1=errno 22 places=None None\nflags_0x1000=errno 22 places=None None\nflags_0xffffffff=errno 22 places=None None\nby_place=10 places=None None\nby_place_then=12 10\nbytes=CDEFGHIJKL\ngiven=3 places=Some(23) Some(15)\ngiven_then=12 10\nbytes=CDEFGHIJKL..UVW\nnothing=0 places=Some(3) Some(4)\nshort=2 places=Some(26) Some(2)\nat_the_end=0 places=Some(26) Some(0)\nbytes=YZEFGHIJKL..UVW\nin_itself=4 places=Some(4) Some(30)\nover_itself=errno 22 places=Some(0) Some(2)\nbytes=ABCDEFGHIJKLMNOPQRSTUVWXYZABCD\nto_one_that_appends=errno 9 places=None None\nfrom_one_that_only_writes=errno 9 places=None None\nfrom_a_folder=errno 21 places=None None\nfrom_a_bad_file=errno 9 places=None None\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2610a4867544d0bd759e3e3df8e98cd6ac9de3af68179c38f2b86fd6bb9865d7",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      87,
+      158,
+      326
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

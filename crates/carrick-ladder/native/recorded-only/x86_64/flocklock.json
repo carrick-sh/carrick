@@ -1,0 +1,48 @@
+{
+  "program": "flocklock",
+  "arch": "x86_64",
+  "program_sha256": "53836a79e3700368179a257b03ac9a78d88fd2771318d87d12e8e19b2e4e34ed",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 229,
+  "stdout_sha256": "52cc47d89f83c965debdac7f2bc94f15c00824fbe44e873df92eb938c8af15a3",
+  "stdout": "ex=0\nother_eagain=true\nother_shared_eagain=true\nex_again=0\ndown_to_shared=0\nboth_shared=0\nup_eagain=true\nun=0\nun_again=0\nbad_file_ebadf=true\nbad_operation_einval=true\nex=0\ncopy_has_it_eagain=true\nafter_the_last_close=0\nhad_it=32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e862ed28df356d1d1bd92d8776a89d578b9003fe099ddbf00736325b3c8ed9f7",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      32,
+      39,
+      56,
+      73,
+      87,
+      158,
+      186
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      202,
+      218
+    ]
+  }
+}
