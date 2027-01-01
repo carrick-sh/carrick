@@ -714,6 +714,10 @@ impl<S: Sys> Kernel<S> {
     pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
         (self.sched.usage)(&process.account, at)
     }
+    /// The same for whoever holds a spinlock, and compares it with what that lock keeps. It looks only at the CPUs that run a thread of this process.
+    pub fn used_in_a_hold<H: Spin>(&self, process: &Process<S>, at: &mut At<'_, H>) -> Usage {
+        (self.sched.usage_in_a_hold)(&process.account, &mut at.lend())
+    }
     /// The owner hears once this process has used so much. It has a lock around this and around [`Process::forgets`], the same one each time.
     ///
     /// A call may come late, as with a [`Timer`](carrick_sync::Timer): the owner looks again at what it waits for.
