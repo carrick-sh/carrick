@@ -428,4 +428,12 @@ carrick_wire::mistakes! {
     OneShotIsLikeTheOthers => ["carrick-linux-abi epoll::tests::a_file_is_asked_for_what_poll_has" says "OnceAsked"];
     /// The two halves of a program's number stand the wrong way round. On x86-64 an event has no gap, so they are two numbers here.
     TheHalvesAreMixedUp => ["carrick-linux-abi epoll::tests::an_event_is_as_long_as_the_cpus" says "left == right"];
+    /// A new file has every right that somebody asked for, whatever the program's umask says.
+    NobodyAsksTheMask => ["carrick-guest-linux names::tests::what_is_new_has_its_rights" says "the rights, the user and the group"];
+    /// `mkdir` takes "set user ID" and "set group ID" from whoever asks, and the second only ever comes from the folder above.
+    AFolderKeepsAllBits => ["carrick-guest-linux names::tests::what_is_new_has_its_rights" says "the rights, the user and the group"];
+    /// A file that runs as its owner gets another one, and runs as that one from then on.
+    AChownLeavesTheModeAlone => ["carrick-guest-linux change::tests::an_owner_goes_with_what_he_may" says "the rights, the user and the group"];
+    /// A time with a whole second of nanoseconds is one for a file too, and it's the next second.
+    AFilesTimeHasASecondOfNanoseconds => ["carrick-guest-linux change::tests::a_program_sets_the_times" says "no such nanosecond"];
 }

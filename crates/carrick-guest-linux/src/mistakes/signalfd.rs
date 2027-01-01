@@ -10,12 +10,15 @@ carrick_wire::mistakes! {
     ANewSetTellsNobody => [
         "carrick-guest-linux signalfds::many::another_set_beside_a_reader" says "a thread sleeps for ever",
         "carrick-guest-linux signalfds::ships::another_set_beside_a_reader" says "a thread sleeps for ever"];
-    /// Whoever looks reads the set, and then how much has come. A new set in between is one that it has heard of and never seen.
-    TheSetIsReadBeforeTheCount => [
-        "carrick-guest-linux signalfds::many::another_set_beside_a_reader" says "a thread sleeps for ever",
-        "carrick-guest-linux signalfds::ships::another_set_beside_a_reader" says "a thread sleeps for ever"];
-    /// It looks for signals, and then reads how much has come. One in between is counted, and nobody has seen it.
+    /// A read looks at the set, and takes a signal in a later hold. In between a thread sets another set and then sends a signal that isn't in it, and the
+    /// read takes that.
+    TheSetIsReadBeforeTheHold => [
+        "carrick-guest-linux signalfds::many::a_signal_behind_another_set" says "what has come into the new set",
+        "carrick-guest-linux signalfds::ships::a_signal_behind_another_set" says "what has come into the new set"];
+    /// It looks for signals, and then reads how much has come. One in between is counted, and nobody has seen it. The same with a new set.
     TheCountIsReadBehindTheLook => [
+        "carrick-guest-linux signalfds::many::another_set_beside_a_reader" says "a thread sleeps for ever",
+        "carrick-guest-linux signalfds::ships::another_set_beside_a_reader" says "a thread sleeps for ever",
         "carrick-guest-linux signalfds::many::a_signal_beside_a_reader" says "a thread sleeps for ever",
         "carrick-guest-linux signalfds::ships::a_signal_beside_a_reader" says "a thread sleeps for ever"];
     /// A signal is read, and still waits. The next read has it again.
