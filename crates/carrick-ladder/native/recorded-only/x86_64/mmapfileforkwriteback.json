@@ -1,0 +1,46 @@
+{
+  "program": "mmapfileforkwriteback",
+  "arch": "x86_64",
+  "program_sha256": "db79df9c186d801c26e59752131de9a43329cef618b99a0e5052a45d2068404d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 110,
+  "stdout_sha256": "0bf9174aa8c10e73d1f7e9e9edf1171f3f4046955e948521fffca3dba224f7fd",
+  "stdout": "child=exit:0\nparent_saw_child_map=true\nfile_saw_child_write=true\nfile_saw_parent_post=true\nmap_saw_write=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f9d015fa7b2a592c00cdb021350bcbbfdc3a352940ff88923ad1df48aa8bcff7",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      18,
+      57,
+      61,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

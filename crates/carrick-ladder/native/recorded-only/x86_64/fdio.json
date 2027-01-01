@@ -1,0 +1,51 @@
+{
+  "program": "fdio",
+  "arch": "x86_64",
+  "program_sha256": "b0440e3c6fe2befefa97254f498279c37523c51316a184ec3476b2e90e165fe5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 250,
+  "stdout_sha256": "31c7ca34874aa6caa8a76483d4ceb94576d9d9b56a8e1af961d36831cb39c48d",
+  "stdout": "pipe2_read=ping\npipe2_eof=true\ndup_roundtrip=true\ndup3_same_einval=true\nlseek_read=34\nlseek_end=10\npread=XY\npread_offset=2\nfcntl_accmode=1\nfcntl_cloexec_initial=0\nfcntl_cloexec_set=1\no_append=one|two|\nftruncate=abc\nwritev=4\nreadv=4\nreadv_bytes=AB|CD\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a337fe453f5baf27deb65999cd9955a66fdbcb6dd294118e830efcd7551ecb67",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      17,
+      18,
+      19,
+      20,
+      22,
+      32,
+      72,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

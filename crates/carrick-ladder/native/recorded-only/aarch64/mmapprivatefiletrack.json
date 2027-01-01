@@ -1,0 +1,44 @@
+{
+  "program": "mmapprivatefiletrack",
+  "arch": "aarch64",
+  "program_sha256": "573a68d172ab45220c46b1b1b81a4ee1c49ff884b42c672d615245bab67d8318",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 198,
+  "stdout_sha256": "273d9c56559db01356c083a072340bebb8ff6c29b012d504da040104ad13e5b8",
+  "stdout": "memfd_sees=[5a, 6b]\nmemfd_read_page_has_the_new_byte=0x33\nmemfd_own_page=[22, 0]\nmemfd_file=[5a, 44]\nfile_sees=[5a, 6b]\nfile_read_page_has_the_new_byte=0x33\nfile_own_page=[22, 0]\nfile_file=[5a, 44]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "68cca2a1fad3abe0e83764a01824dca54f7410108550a7188be0e92606db332a",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      64,
+      67,
+      68,
+      73,
+      134,
+      215,
+      222,
+      226,
+      279
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

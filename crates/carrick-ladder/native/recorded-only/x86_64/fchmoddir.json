@@ -1,0 +1,44 @@
+{
+  "program": "fchmoddir",
+  "arch": "x86_64",
+  "program_sha256": "2542dce37e0400e02c3f2e9c6da348ebc5200c376fbfafc84350c67bbe1ed4e1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 71,
+  "stdout_sha256": "aebd96bc5f55d69274d08f2e1b1fd382449b6f65ec0680187c04b7947364dc3b",
+  "stdout": "fchmod_sticky_1777=true\nfchmod_plain_0750=true\nfchmod_setgid_2755=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "26c9f4e1394ca2860eb6e792fdb6c0fd79c9cd54fa3d56bb6a5afc23a3d3b424",
+    "noticed": [
+      1,
+      2,
+      3,
+      5,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      91,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "program": "fallocatebig",
+  "arch": "x86_64",
+  "program_sha256": "a95494008048ea2b58134ae2b5bc426c894dc8e1d85f49c2e90e34bfc58ded2a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 69,
+  "stdout_sha256": "b01a9e34909168b8149785e4096a33dd330a5c4405605d645422a115ef972b2c",
+  "stdout": "overflow_efbig=true\noverflow_leaves=0\nnormal_ok=true\nnormal_has=4096\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "97db31a8021d9f433f5f3f377901eb3a2444a8f7c2197ca0fc766669a43ec9b0",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      87,
+      158,
+      285
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
