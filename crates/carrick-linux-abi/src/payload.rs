@@ -12,9 +12,9 @@ record! {
     struct Head {
         args: u32,
         env: u32,
+        features: FeatureWord,
         mounts: u32,
         mounts_len: u32,
-        features: FeatureWord,
     }
 }
 record! {
@@ -28,10 +28,7 @@ record! {
 }
 /// How much may be in a tree in memory. It's never 0: for Linux that would mean no limit at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TreeLimit(
-    /// Bare: a count of bytes.
-    pub NonZeroU64,
-);
+pub struct TreeLimit(pub NonZeroU64);
 /// Whether programs may run from a mount: mount(2), `MS_NOEXEC`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Programs {
@@ -62,14 +59,13 @@ impl<'a> MountAt<'a> {
     }
 }
 /// So many [`MountAt`]s may a launch have. The kernel's table has room for these, the root, and what each container gets.
-///
-/// Bare: a count.
 pub const MOST_MOUNTS: usize = 60;
 /// All mounts of a launch, in the order in which they are made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MountList<'a> {
-    /// As they are in the payload.
+    /// Bare: as they are in the payload.
     its: &'a [u8],
+    /// Bare: a count, as the payload has it.
     count: u32,
 }
 impl<'a> MountList<'a> {

@@ -2882,11 +2882,17 @@ mod on_carrick {
             [0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653, 0xb819d2bd, 0x1aed8da0, 0xccef36a8, 0xc70d778b],
             [0x7c5941da, 0x8d485751, 0x3fe02477, 0x374ad8b8, 0xf4b8436a, 0x1ca11815, 0x69b687c3, 0x8665eeb2],
         ];
-        // The first block with the key that this leaves. A few lines of Python say so, written from section 2.3, and `FIRST` too.
+        // The block with the key that this leaves, and then the one after that. A few lines of Python say so, written from section 2.3, and `FIRST`
+        // too. The second half of `SECOND` goes to the names of trees in memory, also before any program.
         #[rustfmt::skip]
         const SECOND: [[u32; 8]; 2] = [
             [0xff14fdb0, 0xa1bda096, 0x0829c354, 0x33659c2c, 0x73944cbb, 0x13de5dbf, 0xacc9828f, 0x58d95355],
             [0x28adbdaf, 0xdb3cb945, 0x6364feb2, 0x2a16fed2, 0xe6f6e0da, 0x4249f076, 0x05cef518, 0x5c9fe796],
+        ];
+        #[rustfmt::skip]
+        const THIRD: [[u32; 8]; 2] = [
+            [0xb64fb4e8, 0xc33f4281, 0x7357dc10, 0xb31403ae, 0x017143d1, 0xd9426701, 0xf5625a20, 0xa2da500f],
+            [0x77965c83, 0x1a6158f5, 0x6e9b3869, 0x30043be9, 0xd257b629, 0x75c74431, 0x4b45d0f0, 0x671260ce],
         ];
         alone(|| {
             for kernel in [&BOTH, &SHIPS] {
@@ -2909,7 +2915,10 @@ mod on_carrick {
                 let [first, tables] = &FIRST;
                 gone(&one, first, "the first key of all");
                 gone(&one, tables, "the futexes' own key");
-                let [next, own] = &SECOND;
+                let [second, names] = &SECOND;
+                gone(&one, second, "the second key");
+                gone(&one, names, "the key of the trees' names");
+                let [next, own] = &THIRD;
                 // The kernel needs this one, so it shows that a key is found where there is one.
                 let there = traces(&one, next);
                 assert_eq!(there.len(), 7, "seven pairs of the next key: {there:x?}");

@@ -13,10 +13,10 @@ record! {
     struct Head {
         args: u32,
         env: u32,
-        mounts: u32,
-        mounts_len: u32,
         /// A bit for each that is off.
         features: u64,
+        mounts: u32,
+        mounts_len: u32,
     }
 }
 /// The head, the program's path and its folder, and then whatever is in `rest`.
