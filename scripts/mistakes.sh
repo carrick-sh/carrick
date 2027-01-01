@@ -43,17 +43,28 @@ miri | list) ;;
 build)
     RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
     export RUSTUP_TOOLCHAIN
-    RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
-    RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
-    case "$(uname -m)" in
-    arm64 | aarch64)
-        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test --bin rows --bin memory
+    case "${CARRICK_MISTAKES_PREBUILT_SCOPE-}" in
+    ladder)
+        RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes
+        ;;
+    "" | all | core)
+        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
+        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+        case "$(uname -m)" in
+        arm64 | aarch64)
+            RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test --bin rows --bin memory
+            ;;
+        *)
+            RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
+            ;;
+        esac
+        RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin on-linux -p carrick-frames --bin large-frames
         ;;
     *)
-        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
+        echo "CARRICK_MISTAKES_PREBUILT_SCOPE must be core, ladder, or all, got \"${CARRICK_MISTAKES_PREBUILT_SCOPE}\"" >&2
+        exit 1
         ;;
     esac
-    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin on-linux -p carrick-frames --bin large-frames
     exec env CARRICK_MISTAKES_PREBUILT_WRITE="${CARRICK_MISTAKES_PREBUILT_WRITE:-$CARGO_TARGET_DIR/manifest.json}" \
         CARRICK_MISTAKES_PREBUILT_FILES="${CARRICK_MISTAKES_PREBUILT_FILES:-$CARGO_TARGET_DIR/manifest.files}" \
         RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
