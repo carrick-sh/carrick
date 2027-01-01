@@ -443,6 +443,15 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         let (above, name) = called.ok_or(FileEnd::Gone)?;
         Ok(Some((which(above), Bytes::new(at, &name.bytes.bytes)?)))
     }
+    fn last_mark(
+        &self,
+        at: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<Mark, FileEnd> {
+        self.names.last_mark(at, folder::<S>(of)?.nr)
+    }
     /// In the order in which they came.
     fn list(
         &self,

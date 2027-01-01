@@ -448,6 +448,18 @@ impl<S: Sys> Node<S> {
         })
     }
 
+    /// The mark at which a list that begins now ends, whatever names come while it goes on. See [`Tree::last_mark`](crate::Tree::last_mark).
+    pub fn last_mark<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<Mark, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::LastMark, until)?;
+        self.ask_its_tree(|tree, which| tree.last_mark(&mut at.lend(), by, which, until))
+    }
+
     /// Bytes of a file, from `from` on, to a program: as many as `to` has left.
     ///
     /// It gives fewer only at the end of the file. After [`AccessError::Fault`], what was copied before it is there. However

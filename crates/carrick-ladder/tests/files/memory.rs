@@ -415,6 +415,48 @@ fn a_list_goes_on_where_it_was() {
     })
 }
 
+/// A program lists a folder, and renames each file that it gets. The new names are behind the others, and aren't in its list.
+#[test]
+fn a_list_ends_where_the_folder_ended() {
+    in_the_kernel("memory::a_list_ends_where_the_folder_ended", |cx| {
+        let root = cx.tree();
+        let ends = |cx: &mut Cx<'_, '_, '_>, of: &Node| {
+            let by = &Asker::nobody(cx.me);
+            (of.last_mark(cx.at, by, Until::default())).expect("it's there")
+        };
+        for name in ["a", "b", "c"] {
+            cx.file(&root, name);
+        }
+        let last = ends(cx, &root);
+        let (mut after, mut got) = (Mark::default(), Vec::new());
+        // One more than there are, if it goes wrong.
+        while got.len() <= 3 {
+            let (some, mark) = cx.list(&root, after, 1).expect("it's there");
+            let Some((name, ..)) = some.into_iter().next().filter(|_| mark <= last) else {
+                break;
+            };
+            let name = String::from_utf8(name).expect("a test's own");
+            cx.renames(
+                (&root, &name),
+                (&root, &format!("{name} new")),
+                IfThere::Refuse,
+            )
+            .expect("nobody has that name");
+            got.push(name);
+            after = mark;
+        }
+        assert_eq!(
+            got,
+            ["a", "b", "c"],
+            "a list ends after the names there were"
+        );
+        assert_eq!(cx.names(&root), ["a new", "b new", "c new"]);
+        assert!(ends(cx, &root) > last, "the next list has the new names");
+        let empty = cx.folder(&root, "empty");
+        assert_eq!(ends(cx, &empty), Mark::FIRST, "nothing is in it");
+    })
+}
+
 #[test]
 fn a_tree_has_no_more_files_than_it_may() {
     in_the_kernel("memory::a_tree_has_no_more_files_than_it_may", |cx| {
@@ -704,8 +746,15 @@ fn letters_that_are_the_same() {
         assert_eq!(cx.names(&root), ["one\u{e9}", "two"], "as they were made");
 
         // Other letters for the same name. It's never taken by itself, and keeps its place.
-        cx.renames((&root, "ONEE"), (&root, "OneE"), IfThere::Refuse)
+        let target = Target {
+            stamps: at(5, 6),
+            ..to(&root, b"OneE", IfThere::Refuse)
+        };
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        root.rename(cx.at, by, Some(name(b"ONEE")), target, until, &mut may_move)
             .expect("its own name isn't taken");
+        assert_eq!(changed(cx, &root), 5, "other letters set the folder's time");
+        assert_eq!(changed(cx, &file), 6, "other letters set the file's time");
         assert_eq!(
             cx.names(&root),
             ["OneE", "two"],

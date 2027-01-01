@@ -898,8 +898,12 @@ impl<N: Called, S: Sys> Names<N, S> {
                 Goes::Nowhere => return Ok(None),
                 Goes::IntoOtherLetters(place) => {
                     let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
-                    entry.is.file.links(at, Links::Same, what.stamps.node);
-                    (folder.itself.file).links(at, Links::Same, what.stamps.folder);
+                    if !wrong!(OtherLettersLeaveTheFilesTimes) {
+                        entry.is.file.links(at, Links::Same, what.stamps.node);
+                    }
+                    if !wrong!(OtherLettersLeaveTheFoldersTimes) {
+                        (folder.itself.file).links(at, Links::Same, what.stamps.folder);
+                    }
                     all.writes_anew(place.0, &what.name);
                     return Ok(None);
                 }
@@ -1042,6 +1046,16 @@ impl<N: Called, S: Sys> Names<N, S> {
                 last = mark
             }
             Ok(Some(last))
+        })
+    }
+    /// The mark of the newest name. Those that come later are behind it.
+    pub fn last_mark<H: Level>(&self, at: &mut At<'_, H>, folder: FileNr) -> Result<Mark, FileEnd> {
+        self.all.with(at, |all, _| {
+            let its = all.folders.get(&folder).ok_or(FileEnd::Gone)?;
+            if wrong!(AListHasNoEnd) {
+                return Ok(Mark::LAST);
+            }
+            Ok(Mark::at(its.next.get().saturating_sub(1)))
         })
     }
     /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. The root's is the root.

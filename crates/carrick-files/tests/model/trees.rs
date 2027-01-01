@@ -18,6 +18,7 @@ carrick_kernel::scenarios! {
     the_name_is_another_folder_by_then = the_name_is_another_folder_by_then::<SHIPS>, None, Some(3);
     a_move_beside_whoever_looks = a_move_beside_whoever_looks::<SHIPS>, None, None;
     a_list_beside_a_replaced_name = a_list_beside_a_replaced_name::<SHIPS>, None, None;
+    a_list_that_renames_what_it_gets = a_list_that_renames_what_it_gets::<SHIPS>, None, None;
     a_file_moves_into_a_folder_that_goes = a_file_moves_into_a_folder_that_goes::<SHIPS>, None, None;
     a_folder_moves_into_one_that_goes = a_folder_moves_into_one_that_goes::<SHIPS>, None, Some(3);
     an_open_beside_a_remove = an_open_beside_a_remove::<SHIPS>, None, None;
@@ -194,6 +195,16 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         drains::<SHIPS>();
         Ok(done?)
     }
+    /// The next name behind a mark.
+    fn next(&self, folder: FileNr, behind: Mark) -> Option<(Name, Mark)> {
+        let mut next = None;
+        let each = &mut |_: &mut At<'_, TreeL>, one: super::names::Lists<'_, _, _>| {
+            next = Some((*one.name, one.mark))
+        };
+        let end = self.names.list(&mut top(), folder, behind, each);
+        assert!(end.is_ok(), "the folder is there");
+        next
+    }
     /// All names that a list of this folder has, one hold for each.
     fn lists(&self, folder: FileNr) -> Vec<(Name, FileNr)> {
         let (mut all, mut behind) = (Vec::new(), Mark::FIRST);
@@ -305,6 +316,36 @@ fn a_list_beside_a_replaced_name<const SHIPS: bool>() {
         });
         assert_eq!(tree.renames(0, (top, '1'), (top, '2')), Ok(()));
         2
+    })
+}
+/// Somebody lists a folder with two files, and gives each one that comes another name. Meanwhile a third one is made. The list has the two, perhaps the third
+/// one, and never a name that it has given itself.
+fn a_list_that_renames_what_it_gets<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let top = tree.root;
+        for name in ['1', '2'] {
+            tree.has_a_file(top, name);
+        }
+        let _other = on_another_cpu(tree, move |tree| {
+            let last = (tree.names).last_mark(&mut carrick_kernel::model::platform::top(), top);
+            let last = last.expect("the folder is there");
+            let (mut got, mut behind) = (Vec::new(), Mark::FIRST);
+            while let Some((name, mark)) = tree.next(top, behind).filter(|(_, mark)| *mark <= last)
+            {
+                let new = match name {
+                    '1' => 'a',
+                    '2' => 'b',
+                    '3' => 'c',
+                    _ => panic!("a list has a name that it has given itself: {name}"),
+                };
+                assert_eq!(tree.renames(1, (top, name), (top, new)), Ok(()));
+                got.push(name);
+                behind = mark
+            }
+            assert!(got.starts_with(&['1', '2']), "what was there: {got:?}")
+        });
+        tree.has_a_file(top, '3');
+        3
     })
 }
 /// A file moves into `d`, and somebody removes `d`. Only one of them can.

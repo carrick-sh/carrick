@@ -1116,6 +1116,7 @@ fn writes(
         | Op::Called
         | Op::Parent
         | Op::List
+        | Op::LastMark
         | Op::Read
         | Op::LookAt
         | Op::Target
@@ -1145,12 +1146,13 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 20] = [
+    const OPS: [Op; 21] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
         Op::Parent,
         Op::List,
+        Op::LastMark,
         Op::Read,
         Op::LookAt,
         Op::Target,
@@ -1215,6 +1217,11 @@ fn every_file_op_waits_and_hears_a_kill() {
                             ControlFlow::<()>::Continue(())
                         })
                         .map(drop),
+                    Op::LastMark => {
+                        let last = dir.last_mark(at, &asker, Until::default())?;
+                        assert_eq!(last, Mark::LAST, "nobody changes an image");
+                        Ok(())
+                    }
                     Op::Read => {
                         let mut to = Transfer::new(space, range(0x10_0000, 11));
                         match file.read(at, me, 0, &mut to, Until::default()) {

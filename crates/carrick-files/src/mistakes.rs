@@ -68,6 +68,15 @@ carrick_wire::mistakes! {
         "carrick-files trees::many::a_folder_moves_into_one_that_goes" says "a folder is there, and has no name"];
     /// Whoever wants to open a file or make it hears that it isn't there.
     ItsThereAndTheOpenAreTwoHolds => ["carrick-files trees::many::open_it_or_make_it" says "it's neither opened nor made"];
+    /// Whoever lists a folder and renames each name goes on for ever.
+    AListHasNoEnd => [
+        "carrick-ladder memory::a_list_ends_where_the_folder_ended" says "a list ends after the names there were",
+        "carrick-files trees::many::a_list_that_renames_what_it_gets" says "a name that it has given itself",
+    ];
+    /// A name gets other letters, and its file says that nothing has changed.
+    OtherLettersLeaveTheFilesTimes => ["carrick-ladder memory::letters_that_are_the_same" says "other letters set the file's time"];
+    /// The same, and the folder says so.
+    OtherLettersLeaveTheFoldersTimes => ["carrick-ladder memory::letters_that_are_the_same" says "other letters set the folder's time"];
     /// A name that is given to another file comes to the end of the list. Whoever goes through that finds it twice.
     AReplacedNameIsListedAnew => ["carrick-files trees::many::a_list_beside_a_replaced_name" says "how often a name comes"];
     /// Somebody removes a file by what they have opened, and it has got another name meanwhile. It stays.
