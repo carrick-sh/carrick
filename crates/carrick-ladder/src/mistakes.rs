@@ -828,6 +828,9 @@ carrick_wire::mistakes! {
     /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
     StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
         says "stopped early must not count as equal"];
+    /// Carrick's kernel stops, and a public log says with which seed and which steps.
+    EverybodyReadsOfAStop => ["carrick-ladder nobody_reads_how_the_kernel_stopped"
+        says "a public log has"];
     /// A public machine plays any list of random calls, and says which one stopped the kernel.
     AnySeedIsPlayedInPublic => ["carrick-ladder a_public_machine_plays_only_what_is_known"
         says "a public machine plays"];
@@ -864,7 +867,7 @@ carrick_wire::mistakes! {
         says "what Docker gets for mount_edges"];
     /// On a machine that runs programs without a container, a case with trees in memory has none either.
     TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
-        says "mount_edges has no container"];
+        says "has no container, First"];
     /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
     EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
         says "gets [\"--tmpfs=/tmp\"]"];

@@ -1,0 +1,44 @@
+{
+  "program": "tcp_breaks",
+  "arch": "aarch64",
+  "program_sha256": "d9082a5670c518905f6c180c4ebf1fec37207368fdff9c9ab3418912a9507160",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2127,
+  "stdout_sha256": "edce0e5e36e72ecae87c5fafa8a1205743d6f7af8c43bfd643c9ee11fd55ad4f",
+  "stdout": "the other one closes, and hasn't read all:\n  it reads first\n    the other one has sent 5\n    poll 8221\n    read -104\n    read 0\n    write -32\n    SO_ERROR 0\n    read 0\n    poll 8213\n  it writes first\n    the other one has sent 5\n    poll 8221\n    write -104\n    write -32\n    SO_ERROR 0\n    read 0\n    read 0\n    poll 8213\n  it asks for the error first\n    the other one has sent 5\n    poll 8221\n    SO_ERROR 104\n    SO_ERROR 0\n    read 0\n    write -32\n    read 0\n    poll 8213\nthe same, and it has sent something before:\n  it reads first\n    the other one has sent 5\n    the other one has sent 4\n    poll 8221\n    read 4\n    read -104\n    write -32\n    SO_ERROR 0\n    read 0\n  it writes first\n    the other one has sent 5\n    the other one has sent 4\n    poll 8221\n    write -104\n    write -32\n    SO_ERROR 0\n    read 4\n    read 0\n  it asks for the error first\n    the other one has sent 5\n    the other one has sent 4\n    poll 8221\n    SO_ERROR 104\n    SO_ERROR 0\n    read 4\n    write -32\n    read 0\nthe other one breaks off:\n  it reads first\n    the other one has sent 4\n    poll 8221\n    read 4\n    read -104\n    write -32\n    SO_ERROR 0\n    read 0\n  it writes first\n    the other one has sent 4\n    poll 8221\n    write -104\n    write -32\n    SO_ERROR 0\n    read 4\n    read 0\n  it asks for the error first\n    the other one has sent 4\n    poll 8221\n    SO_ERROR 104\n    SO_ERROR 0\n    read 4\n    write -32\n    read 0\nthe other one closes, and has read all:\n  it reads, then writes\n    the other one has sent 4\n    poll 8197\n    read 4\n    read 0\n    write 1\n    poll 8221\n    write -32\n    SO_ERROR 0\n    read 0\n    read 0\n  it writes, then reads\n    the other one has sent 4\n    poll 8197\n    write 1\n    poll 8221\n    write -32\n    SO_ERROR 0\n    read 4\n    read 0\na write without MSG_NOSIGNAL:\n    the other one has sent 5\n    poll 8221\n  how the program ends that hears of the break by it 0\n  and the next one 13\nthe other one's program is killed:\n  it has read all\n    it gets 5\n    how it ended 9\n    poll 8197\n    read 0\n    read 0\n  it hasn't\n    it gets 5\n    how it ended 9\n    poll 8221\n    read -104\n    read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "60b3b2f71af487cbb58b29aeab75f0e5edacd95c9b06e912f1c73fc6274dfc09",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      129,
+      198,
+      200,
+      201,
+      203,
+      204,
+      206,
+      207,
+      208,
+      209,
+      220,
+      242,
+      260
+    ],
+    "unnoticed": []
+  }
+}
