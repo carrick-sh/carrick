@@ -694,7 +694,8 @@ fn what_goes_later_is_looked_at_for_its_own() {
 }
 
 /// A personality with a table of its own writes down who has a new file open before anybody else can find it. So the look that says yes hears both
-/// numbers, and they are true. After a no, the file's number is lost and the entry's isn't. Nobody hears of numbers where nothing is made.
+/// numbers, and they are true. After a no, the file's number is lost and the entry's isn't. Nobody hears of numbers where nothing is made. The look also
+/// decides whose the new one is, because only there its folder is as it is.
 #[test]
 fn a_look_knows_what_is_made() {
     in_the_kernel("memory::a_look_knows_what_is_made", |cx| {
@@ -703,10 +704,15 @@ fn a_look_knows_what_is_made() {
         let by = &Asker::nobody(cx.me);
         let until = Until::default();
         let mut heard = Vec::new();
+        let theirs = OwnerBytes::of(&Owner::new(Device::NONE, Uid(7), Gid(8), Mode(0o640)));
         let mut makes = |cx: &mut Cx<'_, '_, '_>, called: &str, says: Result<(), Refused>| {
             let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
                 assert_eq!(seen.new.is_some(), seen.node.is_none(), "{called}");
-                heard.extend(seen.new.map(|new| (new.file, new.entry)));
+                if let Some(new) = seen.new {
+                    assert_eq!(*new.owner, OwnerBytes::ZERO, "whose it was to be");
+                    *new.owner = theirs;
+                    heard.push((new.file, new.entry))
+                }
                 says
             };
             let new = new(called.as_bytes(), NewKind::Folder);
@@ -722,12 +728,15 @@ fn a_look_knows_what_is_made() {
         let mut is = None;
         let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
             assert_eq!(seen.new, None, "nothing is made");
-            is = seen.node.map(|node| (node.attr.id, node.entry));
+            is = seen
+                .node
+                .map(|node| (node.attr.id, node.entry, node.attr.owner));
             Ok(())
         };
         root.ask(cx.at, by, Some(name(b"new")), Keeps::File, until, looks)
             .expect("it's there");
-        let (file, entry) = is.expect("it's there");
+        let (file, entry, owner) = is.expect("it's there");
+        assert_eq!(owner, theirs, "whose the look made it");
         assert_eq!(
             Some(made),
             entry.map(|entry| (file, entry)),

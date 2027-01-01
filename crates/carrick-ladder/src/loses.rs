@@ -47,14 +47,11 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_chroot, "chroot"),
     (libc::SYS_copy_file_range, "copy_file_range"),
     (libc::SYS_eventfd2, "eventfd2"),
-    (libc::SYS_fchmodat, "fchmodat"),
-    (libc::SYS_fchownat, "fchownat"),
     (libc::SYS_inotify_add_watch, "inotify_add_watch"),
     (libc::SYS_inotify_init1, "inotify_init1"),
     (libc::SYS_linkat, "linkat"),
     (libc::SYS_memfd_create, "memfd_create"),
     (libc::SYS_mincore, "mincore"),
-    (libc::SYS_mkdirat, "mkdirat"),
     (libc::SYS_mknodat, "mknodat"),
     (libc::SYS_mlock, "mlock"),
     (libc::SYS_mlock2, "mlock2"),
@@ -88,27 +85,20 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_tee, "tee"),
     (libc::SYS_timer_create, "timer_create"),
     (libc::SYS_umount2, "umount2"),
-    (libc::SYS_unlinkat, "unlinkat"),
     (libc::SYS_unshare, "unshare"),
     (libc::SYS_vmsplice, "vmsplice"),
 ];
 /// Only x86-64 has these.
 #[cfg(target_arch = "x86_64")]
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[
-    (libc::SYS_chmod, "chmod"),
-    (libc::SYS_chown, "chown"),
     (libc::SYS_eventfd, "eventfd"),
     (libc::SYS_inotify_init, "inotify_init"),
-    (libc::SYS_lchown, "lchown"),
     (libc::SYS_link, "link"),
-    (libc::SYS_mkdir, "mkdir"),
     (libc::SYS_mknod, "mknod"),
     (libc::SYS_rename, "rename"),
-    (libc::SYS_rmdir, "rmdir"),
     (libc::SYS_select, "select"),
     (libc::SYS_signalfd, "signalfd"),
     (libc::SYS_symlink, "symlink"),
-    (libc::SYS_unlink, "unlink"),
 ];
 #[cfg(not(target_arch = "x86_64"))]
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[];

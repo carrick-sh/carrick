@@ -22,7 +22,7 @@ fn the_source_says_what_each_call_takes() {
             all.find(|(its, _)| *its == call).map(|(_, takes)| takes)
         };
         // One with an attribute before an argument, one with two registers for one argument, and one whose types have parameters.
-        let openat: &[_] = &[Folder, Path, Choice, Anything];
+        let openat: &[_] = &[Folder, Path, Choice, Choice];
         assert_eq!(takes(Call::Openat), Some(openat), "openat");
         assert_eq!(takes(Call::Read), Some(&[Descriptor, Record, Length][..]));
         let mask: &[_] = &[Choice, Record, Record, Length];

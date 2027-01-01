@@ -831,11 +831,15 @@ fn a_look_decides_over_a_name() {
         let a = cx.go(&root, "a");
         let was = cx.attr(&a).expect("it's there");
         let mut heard = Vec::new();
+        let theirs = OwnerBytes::of(&[7_u64, 8, 9]);
         for says in [Err(Refused), Ok(())] {
             let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
                 assert_eq!(seen.folder, Some(&was), "the folder");
                 assert!(seen.node.is_none());
-                heard.extend(seen.new);
+                let new = seen.new.expect("nobody has the name");
+                assert_eq!(*new.owner, OwnerBytes::ZERO, "whose it was to be");
+                *new.owner = theirs;
+                heard.push((new.file, new.entry));
                 says
             };
             let new = New {
@@ -850,9 +854,11 @@ fn a_look_decides_over_a_name() {
         let [refused, made] = heard[..] else {
             panic!("how often a look heard numbers: {heard:?}")
         };
-        assert_eq!(made.file, new.id(), "what the look heard");
-        assert_ne!(refused.file, made.file, "nobody gets its number after a no");
-        assert_eq!(refused.entry, made.entry);
+        assert_eq!(made.0, new.id(), "what the look heard");
+        assert_ne!(refused.0, made.0, "nobody gets its number after a no");
+        assert_eq!(refused.1, made.1);
+        let its = cx.attr(&new).expect("it's there");
+        assert_eq!(its.owner, theirs, "whose the look made it");
         let changed =
             |cx: &mut Cx<'_, '_, '_>, of: &Node| cx.attr(of).expect("it's there").times.changed.0;
         assert_eq!((changed(cx, &a), changed(cx, &new)), (20, 30));

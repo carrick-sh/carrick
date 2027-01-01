@@ -1233,7 +1233,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         this: &Names<N, B, S>,
         at: &mut At<'_, H>,
         place: &Place<'_, N>,
-        (name, new, whose): (N, &Begins, Whose),
+        (name, new, whose): (N, &mut Begins, Whose),
         look: &mut Look<'_>,
     ) -> Result<MadeHere<N, B, S>, ChangeEnd> {
         let keeper = Self::keeper(this, at, Some(place.folder))?;
@@ -1260,7 +1260,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             }
             // After a no too, nobody else gets the file's number.
             all.next.file = all.next.file.next();
-            this.shows_free(all, at, place, free, whose, look)?;
+            this.shows_free(all, at, place, (free, &mut new.owner), whose, look)?;
             all.next.entry = EntryNr(free.entry.0.wrapping_add(1));
             all.adds(place, &mut needs, (new, whose), free);
             all.counts(free.file, &keeper, &mut known);
@@ -1274,7 +1274,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         all: &All<N, B, S>,
         at: &mut At<'_, TreeL>,
         place: &Place<'_, N>,
-        Found { entry, file }: Found,
+        (Found { entry, file }, owner): (Found, &mut OwnerBytes),
         whose: Whose,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
@@ -1283,10 +1283,16 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             tree: self.id,
             nr: file.0,
         };
+        let mut before = *owner;
+        let owner = if wrong!(ALookOverALayerDecidesForNobody) {
+            &mut before
+        } else {
+            owner
+        };
         let seen = Seen {
             folder: Some(&folder),
             node: None,
-            new: Some(SeenNew { file, entry }),
+            new: Some(SeenNew { file, entry, owner }),
         };
         Ok(look(at, seen)?)
     }

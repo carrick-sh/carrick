@@ -1,0 +1,37 @@
+{
+  "program": "makes_names",
+  "arch": "aarch64",
+  "program_sha256": "51cb5624d0388bdc601abb09984dc3bd2c9e4402bd7d63a5aa98d1575b0fdfe0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3238,
+  "stdout_sha256": "5765ec429f70b333607a62dd6a812d9fd53091ef1d67a83a3026fa1bb3d40ec7",
+  "stdout": "a new name:\n  mkdir 0\n  rmdir -2\n  unlink -2\n  O_CREAT 1\n  O_CREAT and O_EXCL 1\n  O_CREAT and O_DIRECTORY -22\na new name and a slash:\n  mkdir 0\n  rmdir -2\n  unlink -2\n  O_CREAT -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_DIRECTORY -22\na file:\n  mkdir -17\n  rmdir -20\n  unlink 0\n  O_CREAT 1\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\na file and a slash:\n  mkdir -17\n  rmdir -20\n  unlink -20\n  O_CREAT -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_DIRECTORY -22\na folder:\n  mkdir -17\n  rmdir 0\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\na folder and a slash:\n  mkdir -17\n  rmdir 0\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_DIRECTORY -22\na folder that isn't empty:\n  mkdir -17\n  rmdir -39\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthis folder:\n  mkdir -17\n  rmdir -22\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthis folder and a slash:\n  mkdir -17\n  rmdir -22\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\na folder itself:\n  mkdir -17\n  rmdir -22\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthe folder above:\n  mkdir -17\n  rmdir -39\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nabove a folder:\n  mkdir -17\n  rmdir -39\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthe root:\n  mkdir -17\n  rmdir -16\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nin no folder:\n  mkdir -2\n  rmdir -2\n  unlink -2\n  O_CREAT -2\n  O_CREAT and O_EXCL -2\n  O_CREAT and O_DIRECTORY -22\nin a file:\n  mkdir -20\n  rmdir -20\n  unlink -20\n  O_CREAT -20\n  O_CREAT and O_EXCL -20\n  O_CREAT and O_DIRECTORY -22\nno path:\n  mkdir -2\n  rmdir -2\n  unlink -2\n  O_CREAT -2\n  O_CREAT and O_EXCL -2\n  O_CREAT and O_DIRECTORY -22\na name that is too long:\n  mkdir -36\n  rmdir -36\n  unlink -36\n  O_CREAT -36\n  O_CREAT and O_EXCL -36\n  O_CREAT and O_DIRECTORY -22\na path from nowhere:\n  mkdir -14\n  unlink -14\n  unlink with a flag that there isn't -22\n  in a folder that isn't open -9\na new name in the root:\n  mkdir -30\n  rmdir -30\n  unlink -30\n  O_CREAT and O_EXCL -30\na folder of the root:\n  mkdir -17\n  rmdir -30\n  unlink -30\n  O_CREAT and O_EXCL -17\nwhere a tree begins:\n  mkdir -17\n  rmdir -30\n  unlink -30\n  O_CREAT and O_EXCL -17\nwhere another one begins:\n  mkdir -17\n  rmdir -16\n  unlink -21\n  O_CREAT and O_EXCL -17\na new name in /proc:\n  mkdir -2\n  rmdir -2\n  unlink -2\n  O_CREAT and O_EXCL -2\na file of /proc:\n  mkdir -17\n  rmdir -1\n  unlink -1\n  O_CREAT and O_EXCL -17\na umask of 0:\n  a file may 4095\n  a folder may 1023\na umask of 022:\n  a file may 4077\n  a folder may 1005\na umask of 0777:\n  a file may 3584\n  a folder may 512\nin a folder that gives its group:\n  a file's group 7\n  it may 4077\n  a folder's group 7\n  it may 1024\n  and if it gives it no more 0\na file that nobody may write:\n  whoever makes it may 1\nthe links of a folder:\n  an empty one 2\n  with a folder and a file 3\n  without them 2\n  of a file that is still open 0\n  of a folder that is still open 0\n  a file there -2\n  a folder there -2\n  the name is free again 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d4bf985d328b5b24743efff2c626c398fb8ecd805e517d7694fe41c5b5529d10",
+    "noticed": [
+      34,
+      35,
+      49,
+      53,
+      54,
+      56,
+      57,
+      64,
+      79,
+      80,
+      166
+    ],
+    "unnoticed": []
+  }
+}

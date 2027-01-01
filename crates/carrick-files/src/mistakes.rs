@@ -146,6 +146,8 @@ carrick_wire::mistakes! {
     ARenameSetsNoTimes => ["carrick-ladder memory::a_change_of_a_name_sets_the_times" says "a rename over a file"];
     /// A folder needs a turn to move, and its personality is asked before that and again with it.
     ATurnIsLookedAtToo => ["carrick-ladder memory::a_look_comes_once" says "how often a personality is asked"];
+    /// The look says whose a new file is, and it stays what it was to be before. So in a folder that gives its group nothing has it.
+    ALookDecidesForNobody => ["carrick-ladder memory::a_look_knows_what_is_made" says "whose the look made it"];
     /// Somebody makes a file, and the look hears the number of the entry that came before this one.
     ALookHearsTheEntryBefore => ["carrick-ladder memory::a_look_knows_what_is_made" says "what the look heard"];
     /// Something is removed at a drain point, and the look sees the other personality's bytes.
@@ -221,6 +223,8 @@ carrick_wire::mistakes! {
     ALookSeesTheImagesFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
     /// Somebody opens a name that isn't there, and hears that nobody can write.
     AMissingNameIsReadOnly => ["carrick-ladder layer::a_look_sees_the_folder" says "nobody has that name"];
+    /// The look at a new name in a layer says whose it is, and the layer keeps what was to be before.
+    ALookOverALayerDecidesForNobody => ["carrick-ladder layer::a_look_decides_over_a_name" says "whose the look made it"];
     /// The last user says that they go, and takes the record out in the next hold. Meanwhile somebody else has opened the file.
     TheLastUserTakesTwoHolds => [
         "carrick-files a_file_is_kept::many::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",

@@ -342,7 +342,7 @@ impl<S: Sys> Layer<S> {
         &self,
         at: &mut At<'_, PositionL>,
         asked: &Asked<'_>,
-        (begins, whose): (&Begins, Whose),
+        (begins, whose): (&mut Begins, Whose),
         look: &mut Look<'_>,
     ) -> Result<Made<Which>, ChangeEnd> {
         let new = (self.name(at, asked.name)?, begins, whose);
@@ -757,13 +757,13 @@ impl<S: Sys> Tree<S> for Layer<S> {
             NewKind::Link(_) | NewKind::Special => return Err(ChangeEnd::NotThisKind),
         };
         let asked = self.asks_to_change(at, by, (nr::<S>(folder), new.name), until)?;
-        let begins = Begins {
+        let mut begins = Begins {
             kind,
             runnable: new.runnable,
             owner: new.owner,
             stamps: new.stamps,
         };
-        self.makes(at, &asked, (&begins, by.whose), look)
+        self.makes(at, &asked, (&mut begins, by.whose), look)
     }
     fn remove(
         &self,

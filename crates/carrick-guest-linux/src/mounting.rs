@@ -8,6 +8,7 @@ use crate::{
     devices::MemDevice,
     launch::{no_file, path_of},
     linux::LinuxThread,
+    listed::Listed,
     load::Steps,
     node::{Called, MountKind, Mounts, Node},
     paths::{Last, Location, Path, There, WalkEnd, walk},
@@ -58,7 +59,7 @@ where
     }
     let root = me.process.paths.now(&mut by.cx.at).root;
     let mut mounts = Mounts::new(root.node(), Writable::No);
-    mount_proc(by, me, &mut mounts)?;
+    let proc = mount_proc(by, me, &mut mounts)?;
     mount_devices(by, me, &mut mounts)?;
     if !wrong!(NothingIsSharedInMemory) {
         mount_memory(by, me, &mut mounts, SHARED)?
@@ -69,6 +70,8 @@ where
         }
         mount_memory(by, me, &mut mounts, one)?
     }
+    let listed = Listed::of(by, &mounts)?;
+    proc.lists(&mut by.cx.at, listed);
     let mounts = Ref::new(&mut by.cx.at, &me.process.linux.mounts, mounts)?;
     me.process.paths.sees(&mut by.cx.at, mounts);
     Ok(())
@@ -78,7 +81,7 @@ fn mount_proc<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
     mounts: &mut Mounts<S>,
-) -> Result<(), StartError>
+) -> Result<Ref<AsTree<Proc<S>>>, StartError>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
@@ -87,11 +90,12 @@ where
         <S::A as Arch>::Regs::STOPPED_IN_A_CALL,
     );
     let tree = Ref::new(&mut by.cx.at, &me.process.linux.procs, AsTree(proc))?;
+    let proc = tree.clone();
     let tree = Node::from_raw(Proc::root_node(tree));
     let name = must(Name::new(b"proc").ok(), "a name");
     let (top, how) = (mounts.root(), (Writable::Yes, FileSystemKind::Proc));
     let done = mounts.mount(&mut by.cx.at, top, name, None, tree, how);
-    done.map(drop).map_err(not_mounted)
+    done.map(|_| proc).map_err(not_mounted)
 }
 /// How much fits into `/dev`, and how much into `/dev/shm` *(Docker 26)*.
 const ROOM: Option<TreeLimit> = Some(TreeLimit(
@@ -110,7 +114,8 @@ fn mount_devices<S: Sys>(
     me: &LinuxThread<S>,
     mounts: &mut Mounts<S>,
 ) -> Result<(), StartError> {
-    let root = grow(by, me, ROOM, OwnerBytes::of(&roots(Mode(0o755))))?;
+    let limit = ROOM.filter(|_| !wrong!(DevicesHaveNoLimit));
+    let root = grow(by, me, limit, OwnerBytes::of(&roots(Mode(0o755))))?;
     for (device, name) in MemDevice::ALL {
         let name = must(Name::new(name).ok(), "a name");
         make_in(by, &root, name, (NewKind::Special, device.owner()))?
