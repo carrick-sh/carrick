@@ -234,6 +234,10 @@ elif [ "$try_count" -gt "$cap" ]; then
     receipt_kind="${try_count}-not-tried"
     skipped_note="${try_count} --near mistakes (over cap $cap), "
 else
+    first_new=$(printf '%s\n' "$mistakes_list" | awk '/^new / { sub(/.*,[ ]*/, ""); print; exit }')
+    if [ -n "$first_new" ]; then
+        echo "before-push.sh: [4/4] new program(s) in stumble; to check fast first, try: CARRICK_CASE=$first_new cargo test --locked -p carrick-ladder --test stumble"
+    fi
     sh scripts/mistakes.sh --since "$base" --near
 fi
 

@@ -180,6 +180,10 @@ fn new_case_also_triggers_mistakes_run() {
         calls.contains("--bin mistakes -- --since origin/main --near"),
         "{calls}"
     );
+    assert!(
+        said.contains("CARRICK_CASE=foo cargo test --locked -p carrick-ladder --test stumble"),
+        "expected fast stumble hint for new program: {said}"
+    );
 }
 
 #[test]
