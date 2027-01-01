@@ -212,6 +212,77 @@ fn concurrent_start_never_runs_two_jobs() {
 }
 
 #[test]
+fn stale_lock_race_never_steals_fresh_lock() {
+    let room = Folder::new("run-bg-stale-race").expect("folder");
+    let mut dead = Command::new("true").spawn().expect("spawn true");
+    let dead_pid = dead.id();
+    assert!(dead.wait().expect("wait true").success());
+
+    fs::create_dir_all(room.join("lock")).expect("mkdir lock");
+    fs::write(room.join("lock/pid"), format!("{dead_pid}\n")).expect("write stale pid");
+
+    let entered = room.join("in_mv");
+    let release = room.join("release_mv");
+    let two_started = room.join("two_started");
+    let stop_two = room.join("stop_two");
+
+    let first = cmd(&room, &["--limit", "10", "--", "echo", "one-ran"])
+        .env("RUN_BG_HOLD_MV", "1")
+        .env("RUN_BG_MV_ENTERED", &entered)
+        .env("RUN_BG_MV_RELEASE", &release)
+        .env("PATH", stand_in_path())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn first");
+
+    wait_for_nonempty(&entered);
+
+    let two_cmd = format!(
+        "echo started > '{}'; while [ ! -f '{}' ]; do /bin/sleep 0.05; done; echo two-ran",
+        two_started.display(),
+        stop_two.display(),
+    );
+    let mut second = cmd(&room, &["--limit", "10", "--", "sh", "-c", &two_cmd])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn second");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !two_started.exists() && second.try_wait().expect("try_wait").is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "second neither started nor exited"
+        );
+        thread::yield_now();
+    }
+
+    fs::write(&release, "go\n").expect("release mv");
+    let first_out = first.wait_with_output().expect("wait first");
+    fs::write(&stop_two, "go\n").expect("stop two");
+    let second_out = second.wait_with_output().expect("wait second");
+
+    let first_said =
+        String::from_utf8([first_out.stdout, first_out.stderr].concat()).expect("utf8");
+    let second_said =
+        String::from_utf8([second_out.stdout, second_out.stderr].concat()).expect("utf8");
+
+    assert!(
+        first_out.status.success() != second_out.status.success(),
+        "exactly one run must succeed!\nfirst ({:?}): {first_said}\nsecond ({:?}): {second_said}",
+        first_out.status.code(),
+        second_out.status.code(),
+    );
+    let loser = if first_out.status.success() {
+        &second_said
+    } else {
+        &first_said
+    };
+    assert!(loser.contains("busy:"), "loser must say busy: {loser}");
+}
+
+#[test]
 fn normal_exit_warns_and_kills_leftover_child() {
     let room = Folder::new("run-bg-leftover").expect("folder");
     let pid_file = room.join("leftover.pid");

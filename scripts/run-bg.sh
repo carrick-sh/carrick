@@ -105,17 +105,33 @@ for d in "$bg_dir"/*; do
     [ -n "$(find "$d" -maxdepth 0 -mtime +0 2>/dev/null)" ] && rm -rf "$d"
 done
 
-if ! mkdir "$lock" 2>/dev/null; then
-    if lock_alive; then
+busy_die() {
+    if [ -f "$lock/pid" ]; then
         die "busy: $(cat "$lock/job" 2>/dev/null || echo starting) (pid $(cat "$lock/pid" 2>/dev/null || echo ?)) still runs; log: $(cat "$lock/log" 2>/dev/null || echo -)"
+    fi
+    die "busy: starting ($lock has no pid yet; if a prior run was killed with SIGKILL, remove $lock)"
+}
+
+clear_lock="$lock.clearing"
+if ! mkdir "$lock" 2>/dev/null; then
+    lock_alive && busy_die
+    mkdir "$clear_lock" 2>/dev/null || die "busy: another run-bg.sh is clearing $lock (if stuck after SIGKILL, remove $clear_lock)"
+    if lock_alive; then
+        rmdir "$clear_lock" 2>/dev/null || true
+        busy_die
     fi
     stale="$lock.stale.$$"
     if mv "$lock" "$stale" 2>/dev/null; then
         rm -rf "$stale"
-        mkdir "$lock" 2>/dev/null || die "busy: another run-bg.sh claimed $lock"
+        if ! mkdir "$lock" 2>/dev/null; then
+            rmdir "$clear_lock" 2>/dev/null || true
+            die "busy: another run-bg.sh claimed $lock"
+        fi
     else
+        rmdir "$clear_lock" 2>/dev/null || true
         die "busy: another run-bg.sh claimed $lock"
     fi
+    rmdir "$clear_lock" 2>/dev/null || true
 fi
 
 locked=1
