@@ -35,6 +35,7 @@ carrick_kernel::scenarios! {
     a_client_sleeps_at_the_door = a_client_sleeps_at_the_door::<SHIPS>, Some(3), Some(3);
     an_old_end_beside_the_next_connect = an_old_end::<SHIPS>, Some(3), Some(3);
     an_old_end_goes_unheard = goes_unheard::<SHIPS>, Some(3), Some(3);
+    an_old_end_goes_by_hand = goes_by_hand::<SHIPS>, Some(1), Some(1);
     one_address_beside_all = one_address_beside_all::<SHIPS>, Some(3), Some(3);
 }
 
@@ -416,6 +417,32 @@ fn goes_unheard<const SHIPS: bool>() {
         here.goes(very, Close::LetsThemWait);
         assert_eq!(looks(&face).phase, Phase::Refused);
         let new = here.connects(again, IfFull::SaysSo);
+        join_all::<SHIPS>();
+        is_whole(looks(&face));
+        goes_back::<SHIPS>((first, new, face));
+        here.stops(others)
+    })
+}
+/// The same, and the order is made by hand. Only with the kernel that ships.
+fn goes_by_hand<const SHIPS: bool>() {
+    use carrick_kernel::model::machine::{HOLDS_BACK, reach, wait_for};
+    use std::sync::atomic::Ordering::Relaxed;
+    Here::<SHIPS>::with(|here| {
+        let very = here.listens_at(this(), most(1));
+        let others = here.listens_at(all(), most(1));
+        let first = here.connects(here.client(), IfFull::SaysSo);
+        let face = here.face();
+        let old = here.connects(here.client_with(&face), IfFull::ToTheDoor);
+        let old = old.expect("it stands at the door");
+        let again = here.client_with(&face);
+        HOLDS_BACK.store(true, Relaxed);
+        here.beside(move |_| goes_back::<SHIPS>(old));
+        wait_for::<SHIPS>(1);
+        HOLDS_BACK.store(false, Relaxed);
+        here.goes(very, Close::LetsThemWait);
+        assert_eq!(looks(&face).phase, Phase::Refused);
+        let new = here.connects(again, IfFull::SaysSo);
+        reach::<SHIPS>(2);
         join_all::<SHIPS>();
         is_whole(looks(&face));
         goes_back::<SHIPS>((first, new, face));

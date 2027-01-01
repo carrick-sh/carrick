@@ -290,6 +290,17 @@ impl<S: Sys> Pooled for Connected<S> {
         if was_never && !speaks_all_the_same {
             return;
         }
+        #[cfg(test)]
+        {
+            use carrick_kernel::model::machine::{HOLDS_BACK, reach, wait_for};
+            let is_old = matches!(self.nth, Nth::First)
+                && self.face().looks(at).phase == Phase::Connecting
+                && HOLDS_BACK.load(std::sync::atomic::Ordering::Relaxed);
+            if is_old {
+                reach::<true>(1);
+                wait_for::<true>(2)
+            }
+        }
         let mut breaks = false;
         Board::changes_at_a_drain(&self.face().0, at, |face| {
             face.has_gone = true;

@@ -406,6 +406,8 @@ pub fn idle_until_wake() {
 pub fn wake_cpu(cpu: usize) {
     Cpu::wake(CpuId(cpu as u32));
 }
+/// For one scenario: an old end waits between its look and its word.
+pub static HOLDS_BACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The next CPU does this.
 pub fn beside<const SHIPS: bool>(f: impl FnOnce() + 'static) {
     let others = &home::<Loom<SHIPS>>().others;
