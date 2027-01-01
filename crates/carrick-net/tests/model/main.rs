@@ -23,15 +23,19 @@ mod instead {
     }
     pub(crate) use wrong;
 }
-use face::{Direction, Face, Faces, Phase, Shows, Waits};
+use face::{Already, CountsFrom, Direction, Face, Faces, Phase, QueueSays, Shows, Waits};
 use instead::wrong;
+use ports::{Claim, Lets, Network};
+use way::{By, Connected};
 
 mod a_listener_goes;
 mod a_queue_and_a_door;
 #[path = "../../src/face.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod face;
-mod listeners;
+#[path = "../../src/listener.rs"]
+#[expect(dead_code, reason = "no scenario needs all of it")]
+mod listener;
 #[path = "../../src/ports.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod ports;

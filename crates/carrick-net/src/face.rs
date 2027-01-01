@@ -14,8 +14,8 @@ use carrick_kernel::{
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError};
 use carrick_sync::{
-    At, Current, Ended, InRounds, Level, MayAllocate, MayWaitForever, ObjectL, OnlyLooks, Rounds,
-    State, Until, Watch,
+    At, Current, Drain, Ended, InRounds, Level, MayAllocate, MayWaitForever, ObjectL, OnlyLooks,
+    Rounds, State, Until, Watch,
 };
 use core::ops::Deref;
 
@@ -174,6 +174,9 @@ impl Shows {
     }
     /// Saying it twice changes nothing, and neither does saying it late.
     pub(crate) fn is_in(&mut self) {
+        if wrong!(ALateWordMakesItWhole) {
+            self.comes = Direction::Open
+        }
         if self.phase == Phase::Connecting {
             self.phase = Phase::Connected;
             self.room = There::Something;
@@ -182,7 +185,16 @@ impl Shows {
             }
         }
     }
-    fn isnt_in(&mut self, phase: Phase) {
+    fn hears_of_a_queue(&mut self, QueueSays { somebody, counts }: QueueSays) {
+        if self.as_of > counts.change && !wrong!(AnOlderQueueIsShown) {
+            return;
+        }
+        self.came = self.came.max(counts.came);
+        self.as_of = counts.change;
+        self.bytes = somebody
+    }
+    /// It doesn't connect any more, and may try again.
+    pub(crate) fn isnt_in(&mut self, phase: Phase) {
         self.phase = phase;
         self.is_news();
         self.is_news_of_room()
@@ -224,19 +236,17 @@ impl InRounds for Shows {
 }
 impl OnlyLooks for Shows {}
 
-/// What a queue says after one of its holds.
-#[derive(Clone, Copy)]
-pub(crate) struct QueueSays {
-    pub(crate) somebody: There,
-    /// How often somebody has come.
-    pub(crate) came: Times,
-    pub(crate) change: Change,
-}
-/// Where a queue begins to count.
+/// How often somebody has come to a queue, and how often it has changed. A new one goes on counting from the face that it has.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct CountsFrom {
     pub(crate) came: Times,
     pub(crate) change: Change,
+}
+/// What a queue says after one of its holds.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueSays {
+    pub(crate) somebody: There,
+    pub(crate) counts: CountsFrom,
 }
 
 /// Where all faces come from.
@@ -323,7 +333,14 @@ impl<S: Sys> Face<S> {
                 began = Err(Already(face.phase));
                 return;
             }
-            face.phase = phase;
+            // All else is as in a new one. Nothing of an older connect or listener stays but the counts.
+            *face = Shows {
+                phase,
+                came: face.came,
+                room_came: face.room_came,
+                as_of: face.as_of,
+                ..Shows::AT_FIRST
+            };
             if !wrong!(ANewQueueCountsFromNothing) {
                 began = Ok(CountsFrom {
                     came: face.came,
@@ -341,13 +358,14 @@ impl<S: Sys> Face<S> {
         self.0.changes(at, |face| face.isnt_in(phase))
     }
     pub(crate) fn hears_of_a_queue<H: MayAllocate>(&self, at: &mut At<'_, H>, says: QueueSays) {
-        self.0.changes(at, |face| {
-            if face.as_of > says.change && !wrong!(AnOlderQueueIsShown) {
-                return;
-            }
-            face.came = face.came.max(says.came);
-            face.as_of = says.change;
-            face.bytes = says.somebody
+        self.0.changes(at, |face| face.hears_of_a_queue(says))
+    }
+    /// The queue's last word.
+    pub(crate) fn hears_of_a_stop(&self, at: &mut At<'_, Drain>, says: QueueSays) {
+        Board::changes_at_a_drain(&self.0, at, |face| {
+            face.hears_of_a_queue(says);
+            face.bytes = There::Nothing;
+            face.phase = Phase::Stopped
         })
     }
 }

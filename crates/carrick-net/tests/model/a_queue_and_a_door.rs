@@ -1,13 +1,14 @@
 //! Clients that come to a listener, and who accepts them.
 use super::{
-    listeners::{Awaits, Direction, IfFull, No, Phase, Shows, Stood},
-    server::{Here, Server, most},
+    Direction, Face, Phase, Shows,
+    listener::{IfFull, No, Stood},
+    server::{Here, closes, is, looks, most, news, sends, this},
 };
 use carrick_kernel::{
-    lookout::{There, Times},
+    lookout::There,
     model::{
         machine::{join_all, reach, wait_for},
-        platform::{drain, top, whole},
+        platform::{Loom, top, whole},
     },
 };
 use carrick_sync::{Alert, Alerts, Ended, Until, Watched, wait_any};
@@ -15,19 +16,19 @@ use std::pin::{Pin, pin};
 
 carrick_kernel::scenarios! {
     two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(2), Some(2);
-    an_accept_is_faster_than_the_connect = an_accept_is_faster::<SHIPS>, None, None;
-    an_accept_sleeps = an_accept_sleeps::<SHIPS>, None, None;
+    an_accept_is_faster_than_the_connect = an_accept_is_faster::<SHIPS>, Some(2), Some(2);
+    an_accept_sleeps = an_accept_sleeps::<SHIPS>, Some(2), Some(2);
     two_accepts_sleep = two_accepts_sleep::<SHIPS>, Some(2), Some(2);
     an_accept_is_killed = an_accept_is_killed::<SHIPS>, Some(2), Some(2);
-    a_full_queue = a_full_queue::<SHIPS>, None, None;
-    a_longer_queue = a_longer_queue::<SHIPS>, None, None;
-    a_shorter_queue = a_shorter_queue::<SHIPS>, None, None;
-    two_tell_of_one_queue = two_tell_of_one_queue::<SHIPS>, None, None;
-    a_client_gives_up_beside_an_accept = a_client_gives_up::<SHIPS>, None, None;
-    a_client_is_killed_at_the_door = a_client_is_killed::<SHIPS>, Some(4), Some(4);
-    a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(4), Some(4);
+    a_full_queue = a_full_queue::<SHIPS>, Some(2), Some(2);
+    a_longer_queue = a_longer_queue::<SHIPS>, Some(2), Some(2);
+    a_shorter_queue = a_shorter_queue::<SHIPS>, Some(2), Some(2);
+    two_tell_of_one_queue = two_tell_of_one_queue::<SHIPS>, Some(2), Some(2);
+    a_client_gives_up_beside_an_accept = a_client_gives_up::<SHIPS>, Some(2), Some(2);
+    a_client_is_killed_at_the_door = a_client_is_killed::<SHIPS>, Some(2), Some(2);
+    a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(2), Some(2);
     a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(2), Some(2);
-    a_watcher_from_before_the_listen = a_watcher_from_before_the_listen::<SHIPS>, None, None;
+    a_watcher_from_before_the_listen = a_watcher_from_before_the_listen::<SHIPS>, Some(2), Some(2);
 }
 
 const SIGNAL: Alert = Alert::new(1);
@@ -39,30 +40,30 @@ fn two_connects_and_an_accept<const SHIPS: bool>() {
         for who in [1, 2] {
             let client = here.client();
             here.beside(move |here| {
-                let way = client.way.clone();
                 let stands = here.connects(client, IfFull::ToTheDoor);
                 let stands = stands.expect("somebody listens");
                 let shows = here.waits(who, &stands, Until::default());
                 assert_eq!(shows.expect("nobody ends it").phase, Phase::Connected);
-                drop((way, stands))
+                drop(stands)
             })
         }
         let both = [(); 2].map(|()| {
             let it = here.accepts(0, &server).expect("two come");
-            it.sends(&mut top());
+            sends(&it);
             it
         });
         let [one, other] = &both;
-        assert!(!here.is_one(one, other), "one client is accepted twice");
+        let other = other.end.client();
+        assert!(!is(one, other), "one client is accepted twice");
         join_all::<SHIPS>();
         server.is_empty();
         for it in both {
-            let shows = it.0.client.looks(&mut top());
+            let shows = looks(it.end.client());
             assert_eq!(
-                (shows.phase, shows.there),
+                (shows.phase, shows.bytes),
                 (Phase::Connected, There::Something)
             );
-            it.closes(&mut top())
+            closes(it)
         }
         here.stops(server)
     })
@@ -71,20 +72,20 @@ fn two_connects_and_an_accept<const SHIPS: bool>() {
 fn an_accept_is_faster<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let (server, client) = (here.listens(most(1)), here.client());
-        let way = client.way.clone();
+        let way = client.face.clone();
         here.beside(move |here| {
             let stands = here.connects(client, IfFull::SaysSo);
             drop(stands.expect("there is room"))
         });
         if let Ok(Some(it)) = server.accepts_at_once() {
-            it.sends(&mut top());
+            sends(&it);
             join_all::<SHIPS>();
-            let shows = way.client.looks(&mut top());
+            let shows = looks(&way);
             assert_eq!(
-                (shows.phase, shows.there),
+                (shows.phase, shows.bytes),
                 (Phase::Connected, There::Something)
             );
-            it.closes(&mut top())
+            closes(it)
         }
         join_all::<SHIPS>();
         drop(way);
@@ -98,7 +99,7 @@ fn an_accept_sleeps<const SHIPS: bool>() {
         let its = server.clone();
         here.beside(move |here| {
             let it = here.accepts(1, &its).expect("somebody comes");
-            it.closes(&mut top())
+            closes(it)
         });
         let stands = here.connects(client, IfFull::SaysSo);
         drop(stands.expect("there is room"));
@@ -116,7 +117,7 @@ fn two_accepts_sleep<const SHIPS: bool>() {
             let its = server.clone();
             here.beside(move |here| {
                 let it = here.accepts(who, &its).expect("two come");
-                it.closes(&mut top())
+                closes(it)
             })
         }
         for client in clients {
@@ -136,14 +137,14 @@ fn an_accept_is_killed<const SHIPS: bool>() {
         let (its, others) = (server.clone(), server.clone());
         here.beside(move |here| match here.accepts(1, &its) {
             Ok(it) => {
-                it.closes(&mut top());
+                closes(it);
                 drop(here.connects(another, IfFull::ToTheDoor))
             }
             Err(why) => assert!(matches!(why, No::Ended(Ended::Killed(_))), "{why:?}"),
         });
         here.beside(move |here| {
             let it = here.accepts(2, &others).expect("somebody comes");
-            it.closes(&mut top())
+            closes(it)
         });
         here.world.word[1].kill(&mut top());
         drop(here.connects(client, IfFull::SaysSo));
@@ -157,8 +158,8 @@ fn a_full_queue<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let [first, second, third] = [(); 3].map(|()| here.client());
-        let ways = [&first, &second, &third].map(|it| it.way.clone());
-        let phases = || ways.each_ref().map(|it| it.client.looks(&mut top()).phase);
+        let ways = [&first, &second, &third].map(|it| it.face.clone());
+        let phases = || ways.each_ref().map(|it| looks(it).phase);
         let first = here.connects(first, IfFull::SaysSo);
         let second = here.connects(second, IfFull::SaysSo).map(|_| ());
         assert!(matches!(second, Err(No::Full)), "{second:?}");
@@ -170,7 +171,7 @@ fn a_full_queue<const SHIPS: bool>() {
         assert_eq!(phases(), [Phase::Connected, Phase::New, Phase::Connecting]);
         for _ in 0..2 {
             let it = server.accepts_at_once().expect("it listens");
-            it.expect("one is there").closes(&mut top())
+            closes(it.expect("one is there"))
         }
         assert_eq!(phases(), [Phase::Connected, Phase::New, Phase::Connected]);
         server.is_empty();
@@ -184,14 +185,14 @@ fn a_longer_queue<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let clients = [(); 4].map(|()| here.client());
-        let ways = clients.each_ref().map(|it| it.way.clone());
+        let ways = clients.each_ref().map(|it| it.face.clone());
         let [first, second, third, last] = clients;
         let stand = [first, second, third].map(|it| here.connects(it, IfFull::ToTheDoor));
         let its = server.clone();
-        here.beside(move |_| its.listener.has_room_for(&mut top(), most(3)));
+        here.beside(move |_| its.listening.has_room_for(&mut top(), most(3)));
         let another = here.connects(last, IfFull::ToTheDoor);
         join_all::<SHIPS>();
-        let phases = ways.each_ref().map(|it| it.client.looks(&mut top()).phase);
+        let phases = ways.each_ref().map(|it| looks(it).phase);
         let are_in = phases.iter().filter(|it| **it == Phase::Connected).count();
         assert_eq!(are_in, 3, "how many are in: {phases:?}");
         assert!(phases.contains(&Phase::Connecting), "one waits: {phases:?}");
@@ -205,14 +206,14 @@ fn a_shorter_queue<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(2));
         let [first, second, last] = [(); 3].map(|()| here.client());
-        let way = last.way.clone();
+        let way = last.face.clone();
         let stand = [first, second].map(|it| here.connects(it, IfFull::SaysSo));
-        server.listener.has_room_for(&mut top(), most(1));
+        server.listening.has_room_for(&mut top(), most(1));
         let last = here.connects(last, IfFull::ToTheDoor);
         for phase in [Phase::Connecting, Phase::Connected, Phase::Connected] {
             let it = server.accepts_at_once().expect("it listens");
-            it.expect("one is there").closes(&mut top());
-            assert_eq!(way.client.looks(&mut top()).phase, phase, "who waits")
+            closes(it.expect("one is there"));
+            assert_eq!(looks(&way).phase, phase, "who waits")
         }
         server.is_empty();
         drop((stand, last, way));
@@ -226,14 +227,14 @@ fn two_tell_of_one_queue<const SHIPS: bool>() {
         let server = here.listens(most(2));
         let [first, second] = [(); 2].map(|()| here.client());
         drop(here.connects(first, IfFull::SaysSo));
-        let heard = server.face.looks(&mut top()).came;
+        let heard = looks(&server.face).came;
         here.beside(move |here| drop(here.connects(second, IfFull::SaysSo)));
         let it = server.accepts_at_once().expect("it listens");
-        it.expect("one is there").closes(&mut top());
+        closes(it.expect("one is there"));
         join_all::<SHIPS>();
         server.says_what_is_there();
-        let shows = server.face.looks(&mut top());
-        assert_eq!(shows.there, There::Something);
+        let shows = looks(&server.face);
+        assert_eq!(shows.bytes, There::Something);
         assert!(shows.came > heard, "a client came, and that was no news");
         here.stops(server)
     })
@@ -244,27 +245,26 @@ fn a_client_gives_up<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let [first, second] = [(); 2].map(|()| here.client());
-        let way = second.way.clone();
+        let way = second.face.clone();
         let first = here.connects(first, IfFull::SaysSo);
         let second = here.connects(second, IfFull::ToTheDoor);
         let second = second.expect("somebody listens");
         let its = server.clone();
         here.beside(move |_| {
             let it = its.accepts_at_once().expect("it listens");
-            it.expect("one is there").closes(&mut top())
+            closes(it.expect("one is there"))
         });
-        let stood = second.gives_up(&mut top());
-        drain();
+        let stood = here.gives_up(second);
         join_all::<SHIPS>();
         let next = server.accepts_at_once().expect("it listens");
         match stood {
             Stood::AtTheDoor => assert!(next.is_none(), "somebody is let in who has given up"),
             Stood::NotThere => {
                 let next = next.expect("it was let in");
-                assert!(here.is(&next, &way), "another one is accepted");
-                let comes = way.server.looks(&mut top()).comes;
+                assert!(is(&next, &way), "another one is accepted");
+                let comes = next.end.looks(&mut top()).comes;
                 assert_eq!(comes, Direction::Ended, "its client has gone");
-                next.closes(&mut top())
+                closes(next)
             }
         }
         drop((first, way));
@@ -284,15 +284,15 @@ fn a_client_is_killed<const SHIPS: bool>() {
                 Ok(shows) => assert_eq!(shows.phase, Phase::Connected),
                 Err(why) => assert!(matches!(why, Ended::Killed(_)), "{why:?}"),
             }
-            stands.gives_up(&mut top());
+            here.gives_up(stands);
         });
         here.world.word[1].kill(&mut top());
         let it = server.accepts_at_once().expect("it listens");
-        it.expect("one is there").closes(&mut top());
+        closes(it.expect("one is there"));
         join_all::<SHIPS>();
         // It was in before it gave up, or nobody hears of it.
         if let Some(it) = server.accepts_at_once().expect("it listens") {
-            it.closes(&mut top())
+            closes(it)
         }
         server.is_empty();
         drop(first);
@@ -320,10 +320,10 @@ fn a_signal_at_the_door<const SHIPS: bool>() {
         });
         here.world.word[1].post(&mut top(), SIGNAL);
         let it = server.accepts_at_once().expect("it listens");
-        it.expect("one is there").closes(&mut top());
+        closes(it.expect("one is there"));
         join_all::<SHIPS>();
         let it = server.accepts_at_once().expect("it listens");
-        it.expect("the second one is in").closes(&mut top());
+        closes(it.expect("the second one is in"));
         drop(first);
         here.stops(server)
     })
@@ -333,23 +333,19 @@ impl<const SHIPS: bool> Here<SHIPS> {
     fn hears(
         &self,
         who: usize,
-        face: &super::server::Face<SHIPS>,
+        face: &Face<Loom<SHIPS>>,
         wants: impl Fn(Shows) -> bool,
-        (came, room): &mut (Times, Times),
+        heard: &mut Shows,
     ) {
         loop {
-            let shows = face.looks(&mut top());
-            let is_news = shows.came > *came || shows.room > *room;
-            (*came, *room) = (shows.came, shows.room);
+            let shows = looks(face);
+            let is_news = shows.came > heard.came || shows.room_came > heard.room_came;
+            *heard = shows;
             if is_news && wants(shows) {
                 return;
             }
             let me = self.world.me(who);
-            let news = Awaits::News {
-                came: *came,
-                room: *room,
-            };
-            let watch = pin!(face.watch(&me, news));
+            let watch = pin!(face.watched(&me, news(shows)));
             let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
             let came = wait_any(&mut top(), &me, &set, Until::default());
             assert_eq!(came.expect("nobody ends it"), 0)
@@ -361,25 +357,26 @@ fn a_watcher_from_before<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let [first, second] = [(); 2].map(|()| here.client());
-        let (way, face) = (second.way.clone(), second.way.client.clone());
+        let (way, face) = (second.face.clone(), second.face.clone());
         let first = here.connects(first, IfFull::SaysSo);
+        let new = looks(&face);
         here.beside(move |here| {
-            let mut heard = (Times::NEVER, Times::NEVER);
+            let mut heard = new;
             here.hears(1, &face, |it| it.phase == Phase::Connected, &mut heard);
             reach::<SHIPS>(1);
-            here.hears(1, &face, |it| it.there == There::Something, &mut heard)
+            here.hears(1, &face, |it| it.bytes == There::Something, &mut heard)
         });
         let its = server.clone();
         here.beside(move |here| {
             let it = here.accepts(2, &its).expect("one is there");
-            it.closes(&mut top())
+            closes(it)
         });
         let second = here.connects(second, IfFull::ToTheDoor);
         wait_for::<SHIPS>(1);
         let it = here.accepts(0, &server).expect("the other one is in");
-        assert!(here.is(&it, &way), "another one is accepted");
-        it.sends(&mut top());
-        it.closes(&mut top());
+        assert!(is(&it, &way), "another one is accepted");
+        sends(&it);
+        closes(it);
         join_all::<SHIPS>();
         drop((first, second, way));
         here.stops(server)
@@ -388,13 +385,13 @@ fn a_watcher_from_before<const SHIPS: bool>() {
 /// The same with a socket that listens: somebody watches it from before its `listen`, and a client comes.
 fn a_watcher_from_before_the_listen<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
-        let (server, client): (Server<SHIPS>, _) = (here.binds(most(1)), here.client());
-        let face = server.face.clone();
+        let (face, client) = (here.face(), here.client());
+        let (its, new) = (face.clone(), looks(&face));
         here.beside(move |here| {
-            let mut heard = (Times::NEVER, Times::NEVER);
-            here.hears(1, &face, |it| it.there == There::Something, &mut heard)
+            let mut heard = new;
+            here.hears(1, &its, |it| it.bytes == There::Something, &mut heard)
         });
-        here.begins(&server);
+        let server = here.listens_with(face, this(), most(1));
         let stands = here.connects(client, IfFull::SaysSo);
         drop(stands.expect("it listens now"));
         join_all::<SHIPS>();
