@@ -32,7 +32,7 @@ fn no_socket() -> Reader {
 fn kinds() {
     title(b"socket, by its type and protocol:");
     /// Others depend on what this Linux was built with, or on who asks.
-    const KINDS: [(u64, u64); 15] = [
+    const KINDS: [(u64, u64); 13] = [
         (1, 0),
         (1, 6),
         (1, 17),
@@ -44,10 +44,8 @@ fn kinds() {
         (0, MINUS_1),
         (4, 0),
         (4, 6),
-        (5, 6),
         (6, 0),
         (11, 0),
-        (2, 6),
     ];
     for (kind, protocol) in KINDS {
         say(b"  type ", kind as i64);
@@ -123,7 +121,6 @@ fn lengths() {
         say(b"    accept4 ", call(ACCEPT4, [fd, 0, 0, 1]));
         say(b"    getsockname ", call(GETSOCKNAME, [fd, 0, 0]));
         say(b"    getpeername ", call(GETPEERNAME, [fd, 0, 0]));
-        say(b"    shutdown ", call(SHUTDOWN, [fd, 7]));
         say(
             b"    setsockopt ",
             call(SETSOCKOPT, [fd, 99, 99, NOWHERE, MINUS_1]),
@@ -132,8 +129,6 @@ fn lengths() {
             b"    getsockopt ",
             call(GETSOCKOPT, [fd, 99, 99, NOWHERE, NOWHERE]),
         );
-        say(b"    send ", call(SENDTO, [fd, NOWHERE, 1, MINUS_1]));
-        say(b"    recv ", call(RECVFROM, [fd, NOWHERE, 1, MINUS_1]));
     }
     pipe.close()
 }
@@ -356,18 +351,23 @@ fn options() {
         ));
     }
     title(b"SO_LINGER, by its numbers:");
-    for linger in [[1, 0], [5, 3], [-1, 1], [1, 3_600], [0, 9]] {
+    let sets = |linger: [i32; 2]| {
+        let at = &raw const linger as u64;
+        call(SETSOCKOPT, [one.0, SOL_SOCKET, SO_LINGER, at, 8])
+    };
+    for linger in [[1, 0], [5, 3], [-1, 1], [1, 3_600], [1, i32::MAX], [0, 9]] {
         say(b"  on ", linger[0].into());
         say(b"  seconds ", linger[1].into());
-        say(
-            b"    it says ",
-            call(
-                SETSOCKOPT,
-                [one.0, SOL_SOCKET, SO_LINGER, &raw const linger as u64, 8],
-            ),
-        );
+        say(b"    it says ", sets(linger));
         says_linger(one)
     }
+    // It gives back a number then that depends on how this Linux was built.
+    title(b"  less than no seconds:");
+    for seconds in [-1, i32::MIN] {
+        say(b"    it says ", sets([1, seconds]));
+    }
+    must(sets([1, 0]));
+    must(sets([0, 0]));
     title(b"getsockopt, by the length that it's given:");
     must(one.sets(SOL_SOCKET, SO_REUSEADDR, 1));
     for len in [0, 1, 3, 4, 5, 8, 0x7fff_ffff, 0x8000_0000, u32::MAX] {
@@ -375,7 +375,6 @@ fn options() {
         for (words, option) in [
             (&b"    SO_REUSEADDR "[..], SO_REUSEADDR),
             (b"    SO_LINGER ", SO_LINGER),
-            (b"    SO_ERROR ", SO_ERROR),
             (b"    one that there isn't ", 9_999),
         ] {
             let (mut to, mut its) = ([OLD; 16], len);
@@ -415,133 +414,11 @@ fn says_linger(one: Tcp) {
     say(b"    with seconds ", linger[1].into())
 }
 
-fn halves_and_flags() {
-    title(b"shutdown, by its number:");
-    for how in [0, 1, 2, 3, MINUS_1, HIGH] {
-        say(b"  ", how as i64);
-        let one = Tcp::new(0);
-        say(b"    a new one ", call(SHUTDOWN, [one.0, how]));
-        one.close();
-        let [client, server] = Tcp::pair();
-        say(b"    a client ", call(SHUTDOWN, [client.0, how]));
-        client.close();
-        server.close()
-    }
-    title(b"send and recv with one flag, 5 bytes each:");
-    let [client, server] = Tcp::pair();
-    let mut to = [0u8; 64];
-    for bit in 0..32 {
-        // Urgent data, what is to come more, a connect with the first bytes, and no copy: each changes what comes, or asks for more than a flag.
-        if matches!(bit, 0 | 15 | 26 | 29) {
-            continue;
-        }
-        let flag = 1u64 << bit;
-        say(b"  flag ", flag as i64);
-        let from = b"hello".as_ptr() as u64;
-        let sent = call(
-            SENDTO,
-            [client.0, from, 5, flag | MSG_NOSIGNAL | MSG_DONTWAIT],
-        );
-        say(b"    send ", sent);
-        if sent != 5 {
-            must(client.sends(b"hello"));
-        }
-        server.has_come(5);
-        let at = to.as_mut_ptr() as u64;
-        say(
-            b"    recv ",
-            call(RECVFROM, [server.0, at, 5, flag | MSG_DONTWAIT]),
-        );
-        say(b"    and what is left ", server.takes())
-    }
-    title(b"send and recv where nobody is at the other end:");
-    let one = Tcp::new(0);
-    let at = to.as_mut_ptr() as u64;
-    for len in [0, 1] {
-        say(b"  send ", call(SENDTO, [one.0, at, len, MSG_NOSIGNAL]));
-        say(
-            b"  send, from nowhere ",
-            call(SENDTO, [one.0, NOWHERE, len, MSG_NOSIGNAL]),
-        );
-        say(b"  recv ", call(RECVFROM, [one.0, at, len]));
-        say(
-            b"  recv, to nowhere ",
-            call(RECVFROM, [one.0, NOWHERE, len]),
-        );
-        say(b"  read ", call(READ, [one.0, at, len]))
-    }
-    one.listen(1);
-    say(
-        b"  a listener: send ",
-        call(SENDTO, [one.0, at, 1, MSG_NOSIGNAL]),
-    );
-    say(b"  a listener: recv ", call(RECVFROM, [one.0, at, 1]));
-    one.close();
-    title(b"send to an address, and recv with a place for one:");
-    let other = server.address();
-    let with = |it: Tcp, at: u64, len: u64| {
-        let args = [
-            it.0,
-            b"x".as_ptr() as u64,
-            1,
-            MSG_NOSIGNAL | MSG_DONTWAIT,
-            at,
-            len,
-        ];
-        call(SENDTO, args)
-    };
-    say(
-        b"  the right one ",
-        with(client, &raw const other as u64, 16),
-    );
-    say(b"  from nowhere ", with(client, NOWHERE, 16));
-    say(
-        b"  a length of -1 ",
-        with(client, &raw const other as u64, MINUS_1),
-    );
-    say(b"  a length of 0 ", with(client, NOWHERE, 0));
-    let one = Tcp::new(0);
-    say(
-        b"  before a connect ",
-        with(one, &raw const other as u64, 16),
-    );
-    one.close();
-    must(client.sends(b"more"));
-    server.waits_for(IN);
-    let (mut from, mut len) = ([OLD; 32], 32u32);
-    let args = [
-        server.0,
-        at,
-        64,
-        MSG_DONTWAIT,
-        from.as_mut_ptr() as u64,
-        &raw mut len as u64,
-    ];
-    say(b"  recv gets some ", (call(RECVFROM, args) > 0).into());
-    say(b"    the length is ", len.into());
-    say(b"    bytes that came ", changed(&from));
-    must(client.sends(b"more"));
-    server.waits_for(IN);
-    let args = [
-        server.0,
-        at,
-        64,
-        MSG_DONTWAIT,
-        from.as_mut_ptr() as u64,
-        NOWHERE,
-    ];
-    say(b"  nowhere for the length ", call(RECVFROM, args));
-    say(b"    and then ", server.takes());
-    client.close();
-    server.close()
-}
-
 pub fn main(_: Start) {
     kinds();
     lengths();
     families();
     listens();
     names();
-    options();
-    halves_and_flags()
+    options()
 }

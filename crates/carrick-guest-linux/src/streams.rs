@@ -215,13 +215,12 @@ impl<S: Sys> Place<S> {
         }
     }
     /// The refusal of a connect that came from there.
-    fn is_refused(claim: ItsClaim<S>, from: End, at: &mut At<'_, NameL>) -> Place<S> {
-        let bound = claim.end().ip;
+    fn is_refused(claim: ItsClaim<S>, had: Had, at: &mut At<'_, NameL>) -> Place<S> {
         if wrong!(ARefusedOneKeepsItsPort) {
             return Place::Has(claim);
         }
         drop(claim.closes(at));
-        Place::Had(Had { bound, from })
+        Place::Had(had)
     }
 }
 enum Is<S: Sys> {
@@ -236,6 +235,8 @@ enum Is<S: Sys> {
         stands: Stands<S>,
         who: Who,
         claim: ItsClaim<S>,
+        /// Where its bind had put it, or nowhere.
+        bound: IpAddr,
     },
     /// Nobody has listened, and no call has said so yet.
     Refused(Place<S>),
@@ -575,15 +576,20 @@ impl<S: Sys> Socket<S> {
             return None;
         }
         *is = match replace(is, Is::Free(Place::Nowhere)) {
-            Is::Connects { stands, who, claim } if phase == Phase::Connected => Is::Connected {
+            Is::Connects {
+                stands, who, claim, ..
+            } if phase == Phase::Connected => Is::Connected {
                 end: stands.end(),
                 here: who.from,
                 there: who.to,
                 claim,
             },
-            Is::Connects { claim, who, .. } => {
+            Is::Connects {
+                claim, who, bound, ..
+            } => {
                 self.face.is_new_again(at);
-                Is::Free(Place::is_refused(claim, who.from, at))
+                let from = who.from;
+                Is::Free(Place::is_refused(claim, Had { bound, from }, at))
             }
             Is::Refused(place) => {
                 self.face.is_new_again(at);
@@ -622,27 +628,35 @@ impl<S: Sys> Socket<S> {
         let port = to.port.and_then(|port| Port::new(port.get()));
         let port = port.ok_or(Errno::ECONNREFUSED)?;
         let bound = match &*place {
-            Place::Has(_) => None,
-            Place::Had(had) if !had.bound.is_unspecified() => Some(had.bound),
-            Place::Nowhere | Place::Had(_) => Some(HERE),
+            Place::Nowhere => Ipv4Addr::UNSPECIFIED.into(),
+            Place::Has(claim) => claim.end().ip,
+            Place::Had(had) => had.bound,
         };
-        let (claim, before) = match bound {
-            // For a connect that finds no memory: it has no port then, as before.
-            Some(ip) => {
-                let host = Host::One(must(Ours::new(ip).ok(), "a socket is at one of ours"));
-                let claim = self.claims(at, (host, Which::AnyOf(FREE)))?;
-                let claim = claim.or(Err(Errno::EADDRNOTAVAIL))?;
-                (claim, Some(replace(place, Place::Nowhere)))
+        let here = if bound.is_unspecified() { HERE } else { bound };
+        // What it gets back if there is no memory for its connect.
+        let (claim, before) = match replace(place, Place::Nowhere) {
+            Place::Has(claim) => (claim, None),
+            before @ (Place::Nowhere | Place::Had(_)) => {
+                let ours = must(Ours::new(here).ok(), "a socket is at one of ours");
+                let claim = self.claims(at, (Host::One(ours), Which::AnyOf(FREE)));
+                match claim {
+                    Ok(Ok(claim)) => (claim, Some(before)),
+                    Ok(Err(NoPort::Taken | NoPort::NoneLeft)) => {
+                        *place = before;
+                        return Err(Errno::EADDRNOTAVAIL.into());
+                    }
+                    Err(why) => {
+                        *place = before;
+                        return Err(why.into());
+                    }
+                }
             }
-            None => match replace(place, Place::Nowhere) {
-                Place::Has(claim) => (claim, None),
-                Place::Nowhere | Place::Had(_) => stop("it has a port"),
-            },
         };
-        let mut from = claim.end();
-        if from.ip.is_unspecified() {
-            from.ip = HERE
-        }
+        let port_here = claim.end().port;
+        let from = End {
+            ip: here,
+            port: port_here,
+        };
         let who = Who {
             from,
             to: End {
@@ -671,16 +685,21 @@ impl<S: Sys> Socket<S> {
         );
         match came {
             Ok(stands) => {
-                *is = Is::Connects { stands, who, claim };
+                *is = Is::Connects {
+                    stands,
+                    who,
+                    claim,
+                    bound,
+                };
                 Ok(Step::HasBegun)
             }
             Err(No::NobodyListens) if if_long == IfItTakesLong::SaysSo => {
-                *is = Is::Refused(Place::is_refused(claim, from, at));
+                *is = Is::Refused(Place::is_refused(claim, Had { bound, from }, at));
                 Ok(Step::HasBegun)
             }
             Err(No::NobodyListens) => {
                 self.face.is_new_again(at);
-                *is = Is::Free(Place::is_refused(claim, from, at));
+                *is = Is::Free(Place::is_refused(claim, Had { bound, from }, at));
                 Err(Errno::ECONNREFUSED.into())
             }
             Err(No::OutOfMemory(why)) => {
