@@ -18,7 +18,7 @@
 //! | somebody polls an eventfd, beside a reader, a writer and a kill (`SLICE5.md` 5.6) | `counters.rs` |
 //! | a timerfd that rings, beside whoever reads it, sets it or closes it (`SLICE5.md` 5.8) | `bells.rs` |
 //! | a thread sleeps at a signalfd, beside a signal, a new set and somebody who takes it (`SLICE5.md` 5.9) | `signalfds.rs` |
-//! | who writes to a file and who runs it, beside a fork and an end (#5819, 6.4) | `at_files.rs` |
+//! | who writes to a file and who runs it, beside the end of another one (#5819, 6.4) | `at_files.rs` |
 //! | the locks of flock(2), beside a change, a close, a kill and a second thread (#5819, 6.7) | `file_locks.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
