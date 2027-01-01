@@ -3,6 +3,8 @@
 //! Each process has two, and they go with it. Time only comes there while one of its threads works, so no alarm of the machine rings for it by
 //! itself. Whoever enrols here has to see to it that somebody [looks](Gate::has_used). That's why there is no other way to enrol than
 //! [`Gate::enrol_for`], which says so.
+#[cfg(carrick_planted)]
+use super::wrong;
 use super::{At, Drain, Gate, Level, Node, Observer, Platform, State, Ticks, TimerL, Waits};
 use core::{cmp::Ordering, fmt};
 
@@ -96,6 +98,18 @@ impl<P: Platform> Meters<P> {
     pub fn has_used<H: Level>(&self, at: &mut At<'_, H>, used: Ticks) -> Option<AskFor> {
         self.hold_raw(at, |w, at| {
             w.state.0 = used;
+            #[cfg(carrick_planted)]
+            // SAFETY: as below.
+            let finds_somebody =
+                (w.queue.first()).is_some_and(|first| unsafe { first.waiter().1.when } <= used);
+            #[cfg(carrick_planted)]
+            if wrong!(ARingForNobodyNamesNoNext) && !finds_somebody {
+                return None;
+            }
+            #[cfg(carrick_planted)]
+            if wrong!(ARingForNobodyIsRungAgain) && !finds_somebody {
+                return Some(AskFor(used));
+            }
             w.settle(&self.shared, at);
             let first = w.queue.first()?;
             // SAFETY: we hold the lock, and it is in our queue.

@@ -140,6 +140,15 @@ pub enum Of {
     Readers,
     Writers,
 }
+impl Of {
+    /// The other side.
+    pub(crate) fn others(self) -> Of {
+        match self {
+            Of::Readers => Of::Writers,
+            Of::Writers => Of::Readers,
+        }
+    }
+}
 /// The pages, and who may look at them. Whoever has one of its two lines is the first there, and the only one of its side who sleeps to read or write.
 pub struct Half<S: Sys> {
     /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Shows::sleeps`].
