@@ -144,14 +144,14 @@ pub struct Shows {
 - an address beside the one for all addresses,
 - the same port in the other family.
 
-These are data and no callback, because the table looks at them under its lock. **A claim is good if both sides let it pass,** the one that is there and the one that comes. So each personality gets its own rule, and neither knows the other's. `listen` asks again in the same way, because Linux lets two sockets share an address with `SO_REUSEADDR` until one of them listens *(asked once)*.
+These are data and no callback, because the table looks at them under its lock. **A claim is good if both sides let it pass,** the one that is there and the one that comes. So each personality gets its own rule, and neither knows the other's. `listen` asks again, but only those that listen already, because Linux lets two sockets share an address with `SO_REUSEADDR` until one of them listens *(asked once)*. Two that listen never have the very same address, whatever both let pass. A claim for `::` also says whether it takes IPv4: only then does it meet claims of the other family.
 
 - **The table has numbers, not lists:** for each port, and for each address there, how many claims let what pass, and the one that listens. So a hold takes the same few steps with one claim and with ten thousand.
 - **Who counts at a port:** whoever is bound there, whoever listens, and each accepted connection until its socket closes. Linux refuses a second `bind` while such a connection lives, unless `SO_REUSEADDR` is set *(asked once)*.
 - **A claim is given back by the close itself, and never by a reference that goes.** Otherwise a connect on another CPU, which still looks at the listener, would keep the port for a moment, and the next `bind` would fail now and then.
 - **A closed port is free at once.** Linux blocks it for a while if the server closed first *(asked once)*, against packets that come late. Here none can. Windows asks for the same. A difference for `docs/linux.md`.
 - **Each connection has a port of its own at the side that connects.** So a network has about 28,000 at a time with Linux's range. Linux gives one port to two connections if they go to different places. A difference for `docs/linux.md`, until somebody needs more.
-- **Port 0** and a connect without a port get the next free one of the personality's range. The search goes on from the last one, in portions, and its last step and the claim are one hold. After one full round it says "no port left".
+- **Port 0** and a connect without a port get the next free one of the personality's range. The table knows its rows of taken ports. So the search is two looks at most, from behind the last port found to the end of the range and then from its beginning, and both are in one hold with the claim. "No port left" is true at that moment.
 - **A connect looks for the very address first,** and then for the listener for all addresses.
 
 **Addresses.** One type with two kinds, IPv4 and IPv6, from the first day. All of `127.0.0.0/8` is ours, and `::1`. A connect to `0.0.0.0` goes to `127.0.0.1` *(asked once)*. Everything else is "not an address of ours". Linux says EADDRNOTAVAIL for `bind`, and ENETUNREACH for `connect` in a container without a network *(asked once)*. Slice 8 changes that.
@@ -223,7 +223,34 @@ The switches `sockets` and `internet` are there already. `carrick-net` is the fi
 - A port after the server has closed first. Here it's a difference on purpose (section 7).
 - When a connect at a full queue gives up by itself. tcp(7) has a time for that, about two minutes. We wait for ever, or until the program's own limit: a difference for `docs/linux.md`, until something needs it.
 
-**Which calls real programs make** is being traced. From the census it's known that Node and Go use `accept4`, `getsockname`, `getpeername`, `SO_ERROR`, the five options above that are remembered or set, and `somaxconn`. The trace can add lines to N5 and N6, and changes nothing below them.
+### What five real servers ask for
+
+Traced in Docker with official images pinned by digest (`nginx:1.27`, `redis:7.4`, `python:3.13`, `golang:1.24`, `node:22`), client and server on one machine over `127.0.0.1` and `::1` only (`strace -f -c` and `-s 256` on Linux 6.12 x86-64; script and full output in [#5840](https://github.com/carrick-sh/carrick/issues/5840#issuecomment-8272952402)). Each "tried" refusal below was verified in Docker with `--security-opt seccomp=...` (or an empty `tmpfs` over `/proc/sys/net/core`). Calls and files that none of the five asked for (such as `/proc/net/*`, `AF_NETLINK`, legacy `accept`, `sendmmsg`, `recvmmsg`, `sendfile`) are left out.
+
+| Call, option or file | Flags / values | Family | Cases | Piece |
+|---|---|---|---|---|
+| `socket` | `SOCK_STREAM`, optional `SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_IP`/`IPPROTO_TCP` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `socket` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_MPTCP` | `AF_INET`, `AF_INET6` | go | **says no** (`EPROTONOSUPPORT`; Go probes once at startup and falls back to TCP; tried) |
+| `socket` + `connect` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `/var/run/nscd/socket` | `AF_UNIX` | nginx+curl, python | **says no** (`EAFNOSUPPORT`; glibc falls back to `/etc/nsswitch.conf` and `/etc/hosts`; tried) |
+| `socketpair`, `sendmsg`, `recvmsg`, `ioctl(FIOASYNC)`, `fcntl(F_SETOWN)` | `SOCK_STREAM`, `0` (nginx master/worker channel) | `AF_UNIX` | nginx+curl | **needed by nginx as it comes** (`socketpair` refused with `EAFNOSUPPORT`: `master_process on` serves nothing, `master_process off` serves 200; tried) |
+| `bind` | `127.0.0.1` / `::1`, fixed port or `0` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `listen` | backlog `5`, `511`, `4096` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `accept4` | `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, both; addr or `NULL` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `connect` | `0`, `EINPROGRESS`, `ECONNREFUSED` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `getsockname`, `getpeername` | – | `AF_INET` / `AF_INET6` | nginx+curl, python, go, node (`getpeername`: nginx+curl, go) | **N5** / **N8** |
+| `getsockopt` | `SOL_SOCKET`, `SO_ERROR` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node | **N5** |
+| `setsockopt` | `SOL_SOCKET`, `SO_REUSEADDR` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `setsockopt` | `SOL_TCP`, `TCP_NODELAY` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N6** |
+| `setsockopt` | `SOL_SOCKET`, `SO_KEEPALIVE` (`[1]`), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node (`TCP_KEEPCNT`: redis, go, node) | **N6** |
+| `setsockopt` | `SOL_IPV6`, `IPV6_V6ONLY` (`[1]` and `[0]`) | `AF_INET6` | nginx+curl, redis, go, node | **N8** |
+| `sendto`, `recvfrom` | `0` or `MSG_NOSIGNAL`, `addr=NULL` | `AF_INET`, `AF_INET6` | nginx+curl, redis, python (`MSG_NOSIGNAL`: nginx+curl) | **N5** |
+| `read`, `write`, `writev` | stream I/O directly (`go` and `node` use no `sendto`/`recvfrom`) | `AF_INET`, `AF_INET6` | all 5 (`writev`: nginx, node) | **N5** |
+| `shutdown` | `SHUT_WR` | `AF_INET`, `AF_INET6` | python | **N5** |
+| `ioctl` | `FIONBIO`, `FIOCLEX` | `AF_INET`, `AF_INET6` | nginx+curl, node (`FIONBIO`); python (`FIOCLEX`) | **N5** |
+| `fcntl` | `F_GETFD`, `F_SETFD FD_CLOEXEC`, `F_GETFL`, `F_SETFL O_NONBLOCK`, `F_DUPFD` | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `poll`, `epoll_*` | `POLLIN`/`OUT`/`ERR`/`HUP`; `EPOLLIN`/`OUT`/`RDHUP`/`ET` | `AF_INET`, `AF_INET6` | all 5 (Go and Node use `epoll` and never `poll`) | **N6** |
+| `/proc/sys/net/core/somaxconn` | default listen backlog (`4096`) | – | redis, go | **N5** (if missing: both Go and Redis still serve cleanly; tried) |
+| `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/resolv.conf`, `/etc/host.conf` | local name resolution | – | nginx+curl, python, node | container image (Go skips them for numeric `127.0.0.1`/`::1`) |
 
 ## 10. The models, before any code
 
@@ -263,7 +290,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N2. Done when** two toy programs send both ways at once, more than fits; each way to end or break says the right word at each side; 2,000 rounds leave as much as 1,000; and memory may be missing at each place. *Planted:* a close that doesn't look for unread bytes; a write that doesn't see that the reader has gone; a break that reaches one direction only; a `shutdown` without the turn; an end that turns into a break, because the writer says "broken" in both directions; a page that isn't counted; a close that ends the connection under somebody who sleeps there; room that shows too late for a writer that sleeps.
 
-**N3. Done when** every pair of claims gives the same answer in both orders; the last free port is found, and one more says so; and the hold is at most 6,000 steps with every port taken. *Planted:* only one side is asked; the last look keeps the port; the search stops before its round is over; the listener for all addresses comes before the very one.
+**N3. Done when** every pair of claims gives the same answer in both orders; the last free port is found, and one more says so; and the hold is at most 6,000 steps with every port taken. *Planted:* only one side is asked; the last look keeps the port; the search stops at the last port of the range; the listener for all addresses comes before the very one.
 
 **N4. Done when** the toy programs meet, also with a queue for one and many at the door; a listener with a full queue ends in portions; and a kill at every step leaves nothing behind. *Planted:* an accept that lets nobody in; a client that hears of its connection too late; a listener that takes one more after its end; a client that gave up and is still accepted as if it waited; a client at the door that hears a break; the rest of a queue is forgotten; a full queue that refuses whoever wanted to wait.
 
