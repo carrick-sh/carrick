@@ -180,6 +180,7 @@ These are data and no callback, because the table looks at them under its lock. 
 | A socket, a way, a listener | the container of the program that made it. They are small, so they share a `Purse` | the files that a program may have open |
 | A connection that nobody has accepted | whoever connected | the queue: as `listen` says, at most 4,096. Linux takes one more than it says *(`tcp_backlog`)*, and that one is Linux's to add |
 | Those at the door | whoever connected | each is an open socket of its own program |
+| Files on their way between Unix sockets (N5b) | the container of the program that sent them: each of them, and its place in the list | so many for a container, set with N5b and from its first version on. One more is `ETOOMANYREFS` |
 | Ports | nobody | 65,535 for an address, and for port 0 the range: 32768 to 60999 on Linux *(asked once)*, 49152 to 65535 on Windows *(Windows)* |
 
 No hold takes more than 6,000 steps: 64 watchers, 16 of a queue that ends, or 64 ports of a search in one.
@@ -281,7 +282,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 | **N3** | Addresses and the table of ports | – |
 | **N4** | Listeners: queue, door, connect, accept | N2, N3 |
 | **N5** | Linux's calls over IPv4, sleeping or not, with `SO_REUSEADDR`, `SO_ERROR` and `SO_LINGER` | N4, N0 |
-| **N5b** | `socketpair(AF_UNIX, SOCK_STREAM)`, with what nginx's master and workers do with it | N5 |
+| **N5b** | `socketpair(AF_UNIX, SOCK_STREAM)`, with what nginx's master and workers do with it. nginx itself serves once N6 is there | N5 |
 | **N6** | `poll` and `epoll`, the other options, peeking, `sendmsg` and `recvmsg` | N5 |
 | **N7** | A stream as the second user of operations that end later | N4 |
 | **N8** | IPv6: `::1`, and `::` for both families | N5 |
@@ -299,7 +300,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds`, `tcp_connects` and `tcp_sleepers` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
 
-**N5b. Done when** nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker; its own records agree on both CPUs; and 2,000 pairs with a descriptor on its way leave as much as 1,000. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; SIGIO for whoever reads. Section 13 has the page.
+**N5b. Done when,** in two steps. After N5: `unix_pair` and `unix_rights` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
 
 **N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
 
@@ -357,13 +358,16 @@ Traced with `bpftrace` in Docker, with `nginx:1.27` on Linux 6.12 on x86-64: sta
 | No bytes, only a descriptor | 0, and nothing arrives |
 | 253 in one message, and 254 | Yes, and EINVAL. One that isn't open: EBADF, and nothing is sent |
 | An end closes with something unread | The other one reads ECONNRESET once, and then the end |
-| SIGIO at an end | For each write of the other side and for its close. Not for what its owner reads or writes, or for what the other side reads |
+| SIGIO at an end | For each write of the other side, for its `shutdown` and for its close. Not for what its owner reads or writes. For what the other side reads only if somebody here had found no room before |
+| A message of 1,000,000 bytes with a descriptor, which goes in over several turns | The first read brings the descriptor and ends after the part that came with it. The next ones have none |
+| Room for one of three descriptors | That one comes, the others are closed, and `MSG_CTRUNC` says so |
+| `MSG_PEEK` | Gives a descriptor too, and the next read gives it again |
 
 ### What we do with a descriptor on its way
 
 **The file belongs to the bytes that it came with.** It stands in a short list beside that half of the way, with its place in the stream, and keeps the open file as a table would. The list has a short lock of its own. The turn of the half can't guard it, because an end that goes can't sleep, and so can't take a turn.
 
-1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again.
+1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again. They do the same if not one byte found room or could be read from the program's memory: then nothing was sent, and the numbers below go back too.
 2. **Somebody reads:** in their turn they take out what belongs to the bytes that they read. It goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
 3. **The reader's end goes:** it says so at its face first, and then takes the files out, a few at a time. The thread that runs finishes that, as for a listener's clients.
 4. **The writer's end goes:** nothing changes for what is on its way.
@@ -375,7 +379,7 @@ The sender and a reader's end that goes meet at the same face, so whoever comes 
 - An end that has other ends on their way to it can't be sent.
 - Nobody can send an end to one that is on its way itself. So nobody can send an end to itself.
 
-So ends never lie more than one deep, and a ring would need two. Every other kind of file holds no files, and may always be sent.
+So ends never lie more than one deep, and a ring would need two. Every other kind of file holds no files, and may always be sent. A test holds that for each kind, above all for an `epoll` set: it may watch an end, and never keeps it open.
 
 **One number at each end is enough for both rules.** An end is free, or so many are on their way to it, or it is on its way itself, so many times. It is never two of these at once. Whoever sends first says at the receiving end "one more is on its way to you", and then at each end in the message "you are on your way". Each is a short hold of that end alone. If one of them can't, those before it take back what they said. So no lock sees two pairs. Of two sends at once that would make a ring at most one gets through, and sometimes none.
 
@@ -387,6 +391,6 @@ The core's half of a way learns one thing: something may stand beside its bytes,
 
 ### To settle before the code
 
-1. **The model comes first:** two sends that would make a ring together, a send beside a reader's end that goes, and a read beside both.
+1. **The model comes first:** two sends that would make a ring together, a send beside a reader's end that goes, a send that finds no room, and a read beside all of them.
 2. **Who waits if a file's close has to ask the host?** It should be the same as at the end of a program.
-3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once. Also: a message that is longer than the room goes in over several turns. Does a read end after all of it, or after the part that came with the descriptor?
+3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once. The last rows of the table come from a second reader's questions, on the same Linux 6.12.
