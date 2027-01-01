@@ -24,8 +24,9 @@ use super::{
     QueueSays, Shows, Waits, wrong,
 };
 use carrick_kernel::{
-    Board, LosesMany, Parted,
+    Board,
     lookout::{There, Times},
+    parts::{Ends, Portions},
 };
 use carrick_mem::{Map, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
@@ -250,18 +251,11 @@ pub struct Listener<S: Sys> {
     itself: Ref<Purse<S>>,
     _share: Share<S>,
 }
-pub type Its<S> = Ref<Parted<Listener<S>, S>>;
+pub type Its<S> = Ref<Portions<Listener<S>, S>>;
 pub type Net<S> = Network<Its<S>, S>;
 pub type ItsClaim<S> = Claim<Its<S>, S>;
-impl<S: Sys> Pooled for Listener<S> {
-    fn last(&mut self, at: &mut At<'_, Drain>) {
-        let is_empty = self.queue.with(at, |it, _| {
-            it.queue.first().is_none() && it.door.first().is_none()
-        });
-        check(is_empty, "a client is neither accepted nor told of the end")
-    }
-}
-impl<S: Sys> LosesMany for Listener<S> {
+impl<S: Sys> Ends<S> for Listener<S> {
+    /// It ends once: see [`Listening::ends`].
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
         for _ in 0..A_FEW {
             let out = self.queue.with(at, |it, _| {
@@ -405,7 +399,7 @@ pub enum CantListen {
 }
 /// Where all listeners come from.
 pub struct Listeners<S: Sys> {
-    all: Pool<Parted<Listener<S>, S>>,
+    all: Pool<Portions<Listener<S>, S>>,
     handles: Pool<Listening<S>>,
 }
 impl<S: Sys> Default for Listeners<S> {
@@ -450,7 +444,7 @@ impl<S: Sys> Listeners<S> {
         by: By<'_, S>,
     ) -> Result<Ref<Listening<S>>, TakeError> {
         const fn len<S: Sys>() -> usize {
-            size_of::<Parted<Listener<S>, S>>().wrapping_add(size_of::<Listening<S>>())
+            size_of::<Portions<Listener<S>, S>>().wrapping_add(size_of::<Listening<S>>())
         }
         let queue = Queue {
             queue: Map::new(),
@@ -469,7 +463,7 @@ impl<S: Sys> Listeners<S> {
             itself: by.itself.clone(),
             _share: Purse::also(by.itself, len::<S>()),
         };
-        let its = Ref::new(at, &self.all, Parted::new(listener))?;
+        let its = Ref::new(at, &self.all, Portions::new(listener))?;
         let claim = Locked::new(Holds(None));
         Ref::new(at, &self.handles, Listening { its, claim })
     }
@@ -578,7 +572,7 @@ impl<S: Sys> Listening<S> {
         if !wrong!(AListenerHasAFaceOfItsOwn) {
             self.its.face.hears_of_a_stop(at, says)
         }
-        Parted::loses_all(&self.its, at)
+        Portions::ends(self.its.clone(), at)
     }
     /// For a test: does its face say what the queue has? The kernel that ships hasn't got this.
     #[cfg(not(target_os = "none"))]

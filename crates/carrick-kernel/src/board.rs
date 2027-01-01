@@ -6,11 +6,10 @@
 //! drain point nobody may pause ([`changes_at_a_drain`](Board::changes_at_a_drain)). There the running thread goes on before its call goes back, as with
 //! all that it has let go.
 //!
-//! **Two threads may change one board at a drain point.** Only one of them has the rest then: see `parts.rs`.
+//! **Two threads may change one board at a drain point.** Only one of them has the rest then: see `rest.rs`.
 use crate::{
     AllIdle, Finding,
-    lookout::{InParts, goes_on_later},
-    parts::Rest,
+    rest::{HasARest, Rest},
 };
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{
@@ -33,7 +32,7 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
     pub fn new(says: T) -> Self {
         Board {
             says: Gate::new(says),
-            rest: Rest::of::<Self>(),
+            rest: Rest::of::<(), Self>(),
         }
     }
     pub fn reads<H: Level>(&self, at: &mut At<'_, H>) -> T {
@@ -54,9 +53,8 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
     /// The same for whoever can't pause. The running thread [finishes](crate::finishes) it.
     pub fn changes_at_a_drain(this: &Ref<Self>, at: &mut At<'_, Drain>, f: impl FnOnce(&mut T)) {
         let left = this.says.changes_at_a_drain(at, f);
-        if left != Left::Nobody && this.rest.is_mine(at) {
-            // SAFETY: it has just been on nobody's way.
-            unsafe { goes_on_later(this.clone(), at) }
+        if left != Left::Nobody {
+            Rest::is_left(this, at)
         }
     }
     /// Sleeps until `want` is there. It may be gone again by the time that this returns.
@@ -95,10 +93,12 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
         idle.look(&self.says, node)
     }
 }
-impl<T: OnlyLooks + Sync, S: Sys> InParts<S> for Board<T, S> {
-    const REST: usize = offset_of!(Self, rest).wrapping_add(offset_of!(Rest<S>, next));
-    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
-        let looks = |at: &mut At<'_, Drain>| self.says.looks_on(at) != Left::Nobody;
-        self.rest.does_a_part(at, looks)
+impl<T: OnlyLooks + Sync, S: Sys> HasARest<(), S> for Board<T, S> {
+    const PLACE: usize = offset_of!(Self, rest);
+    fn rest(&self) -> &Rest<S> {
+        &self.rest
+    }
+    fn looks_on(&self, at: &mut At<'_, Drain>) -> bool {
+        self.says.looks_on(at) != Left::Nobody
     }
 }

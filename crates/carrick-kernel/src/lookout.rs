@@ -581,27 +581,22 @@ pub(crate) fn ends_in_parts<T: InParts<S>, S: Sys>(this: Ref<T>, at: &mut At<'_,
     while wrong!(AnEndIsOnePart) && has_more {
         has_more = this.loses_a_few(at)
     }
-    if !has_more {
-        return;
+    if has_more {
+        ends_later(this)
     }
-    // SAFETY: there is one end, and it's on no list between its parts.
-    unsafe { goes_on_later(this, at) }
 }
-/// The running thread goes on with this before its call goes back, and before it sleeps.
-///
-/// # Safety
-/// It's on no list: nobody has called this since the last part began.
-pub(crate) unsafe fn goes_on_later<T: InParts<S>, S: Sys>(this: Ref<T>, _: &mut At<'_, Drain>) {
+/// The same, but the first part too comes only as the running thread finishes that.
+pub(crate) fn ends_later<T: InParts<S>, S: Sys>(this: Ref<T>) {
     let raw = Keep::into_raw(this);
     // SAFETY: `into_raw` has kept the count, so the object is there until `goes_on` takes that. The whole object's pointer, moved to the
     // field.
     let errand = unsafe { raw.byte_add(T::REST).cast() };
-    // SAFETY: the caller's. It's valid until it runs, as above.
+    // SAFETY: there is one end, and it's on no list between its parts. It's valid until it runs, as above.
     unsafe { S::drain_list(|list| list.push_rest(errand)) }
 }
 /// The next part.
 pub(crate) fn goes_on<T: InParts<S>, S: Sys>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
-    // SAFETY: only `goes_on_later` pushes it, with a pointer from `into_raw` that has moved to this field, and this is called once for each
+    // SAFETY: only `ends_later` pushes it, with a pointer from `into_raw` that has moved to this field, and this is called once for each
     // push.
     let this: Ref<T> = unsafe { Keep::from_raw(errand.byte_sub(T::REST).cast()) };
     if !wrong!(APartForgetsTheOthers) {

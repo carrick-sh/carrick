@@ -1,0 +1,39 @@
+{
+  "program": "devices",
+  "arch": "aarch64",
+  "program_sha256": "4024d81fe04fcd076291c19df134f140daabb372a340bd9d69860fc72174b671",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2902,
+  "stdout_sha256": "5a7cbc03f85b5ccfa0b41ccafecd4c5d5a43113031de9ca6a225477192d06f78",
+  "stdout": "/dev/null:\n  its kind 2\n  who may do what 438\n  its major number 1\n  its minor number 3\n  its size 0\n  it reads 0\n  and that's all zeros 0\n  nothing of it was written 1\n  a read to nowhere 0\n  it takes 64\n  a write from nowhere 8\n  a write of nothing 0\n  seek to 7 0\n  where it is then 0\n  seek from its end 0\n  a read at 100 0\n  another size -22\n  it's a terminal -25\n  to map it -19\n  O_WRONLY and O_TRUNC 1\n  O_WRONLY and O_APPEND 1\n  O_CREAT and O_RDWR 1\n  O_CREAT and O_EXCL -17\n  O_DIRECTORY -20\n/dev/zero:\n  its kind 2\n  who may do what 438\n  its major number 1\n  its minor number 5\n  its size 0\n  it reads 64\n  and that's all zeros 1\n  nothing of it was written 0\n  a read to nowhere -14\n  it takes 64\n  a write from nowhere 8\n  a write of nothing 0\n  seek to 7 0\n  where it is then 0\n  seek from its end 0\n  a read at 100 4\n  another size -22\n  it's a terminal -25\n  to map it 0\n  O_WRONLY and O_TRUNC 1\n  O_WRONLY and O_APPEND 1\n  O_CREAT and O_RDWR 1\n  O_CREAT and O_EXCL -17\n  O_DIRECTORY -20\n/dev/full:\n  its kind 2\n  who may do what 438\n  its major number 1\n  its minor number 7\n  its size 0\n  it reads 64\n  and that's all zeros 1\n  nothing of it was written 0\n  a read to nowhere -14\n  it takes -28\n  a write from nowhere -28\n  a write of nothing -28\n  seek to 7 0\n  where it is then 0\n  seek from its end 0\n  a read at 100 4\n  another size -22\n  it's a terminal -25\n  to map it -19\n  O_WRONLY and O_TRUNC 1\n  O_WRONLY and O_APPEND 1\n  O_CREAT and O_RDWR 1\n  O_CREAT and O_EXCL -17\n  O_DIRECTORY -20\n/dev/random:\n  its kind 2\n  who may do what 438\n  its major number 1\n  its minor number 8\n  its size 0\n  it reads 64\n  and that's all zeros 0\n  nothing of it was written 0\n  a read to nowhere -14\n  it takes 64\n  a write from nowhere -14\n  a write of nothing 0\n  seek to 7 0\n  where it is then 0\n  seek from its end 0\n  a read at 100 4\n  another size -22\n  it's a terminal -22\n  to map it -19\n  O_WRONLY and O_TRUNC 1\n  O_WRONLY and O_APPEND 1\n  O_CREAT and O_RDWR 1\n  O_CREAT and O_EXCL -17\n  O_DIRECTORY -20\n/dev/urandom:\n  its kind 2\n  who may do what 438\n  its major number 1\n  its minor number 9\n  its size 0\n  it reads 64\n  and that's all zeros 0\n  nothing of it was written 0\n  a read to nowhere -14\n  it takes 64\n  a write from nowhere -14\n  a write of nothing 0\n  seek to 7 0\n  where it is then 0\n  seek from its end 0\n  a read at 100 4\n  another size -22\n  it's a terminal -22\n  to map it -19\n  O_WRONLY and O_TRUNC 1\n  O_WRONLY and O_APPEND 1\n  O_CREAT and O_RDWR 1\n  O_CREAT and O_EXCL -17\n  O_DIRECTORY -20\nmknod:\n  a zero in /dev 0\n  it opens 1\n  the same in /a 0\n  it opens -13\n  only its path 1\n  its minor number 5\n  a device that nobody has, in /a 0\n  it opens -13\n  a name that is taken -17\n  a plain file 0\n  no kind is a plain file too 0\n  it opens 1\n  a folder -1\n  a link -22\n  a kind that there isn't -22\n  in a folder that isn't there -2\n  the one in /dev goes 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "871cf6db0566fd2ac37c52917458c276fad7b76ea09ad0888566ae0a48c9f255",
+    "noticed": [
+      29,
+      33,
+      35,
+      46,
+      56,
+      57,
+      62,
+      63,
+      64,
+      67,
+      79,
+      215,
+      222
+    ],
+    "unnoticed": []
+  }
+}

@@ -279,6 +279,12 @@ impl<S: Sys> Purse<S> {
             has_a_limit: true,
         })
     }
+    /// So many of those that have a limit.
+    ///
+    /// Bare: a count of whatever they are.
+    pub fn many(&self) -> u64 {
+        self.many.load(Relaxed)
+    }
     /// The same for something that something else limits.
     ///
     /// Bare: a count of bytes.
