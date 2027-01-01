@@ -568,6 +568,16 @@ impl<S: Sys> Listening<S> {
         let ended = self.claim.with(at, |its, _| its.comes(claim));
         Ok(match ended {
             None => Began::Listens,
+            #[cfg(carrick_planted)]
+            Some((How::Stops, mut claim))
+                if wrong!(AnEarlyStopForgetsWhoComesNow)
+                    && self.its.queue.with(at, |it, _| it.queue.first().is_none()) =>
+            {
+                drop(claim.stops(at));
+                let says = self.its.queue.with(at, |it, _| it.says());
+                face.hears_of_a_stop(&mut at.lend(), says);
+                Began::Stopped(claim)
+            }
             Some((How::Stops, claim)) => Began::Stopped(self.stops_with(at, claim)),
             Some((How::Closes, claim)) => {
                 self.closes_with(&mut at.lend(), claim);
@@ -689,6 +699,10 @@ impl<S: Sys> Listening<S> {
             it.is = Is::Over;
             if !wrong!(TheEndIsNoNews) {
                 it.counts.came.once_more()
+            }
+            if wrong!(TheEndOfAQueueIsNoChange) {
+                let (somebody, counts) = (There::Nothing, it.counts);
+                return QueueSays { somebody, counts };
             }
             it.says()
         });

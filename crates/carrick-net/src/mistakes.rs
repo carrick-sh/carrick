@@ -232,6 +232,16 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_begins_again::ships::a_stop_beside_the_first_listen" says "a stop came early, and it listens on",
         "carrick-net a_listener_begins_again::many::a_close_beside_the_first_listen" says "a thread sleeps for ever",
         "carrick-net a_listener_begins_again::ships::a_close_beside_the_first_listen" says "a thread sleeps for ever"];
+    /// An accept has just taken one and let in the next one, and the server stops. The accept tells the face last, and the socket says for ever that somebody
+    /// is there.
+    TheEndOfAQueueIsNoChange => [
+        "carrick-net a_listener_begins_again::many::an_accept_lets_one_in_beside_a_stop" says "it has stopped, and an accept says that somebody is there",
+        "carrick-net a_listener_begins_again::ships::an_accept_lets_one_in_beside_a_stop" says "it has stopped, and an accept says that somebody is there"];
+    /// A server stops before its `listen` has returned. That one looks whether anybody is there, and then leaves the table. Nobody tells a client that came
+    /// in between.
+    AnEarlyStopForgetsWhoComesNow => [
+        "carrick-net a_listener_begins_again::many::a_client_and_a_stop_beside_the_first_listen" says "nobody has told a client of the end",
+        "carrick-net a_listener_begins_again::ships::a_client_and_a_stop_beside_the_first_listen" says "nobody has told a client of the end"];
     /// A thread accepts in the middle of a `listen`. It looks again and again, and sleeps only once that has gone on.
     AnAcceptWaitsBeforeTheListen => [
         "carrick-net a_listener_begins_again::many::a_close_beside_the_first_listen" says "Model exceeded maximum number of branches",
