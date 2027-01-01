@@ -231,8 +231,8 @@ impl<S: Sys> File<S> {
     fn mapped(&self) -> Mapped {
         match &self.has {
             Inside::Bytes(data) => match data.is_mapped() {
-                Maps::Somebody => Mapped::Yes,
-                Maps::Nobody => Mapped::No,
+                Maps::Somebody if !wrong!(ALookSeesNoMapping) => Mapped::Yes,
+                Maps::Somebody | Maps::Nobody => Mapped::No,
             },
             Inside::Way(_) | Inside::Nothing => Mapped::No,
         }

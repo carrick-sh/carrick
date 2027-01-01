@@ -277,9 +277,13 @@ fn nobody_changes_an_empty_layer() {
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
             file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
             file.change(cx.at, by, until, &mut |_, _| Ok(Change::default())),
-            file.cut(cx.at, by, (0, NewTimes::default()), until, &mut |_, _| {
-                Ok(())
-            }),
+            file.cut(
+                cx.at,
+                by,
+                (0, &NewTimes::default),
+                until,
+                &mut |_, _| Ok(()),
+            ),
             (file.object(cx.at, by, MayWrite::Yes, until)).map(drop),
         ];
         for (which, end) in all.into_iter().enumerate() {

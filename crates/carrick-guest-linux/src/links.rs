@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_files::{Kind, Made, Name, NewKind, NewTimes, Stamps};
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Errno, FileKind, LinkFlags, Mode, RelativeTo};
+use carrick_linux_abi::{Device, Errno, FileKind, LinkFlags, Mode, RelativeTo};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 
@@ -58,7 +58,8 @@ fn leads<S: Sys>(
 ) -> Result<(), Early> {
     let (folder, name) = free_name(cx, me, (to, path))?;
     let mode = Mode(0o777).of_a(FileKind::Link);
-    match make(cx, me, (&folder, name), (NewKind::Link(way.names()), mode))? {
+    let new = (NewKind::Link(way.names()), mode, Device::NONE);
+    match make(cx, me, (&folder, name), new)? {
         Made::New(_) => Ok(()),
         Made::There(_) => Err(Errno::EEXIST.into()),
     }

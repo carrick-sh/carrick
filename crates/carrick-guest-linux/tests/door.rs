@@ -137,13 +137,13 @@ const SLICE: [&str; 18] = [
      epoll_ctl epoll_wait epoll_pwait epoll_pwait2 alarm setitimer getitimer timerfd_create \
      timerfd_settime timerfd_gettime times signalfd signalfd4 pidfd_open pidfd_send_signal",
     // Slice 6: names, and what is known of a file. `sync` and the lists are what `tar` and `cp` ask beside that (#5819, 6.4).
-    "creat mkdir mkdirat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
+    "creat mkdir mkdirat mknod mknodat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
      futimesat utimensat sync listxattr llistxattr flistxattr",
     // Slice 6: links, and more than one name (#5819, 6.5).
     "symlink symlinkat link linkat",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 32] = [
+const ONLY_X86: [&str; 33] = [
     "access",
     "alarm",
     "arch_prctl",
@@ -161,6 +161,7 @@ const ONLY_X86: [&str; 32] = [
     "link",
     "lstat",
     "mkdir",
+    "mknod",
     "open",
     "pause",
     "pipe",

@@ -1,0 +1,33 @@
+{
+  "program": "shows_mounts",
+  "arch": "aarch64",
+  "program_sha256": "2ce3d9274e3a2dea319cbd2e4496b00768a581d6a6fbf780aabf0b975d0545c8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1408,
+  "stdout_sha256": "1a1fcf467fdd980874f0b4d011f44c7c0b9a60a76dbe5b1d53efde39c2654d8f",
+  "stdout": "/\n  others at the same place 0\n  its device is the one of stat 1\n  options that statfs doesn't have, or only it 0\n  what it shows is from /\n  it's mounted in nothing\n/proc\n  others at the same place 0\n  its device is the one of stat 1\n  options that statfs doesn't have, or only it 0\n  what it shows is from /\n  it's mounted in /\n  kind proc\n/dev\n  others at the same place 0\n  its device is the one of stat 1\n  options that statfs doesn't have, or only it 0\n  what it shows is from /\n  it's mounted in /\n  kind tmpfs\n/dev/shm\n  others at the same place 0\n  its device is the one of stat 1\n  options that statfs doesn't have, or only it 0\n  what it shows is from /\n  it's mounted in /dev\n  kind tmpfs\n  how rw,nosuid,nodev,noexec,relatime\n/a\n  others at the same place 0\n  its device is the one of stat 1\n  options that statfs doesn't have, or only it 0\n  what it shows is from /\n  it's mounted in /\n  kind tmpfs\n  how rw,nosuid,nodev,noexec,relatime\n/a/in\n  others at the same place 0\n  its device is the one of stat 1\n  options that statfs doesn't have, or only it 0\n  what it shows is from /\n  it's mounted in /a\n  kind tmpfs\n  how rw,nosuid,nodev,noexec,relatime\nthe other list:\n  rows with another place or kind 0\n  rows that only one has 0\n  rows that don't end with two zeros 0\n  /proc/mounts is the same 1\n  where it leads self/mounts\nwhat they look like:\n  rights 292\n  size 0\n  rights 292\n  size 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "fa779555aeadd2e664f69f1cf20dddaeb9006c9d65f521caf00620aea73a4e78",
+    "noticed": [
+      43,
+      56,
+      57,
+      63,
+      64,
+      78,
+      79
+    ],
+    "unnoticed": []
+  }
+}

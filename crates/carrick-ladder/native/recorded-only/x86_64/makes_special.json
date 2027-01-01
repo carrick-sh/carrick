@@ -1,0 +1,40 @@
+{
+  "program": "makes_special",
+  "arch": "x86_64",
+  "program_sha256": "b7529dd7bd24c6b1e0a51e1b00f047334a67e829a98518e49594094366d404f7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4153,
+  "stdout_sha256": "e83791564603d8726d3983b59dbdac5967805eeeeef987b561b5f8526ee28484",
+  "stdout": "no kind:\n  mknod 0\n  its kind 8\n  it may 4095\n  its device 0\n  its size 0\n  its links 1\na pipe:\n  mknod 0\n  its kind 1\n  it may 4095\n  its device 0\n  its size 0\n  its links 1\ncharacters:\n  mknod 0\n  its kind 2\n  it may 4095\n  its device 232051413\n  its size 0\n  its links 1\nkind 3:\n  mknod -22\n  nothing is there -2\na folder:\n  mknod -1\n  nothing is there -2\nkind 5:\n  mknod -22\n  nothing is there -2\nblocks:\n  mknod 0\n  its kind 6\n  it may 4095\n  its device 232051413\n  its size 0\n  its links 1\nkind 7:\n  mknod -22\n  nothing is there -2\na file:\n  mknod 0\n  its kind 8\n  it may 4095\n  its device 0\n  its size 0\n  its links 1\nkind 9:\n  mknod -22\n  nothing is there -2\na link:\n  mknod -22\n  nothing is there -2\nkind 11:\n  mknod -22\n  nothing is there -2\na socket:\n  mknod 0\n  its kind 12\n  it may 4095\n  its device 0\n  its size 0\n  its links 1\nkind 13:\n  mknod -22\n  nothing is there -2\nkind 14:\n  mknod -22\n  nothing is there -2\nkind 15:\n  mknod -22\n  nothing is there -2\na pipe, and bits above a mode's 16:\n  mknod 0\n  its kind 1\n  it may 420\n  its device 0\n  its size 0\n  its links 1\na device, and bits above its number's 32:\n  mknod 0\n  its kind 2\n  it may 384\n  its device 232051413\n  its size 0\n  its links 1\na device with the largest number:\n  mknod 0\n  its kind 6\n  it may 384\n  its device 4294967295\n  its size 0\n  its links 1\na device without a number:\n  mknod 0\n  its kind 2\n  it may 384\n  its device 0\n  its size 0\n  its links 1\na umask of 0:\n  mknod 0\n  its kind 1\n  it may 4095\n  its device 0\n  its size 0\n  its links 1\na umask of 027:\n  mknod 0\n  its kind 1\n  it may 4072\n  its device 0\n  its size 0\n  its links 1\na umask of 0777:\n  mknod 0\n  its kind 1\n  it may 3584\n  its device 0\n  its size 0\n  its links 1\nin a folder that gives its group:\n  its group 7\n  it may 420\na new name:\n  a pipe 0\n  a file 0\n  a device 0\n  a folder -1\n  no kind that there is -22\na new name and a slash:\n  a pipe -2\n  a file -2\n  a device -2\n  a folder -1\n  no kind that there is -22\na pipe:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\na pipe and a slash:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\na folder:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\na folder and a slash:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\nthis folder:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\nthe folder above:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\nabove a folder:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\nthe root:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\nin no folder:\n  a pipe -2\n  a file -2\n  a device -2\n  a folder -1\n  no kind that there is -22\nin a pipe:\n  a pipe -20\n  a file -20\n  a device -20\n  a folder -1\n  no kind that there is -22\nno path:\n  a pipe -2\n  a file -2\n  a device -2\n  a folder -1\n  no kind that there is -22\na name that is too long:\n  a pipe -36\n  a file -36\n  a device -36\n  a folder -1\n  no kind that there is -22\na new name in the root:\n  a pipe -30\n  a file -30\n  a device -30\n  a folder -1\n  no kind that there is -22\na folder of the root:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\nwhere a tree begins:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\na new name in /proc:\n  a pipe -2\n  a file -2\n  a device -2\n  a folder -1\n  no kind that there is -22\na file of /proc:\n  a pipe -17\n  a file -17\n  a device -17\n  a folder -1\n  no kind that there is -22\na path from nowhere:\n  a pipe -14\n  a folder -1\n  no kind that there is -22\n  in a folder that isn't open -9\na socket that nobody listens at:\n  to read -6\n  to write -6\n  as a folder -20\n  only its path 1\n  with O_CREAT and O_EXCL -17\na plain file:\n  to read 1\n  to write 1\n  as a folder -20\n  only its path 1\n  with O_CREAT and O_EXCL -17\nwhat the folder's list says they are:\n  a pipe 1\n  characters 2\n  blocks 6\n  a file 8\n  a socket 12\nthe older call:\n  a pipe 0\n  again -17\n  a folder -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "71e8dcee817fec43695c3ede81bd265f0cb5819ec639455db83f4cdddf218e01",
+    "noticed": [
+      1,
+      3,
+      8,
+      80,
+      95,
+      133,
+      217,
+      257,
+      258,
+      259,
+      260,
+      262,
+      263,
+      268
+    ],
+    "unnoticed": []
+  }
+}

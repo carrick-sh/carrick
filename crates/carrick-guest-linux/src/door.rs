@@ -128,6 +128,8 @@ where
         Call::Creat
         | Call::Mkdir
         | Call::Mkdirat
+        | Call::Mknod
+        | Call::Mknodat
         | Call::Rmdir
         | Call::Unlink
         | Call::Unlinkat
@@ -361,6 +363,8 @@ where
         Call::Creat => passed.to(|args| open::creat(cx, me, args)),
         Call::Mkdir => passed.to(|args| names::mkdir(cx, me, args)),
         Call::Mkdirat => passed.to(|args| names::mkdirat(cx, me, args)),
+        Call::Mknod => passed.to(|args| names::mknod(cx, me, args)),
+        Call::Mknodat => passed.to(|args| names::mknodat(cx, me, args)),
         Call::Rmdir => passed.to(|args| names::rmdir(cx, me, args)),
         Call::Unlink => passed.to(|args| names::unlink(cx, me, args)),
         Call::Unlinkat => passed.to(|args| names::unlinkat(cx, me, args)),

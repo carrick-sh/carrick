@@ -17,7 +17,7 @@ use crate::{
 use carrick_files::{Attr, BadName, FileEnd, Kind, Name, Writable};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
-use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo, Umask};
+use carrick_linux_abi::{Errno, FileKind, FileSystemKind, LONGEST_PATH, Mode, RelativeTo, Umask};
 use carrick_mem::{Array, Bytes, NoMemory, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{check, must, stop, wrong};
@@ -136,11 +136,19 @@ pub(crate) enum To<S: Sys> {
     Free(Free<S>),
     Nothing,
 }
+/// Whether a device opens in this mount. Docker mounts each tree in memory so that none does, but for `/dev` itself: mount(2), `MS_NODEV`. `statfs` says so
+/// too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Devices {
+    Open,
+    Never,
+}
 /// Where a path leads. The folder is there, or nobody would have one of these.
 pub(crate) struct Found<S: Sys> {
     pub(crate) to: To<S>,
     /// Whether the target mount permits writes.
     pub(crate) writable: Writable,
+    pub(crate) devices: Devices,
     /// Whether files can be made in the last folder.
     pub(crate) makes_files: bool,
     /// A folder, if it ended with a slash, or a link at its end did.
@@ -541,6 +549,12 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
         }
         let writable = self.mounts.writable(&self.here.place);
         let makes_files = self.here.place.can().makes.files;
+        let is = self.mounts.kind_of(&self.here.place).is;
+        let devices = if is == FileSystemKind::Memory && !wrong!(ADeviceOpensAnywhere) {
+            Devices::Never
+        } else {
+            Devices::Open
+        };
         let to = match end {
             End::Here => To::There(self.here),
             End::Free(name) => To::Free(Free {
@@ -552,6 +566,7 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
         Ok(Found {
             to,
             writable,
+            devices,
             makes_files,
             wants: self.wants,
         })
