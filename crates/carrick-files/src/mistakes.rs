@@ -108,6 +108,14 @@ carrick_wire::mistakes! {
     AskingNeedsAName => ["carrick-ladder memory::an_open_file_without_a_name" says "its name has gone, and it's open"];
     /// An open file has lost its name, and a look still sees the entry by which it was opened.
     AnOldEntryIsShown => ["carrick-ladder memory::an_open_file_without_a_name" says "no entry is left"];
+    /// In a tree where `a` and `A` are one name, each has a hash of its own. So two programs make both.
+    AHashSeesHowANameIsWritten => ["carrick-ladder memory::letters_that_are_the_same" says "one name in other letters is two"];
+    /// The same, with one hash, and then the bytes are compared.
+    ALookSeesHowANameIsWritten => ["carrick-ladder memory::letters_that_are_the_same" says "one name in other letters is two"];
+    /// A file is to be called `A` and no longer `a`. That is its own name, so nothing happens.
+    OtherLettersAreNothingNew => ["carrick-ladder memory::letters_that_are_the_same" says "its own name isn't taken"];
+    /// A file takes the name of another one in other letters, and a list still shows the old ones.
+    AReplacedNameKeepsItsLetters => ["carrick-ladder memory::letters_that_are_the_same" says "a replaced name has the new letters"];
     /// A folder has moved, and the way up from it is still the old one.
     AFolderIsStillWhereItWas => ["carrick-ladder memory::a_rename_takes_all_along" says "where it is now"];
     /// Two personalities have one place for the owner's bytes of a file.

@@ -777,6 +777,7 @@ One trait, `Tree`, in `carrick-files`. The code decides the signatures.
 - **Whoever mounts one says its limit in bytes, or that there is none.** The call has no form that leaves it open. At the limit a write answers "no room", and `space` tells the truth. Its frames are in the container's `Tally`, with a limit or without.
 - **A container's own writable layer has no limit unless somebody sets one,** like the container's memory (#4980). It counts all the same.
 - **It lives as long as its mount.**
+- **Which names are one name is the personality's to say.** Whoever makes a tree gives it that: names with the same bytes, as Linux has it, or a function that says what a letter has in common with others, such as `a` with `A`. The tree orders its names by that, so of two programs that make `a` and `A` at once, one makes it and the other finds it. A name keeps the letters in which it was made. The function holds for everybody who uses that tree. No tree has two personalities in it yet. The first one that has may need a word at each call, and that can come then.
 - **An embedder mounts one over a path** when it starts a container. **The builder has no `mount` today:** `Container` in `carrick-linux` has the calls `new`, `command`, `as_root` and `launch`, and public fields such as `env` and `folder`, but nothing for a mount. So this call is new in slice 6, and the launch's payload gets a list of mounts:
 
 ```rust

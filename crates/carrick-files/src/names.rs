@@ -47,6 +47,14 @@ pub trait Called: Ord + Clone + Send + Sync + 'static {
     type Asked<'a>: Copy;
     /// How what somebody asks for stands to this one, in the order of the maps.
     fn against(&self, asked: Self::Asked<'_>) -> Ordering;
+    /// Can one name be written in more than one way, such as in small letters and large ones?
+    fn has_letters(&self) -> bool {
+        false
+    }
+    /// For two that are one name: are they written alike?
+    fn is_written_as(&self, _other: &Self) -> bool {
+        true
+    }
 }
 /// Which entry somebody means.
 #[derive(Clone, Copy)]
@@ -323,6 +331,14 @@ impl<E: Into<ChangeEnd>> From<E> for Stays {
         Stays::Because(why.into())
     }
 }
+/// What a rename has to do.
+enum Goes<N> {
+    /// It has that name already.
+    Nowhere,
+    /// It has that name, and is written otherwise.
+    IntoOtherLetters(Place<N>),
+    From(Place<N>),
+}
 /// A rename, as a tree gets it.
 pub struct Moves<'a, N: Called> {
     pub from: Aim<'a, N>,
@@ -435,6 +451,23 @@ impl<N: Called, S: Sys> All<N, S> {
             _entry: entry,
         }
     }
+    /// What has this name keeps its entry and its place in the list, and is written as `name` says.
+    fn writes_anew(&mut self, folder: FileNr, name: &N) {
+        let Some(its) = self.folders.get_mut(&folder) else {
+            return;
+        };
+        let Some((room, entry)) = its.names.take(name) else {
+            return;
+        };
+        let (mark, nr) = (entry.mark, entry.is.entry);
+        its.names.insert(room, name.clone(), entry);
+        if let Some(listed) = its.list.get_mut(&mark) {
+            *listed = name.clone()
+        }
+        if let Some((_, called)) = self.places.get_mut(&nr) {
+            *called = name.clone()
+        }
+    }
     /// Puts an entry into a folder that is there. If the name is taken, this gives back what had it, and the name keeps its place in the list. So
     /// whoever goes through that finds the name once, whatever it means by then.
     fn puts(
@@ -461,6 +494,10 @@ impl<N: Called, S: Sys> All<N, S> {
                 (None, old)
             })
         };
+        // The map still has the old name as its key.
+        if replaced.is_some() && name.has_letters() && !wrong!(AReplacedNameKeepsItsLetters) {
+            self.writes_anew(folder, &name)
+        }
         if let Some(place) = self.places.get_mut(&nr)
             && !wrong!(ARenameForgetsWhereItHasPutIt)
         {
@@ -853,8 +890,16 @@ impl<N: Called, S: Sys> Names<N, S> {
         let mut half = None;
         // What it replaces ends after the hold.
         let _gone = self.all.with(at, |all, at| {
-            let Some(from) = self.may_move(all, at, what, turn, look)? else {
-                return Ok(None);
+            let from = match self.may_move(all, at, what, turn, look)? {
+                Goes::Nowhere => return Ok(None),
+                Goes::IntoOtherLetters(place) => {
+                    let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
+                    entry.is.file.links(at, Links::Same, what.stamps.node);
+                    (folder.itself.file).links(at, Links::Same, what.stamps.folder);
+                    all.writes_anew(place.0, &what.name);
+                    return Ok(None);
+                }
+                Goes::From(place) => place,
             };
             let taken = all.takes(&from).ok_or(ChangeEnd::Missing)?;
             all.loses(at, from.0, taken.1.is.file.kind, what.stamps.folder);
@@ -869,7 +914,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         }
         Ok(())
     }
-    /// Says where it is now. `None` if there is nothing to do.
+    /// Says what there is to do.
     fn may_move(
         &self,
         all: &All<N, S>,
@@ -877,7 +922,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         what: &Moves<'_, N>,
         turn: Turn,
         look: &mut LookAtMove<'_>,
-    ) -> Result<Option<Place<N>>, Stays> {
+    ) -> Result<Goes<N>, Stays> {
         let place = all.place(&what.from)?;
         let (entry, from) = all.at(&place).ok_or(ChangeEnd::Missing)?;
         let stays_inside = place.0 == what.folder;
@@ -894,9 +939,15 @@ impl<N: Called, S: Sys> Names<N, S> {
         let to = all.folders.get(&what.folder);
         let to = to.ok_or(ChangeEnd::FolderGone)?;
         let over = to.names.get(&what.name);
+        let is_itself = over.is_some_and(|over| over.is.entry == entry.is.entry);
+        let gets_letters =
+            is_itself && !place.1.is_written_as(&what.name) && !wrong!(OtherLettersAreNothingNew);
         match what.there {
             IfThere::Replace => {}
-            IfThere::Refuse if over.is_some() => return Err(ChangeEnd::Taken.into()),
+            // Its own name in other letters is never taken.
+            IfThere::Refuse if over.is_some() && !gets_letters => {
+                return Err(ChangeEnd::Taken.into());
+            }
             IfThere::Refuse => {}
             IfThere::Swap => return Err(ChangeEnd::NotThisKind.into()),
         }
@@ -906,13 +957,16 @@ impl<N: Called, S: Sys> Names<N, S> {
         if needs_the_turn {
             return Err(Stays::NeedsTheTurn);
         }
-        if over.is_some_and(|(over, _)| over.entry == entry.is.entry) {
-            return Ok(None);
+        if gets_letters {
+            return Ok(Goes::IntoOtherLetters(place));
+        }
+        if is_itself {
+            return Ok(Goes::Nowhere);
         }
         if over.is_some_and(|(_, names)| names == HasNames::Yes) {
             return Err(ChangeEnd::NotEmpty.into());
         }
-        Ok(Some(place))
+        Ok(Goes::From(place))
     }
     #[inline(never)]
     #[expect(clippy::type_complexity, reason = "two of each, side by side")]

@@ -1,8 +1,8 @@
 //! How long the lock of a tree in memory is held at most, counted in steps (plan of slice 6 on #5439, section 2). It's the kernel's own tree, on the fake
 //! CPU.
 use carrick_files::{
-    Asker, IfThere, Limits, Made, Mark, MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Node,
-    OwnerBytes, Stamps, Target, TreeId, Whose,
+    Asker, IfThere, Letter, Limits, Made, Mark, MemoryTrees, Name, New, NewKind, NewTimes, NewTree,
+    Node, OwnerBytes, SameNames, Stamps, Target, TreeId, Whose,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -50,6 +50,21 @@ fn short<R>(at: &mut At<'_, Top>, what: &str, mut does: impl FnMut(&mut At<'_, T
 #[test]
 fn no_change_of_a_name_is_a_long_hold() {
     alone("no_change_of_a_name_is_a_long_hold", || {
+        holds_are_short(SameNames::Bytes)
+    })
+}
+/// Where `a` and `A` are one name, each letter of it is looked at by itself.
+#[test]
+fn no_change_of_a_name_with_letters_is_a_long_hold() {
+    alone("no_change_of_a_name_with_letters_is_a_long_hold", || {
+        holds_are_short(SameNames::Letters(|rest| Letter {
+            is: rest.first().map_or(0, u8::to_ascii_uppercase).into(),
+            long: 1,
+        }))
+    })
+}
+fn holds_are_short(same: SameNames) {
+    {
         let setup = Setup {
             cpus: 1,
             ram: 1 << 30,
@@ -62,6 +77,7 @@ fn no_change_of_a_name_is_a_long_hold() {
                 limits: Limits { files: None },
                 by: Tally::new(at).expect("there is memory"),
                 secret: Secret::new([3, 4]),
+                same,
                 owner: (Whose::First, OwnerBytes::ZERO),
                 times: NewTimes::default(),
             };
@@ -138,5 +154,5 @@ fn no_change_of_a_name_is_a_long_hold() {
                 finishes::<Fake>(&mut at.lend())
             })
         });
-    })
+    }
 }

@@ -26,6 +26,72 @@ const FEW: Few = Few {
 /// These lie on the stack between the hold and whoever gets them.
 const LISTS: usize = 8;
 
+/// Which names mean the same. Whoever makes a tree says so, and it holds for everybody who uses that.
+#[derive(Clone, Copy)]
+pub enum SameNames {
+    /// Those with the same bytes.
+    Bytes,
+    /// Those with the same [`Letter`]s, however each of them is written. A name stays as it was made, and a list shows it like that.
+    ///
+    /// It gets what is left of a name, which is never empty, and says what comes first there. It's asked in a hold too, so it takes no memory and no lock,
+    /// and as long for each letter.
+    Letters(fn(&[u8]) -> Letter),
+}
+/// The first letter of what is left of a name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Letter {
+    /// Bare: a number that all letters share which count as one.
+    pub is: u32,
+    /// Bare: how many bytes of the name it takes. At least one is taken, whatever this says.
+    pub long: usize,
+}
+/// One letter after the other.
+struct Letters<'a> {
+    rest: &'a [u8],
+    of: fn(&[u8]) -> Letter,
+}
+impl Iterator for Letters<'_> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        if self.rest.is_empty() {
+            return None;
+        }
+        let Letter { is, long } = (self.of)(self.rest);
+        self.rest = self.rest.get(long.max(1)..).unwrap_or_default();
+        Some(is)
+    }
+}
+impl SameNames {
+    /// Bare: it says nothing but the order.
+    fn hash(self, secret: &Secret, name: Name<'_>) -> u64 {
+        let mut hash = secret.hasher();
+        let rest = name.bytes();
+        match self {
+            SameNames::Letters(of) if !wrong!(AHashSeesHowANameIsWritten) => {
+                Letters { rest, of }.for_each(|letter| hash.write_u32(letter))
+            }
+            SameNames::Bytes | SameNames::Letters(_) => hash.write(rest),
+        }
+        hash.finish()
+    }
+    /// It counts as long as it takes: a step for each letter, or for each eight bytes.
+    ///
+    /// Bare: two names.
+    fn compare<S: Sys>(self, one: &[u8], other: &[u8]) -> Ordering {
+        match self {
+            SameNames::Letters(of) if !wrong!(ALookSeesHowANameIsWritten) => {
+                let [one, other] = [one, other].map(|rest| Letters { rest, of });
+                one.inspect(|_| S::step()).cmp(other)
+            }
+            SameNames::Bytes | SameNames::Letters(_) => {
+                let both = one.len().min(other.len());
+                (0..both.div_ceil(8)).for_each(|_| S::step());
+                one.cmp(other)
+            }
+        }
+    }
+}
+
 /// A name that the maps keep. All of them have the same bytes, and a hold never copies any.
 ///
 /// **They are ordered by a hash first.** So a look-up compares the bytes of one name, and not of twenty long ones that differ only at their end.
@@ -36,6 +102,8 @@ struct LongName<S: Sys> {
 }
 struct ItsBytes<S: Sys> {
     bytes: Bytes<S>,
+    /// Its tree's.
+    same: SameNames,
     /// Each name counts from its first day to its last, so a longer one after a rename does too. How many there may be is for files to say.
     _share: Option<Share<S>>,
 }
@@ -58,30 +126,29 @@ struct Wanted<'a> {
     name: Name<'a>,
 }
 impl<'a> Wanted<'a> {
-    fn new(secret: &Secret, name: Name<'a>) -> Self {
-        let mut hash = secret.hasher();
-        hash.write(name.bytes());
+    fn new((secret, same): (&Secret, SameNames), name: Name<'a>) -> Self {
         let hash = if wrong!(NamesAreOrderedByTheirBytes) {
             0
         } else {
-            hash.finish()
+            same.hash(secret, name)
         };
         Wanted { hash, name }
     }
 }
-/// As long as it takes to compare that much: a step for each eight bytes.
-///
-/// Bare: two names.
-fn compare<S: Sys>(one: &[u8], other: &[u8]) -> Ordering {
-    let both = one.len().min(other.len());
-    (0..both.div_ceil(8)).for_each(|_| S::step());
-    one.cmp(other)
-}
 impl<S: Sys> Called for LongName<S> {
     type Asked<'a> = Wanted<'a>;
     fn against(&self, asked: Wanted<'_>) -> Ordering {
-        (asked.hash.cmp(&self.hash))
-            .then_with(|| compare::<S>(asked.name.bytes(), &self.bytes.bytes))
+        let ItsBytes { bytes, same, .. } = &*self.bytes;
+        (asked.hash.cmp(&self.hash)).then_with(|| same.compare::<S>(asked.name.bytes(), bytes))
+    }
+    fn has_letters(&self) -> bool {
+        match self.bytes.same {
+            SameNames::Bytes => false,
+            SameNames::Letters(_) => true,
+        }
+    }
+    fn is_written_as(&self, other: &Self) -> bool {
+        !self.has_letters() || *self.bytes.bytes == *other.bytes.bytes
     }
 }
 impl<S: Sys> Ord for LongName<S> {
@@ -90,7 +157,7 @@ impl<S: Sys> Ord for LongName<S> {
             if core::ptr::eq(&raw const *self.bytes, &raw const *other.bytes) {
                 return Ordering::Equal;
             }
-            compare::<S>(&self.bytes.bytes, &other.bytes.bytes)
+            (self.bytes.same).compare::<S>(&self.bytes.bytes, &other.bytes.bytes)
         })
     }
 }
@@ -107,6 +174,7 @@ impl<S: Sys> PartialEq for LongName<S> {
 impl<S: Sys> Eq for LongName<S> {}
 
 type ItsNames<S> = Names<LongName<S>, S>;
+type AllNames<S> = Ref<Portions<ItsNames<S>, S>>;
 impl<S: Sys> Held for File<S> {}
 
 /// How much may be in a tree. Whoever mounts it says so, and there is no way around that.
@@ -124,6 +192,7 @@ pub struct NewTree<S: Sys> {
     pub by: Ref<Tally<S>>,
     /// The machine's own, or somebody could choose names that make each look-up long.
     pub secret: Secret,
+    pub same: SameNames,
     /// The root's, with the personality that means them.
     pub owner: (Whose, OwnerBytes),
     pub times: NewTimes,
@@ -147,6 +216,17 @@ impl<S: Sys> MemoryTrees<S> {
             purses: Pool::new::<S>(),
         }
     }
+    /// In a function of its own, so that the names are on no stack while the tree is made around them.
+    #[inline(never)]
+    fn names<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        id: TreeId,
+        root: (Begins, Whose),
+    ) -> Result<(AllNames<S>, Ref<File<S>>), TakeError> {
+        let (names, file) = Names::new(at, id, &self.files, FEW, root)?;
+        Ok((Ref::new(at, &self.names, Portions::new(names))?, file))
+    }
     /// A new tree with an empty root. This is the root.
     pub fn grow<H: MayAllocate>(
         &'static self,
@@ -165,13 +245,12 @@ impl<S: Sys> MemoryTrees<S> {
             stamps,
         };
         let purse = Ref::new(at, &self.purses, Purse::new(new.by))?;
-        let (names, file) = Names::new(at, new.id, &self.files, FEW, (root, whose))?;
-        let names = Ref::new(at, &self.names, Portions::new(names))?;
+        let (names, file) = self.names(at, new.id, (root, whose))?;
         let tree = MemoryTree {
             names,
             called: &self.called,
             purse,
-            secret: new.secret,
+            names_by: (new.secret, new.same),
             limits: new.limits,
         };
         let tree = Ref::new(at, &self.trees, tree)?;
@@ -185,11 +264,11 @@ impl<S: Sys> MemoryTrees<S> {
 
 /// A tree of files in memory. It ends with its last mount and its last open file.
 pub struct MemoryTree<S: Sys> {
-    names: Ref<Portions<ItsNames<S>, S>>,
+    names: AllNames<S>,
     called: &'static Pool<ItsBytes<S>>,
     /// What all its files take.
     purse: Ref<Purse<S>>,
-    secret: Secret,
+    names_by: (Secret, SameNames),
     limits: Limits,
 }
 impl<S: Sys> Pooled for MemoryTree<S> {
@@ -219,20 +298,22 @@ fn folder_to_change<S: Sys>(of: &Which) -> Result<&File<S>, ChangeEnd> {
 impl<S: Sys> MemoryTree<S> {
     fn aim<'a>(&self, what: What<'a>) -> Result<Aim<'a, LongName<S>>, ChangeEnd> {
         Ok(match what {
-            What::Name(of, name) => Aim::Name(
-                folder_to_change::<S>(of)?.nr,
-                Wanted::new(&self.secret, name),
-            ),
+            What::Name(of, name) => Aim::Name(folder_to_change::<S>(of)?.nr, self.wanted(name)),
             What::Opened(of) => Aim::Entry(of.held().0),
         })
     }
+    fn wanted<'a>(&self, name: Name<'a>) -> Wanted<'a> {
+        let (secret, same) = &self.names_by;
+        Wanted::new((secret, *same), name)
+    }
     /// It comes before each hold.
     fn name(&self, at: &mut At<'_, PositionL>, name: Name<'_>) -> Result<LongName<S>, TakeError> {
-        let hash = Wanted::new(&self.secret, name).hash;
+        let hash = self.wanted(name).hash;
         let bytes = Bytes::new(at, name.bytes())?;
         let all = size_of::<ItsBytes<S>>().saturating_add(name.bytes().len());
         let its = ItsBytes {
             bytes,
+            same: self.names_by.1,
             _share: (!wrong!(ANameCountsNothing)).then(|| Purse::also(&self.purse, all)),
         };
         Ok(LongName {
@@ -332,7 +413,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         name: Name<'_>,
         _: Until,
     ) -> Result<Option<Which>, FileEnd> {
-        let wanted = Wanted::new(&self.secret, name);
+        let wanted = self.wanted(name);
         let found = self.names.open(at, folder::<S>(of)?.nr, wanted);
         Ok(found.map(which))
     }

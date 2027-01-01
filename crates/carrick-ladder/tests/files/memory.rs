@@ -2,9 +2,9 @@
 //! `carrick-files`, and how long a hold is in `fake_names.rs`.
 use super::{Cx, Node, in_the_kernel};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, HasNames, IfThere, Keeps, Kind, Limits, Made, Mark, MemoryTrees,
-    Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, Seen, SeenMove, SeenThere,
-    Stamps, Target, TreeId, WallTime, Whose,
+    Asker, ChangeEnd, FileEnd, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made, Mark,
+    MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, SameNames, Seen,
+    SeenMove, SeenThere, Stamps, Target, TreeId, WallTime, Whose,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -54,11 +54,19 @@ fn grows_for(
     by: Ref<Tally<Fake>>,
     limits: Limits,
 ) -> Result<Node, FileEnd> {
+    grows_with(cx, by, (limits, SameNames::Bytes))
+}
+fn grows_with(
+    cx: &mut Cx<'_, '_, '_>,
+    by: Ref<Tally<Fake>>,
+    (limits, same): (Limits, SameNames),
+) -> Result<Node, FileEnd> {
     let new = NewTree {
         id: TreeId::new(9200),
         limits,
         by,
         secret: Secret::new([1, 2]),
+        same,
         owner: (Whose::First, OwnerBytes::ZERO),
         times: NewTimes::default(),
     };
@@ -654,6 +662,72 @@ fn an_open_file_without_a_name() {
         assert!(cx.attr(&file).expect("it's open").runnable);
         let gone = cx.removes(&file, None);
         assert!(matches!(gone, Err(ChangeEnd::Missing)), "{gone:?}")
+    })
+}
+
+/// Small and large letters are the same here, as on Windows. And `\u{e9}` is the same as `E`, which is shorter.
+fn large(rest: &[u8]) -> Letter {
+    match rest {
+        [0xc3, 0xa9, ..] => Letter {
+            is: u32::from(b'E'),
+            long: 2,
+        },
+        [first, ..] => Letter {
+            is: first.to_ascii_uppercase().into(),
+            long: 1,
+        },
+        [] => panic!("nothing is left of this name"),
+    }
+}
+/// In such a tree each name is there once, however somebody writes it. It stays as it was made, until somebody gives it other letters.
+#[test]
+fn letters_that_are_the_same() {
+    in_the_kernel("memory::letters_that_are_the_same", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let same = (NO_LIMIT, SameNames::Letters(large));
+        let root = grows_with(cx, by, same).expect("there is memory");
+        let file = cx.file(&root, "one\u{e9}");
+        for other in ["ONEE", "oneE"] {
+            let there = cx.makes(&root, other, NewKind::File);
+            assert!(
+                matches!(&there, Ok(Made::There(it)) if it.same(&file)),
+                "one name in other letters is two: {other}"
+            );
+        }
+        let other = cx.file(&root, "two");
+        assert_eq!(cx.names(&root), ["one\u{e9}", "two"], "as they were made");
+
+        // Other letters for the same name. It's never taken by itself, and keeps its place.
+        cx.renames((&root, "ONEE"), (&root, "OneE"), IfThere::Refuse)
+            .expect("its own name isn't taken");
+        assert_eq!(
+            cx.names(&root),
+            ["OneE", "two"],
+            "a name gets other letters"
+        );
+        let taken = cx.renames((&root, "onee"), (&root, "OneE"), IfThere::Refuse);
+        assert!(
+            matches!(taken, Err(ChangeEnd::Taken)),
+            "with the same letters it's as on Linux: {taken:?}"
+        );
+        let folder = cx.folder(&root, "folder");
+        cx.renames((&root, "folder"), (&root, "FOLDER"), IfThere::Replace)
+            .expect("its own name isn't taken");
+        let called = cx.called(&folder).expect("it's there");
+        assert_eq!(&*called.expect("not the root").name, b"FOLDER");
+
+        // Something else gets a name that is there. The new one is written as whoever renames says.
+        cx.renames((&root, "two"), (&root, "ONEe"), IfThere::Replace)
+            .expect("a file for a file");
+        assert_eq!(
+            cx.names(&root),
+            ["ONEe", "FOLDER"],
+            "a replaced name has the new letters"
+        );
+        assert!(cx.go(&root, "onee").same(&other));
+        cx.removes(&other, None).expect("its entry is there");
+        cx.removes(&root, Some("Folder")).expect("it's empty");
+        assert!(cx.names(&root).is_empty(), "nothing is left");
     })
 }
 
