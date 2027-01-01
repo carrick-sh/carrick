@@ -192,8 +192,14 @@ impl<S: Sys> Held for File<S> {}
 pub struct Limits {
     /// Bare: so many files and folders, without the root. `None` if nothing but memory ends it.
     pub files: Option<u64>,
-    /// So many pages all its files may have together. `None` if only the machine ends it.
-    pub pages: Option<Pages>,
+    /// Bare: so many bytes of files, without their names. It counts in whole pages. `None` if nothing but memory ends it.
+    pub bytes: Option<u64>,
+}
+/// So many pages have room for them.
+///
+/// Bare: a count of bytes.
+fn pages_for(bytes: u64) -> Pages {
+    Pages(usize::try_from(bytes.div_ceil(PAGE as u64)).unwrap_or(usize::MAX))
 }
 /// What a tree begins with.
 pub struct NewTree<S: Sys> {
@@ -259,7 +265,7 @@ impl<S: Sys> MemoryTrees<S> {
         let (names, file) = self.names(at, &new)?;
         let tree = MemoryTree {
             names,
-            room: TreeRoom::new(at, new.limits.pages)?,
+            room: TreeRoom::new(at, new.limits.bytes.map(pages_for))?,
             by: new.by.clone(),
             called: &self.called,
             purse,
@@ -402,21 +408,27 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     }
     fn space(
         &self,
-        _: &mut At<'_, PositionL>,
+        at: &mut At<'_, PositionL>,
         _: &Asker<'_, S>,
         _: Until,
     ) -> Result<TreeSize, FileEnd> {
         let files = self.purse.many().saturating_add(1);
         let bytes = |Pages(n)| (n as u64).saturating_mul(PAGE as u64);
         let taken = self.room.taken();
-        let all = TreeRoom::<S>::taken_of_all();
-        let machine = TreeRoom::<S>::of_all().0.saturating_sub(all.0);
-        let own = self.room.most().map(|most| most.0.saturating_sub(taken.0));
-        let free = own.map_or(machine, |own| own.min(machine));
+        let most = self.room.most();
+        // What its own limit leaves, what all files may still have together, and what nobody has yet. The least of them counts.
+        let own = most.map_or(usize::MAX, |most| most.0.saturating_sub(taken.0));
+        let files_may = TreeRoom::<S>::of_all().0;
+        let all = files_may.saturating_sub(TreeRoom::<S>::taken_of_all().0);
+        let machine = S::memory().frames.free(&mut at.lend()).0;
+        let free = own.min(all).min(machine);
         Ok(TreeSize {
             bytes: bytes(taken),
             files,
-            free: bytes(Pages(free)),
+            free: match most {
+                Some(Pages(most)) if wrong!(ALimitIsAlwaysFree) => bytes(Pages(most)),
+                Some(_) | None => bytes(Pages(free)),
+            },
         })
     }
     fn attr(

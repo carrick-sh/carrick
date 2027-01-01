@@ -291,7 +291,7 @@ fn bytes_have_a_limit_and_an_owner() {
         let program = Program::new(cx, Pages(MOST + 1));
         let by = Tally::new(cx.at).expect("there is memory");
         let limits = Limits {
-            pages: Some(Pages(MOST)),
+            bytes: Some((MOST * PAGE) as u64),
             ..NO_LIMIT
         };
         let root = grows_for(cx, by.clone(), limits).expect("there is memory");

@@ -76,7 +76,7 @@ fn holds_are_short(same: SameNames) {
                 id: TreeId::new(9300),
                 limits: Limits {
                     files: None,
-                    pages: None,
+                    bytes: None,
                 },
                 by: Tally::new(at).expect("there is memory"),
                 secret: Secret::new([3, 4]),

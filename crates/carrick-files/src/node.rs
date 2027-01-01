@@ -59,6 +59,14 @@ impl TreeId {
     pub const fn new(nr: u64) -> TreeId {
         TreeId(nr)
     }
+    /// For a tree in memory: nobody else has it, nor ever had.
+    pub fn next<S: Sys>() -> TreeId {
+        TreeId(Self::IN_MEMORY.saturating_add(carrick_mem::Nr::new::<S>().get()))
+    }
+    /// From here on are those of trees in memory.
+    ///
+    /// Bare: as in [`Self::new`].
+    pub const IN_MEMORY: u64 = 0x2_0000;
     /// Bare: a number that programs see.
     pub fn get(self) -> u64 {
         self.0

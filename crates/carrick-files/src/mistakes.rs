@@ -104,6 +104,8 @@ carrick_wire::mistakes! {
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
+    /// `statfs` says that a whole limit is free, also if the machine hasn't as much.
+    ALimitIsAlwaysFree => ["carrick-ladder memory::a_limit_is_no_more_than_there_is" says "a limit behind all memory"];
     /// A full tree doesn't open what is in it, if somebody would have made it otherwise.
     WhatIsThereNeedsRoomToo => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "what is there can still be opened"];
     /// The tree says that a folder isn't empty, and the personality is never asked. It may have another answer.

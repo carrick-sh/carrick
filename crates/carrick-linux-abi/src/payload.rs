@@ -2,16 +2,118 @@
 //! The program itself is in the image that comes with the launch.
 use crate::{Features, features::FeatureWord};
 use carrick_wire::{Cursor, Writer, index, must, record, wrong};
-use core::{ffi::CStr, iter};
+use core::{ffi::CStr, iter, num::NonZeroU64};
 
 record! {
-    /// Then come the program's path, its folder, the arguments and the environment, each with its zero. Nothing follows those.
+    /// Then come the [mounts](MountHead), and then the program's path, its folder, the arguments and the environment, each with its zero. Nothing
+    /// follows those.
     ///
-    /// Bare: `args` and `env` are counts, as the host has written them.
+    /// Bare: `args`, `env` and `mounts` are counts, and `mounts_len` is one of bytes, as the host has written them.
     struct Head {
         args: u32,
         env: u32,
         features: FeatureWord,
+        mounts: u32,
+        mounts_len: u32,
+    }
+}
+record! {
+    /// A tree in memory, and then its path with a zero.
+    ///
+    /// Bare: `limit` is a count of bytes, or 0 for none. `runs` is 1 if programs may run from there, and 0 if not.
+    struct MountHead {
+        limit: u64,
+        runs: u64,
+    }
+}
+/// How much may be in a tree in memory. It's never 0: for Linux that would mean no limit at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TreeLimit(pub NonZeroU64);
+/// Whether programs may run from a mount: mount(2), `MS_NOEXEC`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Programs {
+    MayRun,
+    NeverRun,
+}
+/// An empty tree in memory that is there from the beginning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountAt<'a> {
+    /// An absolute path. A link in it is followed.
+    pub path: &'a CStr,
+    pub limit: Option<TreeLimit>,
+    pub programs: Programs,
+}
+impl<'a> MountAt<'a> {
+    fn take(at: &mut Cursor<'a>) -> Option<MountAt<'a>> {
+        let MountHead { limit, runs } = at.take()?;
+        let programs = match runs {
+            0 => Programs::NeverRun,
+            1 => Programs::MayRun,
+            _ => return None,
+        };
+        Some(MountAt {
+            path: at.text()?,
+            limit: NonZeroU64::new(limit).map(TreeLimit),
+            programs,
+        })
+    }
+}
+/// So many [`MountAt`]s may a launch have. The kernel's table has room for these, the root, and what each container gets.
+pub const MOST_MOUNTS: usize = 60;
+/// All mounts of a launch, in the order in which they are made.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountList<'a> {
+    /// Bare: as they are in the payload.
+    its: &'a [u8],
+    /// Bare: a count, as the payload has it.
+    count: u32,
+}
+impl<'a> MountList<'a> {
+    pub fn iter(&self) -> impl Iterator<Item = MountAt<'a>> + use<'a> {
+        let mut at = Cursor::new(self.its);
+        iter::from_fn(move || MountAt::take(&mut at))
+    }
+    /// How many bytes [`write`](MountList::write) needs. `None` if there is no such number.
+    ///
+    /// Bare: a count of bytes.
+    pub fn len(all: &[MountAt<'_>]) -> Option<usize> {
+        let mut lens = all.iter().map(|one| one.path.to_bytes_with_nul().len());
+        lens.try_fold(0usize, |all, path| {
+            all.checked_add(size_of::<MountHead>())?.checked_add(path)
+        })
+    }
+    /// `None` if there is no room for all of them, or too much of it, or if there are too many.
+    ///
+    /// Bare: room for their bytes.
+    pub fn write(all: &[MountAt<'_>], into: &'a mut [u8]) -> Option<MountList<'a>> {
+        if all.len() > MOST_MOUNTS || MountList::len(all)? != into.len() {
+            return None;
+        }
+        let mut to = Writer::new(into);
+        for one in all {
+            to.put(&MountHead {
+                limit: one.limit.map_or(0, |TreeLimit(limit)| limit.get()),
+                runs: (one.programs == Programs::MayRun).into(),
+            })?;
+            to.text(one.path)?;
+        }
+        Some(MountList {
+            count: all.len().try_into().ok()?,
+            its: into,
+        })
+    }
+    fn take(at: &mut Cursor<'a>, head: &Head) -> Option<MountList<'a>> {
+        if places(head.mounts) > MOST_MOUNTS {
+            return None;
+        }
+        let its = at.bytes(places(head.mounts_len))?;
+        let mut each = Cursor::new(its);
+        // Each has some bytes, so this ends with them, whatever the number says.
+        for _ in 0..head.mounts {
+            MountAt::take(&mut each)?;
+        }
+        let count = head.mounts;
+        each.is_empty().then_some(MountList { its, count })
     }
 }
 /// How many strings a program gets as it starts, and how long they are together, each with its zero.
@@ -34,6 +136,8 @@ pub struct First<'a> {
     pub folder: &'a CStr,
     /// What the program and its children have of Linux.
     pub features: Features,
+    /// What lies over the image.
+    pub mounts: MountList<'a>,
 }
 /// One definition for both sides. Two payloads that say the same have the same bytes.
 ///
@@ -45,6 +149,7 @@ pub struct Payload<'a> {
     args: u32,
     env: u32,
     features: Features,
+    mounts: MountList<'a>,
 }
 impl<'a> Payload<'a> {
     /// `None` if anything is missing or left over, or if no [`Features`] are like that. Every number may be wrong, and that
@@ -55,6 +160,7 @@ impl<'a> Payload<'a> {
         let mut at = Cursor::new(from);
         let head: Head = at.take()?;
         let features = head.features.features()?;
+        let mounts = MountList::take(&mut at, &head)?;
         let mut texts = at;
         path_and_folder(&mut at)?;
         // Each has a byte at least, so this ends with `from`, whatever the numbers say.
@@ -69,6 +175,7 @@ impl<'a> Payload<'a> {
             args: head.args,
             env: head.env,
             features,
+            mounts,
         })
     }
     /// Which program it is, and what that finds around it.
@@ -82,6 +189,7 @@ impl<'a> Payload<'a> {
                 folder
             },
             features: self.features,
+            mounts: self.mounts,
         }
     }
     /// The path and the folder, and then all others. They aren't kept apart, because a payload lies on small kernel stacks.
@@ -122,7 +230,8 @@ impl<'a> Payload<'a> {
         let strings = [&first.path, &first.folder].into_iter();
         let strings = strings.chain(args).chain(env);
         let mut lens = strings.map(|text| text.to_bytes_with_nul().len());
-        lens.try_fold(size_of::<Head>(), usize::checked_add)
+        let begin = size_of::<Head>().checked_add(first.mounts.its.len())?;
+        lens.try_fold(begin, usize::checked_add)
     }
     /// Returns how much it has written. `None` if there's no room for all of it, or no payload can hold that much.
     ///
@@ -137,8 +246,11 @@ impl<'a> Payload<'a> {
         to.put(&Head {
             args: args.len().try_into().ok()?,
             env: env.len().try_into().ok()?,
+            mounts: first.mounts.count,
+            mounts_len: first.mounts.its.len().try_into().ok()?,
             features: first.features.into(),
         })?;
+        to.bytes(first.mounts.its)?;
         to.text(first.path)?;
         to.text(first.folder)?;
         for text in args.iter().chain(env) {
