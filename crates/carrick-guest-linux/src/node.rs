@@ -46,6 +46,8 @@ impl<S: Sys> Clone for Node<S> {
         Node(self.0.clone())
     }
 }
+/// The pipe of one with a name, and its file.
+type PipeAt<S> = (Ref<Fifo<S>>, Node<S>);
 impl<S: Sys> Node<S> {
     /// Makes what a mount needs there: a folder, or a device in `/dev`. Only the launch does that, and nobody else can be in the tree yet.
     pub(crate) fn make_for_a_mount(
@@ -623,7 +625,7 @@ impl<S: Sys> Node<S> {
         &self,
         by: &mut impl Loader<S>,
         linux: &'static Linux<S>,
-    ) -> Result<Option<(Ref<Fifo<S>>, Node<S>)>, WalkEnd> {
+    ) -> Result<Option<PipeAt<S>>, WalkEnd> {
         let note = self.is_used(by, &linux.at_files.notes, |note| Ok(note.clone()))?;
         let Some((note, file)) = note else {
             return Ok(None);

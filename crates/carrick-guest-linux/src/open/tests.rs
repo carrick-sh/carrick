@@ -857,6 +857,8 @@ fn a_pipe_with_a_name_has_the_ends_that_it_was_opened_for() {
             let mut rows: Vec<Row> = std::vec![
                 ("a pipe is made", call(SYS_MKNOD, [path, 0o010_644, 0]), 0),
                 ("to write, and nobody reads", open(WRITES | AT_ONCE), nobody),
+                ("access 3", open(3 | AT_ONCE), no(Errno::EINVAL)),
+                ("O_DIRECT", open(BOTH | 0o40000), no(Errno::EINVAL)),
                 ("both ends", open(BOTH), 3),
                 ("an empty one: to read", may_read, 0),
                 ("an empty one: to write", may_write, 1),
@@ -932,10 +934,10 @@ fn an_open_without_memory_leaves_no_end() {
             // What the heap still has goes to others first.
             let others = iter::from_fn(|| {
                 let other = OpenFile::new(What::Place(place.clone()), Access::Neither);
-                other.is_open(by.at, &FILES).ok()
+                other.has_a_place(by.at, &FILES).ok()
             });
             let others: Vec<_> = others.collect();
-            (file.is_open(by.at, &FILES), others).0
+            (file.has_a_place(by.at, &FILES), others).0
         });
         assert!(refused.is_err(), "there is no memory");
         assert!(

@@ -149,7 +149,7 @@ impl<S: Sys> OpenFile<S> {
     }
     /// The first descriptor can have it now. Without memory it goes here as it would at its end, because others may know of it already: whoever waits
     /// for the other end of its pipe.
-    pub(crate) fn is_open(
+    pub(crate) fn has_a_place(
         self,
         at: &mut At<'_, Top>,
         all: &'static Pool<OpenFile<S>>,

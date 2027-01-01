@@ -144,7 +144,7 @@ where
                         .map_err(|why| why.into_early(Errno::EINVAL))
                 })??;
             }
-            let file = file.is_open(&mut cx.at, &linux.files)?;
+            let file = file.has_a_place(&mut cx.at, &linux.files)?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
     );
@@ -458,18 +458,21 @@ fn named_pipe<S: Sys, C: Cpu>(
         Access::Read => OpensTo::Read,
         Access::Write => OpensTo::Write,
         Access::Both => OpensTo::ReadAndWrite,
-        // Nobody has asked Linux yet.
-        Access::Neither => return Err(Early::Unwritten),
+        // `open(2)` has access 3 for a device that one only sets up *(record: `pipe_by_path`)*.
+        Access::Neither => return Err(Errno::EINVAL.into()),
     };
-    // A pipe of packets.
+    // Only `pipe2` and `F_SETFL` make a pipe of packets *(the same record)*.
     if flags.has(OpenFlag::DIRECT) {
-        return Err(Early::Unwritten);
+        return Err(Errno::EINVAL.into());
     }
     let linux = me.process.linux;
     let pipe = place.node().pipe(&mut Steps::new(cx, me), linux);
     let pipe = pipe.map_err(|why| walk_end(cx, me, why))?;
-    // An image without a layer. Nobody can write a name there, and no image has come with such a pipe yet.
-    let (pipe, file) = pipe.ok_or(Early::Unwritten)?;
+    // An image without a layer has no place for the pipe. It's as with a device that nobody has written yet.
+    let Some((pipe, file)) = pipe else {
+        S::count(Count::UnknownCall);
+        return Err(Errno::ENXIO.into());
+    };
     let by = cx.process().container().tally().clone();
     let new = linux.pipes.with_a_name(&by);
     let may_wait = !flags.has(OpenFlag::NONBLOCK) || wrong!(AnOpenAlwaysWaits);
