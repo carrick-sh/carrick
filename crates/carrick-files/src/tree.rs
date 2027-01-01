@@ -210,6 +210,21 @@ pub struct SeenNode<'a> {
     /// `None` only if the tree [says so](Can::notes).
     pub notes: Option<&'a mut Notes>,
 }
+impl<'a> SeenNode<'a> {
+    /// One that nobody can change or take away.
+    pub(crate) fn that_stays(attr: &'a Attr, notes: Option<&'a mut Notes>) -> Self {
+        SeenNode {
+            attr,
+            entry: None,
+            names: match attr.kind {
+                Kind::Folder => HasNames::Yes,
+                Kind::File | Kind::Link | Kind::Special => HasNames::No,
+            },
+            mapped: Mapped::No,
+            notes,
+        }
+    }
+}
 /// What is there now. Nobody comes between the look and the change.
 pub struct Seen<'a> {
     /// The folder. `None` for a root, and where a tree doesn't know it for what is open: a file may have names in several.
@@ -597,17 +612,7 @@ fn sees_what_stays<S: Sys>(
     look: &mut Look<'_>,
 ) -> Result<(), ChangeEnd> {
     let attr = tree.attr(at, by, which, until)?;
-    let node = SeenNode {
-        attr: &attr,
-        entry: None,
-        names: match attr.kind {
-            Kind::Folder => HasNames::Yes,
-            Kind::File | Kind::Link | Kind::Special => HasNames::No,
-        },
-        mapped: Mapped::No,
-        notes: None,
-    };
-    let node = Some(node);
+    let node = Some(SeenNode::that_stays(&attr, None));
     // A look runs in a hold, so that it takes no lock there that it couldn't take elsewhere. Nobody else has this one.
     let hold = Locked::<Alone, TreeL, S>::new(Alone);
     let seen = Seen {
@@ -714,8 +719,10 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ///
     /// That may take long, and it happens on this CPU. So nobody has a lock here, not even a file's position, and [`read`](Self::read) doesn't do it.
     ///
+    /// Nobody may leave it out, or a tree over another one could lose it in silence.
+    ///
     /// Bare: a place in the file, and a count of bytes.
-    fn wanted_soon(&self, _at: &mut At<'_, Top>, _of: &Which, _from: u64, _len: usize) {}
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize);
     /// As many bytes from there on as `to` has left. Fewer only at the end of the file.
     ///
     /// Bare: a place in the file, and a count of bytes.

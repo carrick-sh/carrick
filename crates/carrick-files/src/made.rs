@@ -11,7 +11,7 @@ use crate::{
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Drain, PositionL, SizeL, Until};
+use carrick_sync::{At, ChangeL, Current, Drain, PositionL, SizeL, Top, Until};
 use carrick_wire::{image::LONGEST_TARGET, must, wrong};
 use core::{
     any::Any,
@@ -656,6 +656,8 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         }
         Ok(Bytes::from_array(to))
     }
+    /// The host has none of it.
+    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     /// Its texts belong to whoever has them open.
     fn read(
         &self,

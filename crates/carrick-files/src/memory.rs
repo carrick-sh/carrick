@@ -17,7 +17,7 @@ use carrick_mem::{
     Bytes, CutEnd, Maps, MemObject, Piece, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally,
     TreeRoom, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, Level, MayAllocate, PagesL, PositionL, SizeL, Until};
+use carrick_sync::{At, Current, Drain, Level, MayAllocate, PagesL, PositionL, SizeL, Top, Until};
 use carrick_wire::{Racy, must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
@@ -544,6 +544,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     ) -> Result<Bytes<S>, FileEnd> {
         Err(FileEnd::OtherKind)
     }
+    /// All of it is there.
+    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(
         &self,
         at: &mut At<'_, SizeL>,
