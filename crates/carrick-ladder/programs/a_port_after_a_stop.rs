@@ -1,14 +1,16 @@
 #![no_std]
 #![no_main]
 
-//! What Linux says about ports, `connect`, `listen`, and `bind` after a listener stops with
-//! `shutdown(SHUT_RD)`, while a nonblocking `connect` waits at a full queue, once connected, and
-//! after a refused `connect` (#5840, N4). Loopback only, one process, no signals.
+//! What Linux says about ports, `connect`, `listen`, `bind`, and `poll` after a listener stops
+//! with `shutdown(SHUT_RD)`, while a nonblocking `connect` waits at a full queue, once connected,
+//! and after a refused `connect` (#5840, N4). Loopback only, one process, no signals.
 
 mod shared;
 mod shared_tcp;
 use shared::*;
 use shared_tcp::*;
+
+const EADDRINUSE: i64 = -98;
 
 fn free_port() -> u16 {
     let tmp = Tcp::new(0);
@@ -16,6 +18,42 @@ fn free_port() -> u16 {
     let port = tmp.address().port();
     tmp.close();
     port
+}
+
+/// Creates a socket bound to an explicitly named port (retrying if another process took the
+/// port between `free_port()` and `bind()`).
+fn bind_named() -> (Tcp, u16) {
+    let l = Tcp::new(0);
+    loop {
+        let port = free_port();
+        let rc = l.bind(Address::new(LOOPBACK, port));
+        if rc == 0 {
+            return (l, port);
+        }
+        if rc != EADDRINUSE {
+            stop(b"  bind_named failed ", rc);
+        }
+    }
+}
+
+fn poll_now(sock: Tcp) -> i64 {
+    #[repr(C)]
+    struct Polled {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    let mut p = Polled {
+        fd: sock.0 as i32,
+        events: IN | OUT | RDHUP,
+        revents: 0,
+    };
+    let time = [0u64, 0];
+    let _ = must(call(
+        PPOLL,
+        [&raw mut p as u64, 1, &raw const time as u64, 0],
+    ));
+    p.revents as i64
 }
 
 fn poll_out(sock: Tcp) -> i64 {
@@ -43,31 +81,40 @@ fn poll_out(sock: Tcp) -> i64 {
 
 fn stopped_listener(label: &[u8], named: bool) {
     title(label);
-    let port = if named { free_port() } else { 0 };
-    let l = Tcp::new(0);
-    must(l.bind(Address::new(LOOPBACK, port)));
-    must(call(LISTEN, [l.0, 1]));
-    let bound_port = l.address().port();
+    let (l, bound_port) = if named {
+        let (l, port) = bind_named();
+        must(call(LISTEN, [l.0, 1]));
+        (l, port)
+    } else {
+        let l = Tcp::listens(1);
+        let port = l.address().port();
+        (l, port)
+    };
     must(call(SHUTDOWN, [l.0, SHUT_RD]));
+    say(b"  poll on stopped listener ", poll_now(l));
 
+    // Keep `other` open across `listen again` so Linux cannot pick `bound_port` again by chance.
     let other = Tcp::new(0);
     say(
         b"  other socket bind same port ",
         other.bind(Address::new(LOOPBACK, bound_port)),
     );
-    other.close();
 
     say(b"  listen again ", call(LISTEN, [l.0, 1]));
     say(
         b"  same port after listen again ",
         (l.address().port() == bound_port).into(),
     );
+    other.close();
     l.close();
 
-    let port2 = if named { free_port() } else { 0 };
-    let l2 = Tcp::new(0);
-    must(l2.bind(Address::new(LOOPBACK, port2)));
-    must(call(LISTEN, [l2.0, 1]));
+    let l2 = if named {
+        let (l2, _) = bind_named();
+        must(call(LISTEN, [l2.0, 1]));
+        l2
+    } else {
+        Tcp::listens(1)
+    };
     must(call(SHUTDOWN, [l2.0, SHUT_RD]));
     say(
         b"  bind on stopped listener ",
@@ -89,10 +136,9 @@ fn connect_on_listeners() {
     );
     must(call(SHUTDOWN, [l.0, SHUT_RD]));
     let rc = l.connect(to);
-    say(b"  connect on stopped listener ", rc);
+    say(b"  connect on stopped port-0 listener ", rc);
     if rc == 0 {
-        let accepted = target.accept();
-        accepted.close();
+        target.accept().close();
     }
     say(b"  connect again after that ", l.connect(to));
     say(
@@ -104,6 +150,24 @@ fn connect_on_listeners() {
         call(LISTEN, [l.0, 1]),
     );
     l.close();
+
+    let (ln, named_port) = bind_named();
+    must(call(LISTEN, [ln.0, 1]));
+    must(call(SHUTDOWN, [ln.0, SHUT_RD]));
+    say(b"  poll on stopped named listener ", poll_now(ln));
+    let rc = ln.connect(to);
+    say(b"  connect on stopped named listener ", rc);
+    say(
+        b"  same local port after connect ",
+        (ln.address().port() == named_port).into(),
+    );
+    say(b"  poll after connect on stopped named ", poll_now(ln));
+    if rc == 0 {
+        target.accept().close();
+    }
+    say(b"  connect again on stopped named ", ln.connect(to));
+    ln.close();
+
     target.close();
 }
 
@@ -150,8 +214,12 @@ fn full_queue_and_connected() {
 
 fn after_refused() {
     title(b"connect, bind, and listen after refused connect:");
-    let dead_port = free_port();
-    let dead = Address::new(LOOPBACK, dead_port);
+    // Hold the dead port with a bound, non-listening socket so `live` cannot claim it and
+    // the client cannot bind it as its own ephemeral port.
+    let holder = Tcp::new(0);
+    must(holder.bind(Address::new(LOOPBACK, 0)));
+    let dead = holder.address();
+
     let live = Tcp::listens(2);
     let live_addr = live.address();
 
@@ -161,8 +229,7 @@ fn after_refused() {
     let rc = c.connect(live_addr);
     say(b"  connect to live after refused ", rc);
     if rc == 0 {
-        let a = live.accept();
-        a.close();
+        live.accept().close();
     }
     c.close();
 
@@ -172,6 +239,7 @@ fn after_refused() {
     c2.close();
 
     live.close();
+    holder.close();
 }
 
 pub fn main(_: Start) {
