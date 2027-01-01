@@ -1073,7 +1073,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* scheduler and lock; Linux threads; futexes and time.
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
-**Slice 5. Signals.** In work. `SLICE5.md` is its plan, and section 3.1 there says what `main` has of each piece.
+**Slice 5. Signals.** Done on 1 January 2027 (#5400). `SLICE5.md` is its plan, as it was while it was built.
 - *Built:* the rest of handlers and restart, handlers for a program's own mistakes, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
 - *Processes as descriptors come in one piece:* `pidfd_open`, `waitid` with one, `pidfd_send_signal` and `CLONE_PIDFD` in `clone` and `clone3`. Go tries `pidfd_open` first, and then the others *(Go 1.24's source, in the review of 4.10 on #5146)*. If only some of them were there, it would find a gap. `clone pidfd` and `clone3 pidfd` ask for them.
 - *Left over from slice 4* (#5247): `CLONE_FS` for a process, which `clone folder` asks for. `CLONE_PARENT`, `CLONE_FILES` and `CLONE_SIGHAND` come after it (#5694): `clone parent` and `clone shares` ask for them.
@@ -1084,7 +1084,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 
 **Slices 6 to 8. Files, terminals and packages, network.** `SLICE6.md` is the plan of slice 6 (#5819). Scratch counts for its container. It has a byte limit if somebody sets one, answers ENOSPC there, and tells `statfs` the truth (4.11). Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
 
-**The network inside the machine comes earlier than slice 8** (owner, 2026-12-30): right after a container's files can be written. It is loopback, ports, listeners and streams with two directions between programs in the machine, all in the guest kernel (`carrick-net`), and it never asks the host. Web servers with their client beside them need it, so do Go's network tests on Linux and Node's own tests on Windows. Slice 8 keeps what crosses to the host: connections to and from outside, published ports, DNS and downloads. Rows and stress tests that need only the inner part may close with it. The order of the first proof doesn't change otherwise.
+**The network inside the machine comes earlier than slice 8** (owner, 2026-12-30): right after a container's files can be written. It is loopback, ports, listeners and streams with two directions between programs in the machine, all in the guest kernel (`carrick-net`), and it never asks the host. `NETWORK.md` is the plan (#5840). Web servers with their client beside them need it, so do Go's network tests on Linux and Node's own tests on Windows. Slice 8 keeps what crosses to the host: connections to and from outside, published ports, DNS and downloads. Rows and stress tests that need only the inner part may close with it. The order of the first proof doesn't change otherwise.
 
 ### The soft engines
 
