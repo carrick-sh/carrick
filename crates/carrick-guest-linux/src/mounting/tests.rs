@@ -226,8 +226,8 @@ fn a_mount_covers_a_folder() {
             panic!("no answers: {answers:?}")
         };
         assert_eq!(covered, -2, "what is covered");
-        assert_eq!(new, 3, "a new file in a mount");
         assert_eq!([root, one], [-30, 0], "who may write there");
+        assert_eq!(new, 3, "a new file in a mount");
         stop(host)
     })
 }
