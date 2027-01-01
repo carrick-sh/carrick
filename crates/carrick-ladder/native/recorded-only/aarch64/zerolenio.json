@@ -1,0 +1,44 @@
+{
+  "program": "zerolenio",
+  "arch": "aarch64",
+  "program_sha256": "8b374fb0b9b3ebc565873142e3541a75d4cd76b18d126baed1dc289ad4acfa57",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 58,
+  "stdout_sha256": "f02ba2014aefefabfde0dd9e290132fe3d3a8f720a32c2dd71f0e3ceec591270",
+  "stdout": "pwrite=0\nwrite=0\nread=0\npwritev=4\nnone_at_all=0\nfile=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cd574126b79fd84ac80c3abea30b9fe401c1c698b69629cd5888c807b269b62d",
+    "noticed": [
+      35,
+      56,
+      57,
+      63,
+      64,
+      67,
+      68,
+      70,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

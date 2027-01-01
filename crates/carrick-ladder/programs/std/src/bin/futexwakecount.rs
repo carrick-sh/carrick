@@ -21,6 +21,8 @@
 //!   futex_wake_N{N}_woke_at_least_N=true|false
 //!   futex_wake_N{N}_all_children_reaped=true|false
 
+#[path = "../slice6/asleep.rs"]
+mod asleep;
 #[path = "../slice6/children.rs"]
 mod children;
 #[path = "../slice6/futex.rs"]
@@ -30,9 +32,9 @@ mod sleeps;
 #[path = "../slice6/mod.rs"]
 mod slice6;
 
+use asleep::{until_it_waits, waits};
 use children::beside;
-use futex::{wait_while, wake};
-use sleeps::until_it_sleeps;
+use futex::wake;
 use slice6::*;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
@@ -42,19 +44,18 @@ fn main() {
     cut(file, page());
     let both = libc::PROT_READ | libc::PROT_WRITE;
     let there = map(file, 0, page(), both, libc::MAP_SHARED);
-    let word = unsafe { &*there.cast::<AtomicU32>() };
+    let [word, says] = unsafe { &*there.cast::<[AtomicU32; 2]>() };
     for count in [1, 2, 5] {
         word.store(0, SeqCst);
         let sleeping = [(); 5].map(|()| None::<conformance_probes::Child>);
         let mut sleeping = sleeping;
         for place in &mut sleeping[..count] {
+            says.store(0, SeqCst);
             let (number, child) = beside(|| {
-                while word.load(SeqCst) == 0 {
-                    wait_while(word, 0);
-                }
+                waits(word, 0, says);
                 0
             });
-            until_it_sleeps(number, number);
+            until_it_waits(number, says);
             *place = Some(child);
         }
         // All of them sleep. One is woken first, and then whoever is left.
