@@ -77,7 +77,7 @@ pub struct Shows {
     room: There,           // at least a third of the most is free
     comes: Direction,      // Open, Ended, Broken: what the other side did
     goes: Direction,       // the same for what we send
-    has_gone: bool,        // the last handle on this socket is closed
+    has_gone: Option<How>, // the last handle on this socket is closed: cleanly, or with something unread
     bytes_came: Times, room_came: Times,  // news, for whoever waits for the next one
 }
 ```
@@ -118,10 +118,10 @@ pub struct Shows {
 
 ### The orders that matter
 
-1. **Connect.** The socket's face says `Connecting` first. Then, in one hold of the listener: if it has stopped listening, "nobody listens"; if there is room, into the queue; if not, the caller's choice, "full" (Windows) or the door (Linux). After the hold the face says `Connected`.
-2. **Whoever takes a connection out of the queue has told its client first.** The client's face may still say `Connecting` when the accept is faster. So the accept says `Connected` there too, before it gives its socket away. Saying it twice changes nothing. Otherwise a client could get bytes on a connection that it doesn't have yet.
-3. **Close.** It can't sleep, so it can't take a turn. In one hold of its own face it says `has_gone` and looks whether bytes are there. If so, it breaks: one hold of the other face changes both directions there. If not, the other side hears the end.
-4. **A write into a half whose reader has gone.** At the end of each turn the writer shows `bytes` at the reader's face. If it finds `has_gone` there, the connection is broken, and it says so at its own face. That write still counts as done. Since 3 and 4 use the same hold, exactly one of them finds the bytes.
+1. **Connect.** All that it needs is there. The socket's face says `Connecting` first. Then, in one hold of the listener: if it has stopped listening, "nobody listens"; if there is room, into the queue; if not, the caller's choice, "full" (Windows) or the door (Linux). After the hold the face says `Connected`. **A `listen` that makes the queue longer** lets in those at the door for whom there is room now, in portions, as an accept does.
+2. **Whoever takes a connection out of the queue has told its client first.** The client's face may still say `Connecting` when the accept is faster. So the accept says `Connected` there too, before it gives its socket away. It has a free descriptor before it takes the connection, so none is lost for lack of one. Saying it twice changes nothing. Otherwise a client could get bytes on a connection that it doesn't have yet.
+3. **Close.** It can't sleep, so it can't take a turn. In one hold of its own face it looks whether bytes are there, and says with `has_gone` how it went: cleanly, or with something unread. Then, in one hold of the other face, it says what follows. After a clean close that is `comes: Ended`, and after the other kind both directions are `Broken`.
+4. **A write into a half whose reader has gone.** At the end of each turn the writer shows `bytes` at the reader's face. If it finds `has_gone` there, it says at its own face **all that the closer says there, and that sending is broken.** So after a clean close it reads the end and not a break, also if the closer hasn't come to its second hold yet. That write still counts as done. Since 3 and 4 use the same hold, exactly one of them finds the bytes.
 5. **`shutdown` for sending takes the turn of its half,** marks the end, and shows it at both faces. So no byte can come after the end, whatever another thread is writing just then. Writers of its own that sleep wake up.
 6. **A listener that stops** says so in one hold. Nobody comes in any more after that. Then its port is free, before the call returns. Then, in portions, those in the queue hear a break, and so do those at the door. That's what Linux says to both *(asked once)*.
 7. **A client that gives up at the door** takes itself out, in a hold of the listener. If it isn't there any more, it has been let in, and this is an ordinary close.
@@ -142,6 +142,7 @@ These are data and no callback, because the table looks at them under its lock. 
 - **Who counts at a port:** whoever is bound there, whoever listens, and each accepted connection until its socket closes. Linux refuses a second `bind` while such a connection lives, unless `SO_REUSEADDR` is set *(asked once)*.
 - **A claim is given back by the close itself, and never by a reference that goes.** Otherwise a connect on another CPU, which still looks at the listener, would keep the port for a moment, and the next `bind` would fail now and then.
 - **A closed port is free at once.** Linux blocks it for a while if the server closed first *(asked once)*, against packets that come late. Here none can. Windows asks for the same. A difference for `docs/linux.md`.
+- **Each connection has a port of its own at the side that connects.** So a network has about 28,000 at a time with Linux's range. Linux gives one port to two connections if they go to different places. A difference for `docs/linux.md`, until somebody needs more.
 - **Port 0** and a connect without a port get the next free one of the personality's range. The search goes on from the last one, in portions, and its last step and the claim are one hold. After one full round it says "no port left".
 - **A connect looks for the very address first,** and then for the listener for all addresses.
 
@@ -173,7 +174,7 @@ These are data and no callback, because the table looks at them under its lock. 
 
 No hold takes more than 6,000 steps: 64 watchers, 16 of a queue that ends, or 64 ports of a search in one.
 
-A connect that finds no memory fails before anybody has heard of it. A write that finds none says so like a pipe's. A half whose list can't grow goes on with the room that it has.
+A connect that finds no memory fails before anybody has heard of it. A write that finds none ends with an error if nothing of it is in, and otherwise with what is in. It never sleeps for that, because no reader may ever make room. A half whose list can't grow goes on with the room that it has.
 
 ## 9. What is the core's, and what is Linux's
 
@@ -190,7 +191,7 @@ A connect that finds no memory fails before anybody has heard of it. A write tha
 
 The switches `sockets` and `internet` are there already. `carrick-net` is the first crate that can be left out of a build (section 7 of `DESIGN.md`), and the last piece does that.
 
-**An open question: who gives a process its network?** Both personalities need the same one, and the container of the core can't name `carrick-net`. Proposed: whoever launches makes it and hands it to the first process's role. A fork passes it on, and a program that joins the container gets it from the same place as its mounts.
+**Who gives a process its network?** Both personalities need the same one, and the container of the core can't name `carrick-net`. So whoever launches makes it and hands it to the first process's role. A fork passes it on, and a program that joins the container gets it from the same place as its mounts.
 
 ### What Linux has to be asked first
 
@@ -210,7 +211,7 @@ The switches `sockets` and `internet` are there already. `carrick-net` is the fi
 
 - What an edge of `epoll` is for a socket: for each piece that comes, for room, and if only the other direction has news. What an `epoll` hears that watched a socket before its connect.
 - What a thread hears that sleeps in `accept`, `recv` or `send` when another one closes the descriptor or calls `shutdown`.
-- What is lost if the address for an accepted connection can't be written, or no descriptor is free.
+- What becomes of an accepted connection if its address can't be written.
 - When a connect at a full queue gives up by itself. We would wait for ever, or until the program's own limit. If Linux's answer is a time, it becomes a timer of the call or a difference.
 - `MSG_PEEK` and `MSG_WAITALL` beside an end and a break.
 - IPv4 into a listener at `::`, its addresses, and the pairs of binds between the families.
@@ -223,7 +224,7 @@ Each is a sketch that loom runs in every order, first without the kernel's types
 
 | Model | Who meets | What must hold |
 |---|---|---|
-| `a_close_beside_bytes` | a close, a writer in its turn, a reader at the other end | a byte that nobody has read breaks the connection, exactly once. No break without one. Nobody sleeps on |
+| `a_close_beside_bytes` | a close, a writer in its turn, a reader at the writer's end | a byte that nobody has read breaks the connection, exactly once. No break without one. After a clean close reading says the end, whatever the order. Nobody sleeps on |
 | `the_end_of_a_direction` | `shutdown`, a writer in its turn, a writer that sleeps, a reader | nothing comes after the end, and both writers hear it |
 | `one_gate_for_both` | a break beside a thread that reads and then writes | it never hears "broken" from one direction and "go on" from the other |
 | `a_queue_and_a_door` | two connects, an accept, room for one | each is connected once. Nobody stays at the door while there is room. No client has bytes before it is connected |
@@ -252,7 +253,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N1. Done when** all tests, models and planted mistakes of the pipes pass unchanged, and the exact counts of a pipe are what they were. *Planted:* nothing new. A mistake that is no longer noticed means that the piece is wrong.
 
-**N2. Done when** two toy programs send both ways at once, more than fits; each way to end or break says the right word at each side; 2,000 rounds leave as much as 1,000; and memory may be missing at each place. *Planted:* a close that doesn't look for unread bytes; a write that doesn't see that the reader has gone; a break that reaches one direction only; a `shutdown` without the turn; an end that turns into a break; a page that isn't counted; room that shows too late for a writer that sleeps.
+**N2. Done when** two toy programs send both ways at once, more than fits; each way to end or break says the right word at each side; 2,000 rounds leave as much as 1,000; and memory may be missing at each place. *Planted:* a close that doesn't look for unread bytes; a write that doesn't see that the reader has gone; a break that reaches one direction only; a `shutdown` without the turn; an end that turns into a break, because the writer says "broken" in both directions; a page that isn't counted; room that shows too late for a writer that sleeps.
 
 **N3. Done when** every pair of claims gives the same answer in both orders; the last free port is found, and one more says so; and the hold is at most 6,000 steps with every port taken. *Planted:* only one side is asked; the last look keeps the port; the search stops before its round is over; the listener for all addresses comes before the very one.
 
@@ -262,7 +263,13 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N6. Done when** `tcp_signs` and the programs about edges agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
 
-**N7. Done when** the echo runs with operations only, in the model and with the toy personality, and a cancelled send says how much is in. It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *Planted:* an operation that ends with its handle and not with the socket.
+**N7. Done when** the echo runs with operations only, in the model and with the toy personality, and a cancelled send says how much is in. From the Windows side:
+
+- A receive of 0 bytes takes nothing, and ends when bytes, an end or a break are there. Several may end on the same byte. Pipes have this already, and the trait keeps it.
+- An operation says when it is made whether it wants the bytes before a break, because the break may come long after.
+- The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side only if bytes are unread, or if the personality breaks off.
+
+It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *Planted:* an operation that ends with its handle and not with the socket; only the first receive of 0 bytes hears of a byte.
 
 **N8. Done when** the programs of N5 pass over `::1`, and IPv4 reaches a listener at `::` unless it says `IPV6_V6ONLY`. *Planted:* `IPV6_V6ONLY` that is only remembered.
 
