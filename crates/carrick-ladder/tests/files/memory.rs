@@ -660,6 +660,51 @@ fn what_goes_later_is_looked_at_for_its_own() {
     })
 }
 
+/// A personality with a table of its own writes down who has a new file open before anybody else can find it. So the look that says yes hears both
+/// numbers, and they are true. After a no, the file's number is lost and the entry's isn't. Nobody hears of numbers where nothing is made.
+#[test]
+fn a_look_knows_what_is_made() {
+    in_the_kernel("memory::a_look_knows_what_is_made", |cx| {
+        let root = cx.tree();
+        cx.file(&root, "before");
+        let by = &Asker::nobody(cx.me);
+        let until = Until::default();
+        let mut heard = Vec::new();
+        let mut makes = |cx: &mut Cx<'_, '_, '_>, called: &str, says: Result<(), Refused>| {
+            let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                assert_eq!(seen.new.is_some(), seen.node.is_none(), "{called}");
+                heard.extend(seen.new.map(|new| (new.file, new.entry)));
+                says
+            };
+            let new = new(called.as_bytes(), NewKind::Folder);
+            root.make(cx.at, by, new, until, looks).map(drop)
+        };
+        let no = makes(cx, "new", Err(Refused));
+        assert!(matches!(no, Err(ChangeEnd::Refused(Refused))), "{no:?}");
+        makes(cx, "new", Ok(())).expect("nobody refuses");
+        makes(cx, "new", Ok(())).expect("it's there, and the look hears no numbers");
+        let [refused, made] = heard[..] else {
+            panic!("how often a look heard numbers: {heard:?}")
+        };
+        let mut is = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            assert_eq!(seen.new, None, "nothing is made");
+            is = seen.node.map(|node| (node.attr.id, node.entry));
+            Ok(())
+        };
+        root.ask(cx.at, by, Some(name(b"new")), Keeps::File, until, looks)
+            .expect("it's there");
+        let (file, entry) = is.expect("it's there");
+        assert_eq!(
+            Some(made),
+            entry.map(|entry| (file, entry)),
+            "what the look heard"
+        );
+        assert_ne!(refused.0, made.0, "the file's number is lost after a no");
+        assert_eq!(refused.1, made.1, "the entry's number isn't");
+    })
+}
+
 /// What is open stays what it is, also without a name. A look gets no entry for it then.
 #[test]
 fn an_open_file_without_a_name() {
