@@ -34,6 +34,7 @@ carrick_kernel::scenarios! {
     a_watcher_at_the_door = a_watcher_at_the_door::<SHIPS>, None, None;
     a_client_sleeps_at_the_door = a_client_sleeps_at_the_door::<SHIPS>, Some(3), Some(3);
     an_old_end_beside_the_next_connect = an_old_end::<SHIPS>, Some(3), Some(3);
+    an_old_end_goes_unheard = goes_unheard::<SHIPS>, Some(3), Some(3);
     one_address_beside_all = one_address_beside_all::<SHIPS>, Some(3), Some(3);
 }
 
@@ -400,4 +401,24 @@ pub fn is_whole(shows: Shows) {
         both == (Direction::Open, Direction::Open) && !shows.has_gone,
         "an old end speaks at the face of the next connect"
     )
+}
+/// As `an_old_end_beside_the_next_connect`, but another thread lets go of the old end, and never hears of the refusal. This one should fail, and holds.
+fn goes_unheard<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let very = here.listens_at(this(), most(1));
+        let others = here.listens_at(all(), most(1));
+        let first = here.connects(here.client(), IfFull::SaysSo);
+        let face = here.face();
+        let old = here.connects(here.client_with(&face), IfFull::ToTheDoor);
+        let old = old.expect("it stands at the door");
+        let again = here.client_with(&face);
+        here.beside(move |_| goes_back::<SHIPS>(old));
+        here.goes(very, Close::LetsThemWait);
+        assert_eq!(looks(&face).phase, Phase::Refused);
+        let new = here.connects(again, IfFull::SaysSo);
+        join_all::<SHIPS>();
+        is_whole(looks(&face));
+        goes_back::<SHIPS>((first, new, face));
+        here.stops(others)
+    })
 }
