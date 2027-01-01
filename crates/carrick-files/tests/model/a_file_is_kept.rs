@@ -14,6 +14,7 @@ carrick_kernel::scenarios! {
     somebody_waits_and_it_gets_another_name = somebody_waits_and_it_moves::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_its_name_goes = somebody_waits_and_it_goes::<SHIPS>, Some(3), Some(3);
     somebody_who_may_not_beside_a_last_user = somebody_who_may_not::<SHIPS>, Some(3), Some(3);
+    somebody_who_may_not_beside_a_writer = somebody_who_may_not_beside_a_writer::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_rename_over_it = a_look_up_beside_a_rename_over_it::<SHIPS>, Some(3), Some(3);
     nobody_finds_a_kept_file_without_a_name = nobody_finds_a_kept_file::<SHIPS>, None, None;
     a_writer_goes_and_it_runs = a_writer_goes_and_it_runs::<SHIPS>, None, None;
@@ -158,6 +159,18 @@ fn somebody_who_may_not<const SHIPS: bool>() {
         drain();
         let left = root.layer.records();
         assert_eq!(left, 0, "nobody has the file, and its record is there")
+    })
+}
+/// Somebody writes to `f` and goes. The look refuses somebody else, before that or after it. What was written is still there.
+fn somebody_who_may_not_beside_a_writer<const SHIPS: bool>() {
+    Root::<SHIPS>::with(ONE_FILE, |root| {
+        let other = on_another_cpu(root, |root| root.keeps(What::Name(F), Use::Refused).err());
+        let writer = root.keeps(What::Name(F), Use::Writes).expect("it's there");
+        root.writes_and_goes(writer, 7);
+        assert_eq!(other.hears(), Some(No::Refused));
+        let reader = root.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let found = reader.record().reads(&mut top());
+        assert_eq!(found, 7, "who may not have it takes along what was written")
     })
 }
 /// The image has `f` and `g`.

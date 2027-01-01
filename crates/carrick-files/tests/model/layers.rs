@@ -631,8 +631,10 @@ impl<N: Called, S: Sys> Layer<N, S> {
                     let is_new = new.is_none() || wrong!(ARefusedOneTakesTheRecordAlong);
                     let record = known.record.clone();
                     if let Err(why) = known.note.lets(what) {
-                        // Nobody else knows a record that came just now.
-                        if is_new && !wrong!(ARefusedOneLeavesItsRecord) {
+                        // Nobody else knows a record that came just now. An older one may have what somebody has written.
+                        let goes =
+                            is_new || wrong!(ARefusedOneTakesWhatWasWritten) && known.users == 0;
+                        if goes && !wrong!(ARefusedOneLeavesItsRecord) {
                             trash.takes((all.files.take(&nr), record))
                         }
                         return Err(why);
@@ -842,7 +844,12 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 if there == file {
                     return Ok(Ok(()));
                 }
-                let is_full = its_kind == Kind::Folder && all.has_names(&self.image, there);
+                let is_full = its_kind == Kind::Folder
+                    && if wrong!(ARenameCountsOnlyTheLayersNames) {
+                        all.folders.get(&there).is_some_and(|its| its.own > 0)
+                    } else {
+                        all.has_names(&self.image, there)
+                    };
                 if is_full && !wrong!(AFullFolderIsReplaced) {
                     return Err(No::HasNames);
                 }
@@ -880,7 +887,9 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 })
             }
             Some(State::Has(_) | State::Gone) | None => {
-                all.is_there(&self.image, folder)?;
+                if !wrong!(TheWayUpDoesntAskTheFolder) {
+                    all.is_there(&self.image, folder)?
+                }
                 Ok(all.above(&self.image, folder))
             }
         })

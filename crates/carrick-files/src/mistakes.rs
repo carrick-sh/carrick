@@ -299,4 +299,16 @@ carrick_wire::mistakes! {
     AListDoesntAskTheFolder => [
         "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "somebody lists a folder that has gone",
         "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "somebody lists a folder that has gone"];
+    /// Somebody asks for a file and mayn't have it. Nobody has it open, and what was written to it goes.
+    ARefusedOneTakesWhatWasWritten => [
+        "carrick-files a_file_is_kept::many::somebody_who_may_not_beside_a_writer" says "who may not have it takes along what was written",
+        "carrick-files a_file_is_kept::ships::somebody_who_may_not_beside_a_writer" says "who may not have it takes along what was written"];
+    /// A folder gets the name of one in which only the image has files. They are lost.
+    ARenameCountsOnlyTheLayersNames => [
+        "carrick-files a_folder_over_another::many::a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it",
+        "carrick-files a_folder_over_another::ships::a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it"];
+    /// A folder of the image has gone and nobody has it, and somebody still goes up out of it.
+    TheWayUpDoesntAskTheFolder => [
+        "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "somebody goes up out of a folder that has gone",
+        "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "somebody goes up out of a folder that has gone"];
 }
