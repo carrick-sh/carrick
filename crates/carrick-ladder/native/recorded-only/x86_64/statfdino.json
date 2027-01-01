@@ -1,0 +1,47 @@
+{
+  "program": "statfdino",
+  "arch": "x86_64",
+  "program_sha256": "18341d4e84a22d25b5a716df18c7c2a02406a65ff6dd8e4f8156dce2bc7f4fa3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 170,
+  "stdout_sha256": "3efd92f0460a93ce7b906a6473a8fd6534527f79ccea9ad019c89ff3a520092c",
+  "stdout": "dir_samestat=true\ndir_isdir_both=true\nfile_samestat=true\nsymlink_lstat_islnk=true\nsymlink_stat_samestat=true\nsymlink_open_samestat=true\nsymlink_distinct_from_target=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b7311bb21afcf36f6e5cb465c84639953bd3e2e2f28db3a530bd39322b2681ea",
+    "noticed": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      87,
+      88,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
