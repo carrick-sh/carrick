@@ -1,0 +1,37 @@
+{
+  "program": "a_port_after_a_stop",
+  "arch": "aarch64",
+  "program_sha256": "3e07c141adb25a6ca3441a77fe0f7395a0dcbe9ed62a91ac5f94d7c60a8721a7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1348,
+  "stdout_sha256": "c2fcee8b015f13a3b5d5c2e68eabb02819817b1f07c7a11b24a741ecd157fd52",
+  "stdout": "named port listener after shutdown(SHUT_RD):\n  poll on stopped listener 20\n  other socket bind same port -98\n  listen again 0\n  same port after listen again 1\n  bind on stopped listener -22\nport-0 listener after shutdown(SHUT_RD):\n  poll on stopped listener 20\n  other socket bind same port 0\n  listen again 0\n  same port after listen again 0\n  bind on stopped listener 0\nconnect and bind on active and stopped listeners:\n  connect on active listener -106\n  bind on active listener -22\n  connect on stopped port-0 listener 0\n  connect again after that -106\n  bind after connect on stopped -22\n  listen after connect on stopped -22\n  poll on stopped named listener 20\n  connect on stopped named listener 0\n  same local port after connect 1\n  poll after connect on stopped named 4\n  connect again on stopped named -106\nnonblocking connect at full queue, then connected:\n  first connect at full queue -115\n  second connect while connecting -114\n  listen while connecting -22\n  bind while connecting -22\n  error once connected 0\n  connect once connected 0\n  connect again once connected -106\n  listen on connected -22\n  bind on connected -22\nconnect, bind, and listen after refused connect:\n  blocking connect to closed port -111\n  bind after refused 0\n  connect to live after refused 0\n  blocking connect2 to closed port -111\n  listen after refused 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "819cbbb38414e7633b628761f11371297fe4f97da28eb975127eb8d114c84044",
+    "noticed": [
+      57,
+      64,
+      73,
+      198,
+      200,
+      201,
+      203,
+      204,
+      209,
+      210,
+      242
+    ],
+    "unnoticed": []
+  }
+}

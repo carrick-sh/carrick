@@ -1,0 +1,51 @@
+{
+  "program": "hostreadunmap",
+  "arch": "x86_64",
+  "program_sha256": "7421a80967d01717e715deb97e99533688af6993a0c3856dc924fb5ca157c31a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 61,
+  "stdout_sha256": "e63a4950aff04b29e1269846a19feb6003b200f611a1eed022598e4ace864571",
+  "stdout": "all_bytes_are_ours=true\nno_other_error=true\nneighbour=exit:0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "33f290a2dc87087555d3ebb55d0254d5312ddc15b1e275ea9a4874a3d83119a0",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      18,
+      39,
+      56,
+      57,
+      61,
+      87,
+      110,
+      158,
+      296
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

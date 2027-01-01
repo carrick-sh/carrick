@@ -1,0 +1,44 @@
+{
+  "program": "unlinkatbindmount",
+  "arch": "x86_64",
+  "program_sha256": "138173d1625af2d2a7a4ef37ad1438aaef8fea6abf2fa345487bb53fbb083dc8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 222,
+  "stdout_sha256": "1e1eed4a04e9efa952e831a829918be1a395061c2c915c8bfc689b05584f4f44",
+  "stdout": "mkdir_eexist=true\nunlinkat_before=0\nunlinkat=0\nunlinkat_after_enoent=true\nunlink_before=0\nunlink_after_enoent=true\nonce_more_enoent=true\nfile_as_folder_enotdir=true\nfolder_as_file_eisdir=true\nbad_flag_einval=true\nfolder=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "36946fd1179981da23b6bd0963f6476e189104e9775c505523a68f55de10302b",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      21,
+      83,
+      87,
+      158,
+      263
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
