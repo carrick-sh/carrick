@@ -851,7 +851,6 @@ The plan on #5439 answers these. What is built already says so here.
 
 - *What `statfs` says a host tree is:* the name of the file system under it, or one of carrick's. A live folder calls itself a network file system (4.10), so that tools poll. Decided with slice 9. The memory tree says what Linux's tmpfs says.
 - *Whether two containers may have the same memory tree.* Nothing forbids it, since containers in one machine trust each other. It's built when a program needs it.
-- *What an image costs behind the trait.* It answers thousands of lookups for each exec, so the extra step is measured with the first real program that shows it. Slice 3's exact counts have stayed.
 - *Rights.* Every program is root until slice 7. A host tree that can be written comes after that.
 
 ## 5. Six traces, end to end
