@@ -5,6 +5,7 @@
 
 mod audit;
 mod bells;
+mod board;
 mod boot;
 mod clock_page;
 mod container;
@@ -12,7 +13,7 @@ mod control;
 mod description;
 mod drain;
 mod fork;
-mod half;
+pub mod half;
 mod halt;
 mod hidden;
 mod host;
@@ -47,6 +48,7 @@ mod waiting;
 mod worked;
 
 pub use audit::*;
+pub use board::Board;
 pub use boot::*;
 pub use clock_page::{ClockFace, ClockMemory, ClockPage, ClockPages, Halves, Shows};
 pub use container::*;

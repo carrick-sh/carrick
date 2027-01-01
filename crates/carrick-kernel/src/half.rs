@@ -1,4 +1,5 @@
-//! One direction of bytes between programs: its pages, whose turn it is, and who stands in line. A [pipe](crate::pipe) is one of these.
+//! One direction of bytes between programs: its pages, whose turn it is, and who stands in line. A [pipe](crate::pipe) is one of these, and a
+//! connection of the network (`carrick-net`) has two.
 //!
 //! **It knows nobody's gates.** What a turn leaves behind it gives to a [`Shows`], and whoever finds nothing sleeps there. So whoever has two directions
 //! can show both at one gate, and the rules of the turn and of the lines stand here only once.
@@ -39,17 +40,40 @@ impl From<Ended> for End {
         End::Ended(why.into())
     }
 }
-impl From<AccessError> for End {
-    fn from(why: AccessError) -> Self {
-        End::Ended(why.into())
+impl From<WouldWait> for End {
+    fn from(WouldWait: WouldWait) -> Self {
+        End::WouldWait
     }
 }
-impl From<TakeError> for End {
-    /// For a page of the pipe, and not for one of the program.
+impl From<Stops> for End {
+    fn from(why: Stops) -> Self {
+        match why {
+            Stops::NoPage => End::NoPage,
+            Stops::Ended(why) => End::Ended(why),
+        }
+    }
+}
+/// There was nothing for a call, and it mustn't wait. What that is called is for whoever has the bytes.
+#[derive(Debug)]
+pub struct WouldWait;
+/// Why a copy went no further.
+#[derive(Debug)]
+pub enum Stops {
+    /// There is no memory for one more page.
+    NoPage,
+    Ended(StreamEnd),
+}
+impl From<AccessError> for Stops {
+    fn from(why: AccessError) -> Self {
+        Stops::Ended(why.into())
+    }
+}
+impl From<TakeError> for Stops {
+    /// For a page of ours, and not for one of the program.
     fn from(why: TakeError) -> Self {
         match why {
-            TakeError::NoMemory => End::NoPage,
-            TakeError::Killed(why) => Ended::Killed(why).into(),
+            TakeError::NoMemory => Stops::NoPage,
+            TakeError::Killed(why) => Stops::Ended(Ended::Killed(why).into()),
         }
     }
 }
@@ -84,7 +108,7 @@ impl From<TakeError> for NoRoom {
 }
 
 /// Where both sides see what there is for them, and sleep if that is nothing.
-pub(crate) trait Shows<S: Sys> {
+pub trait Shows<S: Sys> {
     /// In the turn. Whoever waits for something in this hears of it, but for the rest of those who watch.
     fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2];
     /// That rest, without the turn.
@@ -101,23 +125,23 @@ pub(crate) trait Shows<S: Sys> {
 }
 /// What a turn leaves behind.
 #[derive(Clone, Copy)]
-pub(crate) struct Left {
+pub struct Left {
     pub bytes: There,
-    /// A page is free.
+    /// As much is free as [shows](Pieces).
     pub room: There,
     /// It has put bytes in.
     pub has_come: bool,
-    /// There is a free page, and there was none, or somebody has set the size.
+    /// There is room, and there was none, or somebody has set the size.
     pub has_room_again: bool,
 }
 /// Those of one side.
 #[derive(Clone, Copy)]
-pub(crate) enum Of {
+pub enum Of {
     Readers,
     Writers,
 }
 /// The pages, and who may look at them. Whoever has one of its two lines is the first there, and the only one of its side who sleeps to read or write.
-pub(crate) struct Half<S: Sys> {
+pub struct Half<S: Sys> {
     /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Shows::sleeps`].
     pub(crate) ring: Mutex<Ring<S>, SizeL, S>,
     readers: Mutex<(), PositionL, S>,
@@ -138,43 +162,49 @@ pub enum Begins {
     GoesOn(Until),
 }
 /// How a turn ended.
-pub(crate) enum Turn {
-    Over(End),
+pub enum Turn<E> {
+    Over(E),
     /// The call isn't done, and there is nothing more for it. So long may it wait. `None` is not at all.
     FoundNothing(Option<Until>),
 }
 /// So many bytes go in before a writer pauses. It may never sleep, if somebody reads as fast as it writes. The largest pipe
 /// holds as many. In the model it pauses after each turn, so that others come in between.
-pub(crate) const UNTIL_A_PAUSE: usize = if cfg!(test) { 1 } else { 256 * PAGE };
+pub const UNTIL_A_PAUSE: usize = if cfg!(test) { 1 } else { 256 * PAGE };
 impl<S: Sys> Half<S> {
-    pub(crate) fn new(
+    /// What is in it counts for `by`.
+    pub fn new(
         at: &mut At<'_, Top>,
         room: Pages,
+        pieces: Pieces,
         by: Ref<Tally<S>>,
     ) -> Result<Self, TakeError> {
+        let ring = match pieces {
+            Pieces::Whole => Ring::new(at, room, Held::nothing(by))?,
+            Pieces::Any => Ring::that_grows(at, room, by)?,
+        };
         Ok(Half {
-            ring: Mutex::new(Ring::new(at, room, Held::nothing(by))?),
+            ring: Mutex::new(ring),
             readers: Mutex::new(()),
             writers: Mutex::new(()),
         })
     }
     /// Takes turns until the call is done, and sleeps in between, first come, first served. If a turn finds nothing and
-    /// mustn't wait, it [hears that](End::WouldWait).
+    /// mustn't wait, it [hears that](WouldWait).
     ///
     /// Whoever comes new looks before it lines up, and may go past those who sleep. With [`GoesOn`](Begins::GoesOn) it doesn't.
-    pub(crate) fn call<H: MayWaitForever>(
+    pub fn call<H: MayWaitForever, E: From<Ended> + From<WouldWait>>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         (shows, of): (&impl Shows<S>, Of),
         begins: Begins,
-        mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, End>,
-    ) -> Result<End, End> {
+        mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn<E>, E>,
+    ) -> Result<E, E> {
         let until = match begins {
             Begins::GoesOn(until) if !wrong!(WhoGoesOnLooksFirst) => until,
             Begins::GoesOn(_) | Begins::New => match self.turn(at, me, shows, &mut turn)? {
                 Turn::Over(end) => return Ok(end),
-                Turn::FoundNothing(until) => until.ok_or(End::WouldWait)?,
+                Turn::FoundNothing(until) => until.ok_or(WouldWait)?,
             },
         };
         let line = match of {
@@ -189,7 +219,7 @@ impl<S: Sys> Half<S> {
                 match self.turn(at, me, shows, &mut turn)? {
                     Turn::Over(end) => return Ok(end),
                     Turn::FoundNothing(until) => {
-                        let until = until.ok_or(End::WouldWait)?;
+                        let until = until.ok_or(WouldWait)?;
                         shows.sleeps(at, me, of, until)?
                     }
                 }
@@ -199,7 +229,7 @@ impl<S: Sys> Half<S> {
     /// One turn. Whatever comes of it, both sides [see](Shows) what it leaves behind.
     ///
     /// Only a kill ends the wait for it, because whoever has it isn't waiting for anybody.
-    pub(crate) fn turn<H: MayWaitForever, R, E: From<Ended>>(
+    pub fn turn<H: MayWaitForever, R, E: From<Ended>>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -214,7 +244,7 @@ impl<S: Sys> Half<S> {
             if tracks_turn {
                 S::memory().later.enter_pipe_turn(at);
             }
-            let (heard, was_full, sizes) = (ring.came, !ring.has_room(), ring.sizes);
+            let (heard, was_full, sizes) = (ring.came, !ring.shows_room(), ring.sizes);
             let end = turn(ring, at);
             #[cfg(carrick_planted)]
             if tracks_turn {
@@ -223,7 +253,7 @@ impl<S: Sys> Half<S> {
             if wrong!(AFaultTellsNobody) && end.is_err() {
                 return end;
             }
-            let room = There::from(ring.has_room());
+            let room = There::from(ring.shows_room());
             // Real Linux says so for each size that somebody sets, also for a smaller one and for the same: `epoll_edges`.
             let has_a_size = ring.sizes > sizes && !wrong!(ANewSizeIsNoNews);
             let has_room_again =
@@ -271,6 +301,10 @@ impl InPage {
         (end <= PAGE).then_some(InPage(start..end))
     }
     /// Bare: a count of bytes.
+    fn room_behind(&self) -> usize {
+        PAGE.saturating_sub(self.0.end)
+    }
+    /// Bare: a count of bytes.
     fn len(&self) -> usize {
         self.0.len()
     }
@@ -280,12 +314,28 @@ impl InPage {
     }
 }
 
+/// How the bytes of a write go into pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pieces {
+    /// A short write goes in whole or not at all, as into a pipe. One free page is room.
+    Whole,
+    /// Each page is filled to its end, whoever wrote what is in it. The list of pages gets longer as a writer finds it full. It's room once a third is
+    /// free, so that a writer doesn't wake for each page.
+    Any,
+}
+/// So many places has a list that grows at first. A pipe has as many.
+const AT_FIRST: Pages = Pages(16);
 /// The pages in the order in which they are read.
-pub(crate) struct Ring<S: Sys> {
+pub struct Ring<S: Sys> {
     /// As many as there is room for.
     pub(crate) slots: Array<Option<Page<S>>, S>,
     /// Bare: which of the slots has the first one.
     first: usize,
+    pieces: Pieces,
+    /// It gets no more places than this. Without [`Pieces::Any`] it has them all from the start.
+    most: Pages,
+    /// The frames of a list that has grown longer than a frame. Those of a pipe count for nobody.
+    list: Option<Held<S>>,
     /// How many pages are in it. They count for the container whose program has made the pipe.
     pub(crate) held: Held<S>,
     /// How often bytes have come.
@@ -297,8 +347,8 @@ pub(crate) struct Ring<S: Sys> {
     first_room: Pages,
 }
 impl<S: Sys> Ring<S> {
-    pub(crate) fn new(
-        at: &mut At<'_, Top>,
+    pub(crate) fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
         room: Pages,
         held: Held<S>,
     ) -> Result<Ring<S>, TakeError> {
@@ -310,6 +360,9 @@ impl<S: Sys> Ring<S> {
         Ok(Ring {
             slots,
             first: 0,
+            pieces: Pieces::Whole,
+            most: room,
+            list: None,
             held,
             came: Times::default(),
             sizes: Times::default(),
@@ -317,10 +370,65 @@ impl<S: Sys> Ring<S> {
             first_room: room,
         })
     }
+    /// For [`Pieces::Any`]. It begins with a few places.
+    fn that_grows(
+        at: &mut At<'_, Top>,
+        most: Pages,
+        by: Ref<Tally<S>>,
+    ) -> Result<Ring<S>, TakeError> {
+        let mut ring = Ring::new(at, AT_FIRST.min(most), Held::nothing(by.clone()))?;
+        (ring.pieces, ring.most) = (Pieces::Any, most);
+        ring.list = Some(Held::nothing(by));
+        Ok(ring)
+    }
+    /// It gets twice as many places, if it may and there is memory. If there is none, it stays as long as it is. So whoever waits for room waits only
+    /// for a reader.
+    fn grows<H: MayAllocate>(&mut self, at: &mut At<'_, H>) -> Result<(), TakeError> {
+        let places = Pages(self.slots.len().saturating_mul(2)).min(self.most);
+        if places.0 == self.slots.len() {
+            return Ok(());
+        }
+        let held = Held::nothing(self.held.by().clone());
+        let mut other = match Ring::new(at, places, held) {
+            Ok(other) => other,
+            Err(TakeError::NoMemory) => {
+                if !wrong!(AListThatCantGrowPromisesRoom) {
+                    self.most = Pages(self.slots.len())
+                }
+                return Ok(());
+            }
+            Err(why @ TakeError::Killed(_)) => return Err(why),
+        };
+        let bytes = places.0.saturating_mul(size_of::<Option<Page<S>>>());
+        if let Some(list) = self
+            .list
+            .as_mut()
+            .filter(|_| !wrong!(ALongListCountsForNobody))
+        {
+            // Nothing for a list that shares its frame with others.
+            let frames = Pages(bytes.checked_div(PAGE).unwrap_or_default());
+            list.more(Pages(frames.0.saturating_sub(list.here().0)))
+        }
+        (other.pieces, other.most, other.sizes) = (self.pieces, self.most, self.sizes);
+        other.list = self.list.take();
+        self.goes_into(other);
+        Ok(())
+    }
     /// Bare: a count of pages.
     fn len(&self) -> usize {
         self.held.here().0
     }
+    /// What the writers see.
+    fn shows_room(&self) -> bool {
+        let free = self.most.0.saturating_sub(self.len());
+        match self.pieces {
+            Pieces::Whole => self.has_room(),
+            Pieces::Any if wrong!(AFreePageIsRoom) => free > 0,
+            Pieces::Any if wrong!(OnlyAnEmptyOneHasRoom) => free == self.most.0,
+            Pieces::Any => free > 0 && free.saturating_mul(3) >= self.most.0,
+        }
+    }
+    /// There is a place for one more page.
     pub(crate) fn has_room(&self) -> bool {
         #[cfg(carrick_planted)]
         if wrong!(ANewSizeTellsNobody) {
@@ -333,6 +441,13 @@ impl<S: Sys> Ring<S> {
         if self.len() > other.slots.len() && !wrong!(ASmallPipeLosesPages) {
             return Err(NoRoom::Busy);
         }
+        other.sizes = self.sizes;
+        other.sizes.once_more();
+        self.goes_into(other);
+        Ok(())
+    }
+    /// All its pages go into `other`, which has a place for each and is here from then on.
+    fn goes_into(&mut self, mut other: Ring<S>) {
         while other.has_room()
             && let Some(page) = self.pop()
         {
@@ -342,10 +457,8 @@ impl<S: Sys> Ring<S> {
         {
             other.first_room = self.first_room;
         }
-        (other.came, other.sizes) = (self.came, self.sizes);
-        other.sizes.once_more();
-        *self = other;
-        Ok(())
+        other.came = self.came;
+        *self = other
     }
     /// Bare: which slot has the `n`th page in the line.
     fn place(&self, n: usize) -> usize {
@@ -366,6 +479,10 @@ impl<S: Sys> Ring<S> {
         let before = self.slot(end).replace(page);
         check(before.is_none(), "PIPE: more pages than a pipe has");
         self.held.more(Pages(1))
+    }
+    /// How many pages are in it.
+    pub fn pages(&self) -> Pages {
+        self.held.here()
     }
     /// How many are in it, in all pages.
     ///
@@ -389,13 +506,13 @@ impl<S: Sys> Ring<S> {
     /// Copies out as much as there is room for. Bytes leave the pipe only once the program has them.
     ///
     /// Bare: `done` counts bytes.
-    pub(crate) fn read(
+    pub fn read(
         &mut self,
         at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
-    ) -> Result<(), End> {
+    ) -> Result<(), Stops> {
         while to.left() > 0
             && let Some(page) = self.slot(0)
         {
@@ -414,26 +531,32 @@ impl<S: Sys> Ring<S> {
     }
     /// Copies in as much as there is room for. A piece is in the pipe once all of it has come.
     ///
-    /// The odd bytes of a long write go in at its beginning, or at its end.
+    /// With [`Pieces::Whole`] the odd bytes of a long write go in at its beginning, or at its end.
     ///
     /// Bare: `done` counts bytes.
-    pub(crate) fn write(
+    pub fn write(
         &mut self,
         at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         begins: Begins,
         done: &mut usize,
-    ) -> Result<(), End> {
+    ) -> Result<(), Stops> {
         if wrong!(AWriteTakesASpare) {
             drop(S::memory().frames.take(at)?)
         }
-        // What is no whole page goes first, if it can go into the last one.
-        let odd = from.left() % PAGE;
+        // What is no whole page goes first, if it can go into the last one. Or as much as there is room for.
+        let odd = match self.pieces {
+            Pieces::Whole => from.left() % PAGE,
+            Pieces::Any => {
+                let free = self.last().map_or(0, |page| page.bytes.room_behind());
+                free.min(from.left())
+            }
+        };
         let room = self.has_room();
         let is_new = matches!(begins, Begins::New) || wrong!(WhoGoesOnFillsAPage);
-        if is_new
-            && *done == 0
+        let may_join = is_new && *done == 0 || self.pieces == Pieces::Any;
+        if may_join
             && odd > 0
             && let Some(page) = self.last()
             && let Some(to) = page.bytes.behind(odd)
@@ -445,9 +568,15 @@ impl<S: Sys> Ring<S> {
             }
             copied?;
             self.came.once_more();
-            *done = to.len()
+            *done = done.saturating_add(to.len())
         }
-        while from.left() > 0 && self.has_room() {
+        while from.left() > 0 {
+            if !self.has_room() {
+                self.grows(at)?
+            }
+            if !self.has_room() {
+                break;
+            }
             let frame = S::memory().frames.take(at)?;
             let bytes = InPage(0..from.left().min(PAGE));
             let len = bytes.len();

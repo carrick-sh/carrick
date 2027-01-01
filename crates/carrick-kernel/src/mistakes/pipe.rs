@@ -60,6 +60,14 @@ carrick_wire::mistakes! {
     WhoGoesOnFillsAPage => ["carrick-ladder a_writer_that_goes_on_lines_up" says "a page for each",
         "carrick-kernel model::pipes::many::a_pause_beside_the_others" says "a byte of each",
         "carrick-kernel model::pipes::ships::a_pause_beside_the_others" says "a byte of each"];
+    /// The list of a connection's pages is full and can't grow, and room shows all the same. Whoever waits for room goes round for ever.
+    AListThatCantGrowPromisesRoom => ["carrick-ladder a_list_that_cant_grow_has_less_room" says "it has no more than that"];
+    /// A connection has room for many pages, and the list of them counts for nobody.
+    ALongListCountsForNobody => ["carrick-ladder what_is_on_its_way_counts_for_whoever_sent_it" says "a long list"];
+    /// A writer to a full connection wakes for each page that somebody reads.
+    AFreePageIsRoom => ["carrick-ladder room_shows_once_a_third_is_free" says "1 of 30 pages are free"];
+    /// A writer to a full connection sleeps until all of it is read. The reader waits for more meanwhile.
+    OnlyAnEmptyOneHasRoom => ["carrick-ladder room_shows_once_a_third_is_free" says "10 of 30 pages are free"];
     /// Bytes come to a pipe that has some already. Whoever waits for news hears of none.
     MoreBytesAreNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes once more"];
     /// Somebody reads from a pipe that wasn't full, and writers hear that there is room again.
