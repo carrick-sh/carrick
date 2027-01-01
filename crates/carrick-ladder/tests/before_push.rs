@@ -21,11 +21,6 @@ fn ran_full(envs: &[(&str, &str)], args: &[&str]) -> (bool, String, String, Stri
             format!("{}:{path}", ladder.join("tests/before_push").display()),
         )
         .env("ROOM", &*room);
-    if wrong!(ReceiptOnDirtyTree) {
-        cmd.env("CARRICK_BEFORE_PUSH_DIRTY_RECEIPT", "1");
-    } else {
-        cmd.env_remove("CARRICK_BEFORE_PUSH_DIRTY_RECEIPT");
-    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -294,6 +289,30 @@ fn dirty_tree_writes_no_receipt() {
 }
 
 #[test]
+fn head_changed_during_run_writes_no_receipt() {
+    let first = "1111111111111111111111111111111111111111";
+    let second = if wrong!(ReceiptOnMovedHead) {
+        first
+    } else {
+        "2222222222222222222222222222222222222222"
+    };
+    let (ok, said, _, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tdocs/linux.md"),
+            ("FAKE_HEAD", first),
+            ("FAKE_HEAD_SECOND", second),
+        ],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        receipt.is_empty(),
+        "must not write a receipt when HEAD moved: {receipt:?}\n{said}"
+    );
+    assert!(said.contains("HEAD changed while checks ran"), "{said}");
+}
+
+#[test]
 fn text_only_change_writes_all_receipt() {
     let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let (ok, said, _, receipt) = ran_full(
@@ -301,7 +320,7 @@ fn text_only_change_writes_all_receipt() {
         &[],
     );
     assert!(ok, "{said}");
-    assert_eq!(receipt.trim(), format!("{sha} all"), "{said}");
+    assert_eq!(receipt.trim(), format!("{sha} all origin/main"), "{said}");
 }
 
 #[test]
@@ -329,7 +348,11 @@ fn over_cap_skips_mistakes_run_and_writes_not_tried_receipt() {
         "should skip full run over cap: {calls}"
     );
     assert!(said.contains("3 --near mistakes (over cap 2)"), "{said}");
-    assert_eq!(receipt.trim(), format!("{sha} 3-not-tried"), "{said}");
+    assert_eq!(
+        receipt.trim(),
+        format!("{sha} 3-not-tried origin/main"),
+        "{said}"
+    );
 }
 
 fn git_in(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> (bool, String) {
@@ -404,11 +427,30 @@ fn pre_push_refuses_new_commit_without_receipt_and_allows_with_receipt() {
     let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/test"]);
     assert!(!ok, "new commit without receipt must fail: {out}");
 
-    // Write `N-not-tried` receipt: push succeeds and prints the note.
-    fs::write(&receipt, format!("{sha1} all\n{sha2} 25-not-tried\n")).expect("write receipt");
+    // Write `N-not-tried` receipt with non-default base: push succeeds and prints both notes.
+    fs::write(
+        &receipt,
+        format!("{sha1} all origin/main\n{sha2} 25-not-tried work/base\n"),
+    )
+    .expect("write receipt");
     let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/test"]);
     assert!(ok, "push with N-not-tried receipt must succeed: {out}");
     assert!(out.contains("25-not-tried"), "{out}");
+    assert!(out.contains("checked against work/base"), "{out}");
+
+    // Pushing two unreceipted refs in one push names both refused commits.
+    assert!(git_in(&work, &[], &["checkout", "-b", "br1"]).0);
+    fs::write(work.join("a.txt"), "four\n").expect("write");
+    assert!(git_in(&work, &[], &["commit", "-am", "four"]).0);
+    let (_, s_br1) = git_in(&work, &[], &["rev-parse", "HEAD"]);
+    assert!(git_in(&work, &[], &["checkout", "-b", "br2", "HEAD~1"]).0);
+    fs::write(work.join("a.txt"), "five\n").expect("write");
+    assert!(git_in(&work, &[], &["commit", "-am", "five"]).0);
+    let (_, s_br2) = git_in(&work, &[], &["rev-parse", "HEAD"]);
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "br1", "br2"]);
+    assert!(!ok, "multi-ref push without receipts must fail: {out}");
+    assert!(out.contains(s_br1.trim()), "missing br1 sha: {out}");
+    assert!(out.contains(s_br2.trim()), "missing br2 sha: {out}");
 }
 
 #[test]

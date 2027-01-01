@@ -10,7 +10,12 @@ rev-parse)
         echo "$ROOM/git-common"
         ;;
     HEAD)
-        echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
+        if [ -n "${FAKE_HEAD_SECOND-}" ] && [ -f "$ROOM/head-seen" ]; then
+            echo "$FAKE_HEAD_SECOND"
+        else
+            : > "$ROOM/head-seen"
+            echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
+        fi
         ;;
     *)
         [ "${FAKE_BAD_BASE-}" != "1" ]

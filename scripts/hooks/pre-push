@@ -18,6 +18,7 @@ remote="${1:-origin}"
 zero="0000000000000000000000000000000000000000"
 common_dir=$(git rev-parse --git-common-dir)
 receipt="$common_dir/carrick-before-push"
+refused=0
 
 already_on_remote() {
     sha="$1"
@@ -49,15 +50,26 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         continue
     fi
     kind=""
+    base=""
     if [ -f "$receipt" ]; then
-        kind=$(awk -v sha="$local_sha" '$1 == sha { k = $2 } END { print k }' "$receipt")
+        entry=$(awk -v sha="$local_sha" '$1 == sha { k = $2; b = $3 } END { if (k != "") print k "\t" b }' "$receipt")
+        if [ -n "$entry" ]; then
+            kind=$(printf '%s\n' "$entry" | awk -F '\t' '{ print $1 }')
+            base=$(printf '%s\n' "$entry" | awk -F '\t' '{ print $2 }')
+        fi
     fi
     if [ -z "$kind" ]; then
         echo "pre-push: no receipt for $local_sha ($local_ref). Run: sh scripts/before-push.sh" >&2
         echo "pre-push: (if this push is only to ask real Linux for records: FOR_ASK=1 git push ...)" >&2
-        exit 1
+        refused=1
+        continue
     fi
     if [ "$kind" != "all" ]; then
         echo "pre-push: $local_sha passed with $kind (--near mistakes over cap; GitHub will run them)" >&2
     fi
+    if [ -n "$base" ] && [ "$base" != "origin/main" ]; then
+        echo "pre-push: $local_sha was checked against $base (not origin/main)" >&2
+    fi
 done
+
+exit "$refused"

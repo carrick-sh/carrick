@@ -11,8 +11,9 @@
 #    When at most CARRICK_BEFORE_PUSH_CAP (default 20) are selected, runs them locally; above the cap,
 #    skips the run so GitHub's parallel runners try them and records `N-not-tried` in the receipt.
 #
-# When all checks pass and the working tree is clean, writes a receipt for HEAD to
-# `$(git rev-parse --git-common-dir)/carrick-before-push` (shared across worktrees, never in the tree).
+# Takes HEAD and `git status --porcelain` at the start and again at the end; writes a receipt
+# (`<SHA> <all|N-not-tried> <BASE>`) to `$(git rev-parse --git-common-dir)/carrick-before-push`
+# (shared across worktrees, never in the tree) only if the tree was clean and HEAD did not move.
 # Turn on the matching pre-push hook once per clone:
 #   git config core.hooksPath scripts/hooks
 #
@@ -36,29 +37,28 @@ wrong() {
     exit 1
 }
 
+git rev-parse --verify "$base" >/dev/null 2>&1 || wrong "unknown base commit or ref: $base"
+merge_base=$(git merge-base "$base" HEAD 2>/dev/null) || wrong "no common ancestor with $base"
+start_head=$(git rev-parse HEAD)
+start_dirty=$(git status --porcelain)
+
 write_receipt() {
     kind="$1"
-    dirty=$(git status --porcelain)
-    if [ -n "$dirty" ] && [ "${CARRICK_BEFORE_PUSH_DIRTY_RECEIPT:-}" != "1" ]; then
+    end_head=$(git rev-parse HEAD)
+    end_dirty=$(git status --porcelain)
+    if [ -n "$start_dirty" ] || [ -n "$end_dirty" ]; then
         echo "before-push.sh: working tree is dirty; commit first and re-run to write a push receipt."
         return 0
     fi
-    common_dir=$(git rev-parse --git-common-dir)
-    head_sha=$(git rev-parse HEAD)
-    receipt="$common_dir/carrick-before-push"
-    tmp="$receipt.tmp.$$"
-    if [ -f "$receipt" ]; then
-        awk -v sha="$head_sha" '$1 != sha' "$receipt" > "$tmp"
-    else
-        : > "$tmp"
+    if [ "$start_head" != "$end_head" ]; then
+        echo "before-push.sh: HEAD changed while checks ran ($start_head -> $end_head); re-run to write a push receipt."
+        return 0
     fi
-    printf '%s %s\n' "$head_sha" "$kind" >> "$tmp"
-    mv "$tmp" "$receipt"
-    echo "before-push.sh: receipt written ($head_sha $kind)"
+    common_dir=$(git rev-parse --git-common-dir)
+    receipt="$common_dir/carrick-before-push"
+    printf '%s %s %s\n' "$end_head" "$kind" "$base" >> "$receipt"
+    echo "before-push.sh: receipt written ($end_head $kind $base)"
 }
-
-git rev-parse --verify "$base" >/dev/null 2>&1 || wrong "unknown base commit or ref: $base"
-merge_base=$(git merge-base "$base" HEAD 2>/dev/null) || wrong "no common ancestor with $base"
 
 branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo "detached")
 
