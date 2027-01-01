@@ -9,6 +9,7 @@ pub const PROGRAM: Program = Program::old(
             &[exits(0), exits(101), ABORTS],
             "without memory it says so and ends, and else it prints what happened",
         ),
+        may_miss: &[UMASK],
         ..Facts::of(Case::plain("fifonode"))
     }],
 );

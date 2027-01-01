@@ -12,7 +12,7 @@ pub const PROGRAM: Program = Program::old(
         may_never_end: Some(
             "the threads sleep until the first one unlocks, and it may have given up",
         ),
-        may_miss: &[SCHED_YIELD],
+        may_miss: &[FUTEX, SCHED_YIELD],
         ..Facts::of(Case::plain("flocklock"))
     }],
 );
