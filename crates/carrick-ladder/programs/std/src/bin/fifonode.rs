@@ -17,13 +17,19 @@ mod slice6;
 use names::*;
 use slice6::*;
 
+/// The byte of a set that has this descriptor's bit, and the bit: select(2). Both CPUs put the low byte first, so it's the same as with a word.
+/// `FD_SET` of the `libc` crate would bring the path of whoever builds this into the program.
+fn bit(file: i32) -> (usize, u8) {
+    (file as usize / 8, 1 << (file % 8))
+}
 /// How many of the two are ready, to read and to write.
 fn ready(file: i32, asks: [bool; 2]) -> String {
     unsafe {
         let mut sets: [libc::fd_set; 2] = core::mem::zeroed();
         for (set, asks) in sets.iter_mut().zip(asks) {
             if asks {
-                libc::FD_SET(file, set);
+                let (byte, bit) = bit(file);
+                *(&raw mut *set).cast::<u8>().add(byte) |= bit
             }
         }
         let mut no_time: libc::timeval = core::mem::zeroed();
@@ -36,7 +42,10 @@ fn ready(file: i32, asks: [bool; 2]) -> String {
             none,
             &mut no_time,
         ));
-        let [r, w] = [&sets[0], &sets[1]].map(|set| libc::FD_ISSET(file, set));
+        let [r, w] = [&sets[0], &sets[1]].map(|set| {
+            let (byte, bit) = bit(file);
+            *(&raw const *set).cast::<u8>().add(byte) & bit != 0
+        });
         format!("{many} read={r} write={w}")
     }
 }

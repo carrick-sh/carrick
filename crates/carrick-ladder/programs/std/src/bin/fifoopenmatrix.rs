@@ -12,13 +12,7 @@
 //!     - Reader blocks without writer; unblocks when writer opens.
 //!  3. Blocking writer waits for reader handshake:
 //!     - Writer blocks without reader; unblocks when reader opens.
-//!  4. Delayed peer arrival beyond 1-second policy timeout:
-//!     - Timing-sensitive reducer: probes runtime open retry timeout policy
-//!       (Carrick retrying blocking writer open for 500*2ms = 1.0s then returning
-//!       ENXIO). On Linux, blocking open waits indefinitely for peer (~2.2s delay).
-//!       Documented limitation: under heavy host load, CPU scheduling jitter may
-//!       stretch delays; the oracle should be run twice serially.
-//!  5. Signal interruption on blocking open:
+//!  4. Signal interruption on blocking open:
 //!     - Signal handler without SA_RESTART interrupts open with EINTR.
 //!     - Signal handler with SA_RESTART keeps open blocking until peer arrives,
 //!       then succeeds.
