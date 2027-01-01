@@ -420,6 +420,7 @@ pub(crate) struct RoomLeft {
     len: PlaceToPut<RoomSaid>,
 }
 impl RoomLeft {
+    /// Bare: `says` takes a count of bytes.
     fn puts<S: Sys, T: Record>(
         self,
         cx: &mut Cx<'_, S>,

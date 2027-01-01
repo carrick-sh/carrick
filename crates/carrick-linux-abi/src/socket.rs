@@ -235,9 +235,7 @@ impl SockaddrIn {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddressLen(u32);
 impl AddressLen {
-    /// `struct sockaddr_storage` of sockaddr(3type).
-    ///
-    /// Bare: a count of bytes.
+    /// `struct sockaddr_storage` of sockaddr(3type), in bytes.
     pub const MOST: usize = 128;
     /// So many bytes have to be there, also those behind the address. EFAULT if they aren't.
     ///
