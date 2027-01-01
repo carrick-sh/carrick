@@ -13,6 +13,10 @@ carrick_kernel::scenarios! {
     somebody_waits_and_its_rights_change = somebody_waits_and_it_changes::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_it_gets_another_name = somebody_waits_and_it_moves::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_its_name_goes = somebody_waits_and_it_goes::<SHIPS>, Some(3), Some(3);
+    somebody_who_may_not_beside_a_last_user = somebody_who_may_not::<SHIPS>, Some(3), Some(3);
+    a_look_up_beside_a_rename_over_it = a_look_up_beside_a_rename_over_it::<SHIPS>, Some(3), Some(3);
+    nobody_finds_a_kept_file_without_a_name = nobody_finds_a_kept_file::<SHIPS>, None, None;
+    a_writer_goes_and_it_runs = a_writer_goes_and_it_runs::<SHIPS>, None, None;
 }
 
 const ROOT: FileNr = Image::<char>::ROOT;
@@ -140,5 +144,78 @@ fn somebody_waits_and_it_goes<const SHIPS: bool>() {
             Err(No::NotThere),
             "it has gone, and somebody finds it"
         )
+    })
+}
+/// The look refuses somebody, as another user of the file goes. If the record came only for the one who was refused, it goes again.
+fn somebody_who_may_not<const SHIPS: bool>() {
+    Root::<SHIPS>::with(ONE_FILE, |root| {
+        let reads = root.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let other = on_another_cpu(root, |root| root.keeps(What::Name(F), Use::Refused).err());
+        drop(reads);
+        drain();
+        assert_eq!(other.hears(), Some(No::Refused));
+        drain();
+        let left = root.layer.records();
+        assert_eq!(left, 0, "nobody has the file, and its record is there")
+    })
+}
+/// The image has `f` and `g`.
+const TWO_FILES: Image<char> = Image(&[
+    (ROOT, 'f', FileNr(2), Kind::File),
+    (ROOT, 'g', FileNr(3), Kind::File),
+]);
+/// Somebody has looked up `g`, and opens what they have found. Meanwhile `f` gets its name. Once that is over, the old `g` has gone.
+fn a_look_up_beside_a_rename_over_it<const SHIPS: bool>() {
+    Root::<SHIPS>::with(TWO_FILES, |root| {
+        let old = root.layer.finds(&mut top(), G).expect("it's there");
+        let other = on_another_cpu(root, move |root| {
+            let was_over = root.over();
+            let found = root.keeps(What::Looked(old), Use::Reads);
+            (was_over, found.map(|it| it.nr()))
+        });
+        assert_eq!(root.renames(0, F, G), Ok(()));
+        root.is_over();
+        let (was_over, found) = other.hears();
+        let is_right = found == Err(No::NotThere) || !was_over && found == Ok(old);
+        assert!(
+            is_right,
+            "it was replaced, and somebody finds it: {found:?}"
+        );
+        let now = root.layer.finds(&mut top(), G);
+        assert_eq!(now, Ok(FileNr(2)), "who has the name now")
+    })
+}
+/// Somebody has looked up `f`, and somebody else keeps it as its name goes. Its record is there, and still nobody comes to it.
+fn nobody_finds_a_kept_file<const SHIPS: bool>() {
+    Root::<SHIPS>::with(ONE_FILE, |root| {
+        let has = root.keeps(What::Name(F), Use::Reads).expect("it's there");
+        assert_eq!(root.layer.removes(&mut top(), F), Ok(()));
+        let found = root.keeps(What::Looked(has.nr()), Use::Reads);
+        let found = found.map(|it| it.nr());
+        assert_eq!(
+            found,
+            Err(No::NotThere),
+            "it has no name any more, and somebody finds it"
+        );
+        drop(has)
+    })
+}
+/// Somebody writes to `f` and goes, and then it runs. When that has ended, somebody writes to it again.
+fn a_writer_goes_and_it_runs<const SHIPS: bool>() {
+    Root::<SHIPS>::with(ONE_FILE, |root| {
+        for what in [7, 8] {
+            let writer = root.keeps(What::Name(F), Use::Writes);
+            let writer = writer.expect("it runs no more");
+            assert!(root.keeps(What::Name(F), Use::Runs).is_err());
+            root.writes_and_goes(writer, what);
+            let runs = root.keeps(What::Name(F), Use::Runs);
+            assert!(
+                runs.is_ok(),
+                "nobody writes to it any more, and it can't run"
+            );
+            assert!(root.keeps(What::Name(F), Use::Writes).is_err());
+            drop(runs);
+            drain()
+        }
     })
 }

@@ -173,3 +173,70 @@ impl Tcp {
         }
     }
 }
+
+// What came later stands below this line, so that the programs before it stay as they are: a line that says where it stopped has its number.
+
+pub const IOCTL: u64 = number(16, 29);
+/// How many bytes can be read: tcp(7).
+const FIONREAD: u64 = 0x541b;
+impl Tcp {
+    #[track_caller]
+    pub fn listen(&self, length: u64) {
+        must(call(LISTEN, [self.0, length]));
+    }
+    /// It has begun to connect, and doesn't wait for the end of that.
+    #[track_caller]
+    pub fn begins(to: Address) -> Tcp {
+        let it = Tcp::new(NONBLOCKING);
+        let answer = it.connect(to);
+        if answer != 0 && answer != IN_PROGRESS {
+            stop(b"  a connect has answered ", answer)
+        }
+        it
+    }
+    /// It has connected, and whoever listens has room for it.
+    #[track_caller]
+    pub fn gets_in(to: Address) -> Tcp {
+        let it = Tcp::begins(to);
+        it.waits_for(OUT);
+        it
+    }
+    /// Waits until exactly so many bytes can be read.
+    #[track_caller]
+    pub fn has_come(&self, bytes: i32) {
+        for _ in 0..10_000 {
+            let mut there = 0i32;
+            must(call(IOCTL, [self.0, FIONREAD, &raw mut there as u64]));
+            if there == bytes {
+                return;
+            }
+            let time = [0u64, 1_000_000];
+            must(call(PPOLL, [0, 0, &raw const time as u64]));
+        }
+        stop(b"  not all has come, after ten seconds ", bytes.into())
+    }
+    pub fn sets(&self, level: u64, option: u64, to: i32) -> i64 {
+        let at = &raw const to as u64;
+        call(SETSOCKOPT, [self.0, level, option, at, 4])
+    }
+    #[track_caller]
+    pub fn option(&self, level: u64, option: u64) -> i64 {
+        let (mut it, mut len) = (0i32, 4u32);
+        let to = [&raw mut it as u64, &raw mut len as u64];
+        must(call(GETSOCKOPT, [self.0, level, option, to[0], to[1]]));
+        it.into()
+    }
+}
+/// `EINPROGRESS`, for a connect that nobody waits for: connect(2).
+pub const IN_PROGRESS: i64 = -115;
+pub const SOMEWHERE: [u8; 4] = [0; 4];
+pub const FCNTL: u64 = number(72, 25);
+pub const GET_FLAGS: u64 = 3;
+pub const SET_FLAGS: u64 = 4;
+impl Tcp {
+    /// What `poll` says now if somebody asks for each sign that there is: also those for which a page has another name.
+    #[track_caller]
+    pub fn each_sign(&self) -> i64 {
+        self.polls(-1, 0).unwrap_or(0).into()
+    }
+}
