@@ -256,7 +256,8 @@ fn a_file_without_a_name_isnt_written_yet() {
         },
     )
 }
-/// The folder that the kernel makes for a mount is as new as the container.
+/// The folder that the kernel makes for a mount is as new as the container. The one in it is made after it, and that writes to this one: so the clock may
+/// have gone on between the first of its times and the other two.
 #[test]
 fn a_folder_for_a_mount_has_a_time() {
     alone("names::tests::a_folder_for_a_mount_has_a_time", || {
@@ -269,7 +270,8 @@ fn a_folder_for_a_mount_has_a_time() {
         let (said, _) = runs_in(&mut host, image(), 1, &what);
         let [read, written, changed] = times_of(&said);
         assert!(read[0] > 1 << 30, "a folder made for a mount: {read:?}");
-        assert_eq!([read, read], [written, changed], "all three are one");
+        assert_eq!(written, changed, "a new name in it sets both");
+        assert!(written >= read, "it was made before: {read:?} {written:?}");
         stop(host)
     })
 }
