@@ -5,6 +5,9 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::With(Slice(7)),
+            container: Some(Container::Otherwise(
+                "it opens a terminal, and there is no `/dev/ptmx` without a container",
+            )),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says what each call has answered, and goes on",
