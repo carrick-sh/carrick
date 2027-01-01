@@ -216,7 +216,9 @@ impl Takes {
             | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily" | "SocketKind"
             | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions"
             | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
-            | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" => &[Choice],
+            | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
+            | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "NewUser"
+            | "NewGroup" => &[Choice],
             _ => return None,
         })
     }

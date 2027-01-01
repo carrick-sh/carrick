@@ -25,6 +25,8 @@ use std::{
     vec::Vec,
 };
 
+mod stands;
+
 /// A thread of the kernel, which counts its steps.
 pub(crate) struct By<'a, 'b, 'c> {
     at: &'a mut At<'b, Top>,
@@ -307,11 +309,14 @@ fn paths_in_slice(test_name: &str, slice: PathSlice) {
                 let should = by_its_text(&own, slice.from, path, last);
                 let found = by.walk(&mounts, &place, path, last);
                 let is = match found {
-                    Ok(Found { there, wants, .. }) => {
-                        let there = there.map(|there| match nodes.get(&there.place.id().nr) {
-                            Some(names) => names.clone(),
-                            None => "out of the root".into(),
-                        });
+                    Ok(Found { to, wants, .. }) => {
+                        let there = match to {
+                            To::There(there) => Some(match nodes.get(&there.place.id().nr) {
+                                Some(names) => names.clone(),
+                                None => "out of the root".into(),
+                            }),
+                            To::Free(_) | To::Nothing => None,
+                        };
                         Ok((there, wants == Wants::AFolder))
                     }
                     Err(WalkEnd::Refused(why)) => Err(why),
@@ -559,7 +564,7 @@ fn no_memory_on_the_way() {
             let go = || walk(by, &mounts, from, &path, Last::Follow);
             let (end, refused) = Refuse::Only(nth).during(go);
             own_errands(&mut by.at.lend());
-            let is_there = end.as_ref().is_ok_and(|found| found.there.is_some());
+            let is_there = end.as_ref().is_ok_and(|found| found.kind().is_some());
             let hears = matches!(
                 end,
                 Err(WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory))
@@ -1269,7 +1274,7 @@ fn a_name_goes_while_somebody_walks() {
                 let meanwhile = &mut Meanwhile { by, after, does };
                 let end = walk(meanwhile, &mounts, from, path, Last::Follow);
                 let found = match &end {
-                    Ok(found) => found.there.is_some(),
+                    Ok(found) => matches!(found.to, super::To::There(_)),
                     Err(WalkEnd::Refused(Errno::ENOENT)) => false,
                     Err(why) => panic!("it has gone, and the walk says {why:?}"),
                 };
@@ -1466,7 +1471,7 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                     Last::Follow,
                 )
                 .expect("alive /m/sub")
-                .there
+                .there()
                 .expect("there")
                 .place;
 
@@ -1545,7 +1550,10 @@ fn walk_way_records_too_long_without_failing() {
                 let mut exe = None;
                 let got = walk_way(by, &mounts, loc, &rel, Last::Follow, &mut exe);
                 let found = got.expect("walk_way must succeed on >4096 byte path");
-                assert!(found.there.is_some(), "file at depth {depth} must be found");
+                assert!(
+                    found.kind().is_some(),
+                    "file at depth {depth} must be found"
+                );
                 assert!(
                     matches!(exe, Some(crate::about::ExePath::TooLong)),
                     "depth {depth} must record ExePath::TooLong"

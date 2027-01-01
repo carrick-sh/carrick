@@ -3,7 +3,7 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, PAGE, Texts, boot_on, call, file_with, no, runs, runs_in},
+    calls::{DATA, PAGE, Texts, boot_on, boot_on_with, call, file_with, no, runs, runs_in},
     mounting::tests::{
         Its, NODEV, NOEXEC, NOSUID, RELATIME, STAT, STATFS, TMPFS, VALID, Words, its, lists, names,
         says,
@@ -131,6 +131,66 @@ fn each_is_in_dev() {
     })
 }
 
+/// Each of the two trees holds 64 MiB. In this machine there would be room for more.
+#[test]
+fn dev_has_a_limit() {
+    alone("devices::tests::dev_has_a_limit", || {
+        let mut host = boot_on_with(1, 256 << 20);
+        let mut texts = Texts::default();
+        let both = ["/dev", "/dev/shm"];
+        let steps = both.map(|path| says(SYS_STATFS, texts.at(path), STATFS));
+        let what = linux_files(
+            Features::default(),
+            &[File::unnamed(&file_with(
+                &steps.concat(),
+                &texts.0,
+                2 * PAGE,
+            ))],
+        );
+        let (said, _) = runs_in(&mut host, Packer::new(), 1, &what);
+        for (path, said) in both.iter().zip(said.chunks(STATFS)) {
+            let words: Words = Cursor::new(said).take().expect("all of it");
+            assert_eq!(words[2] << 12, 64 << 20, "how much fits into {path}")
+        }
+        stop(host)
+    })
+}
+/// A device of an image opens only if it is one of ours, and that is a character device. And none of ours goes past the page cache.
+#[test]
+fn what_doesnt_open() {
+    alone("devices::tests::what_doesnt_open", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let [block, null] = ["/block", "/dev/null"].map(|path| texts.at(path));
+        let opens = |path, flags| call(SYS_OPEN, [path, READS_AND_WRITES | flags]);
+        let rows = [
+            ("a block device", opens(block, 0), no(Errno::ENXIO)),
+            ("O_DIRECT", opens(null, 0o40000), no(Errno::EINVAL)),
+            ("the null device", opens(null, 0), FD.into()),
+        ];
+        let steps = rows.map(|(_, step, _)| step);
+        let about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o666),
+            modified: WallTime(0),
+        };
+        let mut image = Packer::new();
+        let path = TreePath::new("/block").expect("a path");
+        let made = image.device(&path, about, Special::Blocks(Device::NULL));
+        made.expect("there is room");
+        let what = linux_files(
+            Features::default(),
+            &[File::unnamed(&file_with(&steps, &texts.0, 2 * PAGE))],
+        );
+        let (_, answers) = runs_in(&mut host, image, 1, &what);
+        for ((what, _, wants), is) in rows.iter().zip(answers) {
+            assert_eq!(is, *wants, "{what}")
+        }
+        stop(host)
+    })
+}
+
 /// A call, and what comes of it for each of [`ALL`].
 struct Row(&'static str, Step, [i64; 5]);
 
@@ -224,6 +284,12 @@ fn each_answers_as_on_linux() {
             Row("no waiting", call(SYS_FCNTL, [FD, 4, 0o4000]), same(0)),
             Row("its flags", call(SYS_FCNTL, [FD, 3, 0]), same(0o104_002)),
             Row("O_DIRECT", call(SYS_FCNTL, [FD, 4, 0o40000]), same(not_now)),
+            // Nobody has written yet how the last two would say that they have bytes, and the others never say so, on Linux either.
+            Row(
+                "O_ASYNC",
+                call(SYS_FCNTL, [FD, 4, 0o20000]),
+                [0, 0, 0, no(Errno::ENOSYS), no(Errno::ENOSYS)],
+            ),
             Row("poll", call(SYS_POLL, [ASKED, 1, 0]), same(1)),
             Row("and says it", call(SYS_WRITE, [1, FOUND, 2]), same(2)),
         ];

@@ -259,14 +259,14 @@ impl<const SHIPS: bool> Real<SHIPS> {
     }
     /// Nobody keeps it afterwards.
     pub fn makes(&self, place: Name, kind: Kind) -> Result<Made, No> {
-        let new = Begins {
+        let mut new = Begins {
             kind,
             runnable: false,
             owner: OwnerBytes::ZERO,
             stamps: STAMPS,
         };
         let made = self.with_place(place, |its| {
-            Over::make(&self.0, &mut top(), its, (place.1, &new, WE), &mut may)
+            Over::make(&self.0, &mut top(), its, (place.1, &mut new, WE), &mut may)
         });
         let made = made.map(|(was, _, keeper)| match was {
             Was::Made => Made::New(keeper.file()),

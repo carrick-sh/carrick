@@ -404,7 +404,7 @@ impl<S: Sys> Node<S> {
             self.ask_its_tree(|tree, which| tree.find(&mut at.lend(), by, which, name, until))?;
         Ok(found.map(|which| self.beside(which)))
     }
-    /// The folder that a folder is in, and what it's called there. `None` for the root.
+    /// The folder that this is in, and what it's called there. `None` for the root. What has no folder of its own may not know: [`Tree::above`].
     pub fn called<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,

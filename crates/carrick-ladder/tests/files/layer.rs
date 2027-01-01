@@ -610,6 +610,42 @@ fn a_file_loses_one_of_two_names() {
         assert!(!cx.names(&root).contains(&"other".to_owned()))
     })
 }
+/// An open file says where its name is, one of the image as one of the layer's own. Once the name has gone it says so, also if another file has it or if the
+/// folder has gone too. Whoever has only looked a file up has no name of it.
+#[test]
+fn an_open_file_knows_its_name() {
+    in_the_kernel("layer::an_open_file_knows_its_name", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let a = cx.go(&root, "a");
+        drop(cx.file(&a, "new"));
+        for called in ["file", "new"] {
+            let looked = cx.go(&a, called);
+            let no = cx.called(&looked).err();
+            assert!(matches!(no, Some(FileEnd::OtherKind)), "{called}: {no:?}");
+            let open = cx.keeps(&a, Some(called)).expect("it's there");
+            let is = cx.called(&open).expect("a file knows what it's called");
+            let is = is.expect("it isn't the root");
+            assert!(is.above.same(&a) && *is.name == *called.as_bytes());
+            cx.removes(&a, Some(called)).expect("it's there");
+            assert!(is_gone(&cx.called(&open)), "{called} has gone");
+            drop(cx.file(&a, called));
+            assert!(is_gone(&cx.called(&open)), "another one is {called}")
+        }
+        let b = cx.keeps(&a, Some("b")).expect("it's there");
+        let c = cx.keeps(&b, Some("c")).expect("it's there");
+        for (folder, of) in [(&c, &b), (&b, &a)] {
+            let is = cx.called(folder).expect("it's there").expect("no root");
+            assert!(is.above.same(of))
+        }
+        let inside = cx.file(&b, "inside");
+        let inside = cx.keeps(&b, Some("inside")).map(|open| (open, inside));
+        let (open, _) = inside.expect("it's there");
+        for (folder, called) in [(&b, "inside"), (&b, "c"), (&a, "b")] {
+            cx.removes(folder, Some(called)).expect("it's there")
+        }
+        assert!(is_gone(&cx.called(&open)), "its folder has gone too")
+    })
+}
 /// Somebody has a file of the image open. Its name goes, and then its folder, which takes along that the name has gone. By the entry nobody finds it all the
 /// same.
 #[test]
@@ -831,11 +867,15 @@ fn a_look_decides_over_a_name() {
         let a = cx.go(&root, "a");
         let was = cx.attr(&a).expect("it's there");
         let mut heard = Vec::new();
+        let theirs = OwnerBytes::of(&[7_u64, 8, 9]);
         for says in [Err(Refused), Ok(())] {
             let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
                 assert_eq!(seen.folder, Some(&was), "the folder");
                 assert!(seen.node.is_none());
-                heard.extend(seen.new);
+                let new = seen.new.expect("nobody has the name");
+                assert_eq!(*new.owner, OwnerBytes::ZERO, "whose it was to be");
+                *new.owner = theirs;
+                heard.push((new.file, new.entry));
                 says
             };
             let new = New {
@@ -850,9 +890,11 @@ fn a_look_decides_over_a_name() {
         let [refused, made] = heard[..] else {
             panic!("how often a look heard numbers: {heard:?}")
         };
-        assert_eq!(made.file, new.id(), "what the look heard");
-        assert_ne!(refused.file, made.file, "nobody gets its number after a no");
-        assert_eq!(refused.entry, made.entry);
+        assert_eq!(made.0, new.id(), "what the look heard");
+        assert_ne!(refused.0, made.0, "nobody gets its number after a no");
+        assert_eq!(refused.1, made.1);
+        let its = cx.attr(&new).expect("it's there");
+        assert_eq!(its.owner, theirs, "whose the look made it");
         let changed =
             |cx: &mut Cx<'_, '_, '_>, of: &Node| cx.attr(of).expect("it's there").times.changed.0;
         assert_eq!((changed(cx, &a), changed(cx, &new)), (20, 30));

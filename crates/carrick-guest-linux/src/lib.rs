@@ -40,6 +40,7 @@ mod bell;
 #[cfg(test)]
 mod calls;
 mod chain;
+mod change;
 mod clock;
 mod counter;
 mod descriptors;
@@ -58,6 +59,7 @@ mod folders;
 mod futex;
 mod launch;
 mod linux;
+mod listed;
 mod load;
 mod long_list;
 mod machine;
@@ -65,6 +67,7 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounting;
+mod names;
 mod news;
 mod node;
 mod open;
