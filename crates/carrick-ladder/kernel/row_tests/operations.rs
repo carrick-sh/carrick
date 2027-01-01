@@ -45,6 +45,8 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     };
     // Those two do their rounds themselves, in one program.
     let is_one = matches!(does, Does::HasNoMemory | Does::OpensAndCloses);
+    // A pipe that ends leaves some of those who wait there to this thread.
+    row.kernel.has_the_rests(row.at);
     for _ in 0..if is_one { 1 } else { rounds() } {
         IS_OVER.store(false, Release);
         let new = row.try_to_launch(exec::EXEC, bytes_of(&[does as u32]));
@@ -59,6 +61,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
             round_done()
         }
     }
+    row.kernel.ends_the_rests(row.at, row.me);
     true
 }
 

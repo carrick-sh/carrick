@@ -1,0 +1,37 @@
+{
+  "program": "list_renamed",
+  "arch": "aarch64",
+  "program_sha256": "efad40e8efc366cad4dd02bb237aaba6cbf5c97403d0ccc4da6c9f0198548173",
+  "args": [
+    "what"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 181,
+  "stdout_sha256": "1122894c14cd76d9871307829f485a9f3d3716f542925d027d196f5947d6fd03",
+  "stdout": "shown, and then it got another name 1\nanother name first: the old one 0\n  the new one 0\nremoved first 0\nits name went to another file 0\nits name was away for a moment 0\na new one 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ed025c8c85ecd754ca1456d8ca7bf353aa4aec9795dee5e29fd41362ae8720f6",
+    "noticed": [
+      34,
+      35,
+      49,
+      56,
+      57,
+      61,
+      64,
+      276
+    ],
+    "unnoticed": []
+  }
+}
