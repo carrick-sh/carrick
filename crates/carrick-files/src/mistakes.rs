@@ -445,7 +445,9 @@ carrick_wire::mistakes! {
         "carrick-files a_first_write::many::a_name_goes_in_the_middle_of_a_copy" says "a name is there again",
         "carrick-files a_first_write::ships::a_name_goes_in_the_middle_of_a_copy" says "a name is there again",
         "carrick-files a_first_write::many::another_name_goes_in_the_middle_of_a_copy" says "a name is there again",
-        "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "a name is there again"];
+        "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "a name is there again",
+        "carrick-files a_first_write::many::its_rights_change_in_the_middle_of_a_copy" says "the rights are what they were before",
+        "carrick-files a_first_write::ships::its_rights_change_in_the_middle_of_a_copy" says "the rights are what they were before"];
     /// The look at a cut refuses after the copy, and nobody gives the room back.
     ARefusedCutKeepsItsRoom => [
         "carrick-files a_first_write::many::a_look_refuses_after_the_copy" says "how much room there is",
@@ -457,7 +459,13 @@ carrick_wire::mistakes! {
     /// Whether a file had changed before is asked before the copy. Somebody takes one of its names away meanwhile.
     AChangeDuringTheCopyIsMissed => [
         "carrick-files a_first_write::many::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
-        "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed"];
+        "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
+        "carrick-files a_first_write::many::its_rights_change_in_the_middle_of_a_copy" says "when it has changed",
+        "carrick-files a_first_write::ships::its_rights_change_in_the_middle_of_a_copy" says "when it has changed"];
+    /// A personality refuses a change of rights, and the layer takes the file for a changed one.
+    ARefusedChangeLeavesARecord => ["carrick-ladder layer::rights::a_refused_change_is_none" says "nothing had changed it"];
+    /// One personality gives a file of the image another owner, and the other one finds that there.
+    AChangeIsForBothPersonalities => ["carrick-ladder layer::rights::a_change_is_for_one_personality" says "the other one's"];
     /// Many want to write to files for the first time, and nobody pays for their turns.
     ATurnCountsForNobody => ["carrick-ladder layer::first_open::a_copy_counts_for_the_container" says "a turn counts"];
     /// A container writes to the files of its image, and the pages are the machine's.

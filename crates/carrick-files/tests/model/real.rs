@@ -4,11 +4,11 @@ use super::{
     a_first_write::{Bytes, PAGES},
     layers::{Image, Made, No, Use, What},
     machine::{OnEachCpu, Place as Name},
-    names::{Begins, Few, Was},
+    names::{Begins, Few, NO_ENTRY, Was},
     over::{self, Above, Aim, Before, Below, Names, Over, Parts, Place, Wants},
 };
 use carrick_files::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, NewTimes, Note,
+    Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, NewTimes, Note,
     OwnerBytes, Refused, Seen, Stamps, Times, TreeId, WallTime, Whose,
 };
 use carrick_kernel::{
@@ -217,6 +217,14 @@ impl<const SHIPS: bool> Real<SHIPS> {
     pub fn attr(&self, file: FileNr, has: over::Has) -> Result<Attr, No> {
         let attr = (self.0).attr(&mut top(), (file, has), Some(&self.below(file)), WE);
         attr.map_err(gone)
+    }
+    /// Its rights, its owner or its times, by somebody who keeps it.
+    pub fn changes(&self, file: FileNr, change: Change) -> Result<(), No> {
+        let what = (file, Some(&self.below(file)));
+        let (at, aim) = (&mut top(), Aim::Entry(NO_ENTRY, None));
+        let done = (self.0).change(at, what, &aim, WE, &mut |_, _| Ok(change));
+        finishes::<SHIPS>();
+        Ok(done?)
     }
     fn with_place<R>(&self, (folder, name): Name, f: impl FnOnce(&Place<'_, char>) -> R) -> R {
         let below = self.0.below();

@@ -4,6 +4,7 @@ use super::{
     machine::{Root, on_another_cpu},
     real::{Real, finishes},
 };
+use carrick_files::Change;
 use carrick_kernel::model::platform::{drain, top, whole};
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
@@ -129,13 +130,24 @@ fn somebody_waits_and<const SHIPS: bool>(does: fn(&Root<SHIPS>), then: (FileNr, 
     })
 }
 fn somebody_waits_and_it_changes<const SHIPS: bool>() {
-    somebody_waits_and::<SHIPS>(
-        |root| {
-            let it = root.keeps(What::Name(F), Use::Reads).expect("it's there");
-            assert_eq!(root.layer.changes(&mut top(), &it), Ok(()));
-        },
-        F,
-    )
+    Real::<SHIPS>::with(ONE_FILE, |files| {
+        let other = on_another_cpu(files, |files| {
+            let it = files.keeps(What::Name(F), Use::Reads).expect("it's there");
+            let change = Change {
+                runnable: Some(true),
+                ..Change::default()
+            };
+            assert_eq!(files.changes(FileNr(2), change), Ok(()));
+            drop(it);
+            files.keeps(What::Name(F), Use::Reads).expect("it's there")
+        });
+        let waits = files.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let comes = other.hears();
+        assert!(
+            core::ptr::addr_eq(&raw const *waits.note, &raw const *comes.note),
+            "who waits and who comes have two records"
+        )
+    })
 }
 fn somebody_waits_and_it_moves<const SHIPS: bool>() {
     somebody_waits_and::<SHIPS>(|root| assert_eq!(root.renames(1, F, G), Ok(())), G)

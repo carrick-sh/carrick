@@ -9,10 +9,10 @@
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Gives, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made, Makes,
-    Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes, RowNr,
-    SameNames, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
-    Whose, WriteEnd, WriteTo, Written,
+    Frozen, Gives, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
+    Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd,
+    Removes, RowNr, SameNames, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId,
+    TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     memory::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
@@ -699,6 +699,22 @@ impl<S: Sys> Layer<S> {
         let aim = Aim::Entry(entry, place);
         (self.names).ask_open(at, (file, below.as_ref()), &aim, by.whose, look)
     }
+    /// The same, and they say what becomes of the attributes.
+    #[inline(never)]
+    fn changes(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (of, asked): (&Which, Option<&Asked<'_>>),
+        until: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let (entry, keeper) = must(keeper::<S>(of), "whoever changes a file has it open");
+        let file = keeper.file();
+        let below = self.attr_below(at, by, file, until)?;
+        let aim = Aim::Entry(entry, asked.map(Asked::place::<S>));
+        (self.names).change(at, (file, below.as_ref()), &aim, by.whose, look)
+    }
     /// What one hold of a list finds, and where to go on.
     #[inline(never)]
     fn some(
@@ -985,6 +1001,17 @@ impl<S: Sys> Tree<S> for Layer<S> {
             "somebody maps a file to write, and nobody has opened it for writing",
         );
         Ok(object)
+    }
+    fn change(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        until: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let asked = self.asks_entry(at, by, of, until)?;
+        self.changes(at, by, (of, asked.as_ref()), until, look)
     }
     fn for_writing(
         &self,

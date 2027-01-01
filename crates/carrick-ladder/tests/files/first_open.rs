@@ -195,6 +195,28 @@ fn a_cut_copies_what_stays() {
         assert!(cx.all_of(&file) == zeros, "what was cut off is there again")
     })
 }
+/// As truncate(2) has it: a walk gives out a number, and whoever changes the file keeps it first. The container's file is shorter then, and the image's isn't.
+#[test]
+fn what_was_looked_up_is_kept_and_cut() {
+    in_the_kernel(
+        "layer::first_open::what_was_looked_up_is_kept_and_cut",
+        |cx| {
+            let image = image();
+            let [root, beside] = [(); 2].map(|()| over(cx, &image));
+            let looked_up = cx.go(&root, "other");
+            let kept = cx.keeps(&looked_up, None).expect("it's there");
+            assert!(cx.cuts(&kept, 7, written(8)).1);
+            drop(kept);
+            cx.settles();
+            for it in [looked_up, cx.go(&root, "other")] {
+                assert!(cx.all_of(&it) == text()[..7], "the container's file")
+            }
+            for it in [cx.go(&beside, "other"), cx.go(&image, "other")] {
+                assert!(cx.all_of(&it) == text(), "the image has changed")
+            }
+        },
+    )
+}
 /// There is room for a part of a file. Nobody can write, all its room is back, and the file is what it was. The same if the look at a cut refuses. Then there is
 /// room, and it goes.
 #[test]

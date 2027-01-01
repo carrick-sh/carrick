@@ -7,10 +7,10 @@ use super::{
     one_of_each, packed, root_of,
 };
 use carrick_files::{
-    Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
-    Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless,
-    NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode,
-    Stamps, TakesNotes, Target, TreeId, Whose,
+    Asker, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits, Made, Mark,
+    MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless, NewTimes,
+    NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode, Stamps,
+    TakesNotes, Target, TreeId, Whose,
 };
 use carrick_kernel::Secret;
 use carrick_ladder::{
@@ -23,6 +23,8 @@ use carrick_wire::Count;
 
 #[path = "first_open.rs"]
 mod first_open;
+#[path = "rights.rs"]
+mod rights;
 
 static LAYERS: Layers<Fake> = Layers::new();
 /// No image has it, and no other tree here.
@@ -341,7 +343,6 @@ fn all_other_changes_are_still_to_come() {
             (folder.make_nameless(cx.at, by, nameless, until, &mut may)).map(drop),
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
             file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
-            file.change(cx.at, by, until, &mut |_, _| Ok(Change::default())),
         ];
         for (which, end) in all.into_iter().enumerate() {
             assert!(

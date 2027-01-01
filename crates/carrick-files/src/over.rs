@@ -22,8 +22,9 @@
 //!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, Mapped, Mark,
-    NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId, WallTime, Whose,
+    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, LookAtChange,
+    Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId,
+    WallTime, Whose,
     names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
     wrong,
 };
@@ -127,22 +128,25 @@ impl<B: Below, S: Sys> Own<B, S> {
         }
     }
     fn new((its, bytes): (&Begins, Option<B::Bytes>), whose: Whose, share: Share<S>) -> Self {
-        let mut owners = [OwnerBytes::ZERO; 2];
-        let [first, second] = &mut owners;
-        match whose {
-            Whose::First => *first = its.owner,
-            Whose::Second if wrong!(TheSecondsOwnerIsTheFirsts) => *first = its.owner,
-            Whose::Second => *second = its.owner,
-        }
-        Own {
+        let mut own = Own {
             kind: its.kind,
             times: Times::all(WallTime(0)).with(its.stamps.node),
             size: 0,
             bytes,
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
-            owners,
+            owners: [OwnerBytes::ZERO; 2],
             _share: share,
+        };
+        *own.owner(whose) = its.owner;
+        own
+    }
+    fn owner(&mut self, whose: Whose) -> &mut OwnerBytes {
+        let [first, second] = &mut self.owners;
+        match whose {
+            Whose::First => first,
+            Whose::Second if wrong!(TheSecondsOwnerIsTheFirsts) => first,
+            Whose::Second => second,
         }
     }
     fn attr(&self, id: FileId, whose: Whose) -> Attr {
@@ -408,6 +412,15 @@ struct Sees {
 impl Sees {
     fn file(&self) -> FileNr {
         FileNr(self.attr.id.nr)
+    }
+    fn node<'a>(&'a self, notes: &'a mut Notes) -> SeenNode<'a> {
+        SeenNode {
+            attr: &self.attr,
+            entry: self.entry,
+            names: self.names,
+            mapped: self.mapped,
+            notes: Some(notes),
+        }
     }
 }
 /// What has left the maps. Whoever took it out drops it after the hold.
@@ -1081,16 +1094,9 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         notes: &mut Notes,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
-        let node = SeenNode {
-            attr: &sees.attr,
-            entry: sees.entry,
-            names: sees.names,
-            mapped: sees.mapped,
-            notes: Some(notes),
-        };
         let seen = Seen {
             folder: sees.folder.as_ref(),
-            node: Some(node),
+            node: Some(sees.node(notes)),
             new: None,
         };
         Ok(look(at, seen)?)
@@ -1216,6 +1222,43 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 return Self::shows(at, &sees, &mut Notes::new(), look);
             }
             Self::shows(at, &sees, &mut all.known(file).notes, look)
+        })
+    }
+    /// Changes what is known of a file that somebody keeps, also if it has no name any more. It copies no bytes: the file gets a record here, and that says
+    /// all but the bytes. The look makes the new attributes from those that it sees.
+    pub fn change<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        (file, below): (FileNr, Option<&Attr>),
+        aim: &Aim<'_, N>,
+        whose: Whose,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let mut room = Some(Vacant::new(at)?);
+        self.all.with(at, |all, at| {
+            let entry = all.aimed(aim).ok().map(|here| here.entry);
+            let sees = self.sees(all, (file, entry), below, None, whose)?;
+            if wrong!(ARefusedChangeLeavesARecord) {
+                all.own(file, &mut room, below);
+            }
+            let seen = Seen {
+                folder: None,
+                node: Some(sees.node(&mut all.known(file).notes)),
+                new: None,
+            };
+            let change = look(at, seen)?;
+            if wrong!(AChangeMakesAnotherRecord) {
+                all.known(file).notes = Notes::new()
+            }
+            let own = all.own(file, &mut room, below);
+            own.runnable = change.runnable.unwrap_or(own.runnable);
+            let owner = own.owner(whose);
+            *owner = change.owner.unwrap_or(*owner);
+            if wrong!(AChangeIsForBothPersonalities) {
+                own.owners = [*owner; 2]
+            }
+            own.stamp(change.times);
+            Ok(())
         })
     }
     /// What a look-up must never do.
