@@ -79,7 +79,7 @@ pub(crate) fn bytes<S: Sys>(
     let appends = open.flags(&mut cx.at).append && !wrong!(AnAppendGoesToItsPlace);
     let (longest, kernel) = (longest(cx, me), cx.kernel());
     let now = || kernel.now().wall;
-    let how = (longest, &now as &dyn Fn() -> WallTime);
+    let how: How<'_> = (longest, &now);
     let to_place = |place: Position| {
         place.behind(asked as u64).ok_or(Errno::EINVAL)?;
         Ok::<_, Errno>(if appends {
@@ -93,32 +93,17 @@ pub(crate) fn bytes<S: Sys>(
         Where::Next if wrong!(TwoWriteAtOnePlace) => {
             let here = in_turn(cx, me, next, |next, _| next.at())?;
             let to = to_place(here)?;
-            let (process, thread, space) = (cx.process(), cx.thread(), &*cx.space);
-            let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
-            let done = once(&mut at, me, (file, space), to, how, (len, &buffers));
+            let done = without_a_turn(cx, me, file, to, how, (len, &buffers));
             if let Ok((Written { end, .. }, _)) = done {
                 let end = Position::new(end).unwrap_or(here);
                 in_turn(cx, me, next, |next, _| next.set(end))?;
             }
             done
         }
-        Where::Next => in_turn(cx, me, next, |next, mut turn| {
-            let to = to_place(next.at())?;
-            let space = turn.space();
-            let done = once(&mut turn, me, (file, space), to, how, (len, &buffers));
-            if let Ok((Written { end, count: 1.. }, _)) = done
-                && !wrong!(AWriteStaysWhereItWas)
-            {
-                // A write of nothing at the end leaves it where it was. And the tree writes nothing behind the last place.
-                next.set(Position::new(end).unwrap_or(next.at()));
-            }
-            Ok::<_, Errno>(done)
-        })??,
+        Where::Next => in_its_turn(cx, me, (file, next), &to_place, how, (len, &buffers))?,
         Where::At(place) => {
             let to = to_place(place)?;
-            let (process, thread, space) = (cx.process(), cx.thread(), &*cx.space);
-            let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
-            let done = once(&mut at, me, (file, space), to, how, (len, &buffers));
+            let done = without_a_turn(cx, me, file, to, how, (len, &buffers));
             if let Ok((Written { end, .. }, _)) = done
                 && wrong!(PwriteMovesThePosition)
             {
@@ -140,6 +125,50 @@ pub(crate) fn bytes<S: Sys>(
         Err(Unwritten::Stays(why)) => Err(why.into_early(None)),
     }
 }
+/// How long a file may get, and what time it is then.
+///
+/// Bare: a file's length in bytes.
+type How<'a> = (u64, &'a dyn Fn() -> WallTime);
+type Done = Result<(Written, Option<NoMemory>), Unwritten>;
+/// It has the position for as long as it writes, and then sets it behind what it has written.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn in_its_turn<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (file, next): (&Place<S>, &Mutex<Next, PositionL, S>),
+    to_place: &dyn Fn(Position) -> Result<WriteAt, Errno>,
+    how: How<'_>,
+    bytes: (usize, &(impl Iterator<Item = UserRange> + Clone)),
+) -> Result<Done, Early> {
+    Ok(in_turn(cx, me, next, |next, mut turn| {
+        let to = to_place(next.at())?;
+        let space = turn.space();
+        let done = once(&mut turn, me, (file, space), to, how, bytes);
+        if let Ok((Written { end, count: 1.. }, _)) = done
+            && !wrong!(AWriteStaysWhereItWas)
+        {
+            // A write of nothing at the end leaves it where it was. And the tree writes nothing behind the last place.
+            next.set(Position::new(end).unwrap_or(next.at()));
+        }
+        Ok::<_, Errno>(done)
+    })??)
+}
+/// Bare: a count of bytes.
+#[inline(never)]
+fn without_a_turn<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Place<S>,
+    to: WriteAt,
+    how: How<'_>,
+    bytes: (usize, &(impl Iterator<Item = UserRange> + Clone)),
+) -> Done {
+    let (process, thread, space) = (cx.process(), cx.thread(), &*cx.space);
+    let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
+    once(&mut at, me, (file, space), to, how, bytes)
+}
 /// It has a frame of its own, because what it needs for the tree is much.
 ///
 /// Bare: a file's length in bytes, and a count of bytes.
@@ -149,9 +178,9 @@ fn once<S: Sys, W: AtWait<S>>(
     me: &LinuxThread<S>,
     (file, space): (&Place<S>, &Space<S>),
     to: WriteAt,
-    (longest, now): (u64, &dyn Fn() -> WallTime),
+    (longest, now): How<'_>,
     (len, buffers): (usize, &(impl Iterator<Item = UserRange> + Clone)),
-) -> Result<(Written, Option<NoMemory>), Unwritten> {
+) -> Done {
     let times = &|| written_at(now());
     // If nothing has come of it, the next try has all the bytes again.
     file.node().write(at, me, (to, longest, times), &mut || {
