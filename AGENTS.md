@@ -67,6 +67,10 @@ commit messages and the dated documents in `docs/design` still say it that way.
   `cargo run --locked -p carrick-ladder --bin take_records < log`.
   To add the first older-Linux record for a CPU, add the version and CPU to
   `otherwise_on_linux` first.
+- **Before a program asks real Linux, it has passed in Docker, and somebody else has read
+  it,** because it runs as root there. Whom does a signal reach, what does it write, and
+  does it end if a call is refused? Any call may be refused once, so a program checks what
+  `getpid` says before it sends a signal.
 - **A program asks real Linux without a container, unless its answer depends on one**
   (owner, 2026-12-28). It runs directly on GitHub's machines, which exist for one job.
   Everywhere else, also on a Mac or your own machine, all of them run in Docker: they are
@@ -99,8 +103,17 @@ commit messages and the dated documents in `docs/design` still say it that way.
 - **Never force-push `main`.** Land through reviewed PRs against it. An
   author's own agent never counts as the reviewer.
 - **At most two open changes touch the same files,** and they land the same day if they
-  can. A third waits until one of them is on `main`. Each join asks for checks and a look
-  again.
+  can. A stack counts as one. Nobody begins a third until one of them is on `main`, but
+  finished work is always opened as a draft. Each join asks for checks and a look again.
+- **A review says what it found, and what is enough.**
+  - Its first line is "Can land" or "Not yet: why", with the full commit, copied from git.
+  - Only a P0 or a red check holds a change up. All else is a list for later.
+  - The reader plants a few mistakes of their own, and says which ones nobody noticed, and
+    what wasn't checked. That is enough: nobody has to run again what GitHub runs.
+  - After a join the reader looks at the join alone, and at what the other side brought
+    that has to answer something new.
+  - Whoever waits for a reader comes before your own next piece.
+- **A red check:** say first whether the kernel, a test or a tool is at fault. Then mend it.
 - **A change that needs another open one goes on top of it, as a stack** (owner,
   2026-12-27). `gh stack` makes and mends it, as its own skill says
   (`gh skill install github/gh-stack`).
