@@ -75,6 +75,8 @@ pub mod ready;
 #[cfg(not(target_os = "none"))]
 pub mod reasons;
 #[cfg(not(target_os = "none"))]
+pub mod rebalance;
+#[cfg(not(target_os = "none"))]
 pub mod refused;
 #[cfg(not(target_os = "none"))]
 pub mod rounds;
