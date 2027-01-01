@@ -1,0 +1,47 @@
+{
+  "program": "mkdirsetgid",
+  "arch": "x86_64",
+  "program_sha256": "c02dadc61185d8206dd165cdb348830c3d5a6fecf5f9ebaddaff1baa43526c6d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 127,
+  "stdout_sha256": "3c34915adcc82e39c79facb516e24f79d18b107325c194d8e456043a55911bc6",
+  "stdout": "parent_has_the_group=true\nparent_mode=42755\nchild_has_the_group=true\nchild_mode=42755\nfile_has_the_group=true\nfile_mode=100644\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "48bcbf9e383b068c5fdcca2bb06f13d177b5440ac0764baedb8e844c7ac35cbb",
+    "noticed": [
+      1,
+      2,
+      3,
+      4,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      87,
+      90,
+      92,
+      95,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

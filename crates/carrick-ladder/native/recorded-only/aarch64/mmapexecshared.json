@@ -1,0 +1,41 @@
+{
+  "program": "mmapexecshared",
+  "arch": "aarch64",
+  "program_sha256": "bd95450c898edcbf1b76fdbd3f6acbe7faf1890e63c3c6ff73adfc6291dff12d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 39,
+  "stdout_sha256": "aaf732559c81f6fce48a8a0386eff9bdfe455bed5e7dc3c97dff9854c10b05a3",
+  "stdout": "named_error=1\nmemfd_has_the_bytes=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5006a47cf042f3d12ba9d96f5f5945f525aa647f2efd0ae6f4a268427f0f7561",
+    "noticed": [
+      35,
+      56,
+      57,
+      64,
+      73,
+      134,
+      215,
+      222,
+      226,
+      279
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

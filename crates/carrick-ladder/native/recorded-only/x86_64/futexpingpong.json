@@ -1,0 +1,45 @@
+{
+  "program": "futexpingpong",
+  "arch": "x86_64",
+  "program_sha256": "05506de119f168342f6ed7e1659d362dfad0501fbdb69068d60fa22220e98253",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 25,
+  "stdout_sha256": "ab0ada408d1b46d01553c2d0899bfc88fd8ba7b32fa9094dd44080197feee1b5",
+  "stdout": "child=exit:0\nrounds=5000\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7a60e741abfc2afab4fef7c18488e7ed861e020aecbec7900143935b6bf5b2ca",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      57,
+      61,
+      77,
+      87,
+      158,
+      202
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
