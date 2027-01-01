@@ -79,7 +79,7 @@ impl<S: Sys> Layers<S> {
     ///
     /// Bare: bytes, of theirs and of the file's record.
     pub const AN_OPEN_FILE: [usize; 2] = Keeper::<S>::SIZES;
-    /// What counts for a new file, a new folder, a name of the image that has gone, and a removal that may come later: [`Over::SIZES`].
+    /// What counts for a new file, a new folder, a name of the image that has gone, and a removal that may come later: `Over::SIZES`.
     ///
     /// Bare: bytes.
     pub const RECORDS: [usize; 4] = ItsNames::<S>::SIZES;
