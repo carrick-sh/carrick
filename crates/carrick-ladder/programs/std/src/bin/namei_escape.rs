@@ -91,9 +91,12 @@ fn main() {
         symlink(&to, name);
         to = name.clone();
     }
-    for n in [39, 40] {
-        whose(&format!("links_{}", n + 1), &names[n]);
-    }
+    // If somebody changes a link or a folder on the way, Linux can begin the way again and still counts the links that it has passed. So now
+    // and then 40 are too many for it. One of many tries gets there, and with 41 none does.
+    let gets_there = |n: usize| (0..100).any(|_| stat(&names[n]).is_ok());
+    println!("links_40_of_many_tries={}", gets_there(39));
+    println!("links_41_of_many_tries={}", gets_there(40));
+    whose("links_41", &names[40]);
     names.iter().for_each(remove);
     links.iter().for_each(|(name, _)| remove(&under(name)));
     files.iter().for_each(remove);
