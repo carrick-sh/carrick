@@ -9,7 +9,7 @@
 //! them, and they can't take along what somebody else has.
 //!
 //! The model in `tests/model` runs this file.
-use super::{Key, Notes, names::FileNr, wrong};
+use super::{FileNr, Key, Notes, wrong};
 use carrick_mem::{Map, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, TreeL};
 use carrick_wire::{check, must};

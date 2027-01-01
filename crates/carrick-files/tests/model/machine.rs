@@ -2,7 +2,6 @@
 use super::{
     kept::{self, Kept},
     layers::{FileNr, Image, Keeper, Layer, No, Use, What},
-    names,
 };
 use carrick_files::{Key, Note, RowNr, Whose};
 use carrick_kernel::model::{
@@ -101,7 +100,7 @@ pub struct Has<const SHIPS: bool> {
     pub note: Ref<dyn Note>,
 }
 impl<const SHIPS: bool> Files<SHIPS> {
-    const F: names::FileNr = names::FileNr(2);
+    const F: carrick_files::FileNr = carrick_files::FileNr(2);
     /// When all CPUs have stopped and everybody has let go, there is no record. [`Kept`] looks at its end.
     pub fn with(does: impl FnOnce(&Self)) {
         // The CPUs are part of it.

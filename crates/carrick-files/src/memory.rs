@@ -1,12 +1,11 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it isn't built yet, so each is empty.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Held, Keeps,
-    Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mark,
-    MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Held,
+    Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
+    Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps,
     Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     names::{
-        Aim, Begins, Called, Few, File, FileNr, Files, Full, Lists, Moves, NO_ENTRY, Names, Opened,
-        Was,
+        Aim, Begins, Called, Few, File, Files, Full, Lists, Moves, NO_ENTRY, Names, Opened, Was,
     },
 };
 use carrick_kernel::{Secret, parts::Portions};

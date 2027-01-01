@@ -1,6 +1,6 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, ChangeEnd, Custody, IfThere, Keeps, Lasts, Link, Look,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Frozen, IfThere, Keeps, Lasts, Link, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
     OwnerBytes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd, WriteTo,
     Written,
@@ -269,6 +269,10 @@ impl<S: Sys> Node<S> {
             In::Image(image, nr) => ask(image, &image::key(*nr)),
             In::Tree(tree, which) => ask(&**tree, which),
         }
+    }
+    /// The same tree for who lies over it, and may ask it in a hold. `None` if it may change or wait.
+    pub fn frozen(&self) -> Option<&dyn Frozen<S>> {
+        self.its_tree().0.frozen()
     }
     /// For a tree that lies over this one, and asks it all the time.
     pub(crate) fn its_tree(&self) -> (&dyn Tree<S>, Which) {

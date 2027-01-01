@@ -150,6 +150,8 @@ carrick_wire::mistakes! {
     AFileIsItsOwnFolder => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "NoFolder"];
     /// Whoever looks something up in a container's root leaves a record of it there, and nobody takes it away again.
     ALookUpLeavesARecord => ["carrick-ladder layer::a_look_up_takes_nothing" says "a look-up takes memory"];
+    /// A file of an image has two names, and they are one entry. Whoever removes one of them removes both.
+    AnEntryHasItsFilesNumber => ["carrick-ladder an_image_answers_whoever_lies_over_it" says "two names are two entries"];
     /// Two containers have one image, and a program takes their files for the same ones.
     ALayerHasItsImagesNumber => ["carrick-ladder layer::what_is_kept_is_what_was_looked_up" says "a container has a tree of its own"];
     /// A container's root lies over a tree that somebody can change, and what the layer has read there is no longer right.

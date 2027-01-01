@@ -7,11 +7,11 @@
 //!
 //! **Whoever keeps a file has it as [`Which::Held`],** and only then does the layer have a record of it, with the personalities' notes: `kept.rs`.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, FileEnd, FileId, Held, Keeps, Key, Lasts,
-    ListedEnd, Look, Mark, MayWrite, Name, Node, Notes, ReadEnd, Refused, Seen, SeenNode, Takes,
-    TakesNotes, Tree, TreeId, TreeSize, What, Which,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, FileEnd, FileId, FileNr, Held, Keeps, Key,
+    Lasts, ListedEnd, Look, Mark, MayWrite, Name, Node, Notes, ReadEnd, Refused, Seen, SeenNode,
+    Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
     kept::{Keeper, Kept},
-    names::{FileNr, NO_ENTRY},
+    names::NO_ENTRY,
     wrong,
 };
 use carrick_mem::{Bytes, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally, as_dyn};

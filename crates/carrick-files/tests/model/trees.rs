@@ -1,9 +1,9 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
-use super::names::{Aim, Begins, Called, Few, FileNr, Files, Left, Moves, Names, Opened, Was};
+use super::names::{Aim, Begins, Called, Few, Files, Left, Moves, Names, Opened, Was};
 use super::wrong;
 use carrick_files::{
-    ChangeEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
+    ChangeEnd, FileNr, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},

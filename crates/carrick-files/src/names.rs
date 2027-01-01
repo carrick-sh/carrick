@@ -14,7 +14,7 @@
 //!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, HasNames, IfThere, Kind, Look, LookAtChange,
+    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
     LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
     SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
@@ -27,18 +27,6 @@ use carrick_sync::{
 use carrick_wire::{must, stop};
 use core::cmp::Ordering;
 
-/// A file or a folder. No number comes twice in a tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FileNr(
-    /// Bare: it only tells files of a tree apart, and programs see it.
-    pub u64,
-);
-impl FileNr {
-    pub const ROOT: FileNr = FileNr(1);
-    fn next(self) -> FileNr {
-        FileNr(self.0.wrapping_add(1))
-    }
-}
 /// By which entry a root was opened: none.
 pub const NO_ENTRY: EntryNr = EntryNr(0);
 
