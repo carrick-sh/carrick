@@ -54,6 +54,7 @@ crate::scenarios! {
     the_place_goes_first = the_place_goes_first::<SHIPS>, Some(2);
     two_first_ones_at_once = two_first_ones_at_once::<SHIPS>, Some(1);
     a_blocked_writer_and_a_second_pipe = a_blocked_writer_and_a_second_pipe::<SHIPS>, Some(1);
+    another_program_takes_the_room = another_program_takes_the_room::<SHIPS>, Some(1);
     a_long_write_and_another_one = a_long_write_and_another_one::<SHIPS>, Some(1);
     the_last_thread_goes_as_it_sleeps = the_last_thread_goes::<false, SHIPS>, Some(2);
     the_last_thread_goes_and_a_kill_comes = the_last_thread_goes::<true, SHIPS>, Some(1);
@@ -483,16 +484,17 @@ impl<const SHIPS: bool> ALastWrite<SHIPS> {
             ref ends => panic!("how it ended: {ends:?}"),
         }
     }
-    /// The hidden thread has nothing left to do, and goes.
+    /// The hidden thread has nothing left to do, and goes. The row of that side has gone before it: a thread that ends takes all rows along, so nobody
+    /// could tell afterwards.
     fn thread_goes(&self) {
-        self.stage.world.word[1].kill(&mut top());
-        join_all::<SHIPS>()
-    }
-    fn over(self) {
         assert!(
             !self.its.has_a_row(&mut top()),
             "a row stays, and its side has gone"
         );
+        self.stage.world.word[1].kill(&mut top());
+        join_all::<SHIPS>()
+    }
+    fn over(self) {
         let rest = (self.first, self.side, self.place);
         let rest = (rest, self.reader, self.writer, self.page);
         self.stage.over(1, self.its, rest)
@@ -669,24 +671,52 @@ fn a_long_write_and_another_one<const SHIPS: bool>() {
     assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
     stage.over(1, its, (first, reads, side, place, reader, writer))
 }
-/// The hidden thread has a long write that is half in, and a read at a second pipe. There is room for the first and a byte for the second. But another
-/// program may take the room, and then sleeps in that pipe's line. Nobody serves that one, and the read at the second pipe ends all the same.
+/// What another program does beside the hidden thread, at a pipe where that one has a write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Another {
+    /// It has taken the room already, and now it comes to sleep in the pipe's line.
+    GetsInLine,
+    /// It takes the room just now, or it finds none and sleeps.
+    TakesTheRoom,
+}
+/// The hidden thread has a long write that is half in, and a read at a second pipe. Another program sleeps in the first pipe's line. Nobody serves that
+/// one, and the read at the second pipe ends all the same.
+///
+/// How that program comes to the room is [a scenario of its own](another_program_takes_the_room), or there would be more orders than a test has time for.
+/// Each has one forced switch, and that is either before the room is taken or after it.
 fn a_blocked_writer_and_a_second_pipe<const SHIPS: bool>() {
+    beside_a_second_pipe::<SHIPS>(Another::GetsInLine)
+}
+/// The same, and there is room for the long write. But another program may take it.
+fn another_program_takes_the_room<const SHIPS: bool>() {
+    beside_a_second_pipe::<SHIPS>(Another::TakesTheRoom)
+}
+fn beside_a_second_pipe<const SHIPS: bool>(another: Another) {
     let stage = Stage::<SHIPS>::new();
     let [first, second] = [0, 2].map(|n| stage.program(n));
-    let [full, another] = [stage.pipe(), stage.pipe()];
-    let sides = [stage.writes(&full.1), stage.reads(&another.0)];
+    let [full, its_second] = [stage.pipe(), stage.pipe()];
+    let sides = [stage.writes(&full.1), stage.reads(&its_second.0)];
     let (its, place) = (stage.operations(&first), stage.place());
     let long = stage.op(&its, 1, bytes(0, 2 * PAGE), &place);
     first.begins(&its, &sides[0], long).expect(GOES_ON);
     let short = stage.op(&its, 2, bytes(8, 1), &place);
     first.begins(&its, &sides[1], short).expect(GOES_ON);
     assert_eq!(first.looks(&full.0).bytes, PAGE, "there is room");
-    a_byte_comes(&first, &another.1);
+    a_byte_comes(&first, &its_second.1);
+    let count = match another {
+        Another::GetsInLine => {
+            first.writes(&full.1, PAGE);
+            1
+        }
+        Another::TakesTheRoom => PAGE,
+    };
     let to = full.1.clone();
     beside_as::<SHIPS>(stage.world, 2, move || {
-        let end = second.writes(&to, PAGE + 1);
-        assert!(matches!(end, End::Ended(_)), "{end:?}")
+        let end = second.writes(&to, count);
+        let may_be_in = another == Another::TakesTheRoom && matches!(end, End::Done);
+        assert!(may_be_in || matches!(end, End::Ended(_)), "{end:?}");
+        drop((to, second));
+        reach::<SHIPS>(1)
     });
     stage.has_a_thread(1, &its, &first);
     let mut ends = vec![];
@@ -694,7 +724,8 @@ fn a_blocked_writer_and_a_second_pipe<const SHIPS: bool>() {
         ends = first.hears(&place, ends.len() + 1)
     }
     stage.world.word[2].kill(&mut top());
-    stage.over(1, its, (first, sides, place, full, another))
+    wait_for::<SHIPS>(1);
+    stage.over(1, its, (first, sides, place, full, its_second))
 }
 /// Another program's thread sleeps for bytes of the same pipe, and one byte comes. One of the two has it, and the other one has the next.
 fn a_blocked_reader_at_the_same_pipe<const SHIPS: bool>() {
