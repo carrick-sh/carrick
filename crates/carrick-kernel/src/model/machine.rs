@@ -18,7 +18,7 @@ use carrick_sync::{
 };
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
-    sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
+    sync::atomic::{AtomicBool as LoomBool, AtomicU32, AtomicU64 as LoomU64, fence},
     thread::{JoinHandle, current, park, spawn, yield_now},
 };
 use std::{
@@ -32,6 +32,8 @@ use std::{
         AtomicBool, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
+    sync::Arc,
+    thread::LocalKey,
 };
 
 /// Zeros at first, and atomic or only used by one at a time.
@@ -92,18 +94,32 @@ std::thread_local! {
     /// Threads that have started, the oldest first, and the CPU that has started each. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
     /// What every CPU's counter says. It goes on only when a scenario says so.
-    static NOW: Cell<Ticks> = const { Cell::new(Ticks(0)) };
+    static NOW: RefCell<Option<Arc<Time>>> = const { RefCell::new(None) };
     /// So much every process has used, and all of it was its program's own time.
-    static WORKED: Cell<Ticks> = const { Cell::new(Ticks(0)) };
+    static WORKED: RefCell<Option<Arc<Time>>> = const { RefCell::new(None) };
+}
+/// **It's loom's own.** So loom tries the orders in which one CPU looks at the time before another one says that it's later. With a plain number, a
+/// scenario never had anybody who looked too early, and loom didn't know.
+struct Time(LoomU64);
+impl Time {
+    fn of(which: &'static LocalKey<RefCell<Option<Arc<Time>>>>) -> Arc<Time> {
+        which.with_borrow(|time| time.clone()).expect("`start` made it")
+    }
+    fn is_at_least(&self, Ticks(now): Ticks) {
+        self.0.fetch_max(now, SeqCst);
+    }
+    fn reads(&self) -> Ticks {
+        Ticks(self.0.load(SeqCst))
+    }
 }
 /// It's so late at least, on every CPU. A second is one tick.
 pub fn it_is(now: Ticks) {
-    NOW.set(NOW.get().max(now))
+    Time::of(&NOW).is_at_least(now)
 }
 /// So much every process has used at least, and this CPU has looked how much this one has. Whoever waited for that is granted. No CPU looks by itself
 /// here: `bells.rs` has that.
 pub fn has_worked<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, used: Ticks) {
-    WORKED.set(WORKED.get().max(used));
+    Time::of(&WORKED).is_at_least(used);
     for of in [WhichWork::All, WhichWork::Program] {
         let _next = process.bells.gate(of).has_used(&mut top(), used);
     }
@@ -111,7 +127,7 @@ pub fn has_worked<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, used: Ticks
 fn all_that_is_used() -> Usage {
     Usage {
         time: Used {
-            program: WORKED.get(),
+            program: Time::of(&WORKED).reads(),
             kernel: Ticks(0),
         },
         faults: HowOften(0),
@@ -219,8 +235,9 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
     STACK_OF.take();
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
-    NOW.set(Ticks(0));
-    WORKED.set(Ticks(0));
+    for time in [&NOW, &WORKED] {
+        time.set(Some(Arc::new(Time(LoomU64::new(0)))))
+    }
     HAVE_PAGES.store(false, Relaxed);
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
@@ -879,7 +896,7 @@ unsafe impl Arch for Cpu {
         &HEADS[HERE.with(Cell::get)]
     }
     fn now() -> Ticks {
-        NOW.get()
+        Time::of(&NOW).reads()
     }
     fn alarm(when: Option<Ticks>) {
         ALARM.with(|alarm| alarm.set(when))

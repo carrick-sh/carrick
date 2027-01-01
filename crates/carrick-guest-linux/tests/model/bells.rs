@@ -4,7 +4,7 @@
 //! only how late it is there, and a ring may come long after somebody else has seen that time.
 use super::{
     machine::{beside, it_is, join_all, kernel, nothing_is_left, start},
-    platform::{Loom, World, drain, has_the_second_clock, top, whole},
+    platform::{Loom, SLEEPS, World, drain, has_the_second_clock, top, whole},
     wrong,
 };
 use bell::{Bell, SetTo};
@@ -30,6 +30,24 @@ carrick_kernel::scenarios! {
     a_late_ring_beside_a_read = a_late_ring_beside_a_read::<SHIPS>, None;
     a_read_beside_the_next_setting = a_read_beside_the_next_setting::<SHIPS>, None;
     a_ring_beside_the_last_close = a_ring_beside_the_last_close::<SHIPS>, None;
+}
+
+/// **Not a rule of the timer, but a question to this model:** does it try an order in which somebody sleeps until the clock rings? Only if loom knows that
+/// a look at the time meets the moment in which it gets later: `machine::Time`.
+mod somebody_sleeps {
+    use super::*;
+    /// It says that nobody does, and stops.
+    fn nobody_sleeps(scenario: fn()) {
+        whole(scenario);
+        let sleeps = carrick_model::story().iter().any(|(_, did)| *did == SLEEPS);
+        assert!(!sleeps, "somebody sleeps until it rings")
+    }
+    carrick_model::stops! {
+        a_reader_many = || nobody_sleeps(a_ring_beside_a_reader::<false>), "somebody sleeps until it rings";
+        a_reader_ships = || nobody_sleeps(a_ring_beside_a_reader::<true>), "somebody sleeps until it rings";
+        a_poll_many = || nobody_sleeps(a_ring_beside_a_poll::<false>), "somebody sleeps until it rings";
+        a_poll_ships = || nobody_sleeps(a_ring_beside_a_poll::<true>), "somebody sleeps until it rings";
+    }
 }
 
 /// The timer, and two threads.

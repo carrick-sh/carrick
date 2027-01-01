@@ -268,7 +268,9 @@ impl<S: Sys> Timed for Bell<S> {
                 && (now >= when || wrong!(AnOldBellRings))
             {
                 *asked = Asked(None);
-                this.due.with(at, |due, _| due.is(then))
+                if !wrong!(ARingTellsNobody) {
+                    this.due.with(at, |due, _| due.is(then))
+                }
             }
         })
     }
