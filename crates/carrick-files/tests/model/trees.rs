@@ -1,11 +1,16 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
-use super::names::{Few, File, FileNr, Kind, Mark, More, Names, No, Node, Place, Refused, Was};
+use super::names::{Aim, Begins, Called, Few, FileNr, Files, Left, Moves, Names, Opened, Was};
+use super::wrong;
+use carrick_files::{
+    ChangeEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
+};
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
-    platform::{Loom, World, drain, top, whole},
+    platform::{Loom, World, top, whole},
 };
-use carrick_mem::Pool;
+use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+use carrick_sync::{At, Drain, TreeL};
 use std::sync::{Arc, Mutex};
 
 carrick_kernel::scenarios! {
@@ -13,6 +18,7 @@ carrick_kernel::scenarios! {
     the_name_is_another_folder_by_then = the_name_is_another_folder_by_then::<SHIPS>, None, Some(3);
     a_move_beside_whoever_looks = a_move_beside_whoever_looks::<SHIPS>, None, None;
     a_list_beside_a_replaced_name = a_list_beside_a_replaced_name::<SHIPS>, None, None;
+    a_list_that_renames_what_it_gets = a_list_that_renames_what_it_gets::<SHIPS>, None, None;
     a_file_moves_into_a_folder_that_goes = a_file_moves_into_a_folder_that_goes::<SHIPS>, None, None;
     a_folder_moves_into_one_that_goes = a_folder_moves_into_one_that_goes::<SHIPS>, None, Some(3);
     an_open_beside_a_remove = an_open_beside_a_remove::<SHIPS>, None, None;
@@ -29,8 +35,75 @@ const ONE: Few = Few {
 };
 /// A name of one letter.
 type Name = char;
-type At = Place<Name>;
+impl Called for Name {
+    type Asked<'a> = Name;
+    fn against(&self, asked: Name) -> std::cmp::Ordering {
+        asked.cmp(self)
+    }
+}
+type Place = (FileNr, Name);
+/// Why something hasn't happened. Any other reason is an error here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum No {
+    NotThere,
+    FolderHasGone,
+    HasNames,
+    IntoItself,
+    Refused,
+}
+impl From<ChangeEnd> for No {
+    fn from(why: ChangeEnd) -> No {
+        match why {
+            ChangeEnd::Missing => No::NotThere,
+            ChangeEnd::FolderGone => No::FolderHasGone,
+            ChangeEnd::NotEmpty => No::HasNames,
+            ChangeEnd::IntoItself => No::IntoItself,
+            ChangeEnd::Refused(Refused) => No::Refused,
+            ChangeEnd::File(_)
+            | ChangeEnd::ReadOnly
+            | ChangeEnd::Taken
+            | ChangeEnd::NoFolder
+            | ChangeEnd::OtherTree
+            | ChangeEnd::NotThisKind
+            | ChangeEnd::TooLarge
+            | ChangeEnd::NoRoom => panic!("nobody expects this: {why:?}"),
+        }
+    }
+}
 type Did = Result<(), No>;
+type Node<const SHIPS: bool> = Opened<Loom<SHIPS>>;
+const NEW: Begins = Begins {
+    kind: Kind::Folder,
+    runnable: false,
+    owner: OwnerBytes::ZERO,
+    stamps: STAMPS,
+};
+const STAMPS: Stamps = {
+    const NONE: carrick_files::NewTimes = carrick_files::NewTimes {
+        made: None,
+        read: None,
+        written: None,
+        changed: None,
+    };
+    Stamps {
+        folder: NONE,
+        node: NONE,
+    }
+};
+const WE: Whose = Whose::First;
+/// What this thread has let go ends, also what ends in parts.
+fn drains<const SHIPS: bool>() {
+    carrick_kernel::finishes::<Loom<SHIPS>>(&mut top().lend())
+}
+fn may(_: &mut At<'_, TreeL>, _: Seen<'_>) -> Result<(), Refused> {
+    Ok(())
+}
+/// That somebody has a file open.
+struct IsOpen;
+impl Note for IsOpen {}
+impl Pooled for IsOpen {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
 /// A tree, and a thread for each CPU that has to wait for a turn.
 struct Tree<const SHIPS: bool> {
     names: &'static Names<Name, Loom<SHIPS>>,
@@ -49,15 +122,17 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         let tree = Self::starts();
         let names = does(&tree);
         join_all::<SHIPS>();
-        assert_eq!(tree.names.check(&mut top(), tree.root), Ok(names));
+        assert_eq!(tree.names.check(&mut top()), Ok(names));
         tree.goes();
         nothing_is_left::<SHIPS>()
     }
     fn starts() -> Self {
         let world = World::new();
         start::<SHIPS>(|_, _| Ok(()));
-        let files: &'static Pool<File<_>> = Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
-        let (names, root) = Names::new(&mut top(), files, ONE).expect("there is memory");
+        let files: &'static Files<Loom<SHIPS>> = Box::leak(Box::new(Files::new()));
+        let new = Names::new(&mut top(), TreeId::new(9000), files, ONE, (NEW, WE));
+        let (names, root) = new.expect("there is memory");
+        let root = root.nr;
         let names = Box::leak(Box::new(names));
         Tree { names, root, world }
     }
@@ -65,18 +140,21 @@ impl<const SHIPS: bool> Tree<SHIPS> {
     fn goes(&self) -> usize {
         let mut most = 0;
         loop {
-            let (more, folders) = self.names.ends_a_little(&mut top());
-            drain();
+            let (left, folders) = self.names.ends_a_little(&mut top());
+            drains::<SHIPS>();
             most = most.max(folders);
-            if more == More::No {
+            if left == Left::Nothing {
                 return most;
             }
         }
     }
-    fn makes(&self, place: At, kind: Kind) -> Result<(Was, Node<Loom<SHIPS>>), No> {
-        let made = self.names.make(&mut top(), place, kind, |_, _| Ok(()));
-        drain();
-        made
+    fn makes(&self, place: Place, kind: Kind) -> Result<(Was, Node<SHIPS>), No> {
+        let new = (Begins { kind, ..NEW }, WE);
+        let made = self
+            .names
+            .make(&mut top(), place, new, &|| Ok(None), &mut may);
+        drains::<SHIPS>();
+        Ok(made?)
     }
     /// Before the others begin.
     fn has(&self, folder: FileNr, name: Name, kind: Kind) -> FileNr {
@@ -91,27 +169,49 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         self.has(folder, name, Kind::File)
     }
     fn finds(&self, folder: FileNr, name: Name) -> Option<FileNr> {
-        let node = self.names.open(&mut top(), (folder, name), |_, _| Ok(()));
-        let nr = node.ok().map(|node| node.file.nr);
-        drain();
+        let node = self.names.open(&mut top(), folder, name);
+        let nr = node.map(|node| node.file.nr);
+        drains::<SHIPS>();
         nr
     }
-    fn renames(&self, who: usize, from: At, to: At) -> Did {
+    fn renames(&self, who: usize, (folder, name): Place, to: Place) -> Did {
         let me = self.world.me(who);
-        let done = (self.names).rename(&mut top(), &me, (from, to), |_, _, _| Ok(()));
-        drain();
-        done
+        let what = Moves {
+            from: Aim::Name(folder, name),
+            folder: to.0,
+            name: to.1,
+            there: IfThere::Replace,
+            stamps: STAMPS,
+            whose: WE,
+        };
+        let until = Default::default();
+        let done = (self.names).rename(&mut top(), &me, &what, until, &mut |_, _| Ok(()));
+        drains::<SHIPS>();
+        Ok(done?)
     }
-    fn removes(&self, place: At) -> Did {
-        let done = self.names.remove(&mut top(), place, |_, _| Ok(()));
-        drain();
-        done
+    fn removes(&self, (folder, name): Place) -> Did {
+        let what = Aim::Name(folder, name);
+        let done = (self.names).remove(&mut top(), what, (STAMPS, WE), &mut may);
+        drains::<SHIPS>();
+        Ok(done?)
+    }
+    /// The next name behind a mark.
+    fn next(&self, folder: FileNr, behind: Mark) -> Option<(Name, Mark)> {
+        let mut next = None;
+        let each = &mut |_: &mut At<'_, TreeL>, one: super::names::Lists<'_, _, _>| {
+            next = Some((*one.name, one.mark))
+        };
+        let end = self.names.list(&mut top(), folder, behind, each);
+        assert!(end.is_ok(), "the folder is there");
+        next
     }
     /// All names that a list of this folder has, one hold for each.
     fn lists(&self, folder: FileNr) -> Vec<(Name, FileNr)> {
-        let (mut all, mut behind) = (Vec::new(), Mark::START);
+        let (mut all, mut behind) = (Vec::new(), Mark::FIRST);
         loop {
-            let each = &mut |name, file| all.push((name, file));
+            let each = &mut |_: &mut At<'_, TreeL>, one: super::names::Lists<'_, _, _>| {
+                all.push((*one.name, one.file.nr))
+            };
             match self.names.list(&mut top(), folder, behind, each) {
                 Ok(Some(next)) => behind = next,
                 Ok(None) => return all,
@@ -146,7 +246,7 @@ fn two_folders_move_into_each_other<const SHIPS: bool>() {
         // First of all, because it says more than what they have heard.
         assert_eq!(
             tree.names
-                .check(&mut carrick_kernel::model::platform::top(), top),
+                .check(&mut carrick_kernel::model::platform::top()),
             Ok(2)
         );
         let both = (one, other.expect("it has stopped"));
@@ -218,6 +318,36 @@ fn a_list_beside_a_replaced_name<const SHIPS: bool>() {
         2
     })
 }
+/// Somebody lists a folder with two files, and gives each one that comes another name. Meanwhile a third one is made. The list has the two, perhaps the third
+/// one, and never a name that it has given itself.
+fn a_list_that_renames_what_it_gets<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let top = tree.root;
+        for name in ['1', '2'] {
+            tree.has_a_file(top, name);
+        }
+        let _other = on_another_cpu(tree, move |tree| {
+            let last = (tree.names).last_mark(&mut carrick_kernel::model::platform::top(), top);
+            let last = last.expect("the folder is there");
+            let (mut got, mut behind) = (Vec::new(), Mark::FIRST);
+            while let Some((name, mark)) = tree.next(top, behind).filter(|(_, mark)| *mark <= last)
+            {
+                let new = match name {
+                    '1' => 'a',
+                    '2' => 'b',
+                    '3' => 'c',
+                    _ => panic!("a list has a name that it has given itself: {name}"),
+                };
+                assert_eq!(tree.renames(1, (top, name), (top, new)), Ok(()));
+                got.push(name);
+                behind = mark
+            }
+            assert!(got.starts_with(&['1', '2']), "what was there: {got:?}")
+        });
+        tree.has_a_file(top, '3');
+        3
+    })
+}
 /// A file moves into `d`, and somebody removes `d`. Only one of them can.
 fn a_file_moves_into_a_folder_that_goes<const SHIPS: bool>() {
     Tree::<SHIPS>::with(|tree| {
@@ -273,22 +403,43 @@ fn is_planted() -> bool {
 /// stays.
 fn an_open_beside_a_remove<const SHIPS: bool>() {
     Tree::<SHIPS>::with(|tree| {
-        let place = (tree.root, 'f');
+        let place = Aim::Name(tree.root, 'f');
         tree.has_a_file(tree.root, 'f');
+        let notes: &'static Pool<IsOpen> = Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+        let note = Ref::new(&mut top(), notes, IsOpen).expect("there is memory");
         let other = on_another_cpu(tree, move |tree| {
-            let opened = tree.names.open(&mut top(), place, |at, seen| {
-                seen.file.open.with(at, |open, _| open.0 += 1);
+            let mut note = Some(as_dyn!(note, dyn Note));
+            let opens = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                *seen
+                    .node
+                    .expect("it's there")
+                    .notes
+                    .expect("it takes them")
+                    .of(WE) = note.take();
                 Ok(())
-            });
-            let is_open = opened.map(drop);
-            drain();
-            is_open
+            };
+            // The root is only for a question about the root.
+            let root = tree.names.open(&mut top(), tree.root, 'f');
+            let Some(any) = root else {
+                return Err(No::NotThere);
+            };
+            let is_open = tree.names.ask(&mut top(), (place, &any.file), WE, opens);
+            let is_open = is_open.map(drop);
+            drop((note, any));
+            drains::<SHIPS>();
+            Ok(is_open?)
         });
-        let removed = tree.names.remove(&mut top(), place, |at, seen| {
-            let is_open = seen.file.open.with(at, |open, _| open.0 > 0);
-            if is_open { Err(Refused) } else { Ok(()) }
-        });
-        drain();
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            let notes = seen.node.expect("it's there").notes;
+            if notes.expect("it takes them").of(WE).is_some() {
+                Err(Refused)
+            } else {
+                Ok(())
+            }
+        };
+        let removed = tree.names.remove(&mut top(), place, (STAMPS, WE), looks);
+        let removed = removed.map_err(No::from);
+        drains::<SHIPS>();
         join_all::<SHIPS>();
         let opened = other.lock().unwrap().take().expect("it has stopped");
         match (opened, removed) {
@@ -311,7 +462,7 @@ fn open_it_or_make_it<const SHIPS: bool>() {
         let (was, node) = got.unwrap_or_else(|why| panic!("it's neither opened nor made: {why:?}"));
         assert_eq!(was == Was::There, node.file.nr == old, "which file it is");
         drop(node);
-        drain();
+        drains::<SHIPS>();
         join_all::<SHIPS>();
         // It may have been made before the other one came, or after that.
         usize::from(tree.finds(tree.root, 'f').is_some())
@@ -327,23 +478,24 @@ fn an_open_file_goes_wherever_it_is<const SHIPS: bool>() {
             let moved = tree.renames(1, (a, 'f'), (b, 'g'));
             assert!(matches!(moved, Ok(()) | Err(No::NotThere)), "{moved:?}")
         });
-        let gone = tree.names.remove_node(
-            &mut carrick_kernel::model::platform::top(),
-            &node,
-            |_, _| Ok(()),
-        );
-        drain();
-        let again = tree.names.remove_node(
-            &mut carrick_kernel::model::platform::top(),
-            &node,
-            |_, _| Ok(()),
-        );
+        let goes = || {
+            let what = Aim::Entry(node.entry);
+            let gone = (tree.names).remove(
+                &mut carrick_kernel::model::platform::top(),
+                what,
+                (STAMPS, WE),
+                &mut may,
+            );
+            drains::<SHIPS>();
+            gone.map_err(No::from)
+        };
+        let (gone, again) = (goes(), goes());
         join_all::<SHIPS>();
         let left = [tree.finds(a, 'f'), tree.finds(b, 'g')];
         assert_eq!(left, [None, None], "it's still there: {gone:?}");
         assert_eq!((gone, again), (Ok(()), Err(No::NotThere)), "it goes once");
         drop(node);
-        drain();
+        drains::<SHIPS>();
         2
     })
 }
@@ -356,7 +508,7 @@ fn a_tree_ends_in_parts<const SHIPS: bool>() {
     let (_, node) = tree.makes((c, 'f'), Kind::File).expect("there is room");
     beside::<SHIPS>(move || {
         drop(node);
-        drain()
+        drains::<SHIPS>()
     });
     assert_eq!(tree.goes(), 1, "how many folders go in one part");
     join_all::<SHIPS>();
