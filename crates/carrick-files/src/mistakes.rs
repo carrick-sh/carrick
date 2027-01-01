@@ -1,5 +1,7 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A long file comes page by page, because nobody has said that it will be read.
+    AReadTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once" says "all of a file"];
     /// A folder's last name is there for whoever lists it, and for nobody who asks for it.
     ASearchMissesTheLastName => ["carrick-ladder every_name_is_found_and_no_other" says "is in a folder of"];
     /// Whoever asks a folder for a name gets a file of the next folder.

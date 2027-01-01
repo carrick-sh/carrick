@@ -3228,7 +3228,7 @@ impl<S: Sys> Space<S> {
         };
         has.give_back(at);
         if let Some(from) = from {
-            S::memory().wanted_soon(&mut at.lend(), from.start())
+            S::memory().wanted_soon(at, from.start())
         }
         done.map(|()| refusal)
     }

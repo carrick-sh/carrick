@@ -472,8 +472,27 @@ impl<S: Sys> Node<S> {
     /// It gives fewer only at the end of the file. After [`AccessError::Fault`], what was copied before it is there. However
     /// much it is, this doesn't breathe, so a caller cuts a long read into stretches.
     ///
+    /// The host hears first [what will be read](Tree::wanted_soon).
+    ///
     /// Bare: a place in the file, and a count of bytes.
-    pub fn read<H: MayWaitForever>(
+    pub fn read(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        from: u64,
+        to: &mut dyn Takes<S>,
+        until: Until,
+    ) -> Result<usize, ReadEnd> {
+        if !wrong!(AReadTellsTheHostNothing) {
+            self.ask_its_tree(|tree, which| tree.wanted_soon(at, which, from, to.left()))
+        }
+        self.read_in_a_turn(at, me, from, to, until)
+    }
+    /// The same for whoever has a file's position, or the turn of another file, which gets these bytes. Others may wait for those, so the host hears
+    /// of nothing.
+    ///
+    /// Bare: a place in the file, and a count of bytes.
+    pub fn read_in_a_turn<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -498,6 +517,7 @@ impl<S: Sys> Node<S> {
     ) -> Result<usize, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::LookAt, until)?;
+        self.ask_its_tree(|tree, which| tree.wanted_soon(at, which, from, to.len()));
         let mut to = Ours { to, done: 0 };
         let at = &mut at.lend();
         let read = self.ask_its_tree(|tree, which| tree.read(at, me, which, from, &mut to, until));

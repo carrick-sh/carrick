@@ -60,6 +60,15 @@ fn a_file_that_is_read_twice_is_wanted_once() {
                     assert!(done.is_ok(), "it may be read")
                 }
             };
+            let all = range_of(place(0), LONG).expect("in the user half");
+            let mut all = Transfer::new(&space, all);
+            let done = file.read_in_a_turn(&mut cx.at, &cx.me, 0, &mut all, Until::default());
+            assert!(done.is_ok(), "it may be read");
+            assert_eq!(
+                wishes(),
+                NONE,
+                "others may wait for whoever reads in a turn"
+            );
             reads_all(cx, LONG);
             let rest: Vec<_> = (number(0) + 1..=number(LONG - 1)).collect();
             assert_eq!(

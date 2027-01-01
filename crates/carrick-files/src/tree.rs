@@ -708,6 +708,12 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         of: &Which,
         until: Until,
     ) -> Result<Bytes<S>, FileEnd>;
+    /// Somebody will read so many bytes from there on. A tree whose bytes the host has to bring says so to it.
+    ///
+    /// That may take long, and it happens on this CPU. So nobody has a lock here, not even a file's position, and [`read`](Self::read) doesn't do it.
+    ///
+    /// Bare: a place in the file, and a count of bytes.
+    fn wanted_soon(&self, _at: &mut At<'_, Top>, _of: &Which, _from: u64, _len: usize) {}
     /// As many bytes from there on as `to` has left. Fewer only at the end of the file.
     ///
     /// Bare: a place in the file, and a count of bytes.

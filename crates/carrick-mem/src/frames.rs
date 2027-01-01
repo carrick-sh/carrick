@@ -16,7 +16,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, OwnerCount, PAGE, Pages};
 use carrick_sync::{
     At, AtomU64, Current, Drain, Errand, Gate, HeapL, Hears, Killed, Level, Locked, MayAllocate,
-    MaySleep, SizeL, State, Stood, Top, UnlessKilled,
+    MaySleep, State, Stood, Top, UnlessKilled,
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
@@ -199,7 +199,7 @@ impl<S: Sys> Memory<S> {
         }
     }
     /// Somebody will soon use this place, which may be an image's.
-    pub(crate) fn wanted_soon(&self, at: &mut At<'_, SizeL>, place: Gpa) {
+    pub(crate) fn wanted_soon(&self, at: &mut At<'_, Top>, place: Gpa) {
         self.wanted.soon(at, &self.images, place)
     }
     /// Looks for what isn't right here, and says what: a frame or a piece of the heap that is neither free nor
