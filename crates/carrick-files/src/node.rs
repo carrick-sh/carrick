@@ -117,7 +117,7 @@ pub struct TreeSize {
 }
 /// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
 /// and which one, says nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(
     /// Bare: a number that programs keep, and give back.
     pub u64,

@@ -28,6 +28,8 @@ use std::{
     process,
 };
 
+#[path = "files/memory.rs"]
+mod memory;
 #[path = "files/shelf.rs"]
 mod shelf;
 

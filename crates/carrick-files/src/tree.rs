@@ -159,7 +159,7 @@ impl Notes {
 
 /// An entry of a folder: one name of one file. **It keeps its number when it gets another name or goes to another folder,** and nobody gets the
 /// number again while the tree lives. So a personality can mark one name of a file, and not all of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct EntryNr(
     /// Bare: it only tells entries of a tree apart.
     pub u64,

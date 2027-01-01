@@ -12,17 +12,23 @@ mod image;
 #[cfg(carrick_planted)]
 pub mod later;
 mod made;
+mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounts;
+#[cfg_attr(test, expect(dead_code, reason = "only the model has a check of a whole tree"))]
+mod names;
 mod node;
 mod tree;
+
+use carrick_wire::wrong;
 
 pub use carrick_wire::{
     WallTime,
     image::{BadImage, BadName, Name, OwnerBytes},
 };
 pub use made::*;
+pub use memory::*;
 pub use mounts::*;
 pub use node::*;
 pub use tree::*;

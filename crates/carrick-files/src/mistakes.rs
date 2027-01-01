@@ -52,7 +52,7 @@ carrick_wire::mistakes! {
     AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
     /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
     MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
-    // From here on they are in the sketch of a tree in memory: `tests/model/names.rs`.
+    // From here on they are in the names of a tree in memory: `names.rs`.
     /// A rename takes the name out of one folder in one hold, and puts it into the other in the next. Somebody who looks into both finds it nowhere.
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
     /// Two folders move into each other at once. Neither is below the top any more.
