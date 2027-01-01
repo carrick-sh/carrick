@@ -7,6 +7,8 @@
 //! All of this happens before the old program is gone, and nothing here changes it. It holds no lock from one file to the next.
 use crate::{
     LinuxRegs, Start, Strings,
+    about::ItsProgram,
+    at_file::{AtFiles, Running},
     exec::Room,
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
@@ -20,7 +22,7 @@ use carrick_files::Kind;
 use carrick_linux_abi::{
     Errno, FirstStack, Program, Script, ThreadName, Told, Wanted, path_of_interpreter,
 };
-use carrick_mem::{Array, Space, Sys};
+use carrick_mem::{Array, Ref, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
 use core::{ffi::CStr, iter::once};
 
@@ -40,21 +42,25 @@ impl<E: Into<WalkEnd>> From<E> for NotRun {
         NotRun::Way(why.into())
     }
 }
-/// A resolved executable file and its canonical absolute path (without NUL) for `/proc/<pid>/exe`.
+/// A resolved executable file. Nobody can write to it for as long as this is there.
 pub(crate) struct Ran<S: Sys> {
     pub(crate) file: Node<S>,
-    pub(crate) exe: Option<crate::about::ExePath<S>>,
+    pub(crate) its: ItsProgram<S>,
 }
 /// What a path leads to, if it may be run.
 pub(crate) fn look_up<S: Sys>(
     by: &mut impl Loader<S>,
-    mounts: &Mounts<S>,
+    WalkFrom {
+        mounts, at_files, ..
+    }: &WalkFrom<'_, S>,
     from: Location<S>,
     path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
     let mut exe = None;
     let file = may_run(walk_way(by, mounts, from, path, Last::Follow, &mut exe)?)?;
-    Ok(Ran { file, exe })
+    let runs = file.is_run(by, at_files)?;
+    let its = ItsProgram { exe, runs };
+    Ok(Ran { file, its })
 }
 /// Whatever isn't a file is EACCES: execve(2).
 #[inline(never)]
@@ -66,10 +72,11 @@ fn may_run<S: Sys>(found: Found<S>) -> Result<Node<S>, Errno> {
     paths::may(paths::Who::Root, &attr, Wanted::RUN)?;
     Ok(place.into_node())
 }
-/// Where a chain's paths start from: the container's mount table and the caller's root/cwd.
+/// Where a chain's paths start from: the container's mount table and the caller's root/cwd. And where a file's note comes from.
 pub(crate) struct WalkFrom<'a, S: Sys> {
     pub(crate) mounts: &'a Mounts<S>,
     pub(crate) location: &'a Location<S>,
+    pub(crate) at_files: &'static AtFiles<S>,
 }
 
 /// The same for a path that comes from a file, such as a script's first line. An empty one is EACCES, because it leads to the
@@ -90,7 +97,7 @@ fn interpreter_at<S: Sys>(
     if wrong!(AnyInterpreterWillDo) {
         return any_interpreter(by, from.mounts, loc, &path);
     }
-    look_up(by, from.mounts, loc, &path)
+    look_up(by, from, loc, &path)
 }
 #[inline(never)]
 fn any_interpreter<S: Sys>(
@@ -104,7 +111,7 @@ fn any_interpreter<S: Sys>(
             .there()?
             .place
             .into_node(),
-        exe: None,
+        its: ItsProgram::default(),
     })
 }
 
@@ -137,11 +144,16 @@ struct Front<S: Sys> {
     /// Bare: a count of strings.
     count: usize,
 }
-/// What `Front::open_all` loaded: the final ELF's canonical path, the program, and any PT_INTERP.
-struct Loaded<S: Sys> {
-    exe: Option<crate::about::ExePath<S>>,
+/// What `Front::open_all` loaded: what its memory knows of it, the program, and any PT_INTERP.
+pub(crate) struct Loaded<S: Sys> {
+    pub(crate) its: ItsProgram<S>,
     program: Opened<S>,
-    interpreter: Option<Opened<S>>,
+    interpreter: Option<Interpreter<S>>,
+}
+/// One that loads a program. Nobody can write to it until that has started. Then anybody may *(record: `busy_parts`)*.
+struct Interpreter<S: Sys> {
+    opened: Opened<S>,
+    _runs: Option<Ref<Running<S>>>,
 }
 
 impl<S: Sys> Front<S>
@@ -160,7 +172,7 @@ where
         let (ran, program) = self.up_to_a_program(by, from, ran, path, given)?;
         let interpreter = loads(by, from, &ran.file, &program)?;
         Ok(Loaded {
-            exe: ran.exe,
+            its: ran.its,
             program,
             interpreter,
         })
@@ -249,10 +261,7 @@ where
 pub(crate) struct Chain<S: Sys> {
     /// What the thread is called that runs all this. A script has a name of its own, and not that of whoever runs it.
     pub(crate) name: ThreadName,
-    /// Canonical absolute path of the loaded executable (without NUL) for `/proc/<pid>/exe`.
-    pub(crate) exe: Option<crate::about::ExePath<S>>,
-    program: Opened<S>,
-    interpreter: Option<Opened<S>>,
+    pub(crate) loaded: Loaded<S>,
     front: Front<S>,
 }
 impl<S: Sys> Chain<S>
@@ -274,11 +283,7 @@ where
             texts: Array::new(),
             count: 0,
         };
-        let Loaded {
-            exe,
-            program,
-            interpreter,
-        } = front.open_all(by, from, ran, path, given)?;
+        let loaded = front.open_all(by, from, ran, path, given)?;
         front.replaces(given);
         let mut name = ThreadName::of_program(path);
         if wrong!(AScriptIsCalledAsWhoRunsIt)
@@ -288,9 +293,7 @@ where
         }
         Ok(Chain {
             name,
-            exe,
-            program,
-            interpreter,
+            loaded,
             front,
         })
     }
@@ -302,11 +305,11 @@ where
     }
     /// The program at the end of it, for its [first stack](crate::load::first_stack).
     pub(crate) fn program(&self) -> Result<Program<'_>, StartError> {
-        self.program.program()
+        self.loaded.program.program()
     }
     /// What the limits will count of it all.
     pub(crate) fn will_have(&self, stack: &FirstStack<'_>) -> Result<Counted, StartError> {
-        let interpreter = self.interpreter.as_ref();
+        let interpreter = self.loaded.interpreter.as_ref().map(|its| &its.opened);
         let its = interpreter.map(Opened::program).transpose()?;
         let mut all = will_have(stack, its.as_ref())?;
         signal::counts::<S>(&mut all);
@@ -321,12 +324,12 @@ where
         stack: &FirstStack<'_>,
         rest: &mut F,
     ) -> Result<Start, F::Error> {
-        let interpreter = self.interpreter.as_ref();
+        let interpreter = self.loaded.interpreter.as_ref().map(|its| &its.opened);
         let mut strings = Both {
             front: &self.front.texts,
             rest,
         };
-        let object = &self.program.object;
+        let object = &self.loaded.program.object;
         place(space, by, object, interpreter, stack, &mut strings)
     }
 }
@@ -355,16 +358,14 @@ fn loads<S: Sys>(
     from: &WalkFrom<'_, S>,
     node: &Node<S>,
     file: &Opened<S>,
-) -> Result<Option<Opened<S>>, NotRun>
+) -> Result<Option<Interpreter<S>>, NotRun>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let Some(there) = named_by(file)? else {
         return Ok(None);
     };
-    let mut path = Array::new();
-    piece(by, node, there, &mut path)?;
-    let ran = interpreter_at(by, from, path_of_interpreter(&path)?)?;
+    let ran = at_this_place(by, from, node, there)?;
     let other = Opened::read_node(by, &ran.file)?;
     if other.head().len() < size_of::<FileHeader>() {
         return Err(Errno::EIO.into());
@@ -374,7 +375,22 @@ where
     if wrong!(AnInterpreterStartsInItsCode) && !starts_in_its_code(&program) {
         return Err(Errno::ELIBBAD.into());
     }
-    Ok(Some(other))
+    Ok(Some(Interpreter {
+        opened: other,
+        _runs: ran.its.runs,
+    }))
+}
+/// The one whose path stands there in the program's file.
+#[inline(never)]
+fn at_this_place<S: Sys>(
+    by: &mut impl Loader<S>,
+    from: &WalkFrom<'_, S>,
+    node: &Node<S>,
+    there: FileRange,
+) -> Result<Ran<S>, NotRun> {
+    let mut path = Array::new();
+    piece(by, node, there, &mut path)?;
+    Ok(interpreter_at(by, from, path_of_interpreter(&path)?)?)
 }
 /// Nobody has to care, as on Linux.
 fn starts_in_its_code(program: &Program<'_>) -> bool {

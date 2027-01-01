@@ -153,7 +153,7 @@ pub enum Whose {
     Second,
 }
 /// Something of a personality's at a file or folder: that somebody is running it, or that nobody may remove it now.
-pub trait Note: Any + Send + Sync {}
+pub trait Note: Itself + Send + Sync {}
 /// The place for one [`Note`] of each personality. It's a part of a tree's own record of the file. So it goes with that, and nobody has to hear of
 /// the end. Only a look sees it.
 #[derive(Default)]
