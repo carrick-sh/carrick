@@ -4,6 +4,9 @@
 //! **The phase says what a socket is, and one hold of its face decides what it becomes.** So two threads can't connect one socket twice, or connect it
 //! and listen with it. Once it's connected it never becomes anything else.
 //!
+//! **Whoever speaks at a face does that for one of its lives:** what the socket has become since one change. An end has a [`OneLife`] and no face, and each
+//! word of it is compared with that in the very hold that says it. So an end whose connect is over says nothing to the next one, however late it speaks.
+//!
 //! **A queue has a lock of its own, and its words may come here in the wrong order.** So it counts its changes, and a face drops what is older than what
 //! it has. The next queue goes on counting from there.
 use super::wrong;
@@ -15,7 +18,7 @@ use carrick_kernel::{
 use carrick_mem::{Pool, Ref, Sys, TakeError};
 use carrick_sync::{
     At, Current, Drain, Ended, InRounds, Level, MayAllocate, MayWaitForever, ObjectL, OnlyLooks,
-    Rounds, State, Until, Watch,
+    Round, Rounds, State, Until, Watch,
 };
 use carrick_wire::check;
 use core::ops::Deref;
@@ -282,13 +285,15 @@ impl<S: Sys> Faces<S> {
     pub(crate) fn connected<H: MayAllocate>(
         &'static self,
         at: &mut At<'_, H>,
-    ) -> Result<Face<S>, TakeError> {
+    ) -> Result<OneLife<S>, TakeError> {
         let shows = Shows {
             phase: Phase::Connected,
             room: There::Something,
             ..Shows::AT_FIRST
         };
-        self.with(at, shows)
+        let face = self.with(at, shows)?;
+        let since = shows.began;
+        Ok(OneLife { face, since })
     }
     fn with<H: MayAllocate>(
         &'static self,
@@ -335,6 +340,17 @@ impl<S: Sys> Face<S> {
     ) -> Result<Shows, Ended> {
         self.0.sleeps(at, me, Waits::AnAnswer, until)
     }
+    /// What it is since that change.
+    pub(crate) fn since(&self, since: Change) -> OneLife<S> {
+        let face = self.clone();
+        OneLife { face, since }
+    }
+    /// For a test that takes all memory before its CPUs begin: the life that the next connect will give it, if nobody else begins one before. The kernel
+    /// that ships hasn't got this.
+    #[cfg(not(target_os = "none"))]
+    pub fn next_life<H: Level>(&self, at: &mut At<'_, H>) -> OneLife<S> {
+        self.since(self.looks(at).as_of.next())
+    }
     /// It becomes this, or hears what it is already.
     pub(crate) fn begins<H: MayAllocate>(
         &self,
@@ -361,9 +377,6 @@ impl<S: Sys> Face<S> {
                 came: face.came,
                 change: now,
             };
-            if wrong!(ANewQueueCountsFromTheBeginning) {
-                counts.change = Change::default()
-            }
             if wrong!(ANewQueueForgetsOlderNews) {
                 counts.came = Times::NEVER
             }
@@ -371,12 +384,9 @@ impl<S: Sys> Face<S> {
         });
         began
     }
-    pub(crate) fn is_connected<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.0.changes(at, Shows::is_in)
-    }
-    /// It doesn't connect any more, and may try again.
-    pub(crate) fn isnt_connected<H: MayAllocate>(&self, at: &mut At<'_, H>, phase: Phase) {
-        self.0.changes(at, |face| face.isnt_in(phase))
+    /// Its `listen` has come to nothing, and it may try again.
+    pub(crate) fn listens_nowhere<H: MayAllocate>(&self, at: &mut At<'_, H>) {
+        self.0.changes(at, |face| face.isnt_in(Phase::New))
     }
     pub(crate) fn hears_of_a_queue<H: MayAllocate>(&self, at: &mut At<'_, H>, says: QueueSays) {
         self.0.changes(at, |face| face.hears_of_a_queue(says))
@@ -390,5 +400,45 @@ impl<S: Sys> Face<S> {
             }
             face.phase = Phase::Stopped
         })
+    }
+}
+
+/// A socket's face in one of its lives, such as one connect. Whoever has this can say something there only as long as that life lasts.
+pub struct OneLife<S: Sys> {
+    face: Face<S>,
+    since: Change,
+}
+impl<S: Sys> Clone for OneLife<S> {
+    fn clone(&self) -> Self {
+        self.face.since(self.since)
+    }
+}
+impl<S: Sys> OneLife<S> {
+    /// For whoever watches or waits. What it shows may be from a later life.
+    pub(crate) fn face(&self) -> &Face<S> {
+        &self.face
+    }
+    /// Both in one hold: is it this life still, and the word.
+    fn word(&self, says: impl FnOnce(&mut Shows)) -> impl FnOnce(&mut Shows) {
+        let since = self.since;
+        move |face| {
+            if face.began == since || wrong!(AnOldEndSpeaksInTheNextLife) {
+                says(face)
+            }
+        }
+    }
+    pub(crate) fn says<H: MayAllocate>(&self, at: &mut At<'_, H>, says: impl FnOnce(&mut Shows)) {
+        self.face.0.changes(at, self.word(says))
+    }
+    /// The first hold of that alone, as [`Board::changes_now`].
+    pub(crate) fn says_now<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        says: impl FnOnce(&mut Shows),
+    ) -> Round {
+        self.face.0.changes_now(at, self.word(says))
+    }
+    pub(crate) fn says_at_a_drain(&self, at: &mut At<'_, Drain>, says: impl FnOnce(&mut Shows)) {
+        Board::changes_at_a_drain(&self.face.0, at, self.word(says))
     }
 }

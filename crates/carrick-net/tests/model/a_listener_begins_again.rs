@@ -2,7 +2,7 @@
 use super::{
     Phase,
     a_listener_goes::{come, is_whole},
-    listener::{CantListen, IfFull, No},
+    listener::{Began, CantListen, IfFull, No},
     server::{Close, Fate, Here, Server, all, closes, fate, goes_back, looks, most, this},
 };
 use carrick_kernel::{
@@ -20,6 +20,8 @@ carrick_kernel::scenarios! {
     a_late_word_beside_the_next_listener = a_late_word::<SHIPS>, None, None;
     a_listener_after_a_refused_connect = after_a_refused_connect::<SHIPS>, None, None;
     a_client_beside_the_first_listen = a_client_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
+    a_stop_beside_the_first_listen = a_stop_beside_the_first_listen::<SHIPS>, Some(3), Some(3);
+    a_close_beside_the_first_listen = a_close_beside_the_first_listen::<SHIPS>, Some(1), Some(2);
     a_connect_after_a_stop = a_connect_after_a_stop::<SHIPS>, None, None;
     a_port_stays_with_its_socket = a_port_stays::<SHIPS>, None, None;
     somebody_else_listens_there = somebody_else_listens_there::<SHIPS>, None, None;
@@ -162,6 +164,64 @@ fn a_client_beside_the_first_listen<const SHIPS: bool>() {
         server.says_what_is_there();
         goes_back::<SHIPS>(face);
         here.stops(server)
+    })
+}
+/// A client comes as soon as it finds the listener, and another thread stops it, whether the `listen` has returned or not. One of the two has the claim
+/// after that, and nobody listens.
+fn a_stop_beside_the_first_listen<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (client, bound) = (here.client(), here.binds_with(here.face(), this(), most(1)));
+        let (server, way) = (bound.server.clone(), client.face.clone());
+        here.beside(move |here| {
+            let begins = here.begins_beside_an_end(bound);
+            let (server, began) = begins.expect("it's new, and nobody listens");
+            match began {
+                // The stop has the claim, or it is still to come.
+                Began::Listens => {}
+                Began::Stopped(claim) => here.gives_back(Ok(claim)),
+                Began::Closed => panic!("it was a stop"),
+            }
+            goes_back::<SHIPS>(server)
+        });
+        let is_in = here.connects(client, IfFull::SaysSo).is_ok();
+        if let Some(claim) = server.stops() {
+            here.gives_back(Ok(claim))
+        }
+        join_all::<SHIPS>();
+        let phase = looks(&server.face).phase;
+        assert_eq!(
+            phase,
+            Phase::Stopped,
+            "a stop came early, and it listens on"
+        );
+        let want = if is_in { Fate::Breaks } else { Fate::Refused };
+        assert_eq!(fate(&way), want, "what the client hears");
+        goes_back::<SHIPS>((server, way));
+        here.is_free(this())
+    })
+}
+/// The same with a close that ends the waits, and somebody is in an accept already. That call hears that it's over.
+fn a_close_beside_the_first_listen<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let bound = here.binds_with(here.face(), this(), most(1));
+        let (server, its) = (bound.server.clone(), bound.server.clone());
+        here.beside(move |here| {
+            let begins = here.begins_beside_an_end(bound);
+            let (server, began) = begins.expect("it's new, and nobody listens");
+            assert!(
+                matches!(began, Began::Listens | Began::Closed),
+                "it was a close"
+            );
+            goes_back::<SHIPS>(server)
+        });
+        here.beside(move |here| {
+            let it = here.accepts(2, &its).map(|_| ());
+            assert!(matches!(it, Err(No::Stopped)), "nobody comes: {it:?}");
+            goes_back::<SHIPS>(its)
+        });
+        here.goes(server, Close::EndsTheWaits);
+        join_all::<SHIPS>();
+        here.is_free(this())
     })
 }
 /// As on Linux. Nothing of the old queue shows at the connection.

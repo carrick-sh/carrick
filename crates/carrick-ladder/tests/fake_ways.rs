@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{Place, own_errands},
 };
-use carrick_mem::{Pool, Purse, Ref, Space, Tally, Transfer, UserRange};
+use carrick_mem::{Pool, Purse, Ref, Space, TakeError, Tally, Transfer, UserRange};
 use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Ways, Why};
 use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
 use carrick_wire::{Count, Racy};

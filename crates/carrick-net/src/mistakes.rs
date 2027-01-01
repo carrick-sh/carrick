@@ -215,18 +215,33 @@ carrick_wire::mistakes! {
     ABreakDoesntSayItWasIn => [
         "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "a connection is over, and its socket still connects",
         "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "a connection is over, and its socket still connects"];
-    /// A client was refused, and its socket is in the next connect. The end of its first try goes, and says that nobody has the socket any more.
-    ARefusedEndSaysItHasGone => [
+    /// A connect comes to nothing, and its socket connects anew. The end of the first try goes only now, and says that nobody has the socket any more. So the
+    /// new connection breaks at its first byte.
+    AnOldEndSpeaksInTheNextLife => [
+        "carrick-ladder listeners::the_ends_of_an_older_connect_are_silent" says "an older connect speaks at the face of this one",
+        "carrick-ladder listeners::a_connect_that_found_no_memory_is_silent" says "an older connect has ended this one",
         "carrick-net a_listener_goes::many::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect",
         "carrick-net a_listener_goes::ships::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect"];
-    /// A listener refuses a client at its door, and drops the server's end of that. It says so to the client, whose socket is in the next connect.
+    /// A listener refuses a client at its door, and drops the server's end of that. That one tells the client of a clean end, as if it had been in.
     TheServersEndSpeaksAtTheDoor => [
-        "carrick-net a_listener_goes::many::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect",
-        "carrick-net a_listener_goes::ships::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect"];
-    /// A connect finds memory for one end and not for the other, and the program tries again at once. The end that it did get says as it goes that nobody
-    /// is at the client's any more. So the next connection breaks at its first byte.
-    HalfAConnectionSpeaks => [
-        "carrick-ladder listeners::a_connect_that_found_no_memory_is_silent" says "an older connect has ended this one"];
+        "carrick-net a_listener_goes::many::an_accept_beside_the_end" says "nobody has told a client of the end",
+        "carrick-net a_listener_goes::ships::an_accept_beside_the_end" says "nobody has told a client of the end"];
+    /// A server stops or closes before its `listen` has returned. Nobody does it, and it listens for ever, or a thread sleeps in an accept there.
+    NobodyHearsOfAnEarlyEnd => [
+        "carrick-net a_listener_begins_again::many::a_stop_beside_the_first_listen" says "a stop came early, and it listens on",
+        "carrick-net a_listener_begins_again::ships::a_stop_beside_the_first_listen" says "a stop came early, and it listens on",
+        "carrick-net a_listener_begins_again::many::a_close_beside_the_first_listen" says "a thread sleeps for ever",
+        "carrick-net a_listener_begins_again::ships::a_close_beside_the_first_listen" says "a thread sleeps for ever"];
+    /// A thread accepts in the middle of a `listen`. It looks again and again, and sleeps only once that has gone on.
+    AnAcceptWaitsBeforeTheListen => [
+        "carrick-net a_listener_begins_again::many::a_close_beside_the_first_listen" says "Model exceeded maximum number of branches",
+        "carrick-net a_listener_begins_again::ships::a_close_beside_the_first_listen" says "Model exceeded maximum number of branches"];
+    /// A listener that is over listens again. Each client finds it, sees that it's over, and looks again, for ever.
+    AListenerBeginsAfterItsEnd => ["carrick-ladder listeners::a_listener_that_is_over_listens_no_more" says "and should stop with"];
+    /// A program makes many listeners, and its container seems to use no memory for that.
+    AListenerCountsForNobody => ["carrick-ladder listeners::a_listener_and_a_place_count_for_their_containers" says "a listener counts"];
+    /// The same for the clients in a queue.
+    APlaceCountsForNobody => ["carrick-ladder listeners::a_listener_and_a_place_count_for_their_containers" says "a place counts"];
     /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
     AListenerEndsInOneGo => [
         "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];

@@ -2,11 +2,11 @@
 //!
 //! Each has its memory before the CPUs begin. Otherwise most of the orders would be those of the heap.
 use super::{
-    Direction, Face, Faces, Phase, Shows,
+    Direction, Face, Faces, OneLife, Phase, Shows,
     face::Waits,
     listener::{
-        self, Accepted, CantListen, IfFull, Listeners, Listening, Most, Net, No, Ready, Stands,
-        Stood, connects,
+        self, Accepted, Began, CantListen, IfFull, Listeners, Listening, Most, Net, No, Ready,
+        Stands, Stood, connects,
     },
     ports::{self, Lets, Network, NoPort, Pass, Wants, Which},
     way::{By, Ways},
@@ -130,7 +130,7 @@ pub fn looks<const SHIPS: bool>(face: &Face<Lo<SHIPS>>) -> Shows {
 }
 /// Bytes come to its client. They are only in what it sees, because here nobody reads them.
 pub fn sends<const SHIPS: bool>(it: &Its<SHIPS>) {
-    it.end.client().changes(&mut top(), |face| {
+    it.end.client().face().changes(&mut top(), |face| {
         assert!(
             face.phase == Phase::Connected,
             "a client gets bytes before it is connected"
@@ -148,7 +148,7 @@ pub fn is_one<const SHIPS: bool>(face: &Face<Lo<SHIPS>>, other: &Face<Lo<SHIPS>>
 }
 /// It's this client whom somebody has accepted.
 pub fn is<const SHIPS: bool>(it: &Its<SHIPS>, client: &Face<Lo<SHIPS>>) -> bool {
-    is_one(it.end.client(), client)
+    is_one(it.end.client().face(), client)
 }
 
 struct Pools<const SHIPS: bool> {
@@ -237,12 +237,12 @@ impl<const SHIPS: bool> Here<SHIPS> {
         let face = self.pools.faces.new_one(&mut top());
         face.expect("there is memory")
     }
-    fn ready(&self, face: &Face<Lo<SHIPS>>, server: By<'_, Lo<SHIPS>>) -> Ready<Lo<SHIPS>> {
+    fn ready(&self, connect: &OneLife<Lo<SHIPS>>, server: By<'_, Lo<SHIPS>>) -> Ready<Lo<SHIPS>> {
         let (at, room) = (&mut top(), Pages(1));
         let ends = self
             .pools
             .ways
-            .connects(at, face, room, [self.by(), server]);
+            .connects(at, connect, room, [self.by(), server]);
         let ready = Ready::new(at, ends.expect("there is memory"), &self.purse);
         ready.expect("there is memory")
     }
@@ -250,7 +250,7 @@ impl<const SHIPS: bool> Here<SHIPS> {
         self.client_with(&self.face())
     }
     pub fn client_with(&self, face: &Face<Lo<SHIPS>>) -> Client<SHIPS> {
-        let ready = self.ready(face, self.by());
+        let ready = self.ready(&face.next_life(&mut top()), self.by());
         goes_back::<SHIPS>(());
         Client {
             face: face.clone(),
@@ -310,14 +310,26 @@ impl<const SHIPS: bool> Here<SHIPS> {
             host,
         }
     }
-    /// It listens from now on, or gives its claim back.
+    /// It listens from now on, or gives its claim back. Nobody ends it meanwhile.
     pub fn begins(&self, bound: Bound<SHIPS>) -> Result<Server<SHIPS>, CantListen> {
+        let (server, began) = self.begins_beside_an_end(bound)?;
+        assert!(
+            matches!(began, Began::Listens),
+            "it has ended, and nobody has ended it"
+        );
+        Ok(server)
+    }
+    /// The same if somebody may end it before its `listen` has returned.
+    pub fn begins_beside_an_end(
+        &self,
+        bound: Bound<SHIPS>,
+    ) -> Result<(Server<SHIPS>, Began<Lo<SHIPS>>), CantListen> {
         let Bound { server, claim } = bound;
         let how = (claim, Lets::EVERYTHING);
         let listens = server.listening.listens(&mut top(), how);
         goes_back::<SHIPS>(());
         match listens {
-            Ok(()) => Ok(server),
+            Ok(began) => Ok((server, began)),
             Err((why, claim)) => {
                 self.gives_back(Ok(claim));
                 Err(why)
@@ -343,10 +355,17 @@ impl<const SHIPS: bool> Here<SHIPS> {
         let ready = RefCell::new(Some(ready));
         let (ip, port) = (to().0.ip(), Port::new(40_000).expect("a port"));
         let way = (End { ip, port }, to());
-        let stands = connects(&self.net, &mut top(), &face, way, if_full, |_, by| {
-            let ready = ready.take();
-            Ok(ready.unwrap_or_else(|| self.ready(&face, by)))
-        });
+        let stands = connects(
+            &self.net,
+            &mut top(),
+            &face,
+            way,
+            if_full,
+            |_, connect, by| {
+                let ready = ready.take();
+                Ok(ready.unwrap_or_else(|| self.ready(connect, by)))
+            },
+        );
         if let Some(ready) = ready.take() {
             ready.goes(&mut top())
         }

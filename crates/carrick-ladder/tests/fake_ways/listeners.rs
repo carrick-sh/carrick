@@ -1,7 +1,8 @@
 //! Listeners on the fake CPU: toy programs that connect and accept, a listener that ends with many clients, and memory that runs out.
 use super::*;
+use carrick_ladder::alone::stops;
 use carrick_net::{
-    Accepted, Direction, End as Place, Face, Faces, Host, IfFull, ItsClaim, Lets, Listeners,
+    Accepted, Began, Direction, End as Place, Face, Faces, Host, IfFull, ItsClaim, Lets, Listeners,
     Listening, Most, Net, Network, No, Ours, Pass, Phase, Port, Ready, Room, Stands, Wants, Which,
     connects,
 };
@@ -59,7 +60,10 @@ impl Program<'_, '_> {
             return None;
         };
         let listens = new.listens(self.at, (claim, Lets::EVERYTHING));
-        assert!(listens.is_ok(), "nobody else listens there");
+        assert!(
+            matches!(listens, Ok(Began::Listens)),
+            "nobody else listens there"
+        );
         Some(new)
     }
     fn listens(&mut self, net: &Its, many: u32) -> Server {
@@ -88,12 +92,12 @@ impl Program<'_, '_> {
     ) -> Result<Stands<Fake>, No> {
         let (tally, purse) = (self.tallies[0].clone(), self.purses[0].clone());
         let way = (from(nr), to());
-        connects(net, self.at, face, way, if_full, |at, its| {
+        connects(net, self.at, face, way, if_full, |at, connect, its| {
             let by = By {
                 bytes: &tally,
                 itself: &purse,
             };
-            let ends = WAYS.connects(at, face, Pages(4), [by, its])?;
+            let ends = WAYS.connects(at, connect, Pages(4), [by, its])?;
             Ready::new(at, ends, &purse)
         })
     }
@@ -313,6 +317,109 @@ fn a_connect_that_found_no_memory_is_silent() {
         println!("no memory for a connect: {refusals} times");
         assert!(refusals > 1, "{refusals}");
         program.lets_all_go((all, servers, lone))
+    })
+}
+/// A socket's first connect comes to nothing, and both its ends are still somewhere: whoever lets go of one may have looked before that, and speak only
+/// now. Meanwhile the socket has connected anew. So the old ends do there all that an end can say to a face, and the new connection hears nothing of it.
+#[test]
+fn the_ends_of_an_older_connect_are_silent() {
+    let name = "listeners::the_ends_of_an_older_connect_are_silent";
+    on(name, 1, |program| {
+        let net = program.network();
+        let server = program.listens(&net, 1);
+        let face = program.face();
+        let (tally, purse) = (program.tallies[0].clone(), program.purses[0].clone());
+        let mut old = None;
+        let first = connects(
+            &net,
+            program.at,
+            &face,
+            (from(1), to()),
+            IfFull::SaysSo,
+            |at, connect, its| {
+                let by = By {
+                    bytes: &tally,
+                    itself: &purse,
+                };
+                old = Some(WAYS.connects(at, connect, Pages(4), [by, its])?);
+                Err(TakeError::NoMemory)
+            },
+        );
+        assert!(matches!(first, Err(No::OutOfMemory(_))), "it comes nowhere");
+        let [client, its] = old.expect("somebody listens");
+        let stands = program.tries_to_reach(&net, &face, 2, IfFull::SaysSo);
+        let new = stands.expect("there is room").end();
+        let Accepted { end, .. } = program.accepts(&server);
+        let is_new = face.looks(program.at);
+        let silent = |program: &mut Program, what: &str| {
+            assert_eq!(
+                face.looks(program.at),
+                is_new,
+                "an older connect speaks at the face of this one: {what}"
+            )
+        };
+        program.writes(&its, b"old");
+        silent(program, "bytes");
+        program.writes(&client, b"old");
+        silent(program, "room");
+        client.ends_reading(program.at);
+        silent(program, "its own reading ends");
+        client.ends_waits(program.at);
+        silent(program, "its waits end");
+        client.breaks_off_when_it_goes(program.at);
+        silent(program, "it will break off");
+        program.ends_sending(&its);
+        silent(program, "an end");
+        program.ends_sending(&client);
+        silent(program, "its own end");
+        program.lets_go(client);
+        silent(program, "nobody has it any more");
+        its.breaks_off_when_it_goes(program.at);
+        program.lets_go(its);
+        silent(program, "a break");
+        program.writes(&end, b"new");
+        let read = program.reads(&new, 3, Waits::Never);
+        assert_eq!(read.expect("3 bytes"), b"new");
+        program.lets_all_go((new, end, server, net, face))
+    })
+}
+/// A listener counts for whoever listens, and a place in its queue for whoever connects.
+#[test]
+fn a_listener_and_a_place_count_for_their_containers() {
+    let name = "listeners::a_listener_and_a_place_count_for_their_containers";
+    on(name, 1, |program| {
+        let face = program.face();
+        let servers = || By {
+            bytes: &program.tallies[1],
+            itself: &program.purses[1],
+        };
+        let listener = LISTENERS.new_one(program.at, &face, most(1), servers());
+        let listener = listener.expect("there is memory");
+        assert_eq!(program.counts(), [0, 1], "a listener counts");
+        // Both ends are the server's here, so only the place counts for the client.
+        let life = face.next_life(program.at);
+        let ends = WAYS.connects(program.at, &life, Pages(4), [servers(), servers()]);
+        let ends = ends.expect("there is memory");
+        let ready = Ready::new(program.at, ends, &program.purses[0]);
+        let ready = ready.unwrap_or_else(|_| panic!("there is memory"));
+        assert_eq!(program.counts(), [1, 1], "a place counts");
+        ready.goes(program.at);
+        program.lets_all_go((listener, life, face));
+        assert_eq!(program.counts(), [0, 0], "after both")
+    })
+}
+/// Each listens once. Otherwise its port would lead to a listener that is over, and a connect would look there again and again.
+#[test]
+fn a_listener_that_is_over_listens_no_more() {
+    let name = "listeners::a_listener_that_is_over_listens_no_more";
+    stops(name, "a listener that is over listens again", || {
+        on(name, 1, |program| {
+            let net = program.network();
+            let server = program.listens(&net, 1);
+            let claim = server.stops(program.at).expect("nobody else ends it");
+            let again = server.listens(program.at, (claim, Lets::EVERYTHING));
+            println!("it listens again: {}", again.is_ok())
+        })
     })
 }
 /// With no memory at the first place, then at the second, and so on.

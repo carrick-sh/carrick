@@ -56,12 +56,12 @@ fn two_connects_and_an_accept<const SHIPS: bool>() {
             it
         });
         let [one, other] = &both;
-        let other = other.end.client();
+        let other = other.end.client().face();
         assert!(!is(one, other), "one client is accepted twice");
         join_all::<SHIPS>();
         server.is_empty();
         for it in both {
-            let shows = looks(it.end.client());
+            let shows = looks(it.end.client().face());
             assert_eq!(
                 (shows.phase, shows.bytes),
                 (Phase::Connected, There::Something)
