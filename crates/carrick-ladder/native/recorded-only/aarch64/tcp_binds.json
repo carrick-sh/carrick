@@ -1,0 +1,38 @@
+{
+  "program": "tcp_binds",
+  "arch": "aarch64",
+  "program_sha256": "a017895e2770acb9a7a01ee63340d421a3db1e8369f22a6b6d811388e4712c25",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2714,
+  "stdout_sha256": "e8e1c8f3164734e79a6cf382740a64ce3021fcd166ad10c0feb5c61d31e41415",
+  "stdout": "127.0.0.1 and 127.0.0.1:\n  the first one is bound:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it 0\n      it listens 0\n      and the first one -98\n  the first one listens:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it -98\n127.0.0.1 and 127.0.0.2:\n  the first one is bound:\n    nobody has the option 0\n      it listens 0\n      and the first one 0\n    the first one has it 0\n      it listens 0\n      and the first one 0\n    the second one has it 0\n      it listens 0\n      and the first one 0\n    both have it 0\n      it listens 0\n      and the first one 0\n  the first one listens:\n    nobody has the option 0\n      it listens 0\n      and the first one 0\n    the first one has it 0\n      it listens 0\n      and the first one 0\n    the second one has it 0\n      it listens 0\n      and the first one 0\n    both have it 0\n      it listens 0\n      and the first one 0\n127.0.0.1 and all:\n  the first one is bound:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it 0\n      it listens 0\n      and the first one -98\n  the first one listens:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it -98\nall and 127.0.0.1:\n  the first one is bound:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it 0\n      it listens 0\n      and the first one -98\n  the first one listens:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it -98\nall and all:\n  the first one is bound:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it 0\n      it listens 0\n      and the first one -98\n  the first one listens:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it -98\na connection from there lives, and its listener has closed:\n    nobody has the option -98\n    the first one has it -98\n    the second one has it -98\n    both have it 0\nit closes, and the next one asks for the same:\n  0\nanother one has the same socket, and it closes:\n  -98\nand then the other one closes too:\n  0\none socket:\n  its port before 0\n  to port 0 0\n  then it has one 1\n  above 1023 1\n  once more to the same -22\n  once more to port 0 -22\n  the next one gets another 1\n  an address that isn't here -99\nwhat isn't an address:\n  15 bytes -22\n  none -22\n  129 bytes -22\n  a length of -1 -22\n  nothing is mapped there -14\n  another family -97\n  no family, and all addresses 0\n  a pipe -88\n  nothing is open there -9\n  128 bytes 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c7d5811a822f0d4d3679700536362e3fb877ad5d56760a743c85d8184e65bd85",
+    "noticed": [
+      23,
+      57,
+      59,
+      64,
+      73,
+      198,
+      200,
+      201,
+      203,
+      204,
+      208,
+      242
+    ],
+    "unnoticed": []
+  }
+}
