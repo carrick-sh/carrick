@@ -156,6 +156,35 @@ fn holds_are_short(same: SameNames) {
             short(at, "a new folder", |at, n| {
                 makes(at, &from, 3 * MANY + n);
             });
+            let file = match from.make(
+                at,
+                by,
+                New {
+                    name: Name::new(b"file").expect("a name"),
+                    kind: NewKind::File,
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                    stamps: Stamps::default(),
+                },
+                until,
+                &mut |_, _| Ok(()),
+            ) {
+                Ok(Made::New(node)) => node,
+                Ok(Made::There(_)) => panic!("the file is there already"),
+                Err(why) => panic!("the file: {why:?}"),
+            };
+            short(at, "a file gets one more name", |at, n| {
+                let name = long(4 * MANY + n);
+                let target = Target {
+                    folder: &to,
+                    name: Name::new(name.as_bytes()).expect("a name"),
+                    there: IfThere::Refuse,
+                    stamps: Stamps::default(),
+                };
+                let done = file.link(at, by, target, until, &mut |_, _| Ok(()));
+                done.expect("the name is free")
+            });
+            drop(file);
             short(at, "a folder goes", |at, n| {
                 let name = long(far(n) + 5);
                 let what = (Name::new(name.as_bytes()).ok(), Stamps::default());

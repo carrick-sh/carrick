@@ -16,10 +16,15 @@ carrick_wire::mistakes! {
     /// A command names something that its verb has no use for, and the kernel doesn't look at it.
     SaysTooMuchAndPasses => ["carrick-ladder a_command_that_says_too_much_stops_the_kernel"
         says "passes, and should stop"];
+    /// A launch says something in the word that nobody uses yet, and the kernel doesn't look at it. Whoever uses that word one day can't rely on it then.
+    TheSpareWordPasses => ["carrick-ladder a_launch_with_a_spare_word_stops_the_kernel"
+        says "passes, and should stop"];
     /// Standard output and error are the same, and the host is asked to open them twice.
     SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "which nobody offers"];
     /// A launch fails, and the control thread waits until the host has opened its streams.
     WaitsForTheOpens => ["carrick-ladder a_failed_launch_holds_up_nobody" says "the first launch is stuck"];
+    /// Whoever starts a program limits its threads and processes, and the kernel takes no notice.
+    TheLimitIsForgotten => ["carrick-ladder a_container_has_as_many_as_its_starter_says" says "how many it has made"];
     /// The kernel has room for a command of 64 KiB, and a program with a C library doesn't fit in.
     OnlyShortCommands => ["carrick-ladder on_carrick::a_launch_as_long_as_a_request" says "TooBig"];
 }
