@@ -11,13 +11,22 @@
 //! 6.12 on one of ours says EXDEV. The machine's kernel decides whether overlays may rename folders: `docs/linux.md`, "Container images". So both are right here, and no
 //! record can ask for one of them.
 //!
+//! **How a program sees that a file was copied:** the time of its last change is a new one, and nothing else is. `copyup opened` asks by that which calls copy a file:
+//! - each open that may write does, also one through `/proc/self/fd`, and so does `truncate`. One that is refused doesn't.
+//! - what maps the file from then on agrees with whoever writes, also later.
+//!
+//! Two things are for overlays only, and each has a part of its own: `copyup limited` opens a file that is longer than this program may make one, and
+//! `copyup nameless` opens one for writing that has lost its name.
+//!
 //! It leaves its changes where they are. If another run ever found them, it would say something else.
 
 mod shared;
 mod shared_files;
+mod shared_signals;
 use core::ffi::CStr;
 use shared::*;
 use shared_files::*;
+use shared_signals::*;
 
 const PWRITE64: u64 = number(18, 68);
 const FTRUNCATE: u64 = number(77, 46);
@@ -25,6 +34,15 @@ const MKDIRAT: u64 = number(258, 34);
 const UNLINKAT: u64 = number(263, 35);
 const RENAMEAT2: u64 = number(316, 276);
 const AT_REMOVEDIR: u64 = 0x200;
+const TRUNCATE: u64 = number(76, 45);
+const FCHMODAT: u64 = number(268, 53);
+const LINKAT: u64 = number(265, 37);
+const CLOCK_GETTIME: u64 = number(228, 113);
+const NEITHER: u64 = 3;
+const TO_WRITE: u64 = 2;
+const SIGXFSZ: u64 = 25;
+const RLIMIT_FSIZE: u64 = 1;
+const RLIMIT_NOFILE: u64 = 7;
 
 const P: u64 = PAGE as u64;
 const ONLY_READ: u64 = 1;
@@ -89,6 +107,9 @@ pub fn main(start: Start) {
             own()
         }
         b"mapped-later" => mapped_later(),
+        b"opened" => opened(),
+        b"limited" => limited(),
+        b"nameless" => nameless(),
         _ => no_such_part(),
     }
 }
@@ -229,4 +250,238 @@ fn own() {
     );
     say(b"  its own byte ", get(private + 500));
     say(b"  the file has ", byte_at(file, 500));
+}
+
+/// A file, and what it said at first.
+struct Watched<'a> {
+    path: &'a CStr,
+    then: Stat,
+}
+/// Waits until the clock by which files get their times has gone on. So two changes have two times.
+fn the_clock_goes_on() {
+    const REALTIME_COARSE: u64 = 5;
+    let now = || {
+        let mut time = [0i64; 2];
+        must(call(CLOCK_GETTIME, [REALTIME_COARSE, &raw mut time as u64]));
+        time
+    };
+    let before = now();
+    until(|| now() != before)
+}
+impl Watched<'_> {
+    fn new(path: &CStr) -> Watched<'_> {
+        the_clock_goes_on();
+        let then = at(path);
+        Watched { path, then }
+    }
+    /// Says what a call has answered, and what of the file is another than before.
+    #[track_caller]
+    fn says(&mut self, words: &[u8], answer: i64) {
+        say(words, answer);
+        let now = at(self.path);
+        let other = |is: bool| i64::from(is);
+        say(
+            b"      its last change is a new one ",
+            other(now.changed != self.then.changed),
+        );
+        let same = now.written == self.then.written
+            && now.size == self.then.size
+            && now.blocks == self.then.blocks
+            && now.mode == self.then.mode
+            && now.links == self.then.links
+            && now.inode == self.then.inode;
+        say(b"      something else is ", other(!same));
+        self.then = now;
+        the_clock_goes_on()
+    }
+}
+/// An open of the file, which is closed at once.
+#[track_caller]
+fn looks(file: &mut Watched<'_>, words: &[u8], flags: u64) {
+    let answer = open(file.path, flags);
+    file.says(words, opens(answer))
+}
+fn truncate(path: &CStr, len: u64) -> i64 {
+    call(TRUNCATE, [path.as_ptr() as u64, len])
+}
+/// This limit for this process. Gives back the one from before.
+#[track_caller]
+fn limit(which: u64, soft: u64) -> u64 {
+    let mut old = [0u64; 2];
+    must(call(PRLIMIT64, [0, which, 0, &raw mut old as u64]));
+    let new = [soft, old[1]];
+    must(call(PRLIMIT64, [0, which, &raw const new as u64, 0]));
+    old[0]
+}
+/// Its path by the number of a descriptor.
+fn by_number(file: u64) -> [u8; 16] {
+    let mut path = *b"/proc/self/fd/0\0";
+    if file > 9 {
+        stop(b"  a number with one digit, and not ", file as i64)
+    }
+    path[14] += file as u8;
+    path
+}
+fn open_by_number(file: u64, flags: u64) -> i64 {
+    let path = by_number(file);
+    let path = CStr::from_bytes_with_nul(&path).unwrap_or(c"");
+    open(path, flags)
+}
+
+fn opened() {
+    who_copies();
+    times();
+    maps()
+}
+fn who_copies() {
+    title(b"these don't copy a file of the image. It's opened");
+    let file = &mut Watched::new(c"/etc/profile");
+    looks(file, b"  for reading ", 0);
+    looks(file, b"  for reading, or made ", O_CREAT);
+    looks(file, b"  as a place, and for writing ", O_PATH | O_RDWR);
+    looks(file, b"  for neither ", NEITHER);
+    looks(
+        file,
+        b"  for writing, if it's new ",
+        O_CREAT | O_EXCL | O_RDWR,
+    );
+    looks(
+        file,
+        b"  for writing, if it's a folder ",
+        O_DIRECTORY | O_RDWR,
+    );
+    let free = must(open(c"/", O_PATH));
+    must(call(CLOSE, [free]));
+    let before = limit(RLIMIT_NOFILE, free);
+    let answer = open(file.path, O_RDWR);
+    let emptied = open(file.path, O_WRONLY | O_TRUNC);
+    limit(RLIMIT_NOFILE, before);
+    file.says(b"  for writing, and no number is free ", answer);
+    file.says(b"  the same with O_TRUNC ", emptied);
+    let may = call(FACCESSAT, [AT_FDCWD, file.path.as_ptr() as u64, TO_WRITE]);
+    file.says(b"somebody asks whether they may write ", may);
+    let answer = truncate(file.path, -1i64 as u64);
+    file.says(b"it gets a length below 0 ", answer);
+
+    title(b"these do. It's opened");
+    looks(file, b"  for reading and writing ", O_RDWR);
+    looks(file, b"  once more ", O_RDWR);
+    let file = &mut Watched::new(c"/etc/shells");
+    looks(file, b"  only for writing ", O_WRONLY);
+    let file = &mut Watched::new(c"/etc/group");
+    looks(file, b"  for writing, or made ", O_CREAT | O_RDWR);
+    let file = &mut Watched::new(c"/etc/gai.conf");
+    let old = must(open(file.path, 0));
+    let new = open_by_number(old, O_RDWR);
+    file.says(
+        b"  by the number of somebody who only reads, for writing ",
+        (new >= 0).into(),
+    );
+    is(write_at(must(new), 0, b"N"), 1);
+    say(b"      whoever only reads finds ", byte_at(old, 0));
+}
+fn times() {
+    title(b"it's opened for writing after another change:");
+    let file = &mut Watched::new(c"/etc/issue");
+    let path = file.path.as_ptr() as u64;
+    let answer = call(FCHMODAT, [AT_FDCWD, path, 0o600]);
+    file.says(b"  it gets other rights ", answer);
+    looks(file, b"  then it's opened ", O_RDWR);
+    let file = &mut Watched::new(c"/etc/pam.conf");
+    let (old, new) = (file.path.as_ptr() as u64, c"/linked".as_ptr() as u64);
+    let answer = call(LINKAT, [AT_FDCWD, old, AT_FDCWD, new, 0]);
+    file.says(b"  it gets one more name ", answer);
+    looks(file, b"  then it's opened ", O_RDWR);
+
+    title(b"it's emptied, or stays as long as it was:");
+    for (words, path, flags) in [
+        (
+            &b"  by an open for reading "[..],
+            c"/etc/issue.net",
+            O_TRUNC,
+        ),
+        (b"  by one for writing ", c"/etc/shadow", O_TRUNC | O_WRONLY),
+    ] {
+        let before = at(path);
+        the_clock_goes_on();
+        say(words, opens(open(path, flags)));
+        says_its_length(&before, path)
+    }
+    let before = at(c"/etc/login.defs");
+    the_clock_goes_on();
+    let same = truncate(c"/etc/login.defs", before.size as u64);
+    say(b"  by its path, as long as it was ", same);
+    says_its_length(&before, c"/etc/login.defs")
+}
+fn says_its_length(before: &Stat, path: &CStr) {
+    let now = at(path);
+    let is = |is: bool| i64::from(is);
+    say(
+        b"      it's as long as before ",
+        is(now.size == before.size),
+    );
+    say(b"      it's empty ", is((now.size, now.blocks) == (0, 0)));
+    let both = now.written != before.written && now.written == now.changed;
+    say(b"      it was written and changed just now ", is(both))
+}
+fn maps() {
+    title(b"who sees what is written in memory. Whoever writes has mapped it before:");
+    let file = must(open(c"/etc/nsswitch.conf", O_RDWR));
+    let [shared, private] = [SHARED, PRIVATE].map(|kind| map(file, ONLY_READ, kind));
+    is(write_at(file, 0, b"N"), 1);
+    say(b"  it has ", get(shared));
+    say(
+        b"  for this program alone, and nobody had touched it ",
+        get(private),
+    );
+    title(b"somebody else opens it for reading, while it's open for writing:");
+    let file = must(open(c"/etc/debconf.conf", O_RDWR));
+    let reader = must(open(c"/etc/debconf.conf", 0));
+    let mapped = map(reader, ONLY_READ, SHARED);
+    is(write_at(file, 0, b"N"), 1);
+    say(b"  they have ", get(mapped));
+    title(b"it was open for writing, and was closed. Somebody maps it, and then it's written to:");
+    must(call(CLOSE, [must(open(c"/etc/bash.bashrc", O_RDWR))]));
+    let reader = must(open(c"/etc/bash.bashrc", 0));
+    let mapped = map(reader, ONLY_READ, SHARED);
+    let file = must(open(c"/etc/bash.bashrc", O_RDWR));
+    is(write_at(file, 0, b"N"), 1);
+    say(b"  they have ", get(mapped));
+}
+
+/// On an overlay the copy counts as something that this program writes. Carrick will just open the file: this case's facts have the reason.
+fn limited() {
+    title(b"this program may make no file longer than 100 bytes, and the image has one:");
+    block_only(only(SIGXFSZ));
+    Action::heard(0).set(SIGXFSZ);
+    limit(RLIMIT_FSIZE, 100);
+    say(
+        b"  it opens that for writing ",
+        opens(open(FROM_THE_IMAGE, O_RDWR)),
+    );
+    block_only(0);
+    say_heard(b"  so many signals have come ");
+    say(
+        b"  it opens that and empties it ",
+        opens(open(FROM_THE_IMAGE, O_RDWR | O_TRUNC)),
+    );
+    say_heard(b"  so many signals have come ")
+}
+
+/// On an overlay a file of the image that has no name can't be copied any more. Carrick will open it: this case's facts have the reason.
+fn nameless() {
+    title(b"a file of the image, open for reading, loses its name:");
+    let file = must(open(FROM_THE_IMAGE, 0));
+    let links = || match Stat::opened(file) {
+        Ok(stat) => stat.links as i64,
+        Err(error) => error,
+    };
+    say(b"  so many names before ", links());
+    say(b"  its name goes ", remove(FROM_THE_IMAGE, 0));
+    say(b"  so many after ", links());
+    say(
+        b"  it's opened by its number for reading ",
+        opens(open_by_number(file, 0)),
+    );
+    say(b"  and for writing ", opens(open_by_number(file, O_RDWR)));
 }
