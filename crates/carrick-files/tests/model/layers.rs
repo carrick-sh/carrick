@@ -18,6 +18,7 @@
 //! What this leaves out: a file has one name, a file never gets the name of a folder or the other way round, rights are only a yes or a no
 //! ([`Use::Refused`]), and memory never runs out. A file's bytes are one number
 //! here, and a write is one hold: `a_first_write.rs` has the copy. The end of a tree in parts is in `trees.rs`.
+use super::wrong;
 use carrick_mem::{Map, Pool, Pooled, Ref, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL,
