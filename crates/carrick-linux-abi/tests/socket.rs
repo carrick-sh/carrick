@@ -341,6 +341,7 @@ fn arg(raw: i32) -> u64 {
     raw.cast_unsigned().into()
 }
 /// No mistake: the C library's headers say the same about each number and place, for this CPU.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_numbers_are_those_of_the_headers() {
     use core::mem::{offset_of, size_of};
