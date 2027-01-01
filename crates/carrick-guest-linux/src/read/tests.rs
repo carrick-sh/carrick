@@ -202,6 +202,62 @@ fn a_hole_sets_the_position_back() {
     })
 }
 
+/// A read of 1,000 bytes stands before a hole, and 96 of them fit. Meanwhile the other process makes this call at the same open file. Returns its answer,
+/// what the read says, and where the position is in the end.
+fn beside_a_hole(nr: u32, [second, third]: [u32; 2]) -> Vec<i64> {
+    let mut texts = Texts::default();
+    let path = texts.at("/numbers");
+    let (to, child) = (DATA + 2 * PAGE as u32 - 96, DATA + 1024);
+    let open = call(SYS_OPEN, [path, 0]);
+    let into_the_hole = call(SYS_READ, [FILE, to, 1000]);
+    let place = call(SYS_LSEEK, [FILE, 0, CUR]);
+    let its = [Step::Load(child.into()), call(nr, [FILE, second, third])];
+    let steps = [&[open][..], &forks(&its, &[into_the_hole, place])].concat();
+    let program = file_with(&steps, &texts.0, 2 * PAGE);
+    let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+    let mut host = boot_on(2);
+    host.hold(child.into());
+    host.hold(to.into());
+    let mut slow = Slow::new(ROOM);
+    launch_linux_in(&mut host, numbers(1024), 2, [0; 3], &program);
+    slow.serve(&mut host, |_, _| ());
+    both_are_at(&host, [child, to]);
+    host.let_go(child.into());
+    slow.serve(&mut host, |_, _| ());
+    host.let_go(to.into());
+    slow.serve(&mut host, |_, _| ());
+    let mut answers = mem::take(&mut *ANSWERS.lock().unwrap());
+    stop(host);
+    answers.split_off(answers.len() - 3)
+}
+/// The other process seeks to the very place where the read would have ended. That came last, so it stays.
+#[test]
+fn a_position_that_was_set_twice_to_the_same_place() {
+    let name = "read::tests::a_position_that_was_set_twice_to_the_same_place";
+    alone(name, || {
+        let answers = beside_a_hole(SYS_LSEEK, [1000, SET]);
+        assert_eq!(answers, [1000, 96, 1000], "a seek that came later is lost")
+    })
+}
+/// The other process only asks where it is. Then the rest is there for the next read.
+#[test]
+fn whoever_only_asks_sets_no_position() {
+    let name = "read::tests::whoever_only_asks_sets_no_position";
+    alone(name, || {
+        let answers = beside_a_hole(SYS_LSEEK, [0, CUR]);
+        assert_eq!(answers, [1000, 96, 96], "nobody has moved it")
+    })
+}
+/// The same with one that reads, and wants nothing.
+#[test]
+fn whoever_reads_nothing_sets_no_position() {
+    let name = "read::tests::whoever_reads_nothing_sets_no_position";
+    alone(name, || {
+        let answers = beside_a_hole(SYS_READ, [DATA, 0]);
+        assert_eq!(answers, [0, 96, 96], "nobody has moved it")
+    })
+}
+
 /// The same, but there is a whole stretch before the hole, and 96 bytes of the next one.
 #[test]
 fn a_hole_behind_the_first_stretch() {

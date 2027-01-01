@@ -91,8 +91,35 @@ impl<S: Sys> Law for TextState<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
-#[derive(Clone, Copy)]
-pub(crate) struct Next(pub(crate) Position);
+pub(crate) struct Next {
+    at: Position,
+    sets: Sets,
+}
+/// How often somebody has set a position. A read that puts one back asks whether its own set was the last. The place alone can't say that, because somebody
+/// may have gone to the very same one since.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sets(u64);
+impl Next {
+    pub(crate) fn beginning() -> Next {
+        Next {
+            at: Position::START,
+            sets: Sets(0),
+        }
+    }
+    pub(crate) fn at(&self) -> Position {
+        self.at
+    }
+    /// Each of these counts, also one to where it is already. What comes back stands for this one.
+    pub(crate) fn set(&mut self, to: Position) -> Sets {
+        self.at = to;
+        self.sets.0 = self.sets.0.wrapping_add(1);
+        self.sets
+    }
+    /// Nobody has set it since then.
+    pub(crate) fn is_as_of(&self, sets: Sets) -> bool {
+        self.sets == sets
+    }
+}
 impl Law for Next {
     /// It may be behind the end, wherever that is now.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
