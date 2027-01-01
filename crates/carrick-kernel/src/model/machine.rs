@@ -100,6 +100,8 @@ std::thread_local! {
 }
 /// **It's loom's own.** So loom tries the orders in which one CPU looks at the time before another one says that it's later. With a plain number, a
 /// scenario never had anybody who looked too early, and loom didn't know.
+///
+/// It's `Relaxed`, as a clock orders nothing: whoever sees a later time hasn't therefore seen what the other CPU wrote before.
 struct Time(LoomU64);
 impl Time {
     fn of(which: &'static LocalKey<RefCell<Option<Arc<Time>>>>) -> Arc<Time> {
@@ -108,10 +110,10 @@ impl Time {
             .expect("`start` made it")
     }
     fn is_at_least(&self, Ticks(now): Ticks) {
-        self.0.fetch_max(now, SeqCst);
+        self.0.fetch_max(now, Relaxed);
     }
     fn reads(&self) -> Ticks {
-        Ticks(self.0.load(SeqCst))
+        Ticks(self.0.load(Relaxed))
     }
 }
 /// It's so late at least, on every CPU. A second is one tick.
