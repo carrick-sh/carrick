@@ -8,6 +8,10 @@ carrick_wire::mistakes! {
     AMountsNameCanGo => ["carrick-guest-linux names::tests::a_mount_keeps_its_name" says "rmdir where something is mounted"];
     /// `unlink` removes an empty folder too, where `rm` counts on an error.
     AnUnlinkTakesAnything => ["carrick-guest-linux names::tests::each_takes_only_its_own_kind" says "unlink of a folder"];
+    /// What is made anew with mknod(2) has all the rights that it was asked for, and the umask takes none away.
+    ANewPipeForgetsTheMask => ["carrick-guest-linux names::tests::mknod_makes_each_kind" says "the kind with its rights, and the device"];
+    /// A pipe says that it is a device, because a number came with it.
+    APipeHasADevice => ["carrick-guest-linux names::tests::mknod_makes_each_kind" says "the kind with its rights, and the device"];
     /// `rmdir` removes a file.
     ARmdirTakesAnything => ["carrick-guest-linux names::tests::each_takes_only_its_own_kind" says "rmdir of a file"];
     /// A process keeps its folder until nobody can ask about it any more, and by then no thread is there that could finish the folder's end.

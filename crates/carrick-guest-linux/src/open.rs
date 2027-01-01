@@ -13,16 +13,16 @@ use crate::{
     names,
     node::{NodeEnd, Place},
     paths::{
-        Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of, place_of,
-        walk_end, way_to, what_is,
+        Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
+        place_of, walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
 use carrick_files::{Data, FileEnd, Kind, Made, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, How, Make, OpenFlag, OpenFlags, Owner,
-    RelativeTo, Rights,
+    Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
+    Owner, RelativeTo, Rights,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::{Locked, Mutex};
@@ -253,6 +253,7 @@ fn opened<S: Sys, C: Cpu>(
         return Err(Early::Unwritten);
     }
     let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
+    let devices = found.devices;
     let there = found.there()?;
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
@@ -282,7 +283,7 @@ fn opened<S: Sys, C: Cpu>(
                     }
                 }
                 Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
-                Kind::Special => special(there, flags)?,
+                Kind::Special => special(there, devices, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
             };
             (what, access)
@@ -349,9 +350,18 @@ fn at_the_end<C: Cpu>(
 /// device" (ENXIO) is what open(2) has for that, but Docker has a few more, so it's counted.
 fn special<S: Sys, C: Cpu>(
     There { place, attr }: There<S>,
+    devices: Devices,
     flags: OpenFlags<C>,
 ) -> Result<What<S>, Early> {
     let owner = attr.owner.read::<Owner>();
+    match owner.mode.kind() {
+        // A name is all that it is. connect(2) leads to who listens there.
+        Some(FileKind::Socket) => return Err(Errno::ENXIO.into()),
+        Some(FileKind::Characters | FileKind::Blocks) if devices == Devices::Never => {
+            return Err(Errno::EACCES.into());
+        }
+        _ => {}
+    }
     let Some(device) = MemDevice::of(&owner) else {
         S::count(Count::UnknownCall);
         return Err(Errno::ENXIO.into());

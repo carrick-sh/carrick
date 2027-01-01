@@ -678,7 +678,10 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         of: &Which,
         until: Until,
     ) -> Result<Which, FileEnd>;
-    /// The same with its name there. `None` for the root.
+    /// The same with its name there, as both are now. `None` for the root.
+    ///
+    /// A tree that keeps its files knows this of any of them, by the entry by which it was opened: where that is now, or [`FileEnd::Gone`]. In others
+    /// a file can have several names, and nobody knows which one is meant: [`FileEnd::OtherKind`].
     fn above(
         &self,
         at: &mut At<'_, PositionL>,
