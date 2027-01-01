@@ -376,6 +376,28 @@ carrick_wire::mistakes! {
     ASocketTakesAnyFlag => [
         "carrick-linux-abi only_two_flags_stand_beside_a_type" says "a type of 0x10",
         "carrick-ladder programs_from_the_manuals" says "no_sockets: not as on Linux"];
+    /// A program asks for a protocol with a negative number, and hears that there isn't this one. On Linux the number means nothing.
+    AnyNumberIsAProtocol => ["carrick-linux-abi a_protocol_is_for_a_stream_or_not" says "protocol 0x107"];
+    /// accept4(2) takes flags that Linux doesn't know, and a program that asks whether there are new ones hears yes.
+    AnAcceptTakesAnyFlag => ["carrick-linux-abi an_accept_takes_two_flags" says "a flag of 0x1"];
+    /// A program asks for port 80, and gets port 20480.
+    APortIsAsTheCpuHasIt => ["carrick-linux-abi an_address_lies_as_ip_says" says "port 80"];
+    /// A program forgets the family of its address. Linux says so at a bind, but for an address that means all.
+    NoFamilyIsIpv4 => ["carrick-linux-abi a_family_may_be_missing_for_all_addresses" says "127.0.0.1 without a family"];
+    /// A program passes 15 bytes of an address.
+    HalfAnAddressIsEnough => ["carrick-linux-abi an_address_has_so_many_bytes" says "0 bytes are an address"];
+    /// A program passes an address of 129 bytes, and Linux knows none that is so long.
+    AnAddressHasAnyLength => ["carrick-linux-abi an_address_has_so_many_bytes" says "a length of 0x81"];
+    /// A program says that it has room for -1 bytes. All of an address goes there.
+    LessThanNoRoomForAnAddress => ["carrick-linux-abi room_is_never_negative" says "room for 0x80000000"];
+    /// `listen(1)` lets one client wait, and two on Linux.
+    AQueueIsAsLongAsItSays => ["carrick-linux-abi a_queue_has_room_for_one_more" says "a backlog of 0x1"];
+    /// A program sets an option with one byte of its value.
+    AnOptionHasAnyLength => ["carrick-linux-abi an_option_is_a_number_at_least" says "a value of 0x0 bytes"];
+    /// A program switches SO_LINGER off, and the seconds that it has asked for before are gone.
+    ALingerThatIsOffHasSeconds => ["carrick-linux-abi a_linger_keeps_its_seconds" says "off"];
+    /// A program gives its close three seconds, and the close throws everything away.
+    AnyLingerBreaksOff => ["carrick-linux-abi only_no_time_breaks_off" says "3 seconds"];
     /// A program hears that it could write to an image, and finds out otherwise.
     AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
     /// The size of a file system is in bytes, and Linux counts blocks.

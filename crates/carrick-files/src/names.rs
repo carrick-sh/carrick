@@ -19,7 +19,7 @@ use super::{
     SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
-use carrick_mem::{Map, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
+use carrick_mem::{Bytes, Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL, ObjectL,
     TreeL, Until,
@@ -68,7 +68,26 @@ pub enum Aim<'a, N: Called> {
 pub struct File<S: Sys> {
     pub nr: FileNr,
     pub kind: Kind,
+    pub has: Inside<S>,
     kept: Locked<Kept<S>, ObjectL, S>,
+}
+/// What is in it.
+pub enum Inside<S: Sys> {
+    /// It's a folder, whose names are elsewhere, or a device.
+    Nothing,
+    /// A file has bytes. They have locks of their own, and nobody asks for those before the others here.
+    Bytes(Ref<MemObject<S>>),
+    /// A link leads somewhere, and always there.
+    Way(Ref<Way<S>>),
+}
+/// Where a link leads.
+pub struct Way<S: Sys> {
+    pub way: Bytes<S>,
+    /// It counts as long as the link is there.
+    pub _share: Option<Share<S>>,
+}
+impl<S: Sys> Pooled for Way<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 struct Kept<S: Sys> {
     times: Times,
@@ -84,8 +103,11 @@ struct Kept<S: Sys> {
     was_in: Option<Opened<S>>,
     /// A folder has it from its first day, because its end can't ask for memory.
     way_up: Option<Ref<WayUp<S>>>,
-    /// It counts for its tree and its container until it goes.
+    /// It counts for its container until it goes.
     share: Option<Share<S>>,
+    /// The place of its last name among the tree's files. Whoever still has the file keeps that place with it *(asked: a tmpfs of Linux 6.12)*. A file
+    /// that never had a name will have one here from its beginning.
+    place: Option<Share<S>>,
 }
 /// What a removed folder has kept goes with it, and that may be the last one that keeps another removed folder. So each of them is a part of its own,
 /// however many there are.
@@ -152,7 +174,12 @@ pub struct Begins {
     pub stamps: Stamps,
 }
 impl<S: Sys> File<S> {
-    fn new(nr: FileNr, its: Begins, whose: Whose, way_up: Option<Ref<WayUp<S>>>) -> File<S> {
+    fn new(
+        nr: FileNr,
+        (its, whose): (Begins, Whose),
+        has: Inside<S>,
+        way_up: Option<Ref<WayUp<S>>>,
+    ) -> File<S> {
         let mut kept = Kept {
             times: Times::all(WallTime(0)),
             links: if its.kind == Kind::Folder { 2 } else { 1 },
@@ -162,12 +189,14 @@ impl<S: Sys> File<S> {
             was_in: None,
             way_up,
             share: None,
+            place: None,
         };
         *kept.owner(whose) = its.owner;
         kept.stamp(its.stamps.node);
         File {
             nr,
             kind: its.kind,
+            has,
             kept: Locked::new(kept),
         }
     }
@@ -177,17 +206,36 @@ impl<S: Sys> File<S> {
             nr: self.nr.0,
         }
     }
-    /// It needs no lock of the tree.
+    /// It needs no lock of the tree. The length is one that the file has now, and a write or a cut that goes on may be in it or not.
     pub fn attr<H: Level>(&self, at: &mut At<'_, H>, tree: TreeId, whose: Whose) -> Attr {
+        let size = match &self.has {
+            Inside::Bytes(data) if !wrong!(ALookSeesNoSize) => data.length_at_a_glance(),
+            Inside::Way(way) if !wrong!(ANewLinkHasNoSize) => way.way.len() as u64,
+            Inside::Bytes(_) | Inside::Way(_) | Inside::Nothing => 0,
+        };
         self.kept.with(at, |kept, _| Attr {
             id: self.id(tree),
             kind: self.kind,
-            size: 0,
+            size,
             links: kept.links,
             times: kept.times,
             runnable: kept.runnable,
             owner: *kept.owner(whose),
         })
+    }
+    /// Something in it has changed.
+    pub fn stamps<H: Level>(&self, at: &mut At<'_, H>, new: NewTimes) {
+        self.changes(at, |kept| kept.stamp(new))
+    }
+    /// Whether a program has a part of it mapped.
+    fn mapped(&self) -> Mapped {
+        match &self.has {
+            Inside::Bytes(data) => match data.is_mapped() {
+                Maps::Somebody => Mapped::Yes,
+                Maps::Nobody => Mapped::No,
+            },
+            Inside::Way(_) | Inside::Nothing => Mapped::No,
+        }
     }
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
         self.kept.with(at, |kept, _| f(kept))
@@ -238,6 +286,8 @@ type Place<N> = (FileNr, N);
 struct Entry<S: Sys> {
     mark: Mark,
     is: Opened<S>,
+    /// What the name takes, and its place among the tree's files. Each name has one, also each of one file: link(2) says ENOSPC.
+    place: Option<Share<S>>,
 }
 struct Folder<N: Called, S: Sys> {
     /// Only its number: a folder never keeps the one above it. The root's is the root.
@@ -351,6 +401,20 @@ pub struct Moves<'a, N: Called> {
     pub stamps: Stamps,
     pub whose: Whose,
 }
+/// One more name for a file that has one, as a tree gets it.
+pub struct Another<N: Called, S: Sys> {
+    pub file: Ref<File<S>>,
+    pub folder: FileNr,
+    pub name: N,
+    pub stamps: Stamps,
+    pub whose: Whose,
+}
+/// What a new file counts.
+pub struct Shares<S: Sys> {
+    pub file: Option<Share<S>>,
+    /// As of each other name that it gets.
+    pub name: Option<Share<S>>,
+}
 /// The tree has as many files as it may have.
 #[derive(Clone, Copy, Debug)]
 pub struct Full;
@@ -426,7 +490,7 @@ impl<N: Called, S: Sys> All<N, S> {
         &mut self,
         at: &mut At<'_, TreeL>,
         room: Option<Room<N, S>>,
-        entry: Entry<S>,
+        mut entry: Entry<S>,
         stamp: NewTimes,
     ) -> Gone<N, S> {
         let file = &entry.is.file;
@@ -445,6 +509,9 @@ impl<N: Called, S: Sys> All<N, S> {
             kept.links = match file.kind {
                 Kind::Folder => 0,
                 Kind::File | Kind::Link | Kind::Special => kept.links.saturating_sub(1),
+            };
+            if kept.links == 0 && !wrong!(WhatHasNoNameIsNoFile) {
+                kept.place = entry.place.take()
             }
         });
         Gone {
@@ -516,12 +583,9 @@ impl<N: Called, S: Sys> All<N, S> {
     }
 }
 impl<N: Called, S: Sys> Names<N, S> {
-    /// Bare: about how many bytes there are for each file, and in the maps for its name. The name's own bytes count for themselves.
+    /// Bare: about how many bytes there are for each file. [Its names](Names::each_name) count beside that.
     pub fn each(kind: Kind) -> usize {
-        let any = size_of::<File<S>>()
-            .saturating_add(size_of::<(N, Entry<S>)>())
-            .saturating_add(size_of::<(Mark, N)>())
-            .saturating_add(size_of::<(EntryNr, Place<N>)>());
+        let any = size_of::<File<S>>();
         match kind {
             Kind::Folder if !wrong!(AFolderIsNoMoreThanAFile) => any
                 .saturating_add(size_of::<(FileNr, Folder<N, S>)>())
@@ -539,7 +603,11 @@ impl<N: Called, S: Sys> Names<N, S> {
         (root, whose): (Begins, Whose),
     ) -> Result<(Self, Ref<File<S>>), TakeError> {
         let room = Vacant::new(at)?;
-        let file = Ref::new(at, &files.files, File::new(FileNr::ROOT, root, whose, None))?;
+        let file = Ref::new(
+            at,
+            &files.files,
+            File::new(FileNr::ROOT, (root, whose), Inside::Nothing, None),
+        )?;
         let itself = Opened {
             entry: NO_ENTRY,
             file: file.clone(),
@@ -579,7 +647,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 attr: &attr,
                 entry: (entry != NO_ENTRY).then_some(entry),
                 names,
-                mapped: Mapped::No,
+                mapped: file.mapped(),
                 notes: Some(&mut notes),
             },
         );
@@ -618,11 +686,11 @@ impl<N: Called, S: Sys> Names<N, S> {
         &self,
         at: &mut At<'_, H>,
         (folder, name): Place<N>,
-        (new, whose): (Begins, Whose),
-        room: &dyn Fn() -> Result<Option<Share<S>>, Full>,
+        (new, whose, has): (Begins, Whose, Inside<S>),
+        room: &dyn Fn() -> Result<Shares<S>, Full>,
         look: &mut Look<'_>,
     ) -> Result<(Was, Opened<S>), ChangeEnd> {
-        let needs = self.needs(at, name, (new, whose))?;
+        let needs = self.needs(at, name, (new, whose), has)?;
         if wrong!(ItsThereAndTheOpenAreTwoHolds) {
             let place = (folder, needs.name.clone());
             let is_there = self.all.with(at, |all, _| all.at(&place).is_some());
@@ -647,7 +715,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 self.shows(at, its, Ok((&entry.is, names)), whose, look)?;
                 return Ok((Was::There, entry.is.clone()));
             }
-            let share = room()?;
+            let Shares { file: share, name } = room()?;
             const UNUSED: &str = "nobody has used it";
             let file = &must(needs.as_ref(), UNUSED).file;
             let mut owner = new.owner;
@@ -668,7 +736,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                     *kept.owner(whose) = owner
                 }
             });
-            Ok((Was::Made, all.adds(at, folder, new_one, new.stamps)))
+            Ok((Was::Made, all.adds(at, folder, (new_one, name), new.stamps)))
         })
     }
     /// All memory for a new file.
@@ -677,14 +745,15 @@ impl<N: Called, S: Sys> Names<N, S> {
         &self,
         at: &mut At<'_, H>,
         name: N,
-        (new, whose): (Begins, Whose),
+        new: (Begins, Whose),
+        has: Inside<S>,
     ) -> Result<Needs<N, S>, TakeError> {
         let room = Room {
             name: Vacant::new(at)?,
             list: Vacant::new(at)?,
         };
         let place = Vacant::new(at)?;
-        let (folder, way_up) = match new.kind {
+        let (folder, way_up) = match new.0.kind {
             Kind::Folder => {
                 let none = Portions::new(Above(Locked::new(KeepsOne(None))));
                 let way_up = Ref::new(at, &self.files.ways_up, none)?;
@@ -698,7 +767,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             all.next_file = nr.next();
             nr
         });
-        let file = Ref::new(at, &self.files.files, File::new(nr, new, whose, way_up))?;
+        let file = Ref::new(at, &self.files.files, File::new(nr, new, has, way_up))?;
         Ok(Needs {
             name,
             room,
@@ -850,6 +919,65 @@ impl<N: Called, S: Sys> Names<N, S> {
         Ok(())
     }
 
+    /// Bare: about how many bytes one more name takes in the maps. Its own count for themselves.
+    pub fn each_name() -> usize {
+        size_of::<(N, Entry<S>)>()
+            .saturating_add(size_of::<(Mark, N)>())
+            .saturating_add(size_of::<(EntryNr, Place<N>)>())
+    }
+    /// The file gets one more name, if it still has one. `room` is asked as in [`make`](Names::make).
+    pub fn link<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        what: Another<N, S>,
+        room_for_it: &dyn Fn() -> Result<Option<Share<S>>, Full>,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let room = Room {
+            name: Vacant::new(at)?,
+            list: Vacant::new(at)?,
+        };
+        let place = Vacant::new(at)?;
+        // What isn't used goes back after the hold.
+        let mut needs = Some((what, room, place));
+        self.all.with(at, |all, at| {
+            const UNUSED: &str = "nobody has used it";
+            let (what, _, _) = must(needs.as_ref(), UNUSED);
+            let (file, whose) = (&what.file, what.whose);
+            let to = all.folders.get(&what.folder);
+            let to = to.ok_or(ChangeEnd::FolderGone)?;
+            if to.names.get(&what.name).is_some() {
+                return Err(ChangeEnd::Taken);
+            }
+            if file.kind == Kind::Folder {
+                return Err(ChangeEnd::NotThisKind);
+            }
+            let links = file.kept.with(at, |kept, _| kept.links);
+            // A file that never had a name may get one on Linux, and a tree in memory makes none yet.
+            if links == 0 && !wrong!(WhatHasGoneGetsAName) {
+                return Err(ChangeEnd::Missing);
+            }
+            let its_place = room_for_it()?;
+            let attr = to.itself.file.attr(at, self.id, whose);
+            let its = (NO_ENTRY, &**file, HasNames::No);
+            self.sees(at, its, whose, |at, node| {
+                let (from, to, there) = (None, &attr, None);
+                look(
+                    at,
+                    SeenMove {
+                        from,
+                        to,
+                        node,
+                        there,
+                    },
+                )
+            })?;
+            let (what, room, place) = must(needs.take(), UNUSED);
+            all.links(at, what, its_place, (room, place));
+            Ok(())
+        })
+    }
+
     /// The file gets another name, and what has that one goes. In one hold, so nobody finds neither name, or a folder below itself. If it's
     /// its own name already, nothing happens after the look.
     pub fn rename<H: MayWaitForever>(
@@ -883,6 +1011,10 @@ impl<N: Called, S: Sys> Names<N, S> {
                     Stays::NeedsTheTurn => stop("the turn is theirs"),
                 })
         });
+        if done.is_err() && wrong!(AKilledOneMovesItsFolder) {
+            let moved = self.moves(at, what, Turn::IsTheirs, look);
+            return moved.map_err(|_| ChangeEnd::NotThisKind);
+        }
         done.map_err(FileEnd::Ended)?
     }
     /// From the target to the top: `what` isn't there. Whoever calls this has the turn. So nobody gets another folder above it meanwhile. One that is
@@ -1163,7 +1295,7 @@ impl<N: Called, S: Sys> All<N, S> {
         &mut self,
         at: &mut At<'_, TreeL>,
         folder: FileNr,
-        new: Needs<N, S>,
+        (new, its_place): (Needs<N, S>, Option<Share<S>>),
         stamps: Stamps,
     ) -> Opened<S> {
         let entry = self.next_entry;
@@ -1184,9 +1316,48 @@ impl<N: Called, S: Sys> All<N, S> {
         self.gets(at, folder, is.file.kind, stamps.folder);
         // Its mark comes as it goes in.
         let (mark, is_new) = (Mark::FIRST, is.clone());
-        let none = self.puts(room, (folder, name), Entry { mark, is: is_new });
+        let first = Entry {
+            mark,
+            is: is_new,
+            place: its_place,
+        };
+        let none = self.puts(room, (folder, name), first);
         drop(none);
         is
+    }
+    /// A file that has a name gets one more.
+    fn links(
+        &mut self,
+        at: &mut At<'_, TreeL>,
+        what: Another<N, S>,
+        its_place: Option<Share<S>>,
+        (room, place): (Room<N, S>, Vacant<EntryNr, Place<N>, S>),
+    ) {
+        let Another {
+            file,
+            folder,
+            name,
+            stamps,
+            whose: _,
+        } = what;
+        let entry = self.next_entry;
+        self.next_entry = EntryNr(entry.0.wrapping_add(1));
+        self.places.insert(place, entry, (folder, name.clone()));
+        let more = if wrong!(ASecondNameIsNoLink) {
+            Links::Same
+        } else {
+            Links::OneMore
+        };
+        file.links(at, more, stamps.node);
+        self.gets(at, folder, file.kind, stamps.folder);
+        let another = Entry {
+            // Its mark comes as it goes in.
+            mark: Mark::FIRST,
+            is: Opened { entry, file },
+            place: its_place,
+        };
+        let none = self.puts(room, (folder, name), another);
+        drop(none)
     }
     /// What has been taken out comes in under its new name. What had that goes.
     fn comes(

@@ -77,6 +77,10 @@ carrick_wire::mistakes! {
         "carrick-ladder memory_may_run_out_anywhere_in_slice_4" says "first_thread at Clone: 3 pieces of the heap are out",
         "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 3 pieces of the heap are out",
         "carrick-ladder a_hidden_thread_without_memory_never_was" says "pieces of the heap never came back"];
+    /// There is no memory for a child's record, and the place that it already had in the container never goes back.
+    AFailedProcessStaysCounted => ["carrick-ladder whoever_lacks_memory_takes_no_place" says "after Lent has failed"];
+    /// The same for a thread.
+    AFailedThreadStaysCounted => ["carrick-ladder whoever_lacks_memory_takes_no_place" says "Thread lacks memory and hears something else"];
     /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
     ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere_in_slice_4"
         says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];

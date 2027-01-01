@@ -1,26 +1,32 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
-use super::names::{Aim, Begins, Called, Few, FileNr, Files, Left, Moves, Names, Opened, Was};
+use super::names::{
+    Aim, Another, Begins, Called, Few, FileNr, Files, Full, Inside, Left, Moves, Names, Opened,
+    Shares, Was,
+};
 use super::wrong;
 use carrick_files::{
-    ChangeEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
+    ChangeEnd, FileEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
     platform::{Loom, World, top, whole},
 };
 use carrick_mem::{Pool, Pooled, Ref, as_dyn};
-use carrick_sync::{At, Drain, TreeL};
+use carrick_sync::{At, Drain, Ended, TreeL};
 use std::sync::{Arc, Mutex};
 
 carrick_kernel::scenarios! {
     two_folders_move_into_each_other = two_folders_move_into_each_other::<SHIPS>, None, None;
+    whoever_waits_to_move_a_folder_is_killed = whoever_waits_to_move_a_folder_is_killed::<SHIPS>, Some(2), Some(2);
+    whoever_climbs_is_killed = whoever_climbs_is_killed::<SHIPS>, None, None;
     the_name_is_another_folder_by_then = the_name_is_another_folder_by_then::<SHIPS>, None, Some(3);
     a_move_beside_whoever_looks = a_move_beside_whoever_looks::<SHIPS>, None, None;
     a_list_beside_a_replaced_name = a_list_beside_a_replaced_name::<SHIPS>, None, None;
     a_list_that_renames_what_it_gets = a_list_that_renames_what_it_gets::<SHIPS>, None, None;
     a_file_moves_into_a_folder_that_goes = a_file_moves_into_a_folder_that_goes::<SHIPS>, None, None;
     a_folder_moves_into_one_that_goes = a_folder_moves_into_one_that_goes::<SHIPS>, None, Some(3);
+    one_more_name_beside_a_remove = one_more_name_beside_a_remove::<SHIPS>, None, None;
     an_open_beside_a_remove = an_open_beside_a_remove::<SHIPS>, None, None;
     open_it_or_make_it = open_it_or_make_it::<SHIPS>, None, Some(3);
     an_open_file_goes_wherever_it_is = an_open_file_goes_wherever_it_is::<SHIPS>, None, None;
@@ -50,6 +56,7 @@ enum No {
     HasNames,
     IntoItself,
     Refused,
+    Killed,
 }
 impl From<ChangeEnd> for No {
     fn from(why: ChangeEnd) -> No {
@@ -59,6 +66,7 @@ impl From<ChangeEnd> for No {
             ChangeEnd::NotEmpty => No::HasNames,
             ChangeEnd::IntoItself => No::IntoItself,
             ChangeEnd::Refused(Refused) => No::Refused,
+            ChangeEnd::File(FileEnd::Ended(Ended::Killed(_))) => No::Killed,
             ChangeEnd::File(_)
             | ChangeEnd::ReadOnly
             | ChangeEnd::Taken
@@ -91,6 +99,13 @@ const STAMPS: Stamps = {
     }
 };
 const WE: Whose = Whose::First;
+/// Nobody counts anything here.
+fn no_shares<const SHIPS: bool>() -> Result<Shares<Loom<SHIPS>>, Full> {
+    Ok(Shares {
+        file: None,
+        name: None,
+    })
+}
 /// What this thread has let go ends, also what ends in parts.
 fn drains<const SHIPS: bool>() {
     carrick_kernel::finishes::<Loom<SHIPS>>(&mut top().lend())
@@ -149,10 +164,10 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         }
     }
     fn makes(&self, place: Place, kind: Kind) -> Result<(Was, Node<SHIPS>), No> {
-        let new = (Begins { kind, ..NEW }, WE);
+        let new = (Begins { kind, ..NEW }, WE, Inside::Nothing);
         let made = self
             .names
-            .make(&mut top(), place, new, &|| Ok(None), &mut may);
+            .make(&mut top(), place, new, &no_shares, &mut may);
         drains::<SHIPS>();
         Ok(made?)
     }
@@ -256,6 +271,68 @@ fn two_folders_move_into_each_other<const SHIPS: bool>() {
         );
         assert!(one_does, "what both hear: {both:?}");
         2
+    })
+}
+/// `a` moves into `b`, and `b` into `a`, as above. Whoever moves `b` is killed, perhaps as they wait for the turn. Then `b` stays, or it has moved before that.
+/// Nobody keeps the turn: the next one gets it.
+fn whoever_waits_to_move_a_folder_is_killed<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let top = tree.root;
+        let [a, b, _] = ['a', 'b', 'c'].map(|name| tree.has_a_folder(top, name));
+        let second = on_another_cpu(tree, move |tree| tree.renames(1, (top, 'b'), (a, 'b')));
+        let _third = on_another_cpu(tree, move |tree| {
+            tree.world.word[1].kill(&mut carrick_kernel::model::platform::top())
+        });
+        let first = tree.renames(0, (top, 'a'), (b, 'a'));
+        join_all::<SHIPS>();
+        // First of all, because it says more than what they have heard.
+        assert_eq!(
+            tree.names
+                .check(&mut carrick_kernel::model::platform::top()),
+            Ok(3)
+        );
+        let third = tree.renames(2, (top, 'c'), (top, 'x'));
+        assert_eq!(third, Ok(()), "the next one gets the turn");
+        let second = second.lock().unwrap().take();
+        let both = (first, second.expect("it has stopped"));
+        let is_right = matches!(
+            both,
+            (Ok(()), Err(No::IntoItself | No::Killed)) | (Err(No::IntoItself), Ok(()))
+        );
+        assert!(is_right, "what both hear: {both:?}");
+        let moved = [tree.finds(b, 'a'), tree.finds(a, 'b')].map(|it| it.is_some());
+        assert_eq!(
+            moved,
+            [both.0.is_ok(), both.1.is_ok()],
+            "what has moved is not what they hear"
+        );
+        3
+    })
+}
+/// `g` moves into `d/e`, which takes a hold for each folder up to the top. Whoever does that is killed meanwhile. `g` is in one place, and they hear in which.
+/// The one who kills wants the turn too, and gets it.
+fn whoever_climbs_is_killed<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let top = tree.root;
+        let d = tree.has_a_folder(top, 'd');
+        let e = tree.has_a_folder(d, 'e');
+        let g = tree.has_a_folder(top, 'g');
+        let other = on_another_cpu(tree, move |tree| {
+            tree.world.word[0].kill(&mut carrick_kernel::model::platform::top());
+            tree.renames(1, (top, 'd'), (top, 'x'))
+        });
+        let moved = tree.renames(0, (top, 'g'), (e, 'g'));
+        join_all::<SHIPS>();
+        let other = other.lock().unwrap().take();
+        assert_eq!(other, Some(Ok(())), "the next one gets the turn");
+        let now = [tree.finds(top, 'g'), tree.finds(e, 'g')];
+        let right = match moved {
+            Ok(()) => [None, Some(g)],
+            Err(No::Killed) => [Some(g), None],
+            Err(_) => panic!("what they hear: {moved:?}"),
+        };
+        assert_eq!(now, right, "what has moved is not what they hear");
+        3
     })
 }
 /// `x` moves into `z/i`. Before that, or in between, `z` gets the name `x`, in the place of the empty folder that had it. That is a rename inside of one
@@ -391,6 +468,50 @@ fn a_folder_moves_into_one_that_goes<const SHIPS: bool>() {
         assert!(
             names > 0 || is_planted(),
             "what both hear: {moved:?}, {removed:?}"
+        );
+        names
+    })
+}
+/// A file gets one more name, and somebody removes its only one. Either it had two meanwhile, or it has gone and gets none.
+fn one_more_name_beside_a_remove<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let (top, old) = (tree.root, (tree.root, 'f'));
+        let (_, node) = tree.makes(old, Kind::File).expect("there is room");
+        let its = node.file.clone();
+        let other = on_another_cpu(tree, move |tree| {
+            assert_eq!(tree.removes(old), Ok(()));
+            let links = its.attr(
+                &mut carrick_kernel::model::platform::top(),
+                tree.names.id,
+                WE,
+            );
+            drop(its);
+            drains::<SHIPS>();
+            links.links
+        });
+        let what = Another {
+            file: node.file.clone(),
+            folder: top,
+            name: 'g',
+            stamps: STAMPS,
+            whose: WE,
+        };
+        let at = &mut carrick_kernel::model::platform::top();
+        let linked = (tree.names).link(at, what, &|| Ok(None), &mut |_, _| Ok(()));
+        drains::<SHIPS>();
+        join_all::<SHIPS>();
+        let without_it = other.lock().unwrap().take().expect("it has stopped");
+        let links = node.file.attr(at, tree.names.id, WE).links;
+        drop(node);
+        drains::<SHIPS>();
+        let names = tree.lists(top).len();
+        let is_right = matches!(
+            (&linked, without_it, links, names),
+            (Ok(()), 1, 1, 1) | (Err(ChangeEnd::Missing), 0, 0, 0)
+        );
+        assert!(
+            is_right,
+            "a file without a name gets one: {linked:?}, {without_it} and then {links} links, {names} names"
         );
         names
     })

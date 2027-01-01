@@ -384,6 +384,8 @@ impl From<NoFork> for NotBegun {
     fn from(why: NoFork) -> Self {
         match why {
             NoFork::NoMemory => NotBegun::NoMemory,
+            // No hidden thread counts there, so none is refused for this.
+            NoFork::TooMany => NotBegun::TooMany,
             NoFork::Killed(why) => NotBegun::Killed(why),
         }
     }

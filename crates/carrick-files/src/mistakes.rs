@@ -1,5 +1,7 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A long file comes page by page, because nobody has said that it will be read.
+    AReadTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once" says "all of a file"];
     /// A folder's last name is there for whoever lists it, and for nobody who asks for it.
     ASearchMissesTheLastName => ["carrick-ladder every_name_is_found_and_no_other" says "is in a folder of"];
     /// Whoever asks a folder for a name gets a file of the next folder.
@@ -57,6 +59,8 @@ carrick_wire::mistakes! {
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
     /// Two folders move into each other at once. Neither is below the top any more.
     FoldersMoveWithoutATurn => ["carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself"];
+    /// Whoever moves a folder is killed as they wait for the turn. They move it all the same, without the turn and without a climb.
+    AKilledOneMovesItsFolder => ["carrick-files trees::many::whoever_waits_to_move_a_folder_is_killed" says "a folder is below itself"];
     /// A folder that gets another name in its own folder takes no turn. Another one is on its way into the folder that had the name before, and gets below
     /// itself.
     ARenameInsideTakesNoTurn => ["carrick-files trees::many::the_name_is_another_folder_by_then" says "a folder is below itself"];
@@ -94,6 +98,32 @@ carrick_wire::mistakes! {
     AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
     /// Whoever moves a folder is killed in the middle of a long climb, and goes on to the top.
     AClimbIsDeaf => ["carrick-ladder memory::a_climb_hears_a_kill" says "a climb goes on after a kill"];
+    /// What a program writes to a file in memory counts for nobody.
+    ATreesBytesCountForNobody => ["carrick-ladder bytes::bytes_have_a_limit_and_an_owner" says "whose memory the bytes are"];
+    /// A program writes to a file, and its times stay as they were.
+    AWriteLeavesTheTimes => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// The times come when a write is over. So somebody who looks at a long one sees a file that grows and that nobody has written to.
+    TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// A look sees every file empty.
+    ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
+    /// A link in a tree in memory says that it's empty.
+    ANewLinkHasNoSize => ["carrick-ladder memory::a_link_leads_somewhere" says "a link's size"];
+    /// A link may lead to nothing at all, and its way may be longer than any program can read.
+    ALinkLeadsAnywhere => ["carrick-ladder memory::a_link_leads_somewhere" says "no link leads there"];
+    /// A file gets one more name, and says that it has as many as before. Its first name that goes takes it away.
+    ASecondNameIsNoLink => ["carrick-ladder memory::a_file_has_more_than_one_name" says "how many names it has"];
+    /// Somebody still has a file whose last name has gone, and gives it a new one.
+    WhatHasGoneGetsAName => [
+        "carrick-ladder memory::a_file_has_more_than_one_name" says "a file without a name gets one",
+        "carrick-files trees::many::one_more_name_beside_a_remove" says "a file without a name gets one"];
+    /// A file has a great many names, and nobody pays for what they take.
+    ASecondNameCountsNothing => [
+        "carrick-ladder memory::a_file_has_more_than_one_name" says "what more names take",
+        "carrick-ladder memory::each_name_is_one_of_its_files" says "a full tree takes one more name"];
+    /// A file whose last name has gone is still there for whoever has it open, and its tree counts it no more. So nobody ever finds the tree full.
+    WhatHasNoNameIsNoFile => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "somebody has it open"];
+    /// Nobody pays for where a link leads, and that may be as much as a page.
+    AWayCountsNothing => ["carrick-ladder memory::a_link_leads_somewhere" says "whose memory a link's way is"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
     /// `statfs` says that a whole limit is free, also if the machine hasn't as much.
@@ -150,11 +180,22 @@ carrick_wire::mistakes! {
     EachNameIsAFile => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "it's one file"];
     /// A new name goes into the file that gets it, and not into the folder that was asked for.
     AFileIsItsOwnFolder => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "NoFolder"];
-    // From here on they are in the sketches of a container's root: `tests/model/layers.rs`, and `a_first_write.rs` beside it.
+    /// Whoever looks something up in a container's root leaves a record of it there, and nobody takes it away again.
+    ALookUpLeavesARecord => ["carrick-ladder layer::a_look_up_takes_nothing" says "a look-up takes memory"];
+    /// Two containers have one image, and a program takes their files for the same ones.
+    ALayerHasItsImagesNumber => ["carrick-ladder layer::what_is_kept_is_what_was_looked_up" says "a container has a tree of its own"];
+    /// A container's root lies over a tree that somebody can change, and what the layer has read there is no longer right.
+    ALayerLiesOverAnything => ["carrick-ladder layer::a_layer_lies_over_what_nobody_changes" says "somebody can change what is below"];
+    /// A program reads a file of its container's root, and nobody tells the host before that what it will read.
+    ALayerTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_under_a_layer_is_wanted_too" says "a layer says what its image says"];
+    /// A container opens files for ever, and none of that memory is its own.
+    AnOpenFileCountsForNobody => ["carrick-ladder layer::an_open_file_counts_and_keeps_its_layer" says "200 opens count"];
     /// The last user says that they go, and takes the record out in the next hold. Meanwhile somebody else has opened the file.
     TheLastUserTakesTwoHolds => [
         "carrick-files a_file_is_kept::many::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",
-        "carrick-files a_file_is_kept::ships::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record"];
+        "carrick-files a_file_is_kept::ships::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",
+        "carrick-files a_file_is_kept::many::a_refused_one_beside_a_last_user" says "nobody finds its record",
+        "carrick-files a_file_is_kept::ships::a_refused_one_beside_a_last_user" says "nobody finds its record"];
     /// Whoever opens a file puts its record in, and counts as its user in the next hold. Meanwhile the last user goes, and takes it out.
     TheUserCountsInALaterHold => [
         "carrick-files a_file_is_kept::many::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",
@@ -163,6 +204,7 @@ carrick_wire::mistakes! {
     TheNoteComesInALaterHold => [
         "carrick-files a_file_is_kept::many::it_runs_or_it_is_written" says "it runs, and somebody writes to it",
         "carrick-files a_file_is_kept::ships::it_runs_or_it_is_written" says "it runs, and somebody writes to it"];
+    // From here on they are in the sketches of a container's root: `tests/model/layers.rs`, and `a_first_write.rs` beside it.
     /// Somebody opens a pipe that has a name, and waits. Then its rights change, or its name, and whoever comes finds another record.
     AChangeMakesAnotherRecord => [
         "carrick-files a_file_is_kept::many::somebody_waits_and_its_rights_change" says "who waits and who comes have two records",
@@ -307,4 +349,16 @@ carrick_wire::mistakes! {
     AListDoesntAskTheFolder => [
         "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "somebody lists a folder that has gone",
         "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "somebody lists a folder that has gone"];
+    /// Somebody asks for a file and mayn't have it. Nobody has it open, and what was written to it goes.
+    ARefusedOneTakesWhatWasWritten => [
+        "carrick-files a_file_is_kept::many::somebody_who_may_not_beside_a_writer" says "who may not have it takes along what was written",
+        "carrick-files a_file_is_kept::ships::somebody_who_may_not_beside_a_writer" says "who may not have it takes along what was written"];
+    /// A folder gets the name of one in which only the image has files. They are lost.
+    ARenameCountsOnlyTheLayersNames => [
+        "carrick-files a_folder_over_another::many::a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it",
+        "carrick-files a_folder_over_another::ships::a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it"];
+    /// A folder of the image has gone and nobody has it, and somebody still goes up out of it.
+    TheWayUpDoesntAskTheFolder => [
+        "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "somebody goes up out of a folder that has gone",
+        "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "somebody goes up out of a folder that has gone"];
 }

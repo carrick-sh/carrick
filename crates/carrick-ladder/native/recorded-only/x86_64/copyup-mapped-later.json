@@ -1,0 +1,34 @@
+{
+  "program": "copyup",
+  "arch": "x86_64",
+  "program_sha256": "55597d121e11114c63d7c295885da5aad7c96b19ed830d34a6d3e59936cd5210",
+  "args": [
+    "mapped-later"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 166,
+  "stdout_sha256": "e0024b9b261296566e5e0fdf1de467485ddecd9c8ec6eae66b9f3fc892e86d8b",
+  "stdout": "a file of the image, open for reading:\n  it begins with 114\nsomebody else writes one byte 1\n  whoever had it open reads 78\n  and finds in a mapping made only now 114\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "18a15abba71c0becc70ac7e5f6fecba776f100664949f6a48fb65bb30892bce3",
+    "noticed": [
+      1,
+      9,
+      17,
+      18,
+      257
+    ],
+    "unnoticed": []
+  }
+}

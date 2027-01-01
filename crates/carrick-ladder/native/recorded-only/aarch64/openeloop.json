@@ -1,0 +1,41 @@
+{
+  "program": "openeloop",
+  "arch": "aarch64",
+  "program_sha256": "0a8392a0c4ae7b358de6ef93994e8fa52eea36f04ac3bf640dc830aa53899278",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 137,
+  "stdout_sha256": "a0dce980ef0c2ea7acf4930fe884ae73f46104378a3fbefbac5d6f72cd0c83e0",
+  "stdout": "open_loop_is_eloop=true\nopen_itself_is_eloop=true\ncreate_loop_is_eloop=true\nopen_missing_still_enoent=true\nstat_eloop=true\nlstat_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7d03c780ee8aa2f0c6db21d9b1f14de9c0e37dba685972c00fa318fa3f50a150",
+    "noticed": [
+      35,
+      36,
+      56,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

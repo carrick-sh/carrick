@@ -1,0 +1,45 @@
+{
+  "program": "lxattr",
+  "arch": "aarch64",
+  "program_sha256": "4bfd63d073f5bc8966d115ab3194c9254e17c10bdb4b0c1287394e2ca0a80662",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 144,
+  "stdout_sha256": "34d27c5e54fd3c530755854efda77b783fe962faf1f3efcacd73ffd1cc377e05",
+  "stdout": "set=0 get=Ok([118])\nset_again=0 get=Ok([])\nlist_has_it=true\nlink_set_eperm=true\nlink_get=Err(61)\nremoved_enodata=true\nremove_again_enodata=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c8cb5c197dc0b1e08e82ead5ce0b1ca6572d38948077350e5fa3839f03338abf",
+    "noticed": [
+      6,
+      9,
+      12,
+      15,
+      35,
+      36,
+      56,
+      57,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "program": "list_renamed",
+  "arch": "x86_64",
+  "program_sha256": "86211a5c09151183da6dbf90b8cdda3c9e9643d16e3767706866270cabd42140",
+  "args": [
+    "next"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 57,
+  "stdout_sha256": "214557db400a90d99f67f2a11dadd93fc4e4e633ac334ccc91ff27c53432b7cd",
+  "stdout": "files that nobody has touched 14\n  they are shown once 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4e0db13f9b9fb11ffaafae4faa19634619db5c727e75b3d9e17e2e3c7469846f",
+    "noticed": [
+      1,
+      3,
+      80,
+      217,
+      257,
+      258,
+      263,
+      316
+    ],
+    "unnoticed": []
+  }
+}

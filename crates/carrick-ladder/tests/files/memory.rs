@@ -15,10 +15,10 @@ use carrick_linux::{Device, Gid, Mode, Uid};
 use carrick_linux_abi::Owner;
 use carrick_mem::{Pool, Pooled, Ref, Tally, as_dyn};
 use carrick_sync::{At, Drain, TreeL, Until};
-use carrick_wire::Count;
+use carrick_wire::{Count, image::LONGEST_TARGET};
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
-const NO_LIMIT: Limits = Limits {
+pub const NO_LIMIT: Limits = Limits {
     files: None,
     bytes: None,
 };
@@ -52,7 +52,7 @@ fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
     grows_for(cx, by, limits)
 }
-fn grows_for(
+pub fn grows_for(
     cx: &mut Cx<'_, '_, '_>,
     by: Ref<Tally<Fake>>,
     limits: Limits,
@@ -76,7 +76,7 @@ fn grows_with(
     Ok(TREES.grow(cx.at, new)?)
 }
 impl Cx<'_, '_, '_> {
-    fn tree(&mut self) -> Node {
+    pub fn tree(&mut self) -> Node {
         grows(self, NO_LIMIT).expect("there is memory")
     }
     fn makes(
@@ -96,20 +96,20 @@ impl Cx<'_, '_, '_> {
             Err(why) => panic!("{called}: {why:?}"),
         }
     }
-    fn file(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn file(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::File)
     }
-    fn folder(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn folder(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::Folder)
     }
     /// A name in a folder, or the entry by which something was opened.
-    fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
+    pub fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
         let by = &Asker::nobody(self.me);
         let called = called.map(|called| name(called.as_bytes()));
         let what = (called, Stamps::default());
         of.remove(self.at, by, what, Until::default(), &mut may)
     }
-    fn renames(
+    pub fn renames(
         &mut self,
         (of, called): (&Node, &str),
         (folder, new): (&Node, &str),
@@ -120,13 +120,18 @@ impl Cx<'_, '_, '_> {
         let target = to(folder, new.as_bytes(), there);
         of.rename(self.at, by, called, target, Until::default(), &mut may_move)
     }
+    fn links(&mut self, file: &Node, (folder, new): (&Node, &str)) -> Result<(), ChangeEnd> {
+        let by = &Asker::nobody(self.me);
+        let target = to(folder, new.as_bytes(), IfThere::Refuse);
+        file.link(self.at, by, target, Until::default(), &mut may_move)
+    }
     fn names(&mut self, folder: &Node) -> Vec<String> {
         let (all, _) = (self.list(folder, Mark::default(), usize::MAX)).expect("it's there");
         let text = |(name, _, _)| String::from_utf8(name).expect("a test's own");
         all.into_iter().map(text).collect()
     }
     /// What has been let go ends now, all of it.
-    fn settles(&mut self) {
+    pub fn settles(&mut self) {
         own_errands(&mut self.at.lend());
         finishes::<Fake>(&mut self.at.lend());
         own_errands(&mut self.at.lend())
@@ -152,8 +157,6 @@ fn names_come_and_go() {
         assert!(matches!(in_a_file, Err(FileEnd::OtherKind)));
         let in_a_file = cx.makes(&file, "x", NewKind::File);
         assert!(matches!(in_a_file, Err(ChangeEnd::NoFolder)));
-        let link = cx.makes(&dir, "link", NewKind::Link(b"file"));
-        assert!(matches!(link, Err(ChangeEnd::NotThisKind)));
         let device = cx.has(&root, "device", NewKind::Special);
         let attr = cx.attr(&device).expect("it's there");
         assert_eq!((attr.kind, attr.links), (Kind::Special, 1), "a device");
@@ -503,6 +506,52 @@ fn a_tree_has_no_more_files_than_it_may() {
     })
 }
 
+/// Each name of a file has a place there, whichever of them goes first. The last one's place goes with the file.
+#[test]
+fn each_name_is_one_of_its_files() {
+    in_the_kernel("memory::each_name_is_one_of_its_files", |cx| {
+        let limits = Limits {
+            files: Some(3),
+            ..NO_LIMIT
+        };
+        let root = grows(cx, limits).expect("there is memory");
+        let file = cx.file(&root, "one");
+        cx.links(&file, (&root, "two")).expect("there is room");
+        cx.links(&file, (&root, "three")).expect("there is room");
+        let full = cx.links(&file, (&root, "four"));
+        assert!(
+            matches!(full, Err(ChangeEnd::NoRoom)),
+            "a full tree takes one more name"
+        );
+        let taken = cx.links(&file, (&root, "two"));
+        assert!(
+            matches!(taken, Err(ChangeEnd::Taken)),
+            "a taken name comes before a full tree"
+        );
+        for (goes, comes) in [("one", "four"), ("two", "five")] {
+            cx.removes(&root, Some(goes)).expect("it's there");
+            cx.links(&file, (&root, comes)).expect("one place is free");
+            let full = cx.makes(&root, "another", NewKind::File);
+            assert!(matches!(full, Err(ChangeEnd::NoRoom)), "only one was free")
+        }
+        for name in ["three", "four", "five"] {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        let taken = cx.links(&file, (&root, "late"));
+        assert!(matches!(taken, Err(ChangeEnd::Missing)));
+        // It's open, and has one place still.
+        let [_a, _b] = ["a", "b"].map(|name| cx.file(&root, name));
+        let full = cx.makes(&root, "c", NewKind::File);
+        assert!(
+            matches!(full, Err(ChangeEnd::NoRoom)),
+            "somebody has it open"
+        );
+        drop((file, full));
+        cx.settles();
+        cx.file(&root, "c");
+    })
+}
+
 /// How much fits goes by the limit, and by how much the machine still has.
 #[test]
 fn a_limit_is_no_more_than_there_is() {
@@ -522,6 +571,173 @@ fn a_limit_is_no_more_than_there_is() {
     })
 }
 
+/// A link knows where it leads, and that is its size. It has no bytes, and no names.
+#[test]
+fn a_link_leads_somewhere() {
+    in_the_kernel("memory::a_link_leads_somewhere", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
+        let most = [b'x'; LONGEST_TARGET];
+        let ways: [(&str, &[u8]); 3] = [("short", b"a"), ("up", b"../b/"), ("long", &most)];
+        for (called, way) in ways {
+            let link = cx.has(&root, called, NewKind::Link(way));
+            let attr = cx.attr(&link).expect("it's there");
+            assert_eq!(attr.kind, Kind::Link);
+            assert_eq!(attr.links, 1);
+            assert_eq!(attr.size, way.len() as u64, "a link's size");
+            let found = cx.go(&root, called);
+            assert!(found.same(&link));
+            let target = cx.target(&found).expect("it's a link");
+            assert_eq!(&*target, way, "where a link leads");
+            let inside = cx.lookup(&link, b"x");
+            assert!(matches!(inside, Err(FileEnd::OtherKind)));
+        }
+        let taken = cx.makes(&root, "up", NewKind::Link(b"elsewhere"));
+        let Ok(Made::There(there)) = taken else {
+            panic!("the name is taken")
+        };
+        assert_eq!(&*cx.target(&there).expect("it's a link"), b"../b/");
+        let file = cx.file(&root, "file");
+        let of_a_file = cx.target(&file);
+        assert!(matches!(of_a_file, Err(FileEnd::OtherKind)));
+        for way in [&b""[..], b"a\0b", &[b'x'; LONGEST_TARGET + 1]] {
+            let link = cx.makes(&root, "wrong", NewKind::Link(way));
+            assert!(
+                matches!(link, Err(ChangeEnd::NotThisKind)),
+                "no link leads there"
+            );
+        }
+        drop((file, there));
+        cx.settles();
+        let before = by.held().0;
+        let names = ["1", "2", "3", "4"];
+        for name in names {
+            drop(cx.has(&root, name, NewKind::Link(&most)))
+        }
+        cx.settles();
+        let held = by.held().0;
+        assert!(
+            held >= before + 3,
+            "whose memory a link's way is: {before} pages, and {held}"
+        );
+        for name in names {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        cx.settles();
+        assert_eq!(by.held().0, before, "the links have gone");
+        drop(root);
+        cx.settles();
+        assert_eq!(by.held().0, 0, "the tree has gone")
+    })
+}
+/// One file has several names, in several folders. It goes with the last of them, and with whoever has it open.
+#[test]
+fn a_file_has_more_than_one_name() {
+    in_the_kernel("memory::a_file_has_more_than_one_name", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
+        let dir = cx.folder(&root, "dir");
+        let file = cx.file(&root, "one");
+        cx.links(&file, (&root, "two")).expect("the name is free");
+        cx.links(&file, (&dir, "three")).expect("the name is free");
+        for path in ["one", "two", "dir/three"] {
+            let found = cx.go(&root, path);
+            assert!(found.same(&file), "{path} is another file");
+        }
+        let links = |cx: &mut Cx<'_, '_, '_>| cx.attr(&file).expect("it's open").links;
+        assert_eq!(links(cx), 3, "how many names it has");
+        assert_eq!(cx.names(&root), ["dir", "one", "two"]);
+        let links_of_dir = cx.attr(&dir).expect("it's there").links;
+        assert_eq!(links_of_dir, 2, "a file in it is no folder in it");
+
+        let taken = cx.links(&file, (&root, "two"));
+        assert!(matches!(taken, Err(ChangeEnd::Taken)), "{taken:?}");
+        let a_folder = cx.links(&dir, (&root, "again"));
+        assert!(matches!(a_folder, Err(ChangeEnd::NotThisKind)));
+        let in_a_file = cx.links(&file, (&file, "x"));
+        assert!(matches!(in_a_file, Err(ChangeEnd::NoFolder)));
+        let gone = cx.folder(&root, "gone");
+        cx.removes(&root, Some("gone")).expect("it's empty");
+        let in_it = cx.links(&file, (&gone, "x"));
+        assert!(matches!(in_it, Err(ChangeEnd::FolderGone)));
+
+        // The name by which it was opened goes first. It still has two, and may get more.
+        cx.removes(&root, Some("one")).expect("it's there");
+        cx.links(&file, (&root, "four")).expect("it has others");
+        cx.renames((&root, "two"), (&dir, "two"), IfThere::Refuse)
+            .expect("the name is free");
+        for (folder, name) in [(&dir, "two"), (&dir, "three"), (&root, "four")] {
+            cx.removes(folder, Some(name)).expect("it's there")
+        }
+        assert_eq!(links(cx), 0);
+        let late = cx.links(&file, (&root, "late"));
+        assert!(
+            matches!(late, Err(ChangeEnd::Missing)),
+            "a file without a name gets one: {late:?}"
+        );
+        let taken = cx.links(&file, (&root, "dir"));
+        assert!(
+            matches!(taken, Err(ChangeEnd::Taken)),
+            "a taken name comes first"
+        );
+
+        // Names take memory, and their bytes do too.
+        const MANY: usize = 200;
+        let file = cx.file(&root, "file");
+        cx.settles();
+        let before = by.held().0;
+        let names: Vec<_> = (0..MANY).map(|n| format!("{n}")).collect();
+        for name in &names {
+            cx.links(&file, (&root, name)).expect("the name is free")
+        }
+        cx.settles();
+        let held = by.held().0;
+        assert!(
+            held >= before + MANY * 200 / 4096,
+            "what more names take: {before} pages, and {held}"
+        );
+        for name in &names {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        cx.settles();
+        assert_eq!(by.held().0, before, "the names have gone")
+    })
+}
+/// What a personality sees of one more name, and what its times are. It may refuse, and then nothing has changed.
+#[test]
+fn a_look_decides_on_a_second_name() {
+    in_the_kernel("memory::a_look_decides_on_a_second_name", |cx| {
+        let root = cx.tree();
+        let dir = cx.folder(&root, "dir");
+        let file = cx.file(&root, "file");
+        let [before, its_folder] = [&file, &dir].map(|it| changed(cx, it));
+        let by = &Asker::nobody(cx.me);
+        let target = |stamps| Target {
+            stamps,
+            ..to(&dir, b"second", IfThere::Refuse)
+        };
+        let mut asked = 0;
+        let refused = {
+            let look = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
+                asked += 1;
+                assert!(seen.from.is_none() && seen.there.is_none());
+                assert_eq!(seen.to.kind, Kind::Folder);
+                assert_eq!((seen.node.attr.kind, seen.node.attr.links), (Kind::File, 1));
+                Err(Refused)
+            };
+            file.link(cx.at, by, target(at(5, 7)), Until::default(), look)
+        };
+        assert!(matches!(refused, Err(ChangeEnd::Refused(Refused))));
+        assert_eq!(asked, 1, "a look comes once");
+        assert!(cx.names(&dir).is_empty(), "nothing has changed");
+        let now = [&file, &dir].map(|it| changed(cx, it));
+        assert_eq!(now, [before, its_folder], "nothing has changed");
+        file.link(cx.at, by, target(at(5, 7)), Until::default(), &mut may_move)
+            .expect("the name is free");
+        let now = [&dir, &file].map(|it| changed(cx, it));
+        assert_eq!(now, [5, 7], "the times after one more name")
+    })
+}
 /// Names and folders take memory too. Whoever owns the tree pays for all of it, and gets all of it back.
 #[test]
 fn every_byte_is_counted() {

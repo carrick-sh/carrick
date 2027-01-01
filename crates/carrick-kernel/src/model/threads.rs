@@ -18,14 +18,18 @@ use crate::{
     Cx, Kill, Process, Thread,
     process::{Got, Want},
 };
-use carrick_mem::Ref;
+use carrick_mem::{MostThreads, Ref, Tally};
 use carrick_sync::{At, Top};
 use carrick_wire::{End, How};
 use loom::sync::atomic::{
     AtomicBool,
     Ordering::{Acquire, Release},
 };
-use std::{cell::Cell, sync::Arc};
+use std::{
+    cell::Cell,
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
 scenarios! {
     two_last_ones = two_last_ones::<SHIPS>, Some(2);
@@ -38,6 +42,7 @@ scenarios! {
     two_want_to_be_alone = two_want_to_be_alone::<SHIPS>, Some(2);
     alone_beside_one_who_goes = alone_beside_one_who_goes::<SHIPS>, Some(2);
     alone_beside_an_end = ends_one_way::<SHIPS>, Some(2);
+    the_last_place = the_last_place::<SHIPS>, None;
     a_thread_joins_beside_a_siblings_end = beside_a_siblings_end::<MakesAnother, SHIPS>, Some(2);
 }
 
@@ -110,6 +115,30 @@ fn an_end_in_portions<const SHIPS: bool>() {
     run_the_first::<SHIPS>();
     join_all::<SHIPS>();
     assert_eq!(code_of(process), exited(7), "how it ended")
+}
+
+/// A container has room for one more thread, and two CPUs each want that. One of them hears that it's too many. Once the other one has gone, there is
+/// room again.
+fn the_last_place<const SHIPS: bool>() {
+    start::<SHIPS>(add);
+    let tally = Tally::<Machine<SHIPS>>::new(&mut top()).expect("there is memory");
+    let one = NonZeroU32::new(1).map(MostThreads::of);
+    let (theirs, place) = (tally.clone(), Arc::new(Mutex::new(None)));
+    let gives = place.clone();
+    beside::<SHIPS>(move || {
+        *gives.lock().expect("nobody panics") = Tally::one_more_thread(&theirs, one);
+        drop(theirs)
+    });
+    let mine = Tally::one_more_thread(&tally, one);
+    join_all::<SHIPS>();
+    let other = place.lock().expect("nobody panics").take();
+    let got = [&mine, &other].map(|its| usize::from(its.is_some()));
+    assert_eq!(got[0] + got[1], 1, "so many have got the last place");
+    drop((mine, other));
+    let again = Tally::one_more_thread(&tally, one);
+    assert!(again.is_some(), "there is room again");
+    drop((again, tally));
+    nothing_is_left::<SHIPS>()
 }
 
 /// Who ends the process.
