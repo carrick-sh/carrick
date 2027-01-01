@@ -287,6 +287,44 @@ fn a_fork_gets_what_came_along() {
         })
     })
 }
+/// A child gets lists of its own where there are copies of a file, one for each block. For any of them there may be no memory at once. Then the fork
+/// gets a page that came along, and goes on from there.
+#[test]
+fn a_childs_own_list_waits_for_memory() {
+    const BLOCKS: u64 = 4;
+    alone("unused::a_childs_own_list_waits_for_memory", || {
+        once(SMALL, |cx| {
+            for frames in 0..8 {
+                let mut hoard = Hoard(Default::default());
+                let space = begun(cx, BEGUN);
+                let room = file_tests::room(cx, None);
+                let file = file_tests::file(cx, &room, None);
+                file_tests::cut(cx, &file, PAGE as u64);
+                let copies = (1..=BLOCKS).map(|block| pages(block * 512, 1).start);
+                for at in copies.clone() {
+                    mapped_file_tests::private(cx, &space, at, &file, 1);
+                    write(cx, &space, at, 9).expect("it may be written");
+                }
+                hoard.leave(&mut cx.at, None);
+                let mut others = all_frames(cx);
+                drop(others.split_off(others.len() - frames));
+                cx.drain();
+                let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+                let Ok(child) = child else {
+                    panic!("a fork was refused, with {frames} frames and {CAME_ALONG} unused pages")
+                };
+                drop((others, hoard));
+                Active::with(cx, &child, |cx, child| {
+                    for at in copies {
+                        assert_eq!(mapped_file_tests::finds(cx, child, at), Some(9), "a copy")
+                    }
+                });
+                drop((child, space, file, room));
+                nothing_is_out(cx, "a fork")
+            }
+        })
+    })
+}
 /// A touch would like 16 pages, finds no memory, and waits, because some is on its way. Then it gets 16. Each has an owner of its own,
 /// so each goes back by itself.
 #[test]
