@@ -508,3 +508,70 @@ fn pre_push_allows_worktree_for_ask_existing_commit_tag_and_delete() {
     let (ok, out) = git_in(&wt, &[], &["push", "origin", "HEAD:work/wt"]);
     assert!(ok, "worktree push with common-dir receipt must pass: {out}");
 }
+
+#[test]
+fn clippy_runs_plain_and_planted_for_touched_crate() {
+    let (ok, said, calls) = ran(
+        &[("FAKE_DIFF", "M\tcrates/carrick-ladder/tests/fake_names.rs")],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        calls.contains("cargo clippy --locked --no-deps -p carrick-ladder --all-targets"),
+        "expected plain clippy for carrick-ladder: {calls}"
+    );
+    assert!(
+        calls.contains("cargo [planted] clippy --locked --no-deps -p carrick-ladder --all-targets"),
+        "expected planted clippy for carrick-ladder: {calls}"
+    );
+    assert!(
+        !calls.contains("-p carrick-kernel "),
+        "should not clippy untouched crates: {calls}"
+    );
+}
+
+#[test]
+fn clippy_runs_bare_metal_kernel_targets_for_personality_crate() {
+    let (ok, said, calls) = ran(
+        &[("FAKE_DIFF", "M\tcrates/carrick-guest-linux/src/paths.rs")],
+        &[],
+    );
+    assert!(ok, "{said}");
+    for expected in [
+        "cargo clippy --locked --no-deps -p carrick-guest-linux --all-targets",
+        "cargo [planted] clippy --locked --no-deps -p carrick-guest-linux --all-targets",
+        "cargo clippy --locked --no-deps --lib --bins -p carrick-guest-linux",
+        "cargo [planted] clippy --locked --no-deps --lib --bins -p carrick-guest-linux",
+        "cargo clippy --locked --no-deps -p carrick-guest-linux --target x86_64-unknown-none -- -D warnings",
+        "cargo [planted] clippy --locked --no-deps -p carrick-guest-linux --target x86_64-unknown-none -- -D warnings",
+        "cargo clippy --locked --no-deps -p carrick-guest-linux --target aarch64-unknown-none-softfloat -- -D warnings",
+        "cargo [planted] clippy --locked --no-deps -p carrick-guest-linux --target aarch64-unknown-none-softfloat -- -D warnings",
+        "-W clippy::arithmetic_side_effects -W clippy::disallowed_types",
+    ] {
+        assert!(
+            calls.contains(expected),
+            "missing `{expected}` in:\n{calls}"
+        );
+    }
+}
+
+#[test]
+fn clippy_failure_stops_before_list_tests_and_writes_no_receipt() {
+    let (ok, said, calls, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tcrates/carrick-ladder/tests/fake_names.rs"),
+            ("FAKE_CLIPPY_FAIL", "1"),
+        ],
+        &[],
+    );
+    assert!(!ok, "{said}");
+    assert!(calls.contains("cargo clippy "), "{calls}");
+    assert!(
+        !calls.contains("cargo test "),
+        "should stop before list tests: {calls}"
+    );
+    assert!(
+        receipt.is_empty(),
+        "must not write receipt when clippy fails: {receipt}"
+    );
+}
