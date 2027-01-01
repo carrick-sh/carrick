@@ -273,10 +273,15 @@ fn accepted() {
     }
 }
 
-fn open(words: &[u8], lowest: u64) {
-    let it = Tcp::new(0);
-    say(words, it.0 as i64 - lowest as i64);
-    it.close()
+/// How far behind the lowest number the second of two new descriptors comes: 2 if somebody has one of these three, and otherwise 1.
+///
+/// Two, because whoever looks into `/proc` has a descriptor too. A thread that got its number just then has the one behind it.
+fn second_of_two(words: &[u8], lowest: u64) {
+    let two = [Tcp::new(0), Tcp::new(0)];
+    say(words, two[1].0 as i64 - lowest as i64);
+    for one in two {
+        one.close()
+    }
 }
 fn sleepers() {
     title(b"a thread sleeps in accept:");
@@ -286,8 +291,8 @@ fn sleepers() {
     lowest.close();
     let one = InCall::new(ACCEPT, [listener.0]);
     say(b"  getsockname ", (listener.address() == at).into());
-    open(
-        b"  a new descriptor comes so far behind the lowest one ",
+    second_of_two(
+        b"  the second of two new descriptors comes so far behind the lowest one ",
         lowest.0,
     );
     say(b"  a longer queue ", call(LISTEN, [listener.0, 5]));
