@@ -1,0 +1,46 @@
+{
+  "program": "memmap",
+  "arch": "x86_64",
+  "program_sha256": "b11390966c6858d2cdb5184797cdd04a1fee4b0eb34e9940088e77ff4c186ca6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 552,
+  "stdout_sha256": "d36615fcf94cd3162c4c29f3b0fefb678c700b61591e1288eb4980697c797010",
+  "stdout": "pagesize_sane=true\na_grow_all_orig_pages_preserved=true\na_newpages_readback_ok=true\na_mremap_repeated_grow_preserved=true\na_shrink_16to2_rc_success=true\na_shrink_remaining_pages_intact=true\na2_grow_nomaymove_enomem=true\na2_grow_maymove_success=true\na2_grow_maymove_preserved=true\nb_mmap_shared_write_visible_via_read=true\nb_file_write_visible_via_mmap=true\nb_two_shared_maps_coherent=true\nb_shared_write_visible_without_msync=true\nb_shared_write_survives_munmap=true\nc_mmap_len0=ERR:22\nc_mprotect_rw_rc_success=true\nc_protnone_then_rw_readback_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3ae3342998162e57f9b3cc436f01aa083b6c527c4183692335e13b7d09cddc23",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      18,
+      25,
+      26,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
