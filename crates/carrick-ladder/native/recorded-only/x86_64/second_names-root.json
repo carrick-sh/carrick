@@ -1,0 +1,48 @@
+{
+  "program": "second_names",
+  "arch": "x86_64",
+  "program_sha256": "22da1adcfa6fdd67f402041fb2a9a3899706c089f8fb2ff045f4b75660261a9c",
+  "args": [
+    "root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1273,
+  "stdout_sha256": "8d06ce945b0e2286be015ec84db84842338ceaac85d29934c3ead81beb09bef4",
+  "stdout": "link basics and error order:\n  basic link 0\n    same inode 1\n    links now 2 1\n  taken name -17\n  missing source onto taken -2\n  dir onto taken -17\n  cross-mount onto taken -17\n  dir source -1\n  cross-mount file -18\n  cross-mount dir -18\n  taken in ro dir -17\n  free in ro dir -13\n  link of symlink default 0\n    is symlink 1\n  link of symlink follow 0\n    is regular 1\n  AT_SYMLINK_NOFOLLOW -22\n  unknown flag -22\n  slash behind target -2\n  slash behind source -20\nunlinked and O_TMPFILE:\n  unlinked AT_EMPTY_PATH -2\n  unlinked /proc/self/fd -2\n  O_TMPFILE first link 0\n  O_TMPFILE second link 0\n  O_TMPFILE|O_EXCL link -2\nprotected_hardlinks (as uid 1000):\n  sysctl 1\n  own 600 0\n  root 600 -1\n  root 644 -1\n  root 666 0\n  root 4666 setuid -1\n  root symlink -1\nsymlink basics:\n  empty target -2\n  empty target onto taken -2\n  len 4095 0\n    readlink len 4095\n  len 4096 -36\n  taken name -17\n  onto dangling symlink -17\n  slash behind new name -2\n  taken in ro dir -17\n  free in ro dir -13\n  mode is 0777 1\n  size is 5 1\n  gid inherited from setgid dir 1\nsymlink own attributes:\n  lchown symlink 0\n    symlink uid/gid changed 1\n    target uid/gid unchanged 1\n  lutimes symlink 0\n    symlink mtime updated 1\n    target mtime unchanged 1\n  fchmodat2 AT_SYMLINK_NOFOLLOW -95\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e4b626032d4a5d54c4e2dc6d07ebae68d6a23aa90b10eaa1da03ccb009dcfeac",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      80,
+      105,
+      106,
+      257,
+      258,
+      260,
+      262,
+      263,
+      265,
+      266,
+      267,
+      268,
+      280,
+      452
+    ],
+    "unnoticed": []
+  }
+}

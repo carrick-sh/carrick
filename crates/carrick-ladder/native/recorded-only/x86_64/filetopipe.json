@@ -1,0 +1,50 @@
+{
+  "program": "filetopipe",
+  "arch": "x86_64",
+  "program_sha256": "475df8ba721421e6ab976ea3ccc1b3cd49a8c576d424d9aaccb0f036ce8d9f7d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4854,
+  "stdout_sha256": "ececf7173f8ed1c14c646a3258a8b8e84ffdf903498a3b5bb71b1e247dbfa0d5",
+  "stdout": "sendfile into a pipe:\n  100000 bytes into an empty one 65536\n    the position 65536\n    in it 65536\n  it's full, and somebody sleeps there:\n    the position 65536\n    somebody else reads the file 10\n    the position 65546\n    100 bytes are free, and it sleeps on 1\n    a page is free 4096\n    the position 69632\n    in it 65536\n  a signal comes:\n    it says -4\n    the handler has run 1\n    the position 69632\n    with SA_RESTART it sleeps on 1\n    the handler has run 1\n    and a page is free 4096\n  with a place of its own:\n    it says 3192\n    the place 8192\n    the position 7\n    the last reader goes -32\n    signals 1\n    the place 8192\n  nobody reads -32\n    signals 1\n  nobody reads, and the file is at its end -32\n    signals 1\n  the file is at its end 0\n  O_NONBLOCK, and there is room 65536\n    and then there is none -11\n  and from the pipe into a file 65535\n    they are right 1\nsplice from a file into a pipe:\n  100000 bytes into an empty one 65536\n    the position 65536\n    in it 65536\n  it's full, and somebody sleeps there:\n    the position 65536\n    somebody else reads the file 10\n    the position 65546\n    100 bytes are free, and it sleeps on 1\n    a page is free 4096\n    the position 69632\n    in it 65536\n  a signal comes:\n    it says -4\n    the handler has run 1\n    the position 69632\n    with SA_RESTART it sleeps on 1\n    the handler has run 1\n    and a page is free 4096\n  with a place of its own:\n    it says 3192\n    the place 8192\n    the position 7\n    the last reader goes -32\n    signals 1\n    the place 8192\n  nobody reads -32\n    signals 1\n  nobody reads, and the file is at its end -32\n    signals 1\n  the file is at its end 0\n  O_NONBLOCK, and there is room 65536\n    and then there is none -11\n  and from the pipe into a file 65535\n    they are right 1\nsplice, and what it can't do:\n  from a file to a file -22\n  into the same pipe -22\n  into a file that is open to append -22\n  into one that is open to read -9\n  into a folder -9\n  into an eventfd -22\n  into the end where one reads -9\n  out of the end where one writes -9\n  from a file that is open to write -9\n  from one that is open with O_PATH -9\n  from a folder -22\n  from what isn't open -9\n  into what isn't open -9\n  a place for the pipe that it's from -29\n  a place for the pipe that it goes to -29\n  a place below 0 in the first file -22\n  and in the second -22\n  a place that nobody can read -14\n  a flag that nobody knows -22\n  nothing has gone in or out 1\nand what it can:\n  0 bytes 0\n  0 bytes from a file to a file 0\n  from /dev/zero 10\n  from a made-up file -22\n  into /dev/null 10\n  the other three flags 10\nsplice from a pipe into a file:\n  the pipe is empty, and somebody sleeps there:\n    five bytes come 5\n    the position 5\n    the last one is 111\n    a signal comes -4\n    the handler has run 1\n    the last writer goes 0\n  with a place of its own 4\n    the place 104\n    the position 5\n    the file is as long as 104\n    still in the pipe 6\nsplice into a tree that has room for one more page:\n  100000 bytes 4096\n    still in the pipe 61440\n  once more -28\n    still in the pipe 61440\nsplice from a pipe into another one:\n  both are empty, and somebody sleeps:\n    five bytes come 5\n    in the first 0\n    in the second 5\n    a signal comes -4\n    the handler has run 1\n  5000 bytes of 65536 5000\n    in the first 60536\n    in the second 5000\n  as many as there are 56440\n    in the first 4096\n    in the second 61440\n  the second one is full, and somebody sleeps:\n    in the first 5\n    a reader takes that, and it sleeps on 1\n    there is room, and it sleeps on 1\n    six bytes come 6\n    100 bytes are free, and it sleeps on 1\n    a page is free 5\nfrom a pipe into another one, and one of them ends:\n  it sleeps for room, and the last reader goes -32\n    signals 1\n    in the first 5\n  it sleeps for bytes, the last reader goes, and it sleeps on 1\n    the first one ends -32\n    signals 1\n  nobody reads the second one, and somebody sleeps at the first:\n    five bytes come -32\n    signals 1\n    in the first 5\n  the first one has ended, with five bytes 5\n    and then 0\n    and then nobody reads -32\n    signals 1\nsplice sleeps for room, and the first pipe ends meanwhile:\n  a reader takes all, the last writer goes, and it sleeps on 1\n    there is room, and it sleeps on 0\n    in the second 61440\n    it says 0\n    signals 0\ntee does:\n  a reader takes all, the last writer goes, and it sleeps on 1\n    there is room, and it sleeps on 0\n    in the second 61440\n    it says 0\n    signals 0\nsplice that mustn't wait:\n  from an empty pipe, with the flag -11\n  the same with O_NONBLOCK -11\n  from an empty pipe into an empty one:\n    the flag -11\n    O_NONBLOCK at the first -11\n    O_NONBLOCK at the second -11\n  from one with five bytes into a full one:\n    the flag -11\n    O_NONBLOCK at the first -11\n    O_NONBLOCK at the second -11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "88f675709833ac14f5d4943acc513093db6a554c95873fdc69a4c8b3e2c55811",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      8,
+      9,
+      11,
+      13,
+      14,
+      16,
+      17,
+      24,
+      39,
+      40,
+      56,
+      62,
+      72,
+      77,
+      202,
+      257,
+      275,
+      276,
+      290,
+      293
+    ],
+    "unnoticed": []
+  }
+}
