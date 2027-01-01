@@ -5,8 +5,8 @@
 //! munlock(2). Without an argument it asks in `/a`, a tree in memory, and `/b` is a second one. With `root` it asks in a folder of the container's own
 //! root. What these calls do with a pipe is in `filetopipe`.
 //!
-//! **What the pages don't say:** two ranges of one file overlap by their numbers alone, also where the file has ended already. `sendfile` from a file to
-//! its own end goes on through the bytes that it has just written. And whoever goes past the end of a file with `mlock` hears ENOMEM.
+//! **What the pages don't say:** two ranges of one file end where the file does, and only then it counts whether they overlap. `sendfile` from a file
+//! to its own end goes on through the bytes that it has just written. And whoever goes past the end of a file with `mlock` hears ENOMEM.
 
 mod shared;
 mod shared_copies;
