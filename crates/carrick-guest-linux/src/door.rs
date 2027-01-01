@@ -39,7 +39,9 @@ where
         }
         Err(Early::Refused(why)) => why.into(),
         Err(Early::Unwritten) => {
-            if !wrong!(UnknownCallNotCounted) {
+            if wrong!(NobodySaysWhichCallIsMissing) {
+                S::count(carrick_wire::Count::UnknownCall)
+            } else if !wrong!(UnknownCallNotCounted) {
                 carrick_kernel::lacks::<S>(cx.regs().number())
             }
             Errno::ENOSYS.into()

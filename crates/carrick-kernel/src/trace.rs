@@ -42,9 +42,7 @@ pub(crate) fn count<S: Sys>(what: Count) {
 /// Bare: the number that the program gave. Only its personality knows what that means.
 pub fn lacks<S: Sys>(number: u32) {
     S::count(Count::UnknownCall);
-    if !wrong!(NobodySaysWhichCallIsMissing) {
-        trace::<S>(S::A::now(), Event::UnknownCall, number.into(), 0)
-    }
+    trace::<S>(S::A::now(), Event::UnknownCall, number.into(), 0)
 }
 /// What is out, over all of these CPUs. Only right while none of them takes anything or gives it back.
 pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {
