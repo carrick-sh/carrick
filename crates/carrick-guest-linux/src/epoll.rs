@@ -12,6 +12,7 @@ use crate::{
     arguments,
     counter::{Counter, ToSee},
     descriptors::{OpenFile, What},
+    devices::MemDevice,
     eventfd, files,
     linux::{Early, LinuxThread},
     pipe::Side,
@@ -390,13 +391,15 @@ fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Behind<S>, Early>, Err
         What::Reading(end) => Ok(Ok(Behind::Pipe(end.side()))),
         What::Writing(end) => Ok(Ok(Behind::Pipe(end.side()))),
         What::Counter(counter) => Ok(Ok(Behind::Counter(counter.clone()))),
-        What::Somebody(_)
+        // The only one of its like that can be watched *(Linux 6.12)*.
+        What::Device(MemDevice::Random, _)
+        | What::Somebody(_)
         | What::Signals(_)
         | What::Timer(_)
         | What::Set(_)
         | What::Input(_)
         | What::Output(_) => Ok(Err(Early::Unwritten)),
-        What::Null(_) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),
+        What::Device(..) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),
         // As every call that does more than to name a file: `O_PATH` in open(2).
         What::Place(_) => Err(Errno::EBADF),
     }

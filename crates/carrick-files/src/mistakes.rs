@@ -1,5 +1,7 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A long file comes page by page, because nobody has said that it will be read.
+    AReadTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once" says "all of a file"];
     /// A folder's last name is there for whoever lists it, and for nobody who asks for it.
     ASearchMissesTheLastName => ["carrick-ladder every_name_is_found_and_no_other" says "is in a folder of"];
     /// Whoever asks a folder for a name gets a file of the next folder.
@@ -94,6 +96,40 @@ carrick_wire::mistakes! {
     AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
     /// Whoever moves a folder is killed in the middle of a long climb, and goes on to the top.
     AClimbIsDeaf => ["carrick-ladder memory::a_climb_hears_a_kill" says "a climb goes on after a kill"];
+    /// What a program writes to a file in memory counts for nobody.
+    ATreesBytesCountForNobody => ["carrick-ladder bytes::bytes_have_a_limit_and_an_owner" says "whose memory the bytes are"];
+    /// A program writes to a file, and its times stay as they were.
+    AWriteLeavesTheTimes => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// The times come when a write is over. So somebody who looks at a long one sees a file that grows and that nobody has written to.
+    TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// A write, or a cut, asks the clock and waits for the file's turn then. Whoever was faster has a later time, and the file's goes backwards.
+    TheTimeIsFromBeforeTheTurn => ["carrick-ladder bytes::whoever_is_later_brings_a_later_time" says "the time of whoever came last"];
+    /// A file gets longer than whoever writes to it may make it.
+    AWriteForgetsItsEnd => ["carrick-ladder bytes::what_cant_be_written" says "up to the end that it may have"];
+    /// A limit that isn't a whole number of pages gives less than somebody asked for.
+    ALimitIsRoundedDown => ["carrick-ladder bytes::a_limit_ends_with_a_page" says "more than one page"];
+    /// `statfs` doesn't count what the files of other trees have taken.
+    OtherFilesTakeNothing => ["carrick-ladder bytes::what_others_have_isnt_free" says "the other tree has all that files may have"];
+    /// `statfs` doesn't count what programs have taken.
+    OtherMemoryTakesNothing => ["carrick-ladder bytes::what_others_have_isnt_free" says "nobody has more than a few pages"];
+    /// Whoever asks before a change hears that no program has the file mapped, and one has.
+    ALookSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look sees"];
+    /// The same for whoever makes it shorter.
+    ACutSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look at a cut sees"];
+    /// The host brings what lies behind a file in its image, and nobody has asked for it.
+    AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
+    /// Somebody copies from a file's end on. Nothing comes, and the other file has a new time.
+    ACopyOfNothingSetsTheTimes => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "the time after a copy of nothing"];
+    /// A copy takes the same bytes of the other file for each page.
+    ACopyReadsOnePlace => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "up to the end"];
+    /// The file that is copied can't be read, and whoever copies it hears that it's empty.
+    ADamagedFileIsAnEmptyOne => ["carrick-ladder shelf::a_copy_hears_of_damage" says "nothing of it can be read"];
+    /// The same for what has no bytes at all.
+    AFolderIsCopiedAsAnEmptyFile => ["carrick-ladder bytes::a_copy_says_which_file_is_at_fault" says "a folder has no bytes"];
+    /// Somebody copies a file of an image, and the host hears of no page before it's touched.
+    ACopyTellsTheHostNothing => ["carrick-ladder objects::soon::a_copy_says_what_it_will_read" says "the stretches of a copy"];
+    /// A look sees every file empty.
+    ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
     /// `statfs` says that a whole limit is free, also if the machine hasn't as much.

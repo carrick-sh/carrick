@@ -6,6 +6,7 @@ use crate::{
     args::not_copied,
     arguments,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
+    devices::MemDevice,
     files,
     linux::{Early, LinuxThread},
     load::Steps,
@@ -19,8 +20,8 @@ use carrick_arch::Arch;
 use carrick_files::{Data, FileEnd, Kind, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
-    OpenFlags, Owner, Position, RelativeTo,
+    Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, How, Make, OpenFlag, OpenFlags, Owner,
+    Position, RelativeTo,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::{Locked, Mutex};
@@ -255,23 +256,22 @@ fn at_the_end<C: Cpu>(
         Kind::File | Kind::Folder | Kind::Special => Ok(kind),
     }
 }
-/// `/dev/null` in an image is the same as everybody's. Nobody has written another device yet, or a named pipe. "No such
-/// device" (ENXIO) is what open(2) has for that, but Docker has the usual ones, so it's counted.
+/// `/dev/null` in an image is the same as everybody's, and so are its like. Nobody has written another device yet, or a named pipe. "No such
+/// device" (ENXIO) is what open(2) has for that, but Docker has a few more, so it's counted.
 fn special<S: Sys, C: Cpu>(
     There { place, attr }: There<S>,
     flags: OpenFlags<C>,
 ) -> Result<What<S>, Early> {
     let owner = attr.owner.read::<Owner>();
-    let is_null = owner.is == Device::NULL && owner.mode == owner.mode.of_a(FileKind::Characters);
-    if !is_null {
+    let Some(device) = MemDevice::of(&owner) else {
         S::count(Count::UnknownCall);
         return Err(Errno::ENXIO.into());
-    }
+    };
     // It can't do without the page cache.
     if flags.has(OpenFlag::DIRECT) {
         return Err(Errno::EINVAL.into());
     }
-    Ok(What::Null(Some(place)))
+    Ok(What::Device(device, Some(place)))
 }
 /// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
 /// call, nobody ever hears of again.
@@ -453,7 +453,7 @@ fn itself<S: Sys>(
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.what() {
         What::Place(place) => Ok(place.clone()),
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)

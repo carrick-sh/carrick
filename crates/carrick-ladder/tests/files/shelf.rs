@@ -1,15 +1,15 @@
 //! A small tree that can be written, for what [`Tree`] promises to a personality: the look, its notes, the number of an entry, and a file that
 //! lives until its last user has gone. The tree in memory is another one, and comes with its own tests.
-use super::{WRITE, at as path, in_the_kernel, packed, range, root_of};
+use super::{ABOUT, WRITE, at as path, here, in_the_kernel, packed, range, root_of};
 use carrick_arch::{PAGE, Pages, UserVa, VaRange};
 use carrick_files::{
-    Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, EntryNr, FileEnd, FileId,
-    Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
+    Asker, Asks, Attr, Can, Change, ChangeEnd, CopyEnd, Custody, Data, Each, EntryNr, FileEnd,
+    FileId, Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
-    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused,
-    Removes, RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes,
-    TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt,
-    WriteEnd, WriteTo, Written,
+    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, Part, ReadEnd,
+    Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps,
+    SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which,
+    Whose, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -115,6 +115,8 @@ impl Pooled for Shelf {
 /// A change that meets another one: [`Tree::change`] does it before its own hold, once. Each test has a process of its own, and so has this.
 static MEETS: Mutex<Option<OtherChange>> = Mutex::new(None);
 type OtherChange = fn(&Shelf, &mut At<'_, PositionL>, &Asker<'_, Fake>, &Which);
+/// From this place on, nobody can read a file.
+static IS_DAMAGED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 static SHELVES: Pool<Shelf> = Pool::new::<Fake>();
 static RECORDS: Pool<Record> = Pool::new::<Fake>();
 
@@ -339,13 +341,16 @@ impl Tree<Fake> for Shelf {
     }
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, Fake>,
         of: &Which,
         from: u64,
         to: &mut dyn Takes<Fake>,
         _: Until,
     ) -> Result<usize, ReadEnd> {
+        if from >= IS_DAMAGED_FROM.load(Relaxed) {
+            return Err(FileEnd::Damaged.into());
+        }
         let bytes = record(of).bytes.with(at, |Contents(bytes), _| {
             let behind = bytes.iter().skip(from as usize);
             behind.take(to.left()).copied().collect::<Vec<_>>()
@@ -642,10 +647,10 @@ impl Tree<Fake> for Shelf {
     }
     fn write(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
-        to: WriteTo,
+        to: WriteTo<'_>,
         from: &mut dyn Gives<Fake>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
@@ -682,7 +687,7 @@ impl Tree<Fake> for Shelf {
                     Ok(()) => {}
                 }
             }
-            self.names.with(at, |_, _| it.stamps(to.times));
+            self.names.with(at, |_, _| it.stamps((to.times)()));
             Ok(Written {
                 end: (first + done) as u64,
                 count: done,
@@ -692,10 +697,10 @@ impl Tree<Fake> for Shelf {
     }
     fn cut(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
-        (to, times): (u64, NewTimes),
+        (to, times): (u64, &SaysTimes<'_>),
         until: Until,
         look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {
@@ -709,7 +714,7 @@ impl Tree<Fake> for Shelf {
                 it.len.store(to, Relaxed);
                 Ok::<_, Refused>(())
             })?;
-            self.names.with(at, |_, _| it.stamps(times));
+            self.names.with(at, |_, _| it.stamps(times()));
             Ok(())
         });
         end.map_err(FileEnd::Ended)?
@@ -932,6 +937,48 @@ fn a_file_ends_with_its_last_user() {
     })
 }
 
+/// A copy of a file with a page that nobody can read has what was before it. If that is nothing, whoever copies hears why.
+#[test]
+fn a_copy_hears_of_damage() {
+    in_the_kernel("shelf::a_copy_hears_of_damage", |cx| {
+        let text = vec![b'a'; 3 * PAGE];
+        let image = root_of(&packed(|packer| {
+            (packer.file(&path("/file"), ABOUT, here(&text))).expect("a new name")
+        }));
+        let old = cx.go(&image, "file");
+        let root = new_shelf(cx.at, 9107);
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let Ok(Made::New(one)) = root.make(cx.at, by, file(b"one"), until, &mut may) else {
+            panic!("the name was free")
+        };
+        let trees = super::memory::grows(cx, super::memory::NO_LIMIT);
+        let other = cx.file(&trees.expect("there is memory"), "other");
+        let by = &Asker::nobody(cx.me);
+        let mut copies = |from: &Node<Fake>, to: &Node<Fake>| {
+            let to_write = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let from = Part {
+                file: from,
+                at: 0,
+                len: text.len(),
+            };
+            let end = to.copies(cx.at, by, to_write, from, until);
+            end.map(|written| written.count)
+        };
+        assert_eq!(copies(&old, &one).expect("there is memory"), text.len());
+        IS_DAMAGED_FROM.store(PAGE as u64, Relaxed);
+        let done = copies(&one, &other).expect("the first page can be read");
+        assert_eq!(done, PAGE, "what is before the damage");
+        IS_DAMAGED_FROM.store(0, Relaxed);
+        let end = copies(&one, &other);
+        let is_noticed = matches!(end, Err(CopyEnd::Source(FileEnd::Damaged)));
+        assert!(is_noticed, "nothing of it can be read: {end:?}");
+    })
+}
+
 #[test]
 fn a_file_stays_in_its_tree() {
     in_the_kernel("shelf::a_file_stays_in_its_tree", |cx| {
@@ -946,7 +993,7 @@ fn a_file_stays_in_its_tree() {
             "it's in another tree: {end:?}"
         );
         // A tree that nobody can write says so before anybody looks.
-        let image = packed(|p| p.folder(&path("/dir"), super::ABOUT).expect("new"));
+        let image = packed(|p| p.folder(&path("/dir"), ABOUT).expect("new"));
         let never = &mut |_: &mut At<'_, TreeL>, _: Seen<'_>| panic!("nobody looks");
         let end = root_of(&image).make(cx.at, by, file(b"one"), until, never);
         assert!(matches!(end, Err(ChangeEnd::ReadOnly)));
@@ -1254,7 +1301,7 @@ fn a_write_has_a_turn_and_a_cut_has_a_look() {
             let to = WriteTo {
                 at: to,
                 most: 240,
-                times: time,
+                times: &|| time,
             };
             one.write(at, by, to, &mut from, until)
         };
@@ -1290,12 +1337,13 @@ fn a_write_has_a_turn_and_a_cut_has_a_look() {
             assert_eq!((seen.from, seen.to), (240, 3));
             Err(Refused)
         };
-        let end = one.cut(cx.at, by, (3, none), until, refuses);
+        let end = one.cut(cx.at, by, (3, &|| none), until, refuses);
         assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
         holds(cx.at, &should);
         let may = &mut |_: &mut At<'_, PagesL>, _: SeenCut| Ok(());
         for (to, should) in [(3, &text[..3]), (5, &[1, 2, 3, 0, 0])] {
-            one.cut(cx.at, by, (to, none), until, may).expect("it may");
+            one.cut(cx.at, by, (to, &|| none), until, may)
+                .expect("it may");
             holds(cx.at, should);
         }
         one.sync(cx.at, by, SyncLevel::Data, until)

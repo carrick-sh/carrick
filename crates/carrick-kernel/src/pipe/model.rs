@@ -42,6 +42,8 @@ enum Shape {
     SleepsWithTheFile,
     /// Ours, but whoever empties the pipe into a file asks for the file's turn before it has seen that there is something.
     AsksTheFileFirst,
+    /// Ours, but it keeps its place in the line of readers while it waits for the file's turn.
+    WaitsForTheFileInLine,
     /// Ours, but what goes into a file has left the pipe before the file has room for it.
     LeavesTooEarly,
     /// Ours, but whoever has filled pages and finds no room for them forgets them, and goes on behind them in its file.
@@ -328,6 +330,7 @@ impl Pipe {
             | Shape::PollsInLine
             | Shape::SleepsWithTheFile
             | Shape::AsksTheFileFirst
+            | Shape::WaitsForTheFileInLine
             | Shape::LeavesTooEarly
             | Shape::ForgetsItsPages => self.there,
         }
@@ -374,8 +377,15 @@ impl Pipe {
                 next.found_nothing(who, waits);
                 return Some(next);
             }
-            next.file.turn = Some(who);
-            return self.file.turn.is_none().then_some(next);
+            // Others in the line don't wait for the file.
+            let keeps_its_place = shape == Shape::WaitsForTheFileInLine && program.front;
+            (next.file.turn, next.programs[who].front) = (Some(who), keeps_its_place);
+            if self.file.turn.is_some() {
+                let leaves = program.front && !keeps_its_place;
+                next.file.turn = self.file.turn;
+                return leaves.then_some(next);
+            }
+            return Some(next);
         }
         let two = matches!(shape, Shape::TwoTurns | Shape::HandedOver);
         let turn = if two { side } else { 0 };
@@ -719,6 +729,7 @@ fn ends(shape: Shape, start: &Pipe) -> BTreeSet<End> {
             | Shape::PollsInLine
             | Shape::SleepsWithTheFile
             | Shape::AsksTheFileFirst
+            | Shape::WaitsForTheFileInLine
             | Shape::LeavesTooEarly
             | Shape::ForgetsItsPages => Some(Step::Lines),
             Shape::LooksAfterABreath => Some(Step::Begins),
@@ -924,6 +935,21 @@ fn other_shapes_with_a_file_are_found_out() {
     assert!(start.step(0, Shape::AsksTheFileFirst).is_none());
     let next = start.step(0, Shape::OneTurn).expect("it has an answer");
     assert_eq!(next.programs[0].said, [(0, Err(No::Again))]);
+    // Two sleep at the pipe, and the first one wants the bytes for the file. They come, and somebody writes to the file for long.
+    let mut start = Pipe::new(1, &[&[into], &[read(1)], &[WriteTheFile { n: 2 }]]);
+    (start.file.turn, start.programs[0].front) = (Some(2), true);
+    (start.programs[0].step, start.programs[1].step) = (Step::Sleeps, Step::Lines);
+    let next = |pipe: &Pipe, who: usize, shape: Shape| pipe.step(who, shape);
+    for (shape, goes_on) in [
+        (Shape::WaitsForTheFileInLine, false),
+        (Shape::OneTurn, true),
+    ] {
+        let mut pipe = next(&start, 0, shape).expect("there is a byte");
+        while let Some(more) = next(&pipe, 0, shape) {
+            pipe = more
+        }
+        assert_eq!(next(&pipe, 1, shape).is_some(), goes_on, "the next in line")
+    }
     // The file is full.
     let start = Pipe::new(1, &[&[into]]).file_has_room(0);
     let loses = wrong(Shape::LeavesTooEarly, &start);
