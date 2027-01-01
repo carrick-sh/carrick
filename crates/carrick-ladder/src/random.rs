@@ -25,7 +25,11 @@ use std::{collections::BTreeMap, fmt};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
+    path::PathBuf,
     process::Stdio as OsStdio,
     sync::{Arc, mpsc},
     thread,
@@ -1702,10 +1706,33 @@ unsafe extern "C" {
     fn setrlimit(resource: i32, rlim: *const OsRlimit) -> i32;
 }
 
+/// A pipe of a process, as `/proc` calls it. Both of its ends have the same name.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub struct PipeName(PathBuf);
+#[cfg(target_os = "linux")]
+impl PipeName {
+    /// # Errors
+    /// If `/proc` isn't there.
+    pub fn of(end: &impl AsRawFd) -> std::io::Result<PipeName> {
+        fs::read_link(format!("/proc/self/fd/{}", end.as_raw_fd())).map(PipeName)
+    }
+    /// Is it still what this process reads its input from?
+    fn is_the_input_of(&self, pid: u32) -> bool {
+        fs::read_link(format!("/proc/{pid}/fd/0")).is_ok_and(|its| its == self.0)
+    }
+}
+
 /// Returns true when the native Linux `play` process (`pid`) is sleeping in a blocking
 /// internal pipe/poll syscall with 1 thread and 0 children, so nobody can ever wake it.
+///
+/// **Whoever still has its `input` open reads that, and it does end.** We have let go of the other end, but another thread of ours may start a
+/// program just then. That has a copy of our end, until it becomes the program. `play` closes its input before the first step.
 #[cfg(target_os = "linux")]
-fn linux_pid_is_blocked_forever(pid: u32) -> bool {
+pub fn linux_pid_is_blocked_forever(pid: u32, input: &PipeName) -> bool {
+    if input.is_the_input_of(pid) && !wrong!(TheInputNeverEnds) {
+        return false;
+    }
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
@@ -1753,7 +1780,7 @@ fn linux_pid_is_blocked_forever(pid: u32) -> bool {
         const SYS_PPOLL: i64 = 271;
         match nr {
             SYS_POLL | SYS_PPOLL => true,
-            // `stdin` is closed before the wait loop begins, so fd 0 can only be a pipe fd here.
+            // Its input is closed, so fd 0 can only be a pipe of a step.
             SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != TRACE_FD,
             _ => false,
         }
@@ -1879,9 +1906,11 @@ impl PlayRunner {
             .map_err(|e| format!("spawn native play failed: {e}"))?;
         let pid = child.id();
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input);
-        }
+        let mut stdin =
+            (child.stdin.take()).ok_or_else(|| "native play stdin missing".to_owned())?;
+        let its_input = PipeName::of(&stdin).map_err(|e| format!("which pipe it reads: {e}"))?;
+        let _ = stdin.write_all(input);
+        drop(stdin);
         let mut stdout_pipe = child
             .stdout
             .take()
@@ -1913,7 +1942,7 @@ impl PlayRunner {
                     stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
                 });
             }
-            if linux_pid_is_blocked_forever(pid) {
+            if linux_pid_is_blocked_forever(pid, &its_input) {
                 let _ = child.kill();
                 let _ = child.wait();
                 let stdout_bytes = reader

@@ -652,6 +652,34 @@ fn fixed_seeds_match_linux() {
     }
 }
 
+/// A program sleeps in a read of its input, whose other end somebody has open: here it's this test, and else a program that another thread is just
+/// starting. That isn't forever. A read of any other pipe would be.
+#[cfg(target_os = "linux")]
+#[test]
+fn whoever_reads_their_input_doesnt_wait_forever() {
+    use carrick_ladder::random::{PipeName, linux_pid_is_blocked_forever};
+    use std::process::{Command, Stdio};
+
+    let mut reads = Command::new("sh");
+    let mut reads = (reads.args(["-c", "read line"]).stdin(Stdio::piped()))
+        .spawn()
+        .expect("a shell");
+    let its_end = reads.stdin.take().expect("a pipe");
+    let input = PipeName::of(&its_end).expect("its name");
+    let (another, _) = std::io::pipe().expect("a pipe");
+    let another = PipeName::of(&another).expect("its name");
+    assert_ne!(input, another);
+    // It gets there, as nobody writes.
+    while !linux_pid_is_blocked_forever(reads.id(), &another) {
+        std::thread::yield_now()
+    }
+    let forever = linux_pid_is_blocked_forever(reads.id(), &input);
+    drop(its_end);
+    let end = reads.wait().expect("its end");
+    assert!(!forever, "its input can still end");
+    assert_eq!(end.code(), Some(1), "`read` found the end");
+}
+
 /// What a night's log has. Each test makes its own key.
 #[cfg(target_os = "linux")]
 mod night {
@@ -709,8 +737,11 @@ mod night {
         let secret = openssl(&["base64", "-d", "-A"], base64.as_bytes());
         let opens = [&["pkeyutl", "-decrypt", "-inkey", &ours][..], &PADDING].concat();
         assert_eq!(openssl(&opens, &secret), first.to_string().as_bytes());
-        let (another, _) = first_number(public.as_ref()).expect("it's encrypted");
-        assert_ne!(first, another, "each night has its own");
+        // Each night has its own, out of all 64 bits. Chance leaves one of them out in less than one of 10^9 such tests.
+        let draws = [(); 40].map(|()| first_number(public.as_ref()).expect("it's encrypted").0);
+        let ever = draws.iter().fold(0, |all, draw| all | draw);
+        let always = draws.iter().fold(u64::MAX, |all, draw| all & draw);
+        assert_eq!((ever, always), (u64::MAX, 0), "bits that never change");
     }
     /// The key that the night uses is one.
     #[test]
