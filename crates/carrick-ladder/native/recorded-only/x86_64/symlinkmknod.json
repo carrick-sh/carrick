@@ -1,0 +1,45 @@
+{
+  "program": "symlinkmknod",
+  "arch": "x86_64",
+  "program_sha256": "d76f3440d13b5ccf62d3ea9ba3a11fd02b20268b47ee931d116ce7ca1a52bf55",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 59,
+  "stdout_sha256": "fcaf3c6a437b9b73bd1a3994c44b33a843ce53af6debb72b173b122fcfe7953a",
+  "stdout": "same=true mode=10644\nthe_link_itself_eexist=true\ngone=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8a6ae14643ebae7271091f5fa6f663386c943899541a8f3dc9644fdb4ab2e191",
+    "noticed": [
+      1,
+      6,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      87,
+      88,
+      133,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      95,
+      131,
+      218
+    ]
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "program": "symlinkfollow",
+  "arch": "aarch64",
+  "program_sha256": "5477035c2ef4df915d72abe3a55a2093a84f497cf249a99f2336bc45dd897d86",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 203,
+  "stdout_sha256": "c29c37d5980d9f44be062f3c8bb8895fd76b0618fd2fa6c067aeb7e057595e45",
+  "stdout": "dangling_lstat_islnk=true\ndangling_stat_enoent=true\nsymlink_follow_target_mode=100640\ncreate_trailing_slash_eisdir=true\ncreate_trailing_slash_there=21\nnothing_was_made=true\nfifo_samestat=true mode=10600\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cbfb281908ea0ebe06e4f200f57171a413c66ed1db38b63c7671d29ff8717e7d",
+    "noticed": [
+      33,
+      35,
+      36,
+      56,
+      57,
+      64,
+      73,
+      79,
+      80,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      166,
+      214,
+      215
+    ]
+  }
+}

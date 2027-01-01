@@ -806,6 +806,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
   *Why:* It's the same on every host, and in each run.
 
+- **A list of a folder in memory in which names change,** as soon as programs can write files (#5819).
+  Each file that nobody touches meanwhile will come exactly once. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+  *Why:* Nobody can want the other.
+
+- **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
+  A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
+  *Why:* A file has one content.
+
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
   *Why:* An image has only that one. So a program finds the same in each run.

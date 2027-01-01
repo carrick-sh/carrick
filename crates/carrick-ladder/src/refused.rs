@@ -266,6 +266,11 @@ pub const EPOLL_PWAIT: Miss = Miss {
     },
     why: "epoll_pwait: the C library then takes the older `epoll_wait`, which arm64 doesn't have",
 };
+pub const UMASK: Miss = Miss {
+    name: "umask",
+    call: both(95, 166),
+    why: "umask: the usual mask stays then, and each mode that is printed is the same with that",
+};
 pub const EVENTFD2: Miss = Miss {
     name: "eventfd2",
     call: Number {
