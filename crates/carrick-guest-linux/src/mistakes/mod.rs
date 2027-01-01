@@ -13,6 +13,7 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+mod file_locks;
 mod file_systems;
 mod files;
 mod folders;
@@ -22,6 +23,7 @@ mod linux;
 mod load;
 mod machine;
 mod memory;
+mod mounting;
 mod node;
 mod open;
 mod paths;
@@ -59,6 +61,7 @@ carrick_wire::mistakes_of!(
     exec,
     family,
     farewell,
+    file_locks,
     file_systems,
     files,
     folders,
@@ -68,6 +71,7 @@ carrick_wire::mistakes_of!(
     load,
     machine,
     memory,
+    mounting,
     node,
     open,
     paths,

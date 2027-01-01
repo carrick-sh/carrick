@@ -10,14 +10,14 @@ use crate::{
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{Host, Step},
+    fake_cpu::{FakeCpu, Host, Step},
     hosted::{
         self, File, LinuxLaunch, ROOM, Slow, launch_linux_in, linux_files, only_one_is_at, stop,
     },
 };
 use carrick_linux::{About, Contents, Device, Packer, Special, TreePath};
 use carrick_linux_abi::{EntryHead, Errno, Features, Gid, Inode, Mode, StatX86, Uid, x86_64::*};
-use carrick_wire::{CpuId, Cursor, News, WallTime, bytes_of};
+use carrick_wire::{CpuId, Cursor, News, Ticks, WallTime, bytes_of};
 use core::{iter, mem};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -382,6 +382,8 @@ fn a_seek_in_the_middle_waits_for_the_copy() {
 ///
 /// Nothing else can wake the child, for the clock stands. An interrupt of the host may take the parent's CPU at any time before its list, and
 /// one does (#5638).
+///
+/// The child may have to wait for a page of its program before it sleeps. So the parent sleeps too, for less, and the test wakes it only once both do.
 #[test]
 fn a_seek_in_the_pause_ends_a_list() {
     alone("folders::tests::a_seek_in_the_pause_ends_a_list", || {
@@ -406,9 +408,11 @@ fn a_child_seeks_back(when: When) {
     let image = tree((0..600).map(|n| format!("{n}")));
     let mut texts = Texts::default();
     let (path, gate) = (texts.at("/all"), DATA + 1024);
-    // A millisecond: no seconds, and so many nanoseconds.
+    // Half a millisecond for the parent, and four for the child: no seconds, and so many nanoseconds.
+    let less = DATA + texts.0.len() as u32;
+    texts.0.extend(bytes_of(&[0, 500_000_u64]));
     let a_while = DATA + texts.0.len() as u32;
-    texts.0.extend(bytes_of(&[0, 1_000_000_u64]));
+    texts.0.extend(bytes_of(&[0, 4_000_000_u64]));
     let to = DATA + PAGE as u32;
     // The child comes here once it has gone back.
     let behind = gate + 8;
@@ -417,7 +421,7 @@ fn a_child_seeks_back(when: When) {
         When::InTheCopy => (vec![stop_here], vec![]),
         When::InThePause => (
             vec![call(SYS_NANOSLEEP, [a_while, 0])],
-            vec![call(SYS_SCHED_YIELD, []), stop_here],
+            vec![call(SYS_NANOSLEEP, [less, 0]), stop_here],
         ),
     };
     let back = [call(SYS_LSEEK, [FOLDER, 0, SET]), Step::Load(behind.into())];
@@ -460,15 +464,18 @@ fn a_child_seeks_back(when: When) {
             host.let_go(second.into())
         }
         When::InThePause => {
+            // Both sleep, and only the parent's time has come.
+            assert_eq!(host.held(), [], "the parent sleeps first");
+            host.time_passes(Ticks(FakeCpu::HZ / 1000));
+            assert_eq!(host.ring_due(), 1, "the parent's time");
+            slow.serve(&mut host, |_, _| ());
             // The child sleeps, and the parent is about to list.
             only_one_is_at(&host, gate.into());
             host.interrupts_for_nothing(CpuId(0));
             host.let_go(gate.into());
             slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, to.into());
-            host.time_passes(carrick_wire::Ticks(
-                3 * carrick_ladder::fake_cpu::FakeCpu::HZ / 1000,
-            ));
+            host.time_passes(Ticks(5 * FakeCpu::HZ / 1000));
             host.let_go(to.into())
         }
     }
@@ -1145,7 +1152,6 @@ fn dots_at_mount_top_stay_in_the_mount() {
         AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
         Trouble, run,
     };
-    use carrick_ladder::fake_cpu::FakeCpu;
     use carrick_linux_abi::{FileSystemKind, LINUX, Position};
     use carrick_mem::{Bytes, ImageBytes, Pool, Pooled, Ref};
     use carrick_sync::{Alerts, At, Drain, Top};
