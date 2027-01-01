@@ -148,6 +148,12 @@
   "cloneexithandled": {
     "note": "Brought in by #5716 (`cloneexithandled`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
   },
+  "clonefilesexec": {
+    "note": "Brought in by #5856 (`clonefilesexec`, `std-slice6-files-4`, `Due::With(Slice(6))`)."
+  },
+  "clonefileshare": {
+    "note": "Brought in by #5856 (`clonefileshare`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "cluster10errno": {
     "note": "Brought in by #5843 (`cluster10errno`, `std-slice6-files`, `Due::With(Slice(6))`)."
   },
@@ -304,11 +310,20 @@
     "action": "leave",
     "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
   },
+  "futexshare": {
+    "note": "Brought in by #5856 (`futexshare`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
+  "futexsharedalias": {
+    "note": "Brought in by #5856 (`futexsharedalias`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "futexsharedto": {
     "note": "Brought in by #5855 (`futexsharedto`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "futexwaiterstates": {
     "note": "Brought in by #5716 (`futexwaiterstates`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
+  },
+  "futexwakecount": {
+    "note": "Brought in by #5856 (`futexwakecount`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "futexwakeexact": {
     "action": "leave",
@@ -338,6 +353,9 @@
     ],
     "category": "peer",
     "note": "Aborts (-11 as PID 1) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener."
+  },
+  "hostreadunmap": {
+    "note": "Brought in by #5856 (`hostreadunmap`, `std-slice6-files-4`, `Due::With(Slice(6))`)."
   },
   "inzonetcp": {
     "slice": "8",
@@ -389,6 +407,12 @@
     "action": "leave",
     "note": "Written anew from the manual pages: `sysinfo` in `crates/carrick-ladder/programs`."
   },
+  "ltpcheckpoint": {
+    "note": "Brought in by #5856 (`ltpcheckpoint`, `std-slice6-files-4`, `Due::With(Slice(6))`)."
+  },
+  "ltpcheckpointexec": {
+    "note": "Brought in by #5856 (`ltpcheckpointexec`, `std-slice6-files-4`, `Due::With(Slice(6))`)."
+  },
   "mailboxregs": {
     "slice": "2",
     "needs": [
@@ -410,6 +434,12 @@
   "memfdsealmatrix": {
     "slice": "later",
     "note": "Left slice 6 (owner, 31 December 2026): memfd sealing (F_ADD_SEALS/F_GET_SEALS) is deferred (#5825)."
+  },
+  "memfdsharedcoherence": {
+    "note": "Brought in by #5856 (`memfdsharedcoherence`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
+  "memflagmatrix": {
+    "note": "Brought in by #5856 (`memflagmatrix`, `std-slice6-files-4`, `Due::With(Slice(6))`)."
   },
   "memmap": {
     "note": "Brought in by #5843 (`memmap`, `std-slice6-files`, `Due::With(Slice(6))`)."
@@ -438,8 +468,14 @@
   "mmapfileforkwriteback": {
     "note": "Brought in by #5855 (`mmapfileforkwriteback`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
+  "mmapfileshare_mt": {
+    "note": "Brought in by #5856 (`mmapfileshare_mt`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "mmapmunmap": {
     "note": "Brought in by #5855 (`mmapmunmap`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapprivatefiletrack": {
+    "note": "Brought in by #5856 (`mmapprivatefiletrack`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "mmapprivfile": {
     "note": "Brought in by #5843 (`mmapprivfile`, `std-slice6-files`, `Due::With(Slice(6))`)."
@@ -548,6 +584,9 @@
   "openexcldir": {
     "note": "Brought in by #5855 (`openexcldir`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
+  "otmpfileforkexec": {
+    "note": "Brought in by #5856 (`otmpfileforkexec`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "packetv3state": {
     "slice": "later",
     "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query."
@@ -559,6 +598,9 @@
     "slice": "6",
     "category": "linux",
     "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown (its Statx struct is 240 bytes, 16 bytes short of Linux's 256-byte struct statx); strace hits the 20 s limit on the repeated SIGSEGV as PID 1."
+  },
+  "pathnonutf8": {
+    "note": "Brought in by #5856 (`pathnonutf8`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "pauseeintr": {
     "note": "Covered on main on x86-64 (`pause` is x86-64 only) by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cuts-pause` (`cuts.rs`)."
@@ -595,6 +637,9 @@
   "pidnsinitreap": {
     "slice": "4",
     "note": "Calls libc::nanosleep (slice 4) in its poll loop while waiting for getppid()==1 whenever the grandchild runs before its parent exits; skipped only when the parent exits first."
+  },
+  "pipeextra": {
+    "note": "Brought in by #5856 (`pipeextra`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "pipemass": {
     "slice": "8",
@@ -650,6 +695,9 @@
   "procstat": {
     "note": "Covered on main by `proc_stat` (`proc_stat.rs`)."
   },
+  "protnonesyscall": {
+    "note": "Brought in by #5856 (`protnonesyscall`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "ptraceattach": {
     "slice": "later",
     "note": "Uses ptrace, which no slice brings. It passes, because root in a container has no CAP_SYS_PTRACE."
@@ -688,6 +736,9 @@
     "action": "leave",
     "note": "Written anew from the manual pages: `robust_list` in `crates/carrick-ladder/programs`."
   },
+  "roreadwrite": {
+    "note": "Brought in by #5856 (`roreadwrite`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "rtsigqueueinfo": {
     "note": "Covered on main by `rt_sigqueueinfo` and `rt_sigqueueinfo-queue` (`rt_sigqueueinfo.rs`)."
   },
@@ -708,6 +759,9 @@
   },
   "seekholedata": {
     "note": "Brought in by #5855 (`seekholedata`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "seekholemap": {
+    "note": "Brought in by #5856 (`seekholemap`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "selectnfds": {
     "note": "Covered on main by `select` and `select-old` (`select.rs`)."
@@ -750,6 +804,9 @@
   "sigbadstack": {
     "note": "Covered on main by `sigframe` (`sigframe.rs`) and `sigaltstack-handler` (`sigaltstack.rs`)."
   },
+  "siglongjmpaltstack": {
+    "note": "Brought in by #5856 (`siglongjmpaltstack`, `std-slice6-files-4`, `Due::With(Slice(6))`)."
+  },
   "signals": {
     "called": "signalcalls",
     "note": "The old carrick calls it `signals`. Slice 2 has a new one with that name."
@@ -791,6 +848,9 @@
     "slice": "later",
     "note": "Uses shmget/shmat/shmdt/shmctl (already later) alongside remap_file_pages."
   },
+  "telemetrymap": {
+    "note": "Brought in by #5856 (`telemetrymap`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
   "tgsigqueue": {
     "note": "Covered on main by `rt_sigqueueinfo` and `rt_sigqueueinfo-queue` (`rt_sigqueueinfo.rs`)."
   },
@@ -807,6 +867,12 @@
       "aarch64"
     ],
     "note": "AArch64-only probe spawning threads (slice 4) and reading TPIDR_EL0 via mrs; build fails on x86-64."
+  },
+  "tmpfileatime": {
+    "note": "Brought in by #5856 (`tmpfileatime`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
+  "tmpfilewrite": {
+    "note": "Brought in by #5856 (`tmpfilewrite`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "tty0state": {
     "slice": "later",
@@ -829,6 +895,12 @@
     ],
     "category": "peer",
     "note": "Times out waiting for UDP datagrams from an external udp_published_client peer."
+  },
+  "unicodenorm": {
+    "note": "Brought in by #5856 (`unicodenorm`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
+  },
+  "unlinkatbindmount": {
+    "note": "Brought in by #5856 (`unlinkatbindmount`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "vdsogtod": {
     "slice": "later",
@@ -862,6 +934,9 @@
   "windowcoherence": {
     "slice": "5",
     "note": "Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc."
+  },
+  "writeseek": {
+    "note": "Brought in by #5856 (`writeseek`, `std-slice6-files-3`, `Due::With(Slice(6))`)."
   },
   "xsignal": {
     "note": "Covered on main by `who_sent` (`who_sent.rs`, child sends `SIGUSR1` to parent) and `cuts-masks` (`cuts.rs`)."
