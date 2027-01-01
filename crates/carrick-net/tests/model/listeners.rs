@@ -13,23 +13,34 @@
 //! **A listener leaves the table of ports first, and is over after that.** So whoever finds that it's over looks in the table once more, and doesn't find
 //! the same one again.
 //!
-//! **The claim on the port is what ends a listener.** Whoever takes it out ends it, and there is only one.
+//! **Whoever takes the listener out of its socket ends it,** and there is only one.
 //!
-//! What this leaves out: the bytes, and what a close does with those that nobody has read. Who waits with an operation and without a thread. A listener that
-//! stops and begins again. A connect that searches for a port of its own. What counts for whom, and memory that runs out. A close from a place that can't
-//! pause: here whoever ends a listener goes on with the rest itself.
+//! **Its end can't pause, because a close can't.** So it does the first part, and its thread has the rest: [`NextPart`]. That is how a pipe's end goes, and
+//! the kernel finishes it before the thread's next long sleep, and before its call goes back.
+//!
+//! **A socket that begins again gets a new listener.** Nobody from before is in there. Its queue counts on from what the face says, or the face would take
+//! each word for an old one.
+//!
+//! **One hold of its face decides what a socket becomes.** Of two connects, or a connect and a `listen`, one hears that it's too late.
+//!
+//! **An end that was never let in goes in silence,** on both sides. The client's socket may be in its next connect by then.
+//!
+//! What this leaves out: the bytes, and what a close does with those that nobody has read. Who waits with an operation and without a thread. A connect that
+//! searches for a port of its own. What counts for whom, and memory that runs out. The close of a connection from a place that can't pause.
 use super::{
-    ports::{self, Network},
+    ports::{self, Lets, Network},
     wrong,
 };
 use carrick_kernel::lookout::{There, Times};
 use carrick_mem::{Map, Pool, Pooled, Ref, Sys, TakeError, Vacant};
 use carrick_net::{Ours, Port};
 use carrick_sync::{
-    At, ChangeL, Current, Drain, Ended, Gate, InRounds, Law, Level, Locked, MayAllocate,
-    MayWaitForever, Mutex, ObjectL, OnlyLooks, PositionL, Rounds, State, Until, Watch,
+    At, ChangeL, Current, Drain, Ended, Errand, Gate, InRounds, Keep, Law, Level, Locked,
+    MayAllocate, MayWaitForever, Mutex, NameL, NextPart, ObjectL, OnlyLooks, PositionL, Round,
+    Rounds, State, Until, Watch,
 };
-use std::num::NonZeroU32;
+use loom::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::{mem::offset_of, num::NonZeroU32, ptr::NonNull};
 
 /// A client's number. Whoever came later has a higher one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -70,6 +81,8 @@ pub struct Shows {
     pub came: Times,
     /// How often there was news for whoever wants to send: it's connected, or that will never be.
     pub room: Times,
+    /// Nobody has this socket any more.
+    pub has_gone: bool,
     /// Of a listener: which change of its queue this is from.
     pub as_of: Change,
 }
@@ -106,6 +119,43 @@ impl InRounds for Shows {
     const A_PORTION: usize = 1;
 }
 impl OnlyLooks for Shows {}
+impl Shows {
+    /// It isn't connected, and the socket may try once more.
+    fn is_not_in(&mut self, phase: Phase) {
+        self.phase = phase;
+        if !wrong!(ARefusalIsNoNews) {
+            self.came.once_more();
+            self.room.once_more()
+        }
+    }
+    /// The other side has gone. What has happened first stays. Nobody may have told it yet that it was in, so this says it too.
+    fn is_over(&mut self, how: Direction) {
+        if self.phase == Phase::Connecting && !wrong!(ABreakDoesntSayItWasIn) {
+            self.phase = Phase::Connected
+        }
+        if self.comes == Direction::Open {
+            self.comes = how;
+            if !wrong!(ABreakIsNoNews) {
+                self.came.once_more();
+                self.room.once_more()
+            }
+        }
+    }
+    /// What the queue has left, if nothing newer stands here.
+    fn hears(&mut self, leaves: Leaves) {
+        if self.as_of > leaves.change && !wrong!(AnOlderQueueIsShown) {
+            return;
+        }
+        self.came = self.came.max(leaves.came);
+        self.as_of = leaves.change;
+        self.there = leaves.there;
+        self.phase = if leaves.is_over {
+            Phase::Stopped
+        } else {
+            Phase::Listens
+        }
+    }
+}
 
 /// It has a reference to nobody.
 pub struct Face<S: Sys>(Gate<Shows, ObjectL, S>);
@@ -121,6 +171,7 @@ impl<S: Sys> Default for Face<S> {
             there: There::Nothing,
             came: Times::NEVER,
             room: Times::NEVER,
+            has_gone: false,
             as_of: Change::default(),
         }))
     }
@@ -137,12 +188,38 @@ impl<S: Sys> Face<S> {
     ) -> Watch<'a, Shows, ObjectL, S> {
         Watch::new(&self.0, me, awaits)
     }
+    /// Some of those who wait may not have heard of it yet.
+    fn says<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Shows)) -> Round {
+        self.0.changes(at, |it| {
+            f(it);
+            let is_over = it.comes != Direction::Open;
+            assert!(
+                !is_over || it.phase != Phase::Connecting,
+                "a connection is over, and its socket still connects"
+            )
+        })
+    }
     fn changes<H: MayAllocate>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Shows)) {
-        let round = self.0.changes(at, f);
+        let round = self.says(at, f);
         self.0.goes_on(at, round)
     }
-    fn begins_to_connect<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.changes(at, |it| it.phase = Phase::Connecting)
+    /// **The one hold that decides what a socket becomes.** Only one that is nothing yet, or not any more, begins to connect or to listen. It says what it has
+    /// shown before.
+    fn begins<H: MayAllocate>(&self, at: &mut At<'_, H>, phase: Phase) -> Result<Shows, No> {
+        let mut before = Err(No::Already);
+        self.changes(at, |it| {
+            let may = match it.phase {
+                Phase::New | Phase::Refused => true,
+                // Whether Linux also lets it connect, nobody has asked yet.
+                Phase::Stopped => phase == Phase::Listens,
+                Phase::Listens | Phase::Connecting | Phase::Connected => false,
+            };
+            if may || wrong!(ASocketBeginsTwice) {
+                before = Ok(*it);
+                it.phase = phase
+            }
+        });
+        before
     }
     /// Saying it twice changes nothing, and neither does saying it late.
     fn is_connected<H: MayAllocate>(&self, at: &mut At<'_, H>) {
@@ -158,26 +235,11 @@ impl<S: Sys> Face<S> {
             }
         })
     }
-    /// It isn't connected, and the socket may try once more.
     fn is_not_in<H: MayAllocate>(&self, at: &mut At<'_, H>, phase: Phase) {
-        self.changes(at, |it| {
-            it.phase = phase;
-            it.came.once_more();
-            it.room.once_more()
-        })
+        self.changes(at, |it| it.is_not_in(phase))
     }
-    /// The other side has gone. What has happened first stays. Nobody may have told it yet that it was in, so this says it too.
     fn is_over<H: MayAllocate>(&self, at: &mut At<'_, H>, how: Direction) {
-        self.changes(at, |it| {
-            if it.phase == Phase::Connecting {
-                it.phase = Phase::Connected
-            }
-            if it.comes == Direction::Open {
-                it.comes = how;
-                it.came.once_more();
-                it.room.once_more()
-            }
-        })
+        self.changes(at, |it| it.is_over(how))
     }
     /// Something to read.
     pub fn gets<H: MayAllocate>(&self, at: &mut At<'_, H>) {
@@ -198,6 +260,10 @@ impl<S: Sys> Face<S> {
 pub struct Way<S: Sys> {
     pub client: Ref<Face<S>>,
     pub server: Ref<Face<S>>,
+    /// It was let in, whatever came then. **The client's face can't say that later:** after a refusal it may be in its next connect.
+    ///
+    /// It changes in the hold of the queue, and whoever asks has that hold too.
+    pub was_in: AtomicBool,
 }
 impl<S: Sys> Pooled for Way<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -299,14 +365,14 @@ impl<S: Sys> Queue<S> {
         }
     }
     fn lines_up(&mut self, nr: Nr, (room, way): Out<S>) {
+        way.was_in.store(true, Relaxed);
         self.queue.insert(room, nr, way);
         self.len += 1;
         self.came.once_more()
     }
-    /// The first one from the door, if there is room. After the end nobody is let in: whoever still stands at the door hears that nobody listens.
+    /// The first one from the door, if there is room.
     fn lets_one_in(&mut self) -> Option<Ref<Way<S>>> {
-        let is_over = self.is_over && !wrong!(ALongerQueueOutlivesItsListener);
-        if is_over || !self.has_room() {
+        if !self.has_room() {
             return None;
         }
         let nr = *self.door.first()?.0;
@@ -340,20 +406,23 @@ pub enum Close {
     /// on *(Windows Server 2025, for a receive)*.
     EndsTheWaits,
 }
-/// Who still has the listener: each handle, and each call that is in it.
-struct Users<S: Sys> {
-    /// Bare: a count of users.
-    users: u32,
-    claim: Option<Claim<S>>,
-}
-impl<S: Sys> Law for Users<S> {
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+/// What becomes of a socket's port when it stops listening. Linux 6.12 does both, asked once on x86-64.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItsPort {
+    /// As on Linux if the program has named the port.
+    Stays,
+    /// As on Linux if the system chose it. Somebody else may have it then, and the next `listen` brings another one.
+    Goes,
 }
 /// Why somebody has no connection.
 #[derive(Debug)]
 pub enum No {
     NobodyListens,
     Full,
+    /// This socket connects or listens already, or is connected.
+    Already,
+    /// Somebody else listens at its address.
+    Taken,
     /// Said to an accept: this socket doesn't listen any more.
     Stopped,
     Ended(Ended),
@@ -363,13 +432,172 @@ impl From<Ended> for No {
         No::Ended(why)
     }
 }
+/// A socket that listens, or has, or may soon.
+pub struct Socket<S: Sys> {
+    /// From its birth to its end. So whoever watches it from before it listens goes on with that.
+    pub face: Ref<Face<S>>,
+    /// Whoever changes what the socket is: one `listen` or stop at a time.
+    becomes: Mutex<(), NameL, S>,
+    has: Locked<Has<S>, ObjectL, S>,
+}
+struct Has<S: Sys> {
+    /// Each handle, and each call that is in it. The last of them ends the socket.
+    ///
+    /// Bare: a count of users.
+    users: u32,
+    /// Whoever changes it has it out meanwhile, because the table has a short lock too. That one is a user, so the last one finds it here.
+    claim: Option<Claim<S>>,
+    /// Whoever takes it out ends it.
+    listener: Option<Ref<Listener<S>>>,
+}
+impl<S: Sys> Law for Has<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Pooled for Socket<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> Socket<S> {
+    /// It has one user: whoever calls this.
+    pub fn new(face: Ref<Face<S>>) -> Self {
+        Socket {
+            face,
+            becomes: Mutex::new(()),
+            has: Locked::new(Has {
+                users: 1,
+                claim: None,
+                listener: None,
+            }),
+        }
+    }
+    pub fn listener<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<Listener<S>>> {
+        self.has.with(at, |it, _| it.listener.clone())
+    }
+    /// It listens from now on, at the port that it has, or else at that of `new`. It doesn't yet, and `listener` has its face.
+    pub fn listens<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        listener: &Ref<Listener<S>>,
+        new: Option<Claim<S>>,
+    ) -> Result<(), No> {
+        self.becomes.with(at, me, Until::default(), |(), at| {
+            let before = match self.face.begins(at, Phase::Listens) {
+                Ok(before) => before,
+                Err(why) => {
+                    // A claim doesn't go by itself.
+                    if let Some(new) = new
+                        && !wrong!(ALateListenKeepsThePort)
+                    {
+                        drop(new.closes(at))
+                    }
+                    return Err(why);
+                }
+            };
+            let old = self.has.with(at, |it, _| it.claim.take());
+            let mut claim = old.or(new).expect("it has a port, or brings one");
+            listener.queue.with(at, |it, _| {
+                if !wrong!(ANewQueueCountsFromTheBeginning) {
+                    it.change = before.as_of
+                }
+                if !wrong!(ANewQueueForgetsOlderNews) {
+                    it.came = before.came
+                }
+            });
+            let listens = claim.listens(at, listener.clone(), Lets::EVERYTHING);
+            let is_there = listens.is_ok().then(|| listener.clone());
+            self.has.with(at, |it, _| {
+                (it.claim, it.listener) = (Some(claim), is_there)
+            });
+            if listens.is_err() {
+                self.face.changes(at, |it| it.phase = before.phase);
+                return Err(No::Taken);
+            }
+            let leaves = listener.queue.with(at, |it, _| it.leaves());
+            listener.shows(at, leaves);
+            Ok(())
+        })?
+    }
+    /// It doesn't listen any more, and may begin again. Whoever calls this is a user.
+    pub fn stops<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        port: ItsPort,
+    ) -> Result<(), No> {
+        self.becomes.with(at, me, Until::default(), |(), at| {
+            let (claim, listener) =
+                (self.has).with(at, |it, _| (it.claim.take(), it.listener.take()));
+            let (Some(mut claim), Some(listener)) = (claim, listener) else {
+                // Somebody has ended the socket meanwhile.
+                return;
+            };
+            let in_table = match port {
+                ItsPort::Goes => claim.closes(at),
+                ItsPort::Stays => {
+                    let in_table = claim.stops(at);
+                    self.has.with(at, |it, _| it.claim = Some(claim));
+                    in_table
+                }
+            };
+            drop(in_table);
+            if !wrong!(AStopForgetsItsQueue) {
+                Listener::ends(listener, &mut at.lend())
+            }
+        })?;
+        Ok(())
+    }
+    /// A call is in it from now on, until it [leaves](Self::leaves). It comes by a handle that is still there.
+    pub fn enters<H: Level>(&self, at: &mut At<'_, H>) {
+        if !wrong!(ACallIsNoUser) {
+            self.has.with(at, |it, _| it.users += 1)
+        }
+    }
+    pub fn leaves(&self, at: &mut At<'_, Drain>) {
+        if !wrong!(ACallIsNoUser) {
+            self.goes(at, Close::LetsThemWait)
+        }
+    }
+    /// A user goes. Nothing can pause here. If this ends the listener, the port is free when it returns, and this thread has the rest: whoever waits there
+    /// hears of it in parts.
+    pub fn goes(&self, at: &mut At<'_, Drain>, close: Close) {
+        let (claim, listener) = self.has.with(at, |it, _| {
+            it.users -= 1;
+            let was_last = it.users == 0 && !wrong!(OnlyACloseEndsIt);
+            let ends_it = close == Close::EndsTheWaits && !wrong!(ACloseLeavesThemAsleep);
+            if was_last || ends_it {
+                (it.claim.take(), it.listener.take())
+            } else {
+                (None, None)
+            }
+        });
+        if let Some(claim) = claim {
+            drop(claim.closes(at))
+        }
+        if let Some(listener) = listener {
+            Listener::ends(listener, at)
+        }
+    }
+}
+
 pub struct Listener<S: Sys> {
     queue: Locked<Queue<S>, ObjectL, S>,
-    /// The socket's own, from before it has listened. So whoever watches it goes on with that.
+    /// Its socket's.
     face: Ref<Face<S>>,
     /// Only the first of those who accept sleeps at the face.
     line: Mutex<(), PositionL, S>,
-    users: Locked<Users<S>, ObjectL, S>,
+    rest: NextPart,
+    /// For the rest of its end: the face that it has changed last, where some who wait haven't looked yet.
+    told: Locked<Rest<S>, ObjectL, S>,
+    /// The places that clients have left. **Only the sketch keeps them:** given back at once, each of them would meet all others in the heap, in every order.
+    left: std::sync::Mutex<Vec<Room<S>>>,
+}
+struct Rest<S: Sys>(Option<Told<S>>);
+struct Told<S: Sys> {
+    face: Ref<Face<S>>,
+    round: Round,
+}
+impl<S: Sys> Law for Rest<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Listener<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
@@ -400,10 +628,10 @@ enum Was {
 }
 impl Was {
     /// **The one place that says who hears what,** because real Linux decides it.
-    fn hears<S: Sys, H: MayAllocate>(self, at: &mut At<'_, H>, client: &Face<S>) {
+    fn hears(self, client: &mut Shows) {
         match self {
-            Was::AtTheDoor if !wrong!(TheDoorHearsABreak) => client.is_not_in(at, Phase::Refused),
-            Was::AtTheDoor | Was::InTheQueue => client.is_over(at, Direction::Broken),
+            Was::AtTheDoor if !wrong!(TheDoorHearsABreak) => client.is_not_in(Phase::Refused),
+            Was::AtTheDoor | Was::InTheQueue => client.is_over(Direction::Broken),
         }
     }
 }
@@ -413,7 +641,7 @@ enum Took<S: Sys> {
     Nobody(Change),
 }
 impl<S: Sys> Listener<S> {
-    /// A socket with this face and this claim listens from now on. It has one user: whoever calls this.
+    /// For a socket with this face.
     pub fn new<H: MayAllocate>(
         at: &mut At<'_, H>,
         pool: &'static Pool<Listener<S>>,
@@ -434,41 +662,25 @@ impl<S: Sys> Listener<S> {
             queue: Locked::new(queue),
             face: face.clone(),
             line: Mutex::new(()),
-            users: Locked::new(Users {
-                users: 1,
-                claim: None,
-            }),
+            rest: NextPart::new(Self::goes_on),
+            told: Locked::new(Rest(None)),
+            left: Default::default(),
         };
         Ref::new(at, pool, listener)
     }
-    /// Its claim is in the table already.
-    pub fn begins<H: MayAllocate>(&self, at: &mut At<'_, H>, claim: Claim<S>) {
-        self.users.with(at, |it, _| it.claim = Some(claim));
-        let leaves = self.queue.with(at, |it, _| it.leaves());
-        self.shows(at, leaves)
+    fn is_left(&self, room: Room<S>) {
+        self.left.lock().expect("nobody has panicked").push(room)
     }
     fn shows<H: MayAllocate>(&self, at: &mut At<'_, H>, leaves: Leaves) {
-        if wrong!(AListenerHasAFaceOfItsOwn) {
-            return;
-        }
-        self.face.changes(at, |it| {
-            if it.as_of > leaves.change && !wrong!(AnOlderQueueIsShown) {
-                return;
-            }
-            it.came = it.came.max(leaves.came);
-            it.as_of = leaves.change;
-            it.there = leaves.there;
-            it.phase = if leaves.is_over {
-                Phase::Stopped
-            } else {
-                Phase::Listens
-            }
-        })
+        self.face.changes(at, |it| it.hears(leaves))
     }
     /// Does its face say what the queue has? For the end of a scenario.
     pub fn says_what_is_there<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        let there = (self.queue).with(at, |it, _| There::from(it.queue.first().is_some()));
-        self.face.looks(at).there == there
+        let queue = (self.queue).with(at, |it, _| {
+            (There::from(it.queue.first().is_some()), it.came)
+        });
+        let shows = self.face.looks(at);
+        (shows.there, shows.came) == queue && shows.phase == Phase::Listens
     }
 
     // ---- who connects ----
@@ -510,7 +722,7 @@ impl<S: Sys> Listener<S> {
         way: &Ref<Way<S>>,
         (room, if_full): (Room<S>, IfFull),
     ) -> Result<Stands<S>, No> {
-        way.client.begins_to_connect(at);
+        way.client.begins(at, Phase::Connecting)?;
         let mut room = Some(room);
         loop {
             let Some(listener) = net.who_listens(at, to) else {
@@ -560,10 +772,11 @@ impl<S: Sys> Listener<S> {
             }
             Ok(Ok((out, let_in, leaves)))
         })?;
-        let ((_room, way), let_in, leaves) = match took {
+        let ((room, way), let_in, leaves) = match took {
             Ok(all) => all,
             Err(change) => return Ok(Took::Nobody(change)),
         };
+        self.is_left(room);
         // Nobody else may have told its client yet, and from here on that one can get bytes.
         if !wrong!(AnAcceptDoesntTellItsClient) {
             way.client.is_connected(at)
@@ -617,7 +830,11 @@ impl<S: Sys> Listener<S> {
     /// A longer one grows a portion in each hold, and lets in as many. So there is never room while somebody stands at the door.
     pub fn has_room_for<H: MayAllocate>(&self, at: &mut At<'_, H>, most: Most) {
         loop {
-            let (let_in, leaves, is_done) = self.queue.with(at, |it, _| {
+            let grown = self.queue.with(at, |it, _| {
+                // Its last word was that it's over.
+                if it.is_over && !wrong!(ALongerQueueOutlivesItsListener) {
+                    return None;
+                }
                 let nobody_waits = it.door.first().is_none();
                 it.most = if nobody_waits || most < it.most || wrong!(AllTheRoomComesAtOnce) {
                     most
@@ -625,12 +842,17 @@ impl<S: Sys> Listener<S> {
                     it.most.grows_to(most)
                 };
                 let let_in = it.lets_one_in();
-                (let_in, it.leaves(), it.most == most || it.is_over)
+                Some((let_in, it.leaves(), it.most == most))
             });
+            let Some((let_in, leaves, is_done)) = grown else {
+                return;
+            };
             if let Some(let_in) = let_in {
                 let_in.client.is_connected(at)
             }
-            self.shows(at, leaves);
+            if !wrong!(ALongerQueueIsNoNews) {
+                self.shows(at, leaves)
+            }
             if is_done {
                 return;
             }
@@ -640,47 +862,59 @@ impl<S: Sys> Listener<S> {
 
     // ---- how it ends ----
 
-    /// One more handle, or a call that is in it.
-    pub fn has_one_more<H: Level>(&self, at: &mut At<'_, H>) {
-        self.users.with(at, |it, _| it.users += 1)
-    }
-    /// One goes. When this returns and it has ended the listener, the port is free, and each client has heard of it.
-    pub fn goes<H: MayAllocate>(&self, at: &mut At<'_, H>, close: Close) {
-        let claim = self.users.with(at, |it, _| {
-            it.users -= 1;
-            let was_last = it.users == 0 && !wrong!(OnlyACloseEndsIt);
-            let ends_it = close == Close::EndsTheWaits && !wrong!(ACloseLeavesThemAsleep);
-            if was_last || ends_it {
-                it.claim.take()
-            } else {
-                None
-            }
-        });
-        if let Some(claim) = claim {
-            self.ends(at, claim)
-        }
-    }
-    fn ends<H: MayAllocate>(&self, at: &mut At<'_, H>, claim: Claim<S>) {
-        drop(claim.closes(at));
-        let leaves = self.queue.with(at, |it, _| {
+    /// Nobody comes in from now on. It has left the table of ports before this, and whoever calls this has taken it out of its socket.
+    fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
+        let leaves = this.queue.with(at, |it, _| {
             it.is_over = true;
-            it.came.once_more();
+            if !wrong!(TheEndIsNoNews) {
+                it.came.once_more()
+            }
             it.leaves()
         });
-        self.shows(at, leaves);
-        loop {
-            let out = self.queue.with(at, |it, _| {
-                let first = it.first_of_the_queue().map(|out| (Was::InTheQueue, out));
-                first.or_else(|| it.first_of_the_door().map(|out| (Was::AtTheDoor, out)))
-            });
-            let Some((was, (_room, way))) = out else {
-                return;
-            };
-            was.hears(at, &way.client);
-            if wrong!(TheRestIsForgotten) {
-                return;
-            }
-            S::pauses_in_a_wait(&mut at.lend::<ChangeL>())
+        let face = this.face.clone();
+        let round = face.says(at, |it| it.hears(leaves));
+        Self::has_a_rest(this, at, Told { face, round })
+    }
+    /// The running thread goes on with this, and has the listener until then. Nobody else knows of it, so nobody has to be woken for it.
+    fn has_a_rest(this: Ref<Self>, at: &mut At<'_, Drain>, told: Told<S>) {
+        this.told.with(at, |it, _| it.0 = Some(told));
+        // SAFETY: `into_raw` has kept a count, so the listener is there until `goes_on` takes that. The whole object's pointer, moved to the field.
+        let errand = unsafe { Keep::into_raw(this).byte_add(offset_of!(Self, rest)).cast() };
+        // SAFETY: a listener ends once, and this is on no list between two parts. It's valid until it runs, as above.
+        unsafe { S::drain_list(|list| list.push_rest(errand)) }
+    }
+    /// One part: a few of those who wait at the face that it has changed last, or the next client.
+    ///
+    /// # Safety
+    /// `errand` is from `has_a_rest`, and this is called once for each push.
+    unsafe fn goes_on(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: the caller's. The pointer goes back by as much as `has_a_rest` has moved it.
+        let this: Ref<Self> =
+            unsafe { Keep::from_raw(errand.byte_sub(offset_of!(Self, rest)).cast()) };
+        let told = this.told.with(at, |it, _| it.0.take());
+        if let Some(Told { face, round }) = told
+            && !round.is_over()
+            && !wrong!(ARestForgetsWhoWatches)
+        {
+            let round = face.0.a_portion(at, round);
+            return Self::has_a_rest(this, at, Told { face, round });
+        }
+        let out = this.queue.with(at, |it, _| {
+            let first = it.first_of_the_queue().map(|out| (Was::InTheQueue, out));
+            first.or_else(|| it.first_of_the_door().map(|out| (Was::AtTheDoor, out)))
+        });
+        let Some((was, (room, way))) = out else {
+            return;
+        };
+        this.is_left(room);
+        let face = way.client.clone();
+        let speaks = matches!(was, Was::AtTheDoor) && wrong!(TheServersEndSpeaksAtTheDoor);
+        let mut round = face.says(at, |it| was.hears(it));
+        if speaks {
+            round = face.says(at, |it| it.is_over(Direction::Ended))
+        }
+        if !wrong!(TheRestIsForgotten) {
+            Self::has_a_rest(this, at, Told { face, round })
         }
     }
 }
@@ -699,19 +933,24 @@ impl<S: Sys> Stands<S> {
         }
         ended
     }
-    /// The client closes its socket. At the door it takes itself out. If it isn't there any more, it is an ordinary close.
+    /// The client's end goes. At the door it takes itself out. If it was let in, it is an ordinary close. If it was refused, it says nothing: its socket may be
+    /// in the next connect already.
     pub fn gives_up<H: MayAllocate>(self, at: &mut At<'_, H>) -> Stood {
-        let (out, stood) = self.listener.queue.with(at, |it, _| {
+        let (out, stood, was_in) = self.listener.queue.with(at, |it, _| {
             if wrong!(WhoGaveUpStaysAtTheDoor) && it.door.get(&self.nr).is_some() {
-                return (None, Stood::AtTheDoor);
+                return (None, Stood::AtTheDoor, false);
             }
+            let was_in = self.way.was_in.load(Relaxed);
             match it.door.take(&self.nr) {
-                Some(out) => (Some(out), Stood::AtTheDoor),
-                None => (None, Stood::NotThere),
+                Some(out) => (Some(out), Stood::AtTheDoor, was_in),
+                None => (None, Stood::NotThere, was_in),
             }
         });
-        drop(out);
-        if stood == Stood::NotThere {
+        if let Some((room, _way)) = out {
+            self.listener.is_left(room)
+        }
+        if was_in || stood == Stood::NotThere && wrong!(ARefusedEndSaysItHasGone) {
+            self.way.client.changes(at, |it| it.has_gone = true);
             self.way.server.is_over(at, Direction::Ended)
         }
         stood
