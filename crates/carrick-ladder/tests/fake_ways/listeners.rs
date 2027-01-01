@@ -128,11 +128,11 @@ fn each_client_gets_its_own_answer() {
             for _ in 0..3 * ROUNDS {
                 let Accepted { end, who } = program.accepts(&server);
                 assert_eq!((who.to.ip, who.to.port), (to().0.ip(), to().1));
-                let its = program.reads(&end, 2, Waits::Forever);
-                let its = its.expect("its number");
-                let nr = u16::from_be_bytes([its[0], its[1]]);
+                let its = program.reads(&end, 5, Waits::Forever);
+                let its = String::from_utf8(its.expect("its number")).expect("digits");
+                let nr = its.parse().expect("a number");
                 assert_eq!(who.from, from(nr), "who has come");
-                program.writes(&end, &[its[0], its[1], b'!']);
+                program.writes(&end, format!("{its}!").as_bytes());
                 came.push(nr);
                 program.lets_go(end)
             }
@@ -145,10 +145,11 @@ fn each_client_gets_its_own_answer() {
             for round in 0..ROUNDS {
                 let nr = round * 3 + program.cpu as u16;
                 let end = program.reaches(&net, nr);
-                let [high, low] = nr.to_be_bytes();
-                program.writes(&end, &[high, low]);
-                let answer = program.reads(&end, 3, Waits::Forever);
-                assert_eq!(answer.expect("an answer"), [high, low, b'!']);
+                let its = format!("{nr:05}");
+                program.writes(&end, its.as_bytes());
+                let answer = program.reads(&end, 6, Waits::Forever);
+                let answer = answer.expect("an answer");
+                assert_eq!(answer, format!("{its}!").as_bytes());
                 program.lets_go(end)
             }
         }
