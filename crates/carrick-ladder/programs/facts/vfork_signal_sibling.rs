@@ -5,9 +5,15 @@ const LAST_WAIT: Miss = Miss {
     call: both(202, 98),
     why: "futex: the other thread may have ended before anybody waits for that",
 };
+const CLOSE: Miss = Miss {
+    name: "close",
+    call: both(3, 57),
+    why: "close: it only closes what it has read from in `/proc`",
+};
 /// The thread may have run the handler before anybody looks into `/proc`. Then nobody asks what came of the look.
 const NOBODY_LOOKS: &[Miss] = &[
     LAST_WAIT,
+    CLOSE,
     Miss {
         name: "openat",
         call: both(257, 56),
@@ -25,7 +31,7 @@ const SIBLING: Facts = Facts {
         &[exits(0), exits(1)],
         "it stops with 1 if `clone` or a look into `/proc` has no memory",
     ),
-    may_miss: &[LAST_WAIT],
+    may_miss: &[LAST_WAIT, CLOSE],
     ..Facts::of(Case::plain("vfork_signal_sibling"))
 };
 
