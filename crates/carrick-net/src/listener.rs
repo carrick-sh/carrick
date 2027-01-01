@@ -261,7 +261,7 @@ pub type Its<S> = Ref<Portions<Listener<S>, S>>;
 pub type Net<S> = Network<Its<S>, S>;
 pub type ItsClaim<S> = Claim<Its<S>, S>;
 impl<S: Sys> Ends<S> for Listener<S> {
-    /// It ends once: see [`Listening::ends`].
+    /// It ends once: whoever takes its claim out of its handle does that.
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
         let few = if wrong!(AListenerEndsInOneGo) {
             usize::MAX
