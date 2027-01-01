@@ -28,8 +28,7 @@ use carrick_kernel::{
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, SizeL, Top,
-    Until,
+    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, SizeL, Until,
 };
 
 /// Which of the two ends. The first one is the client's.
@@ -472,7 +471,11 @@ impl<S: Sys> Connected<S> {
     }
     /// For a test: as many pages as are on their way from here. The kernel that ships hasn't got this.
     #[cfg(not(target_os = "none"))]
-    pub fn pages(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Pages, Ended> {
+    pub fn pages(
+        &self,
+        at: &mut At<'_, carrick_sync::Top>,
+        me: &Current<'_, S>,
+    ) -> Result<Pages, Ended> {
         let count = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(ring.pages());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::Nothing), count)
