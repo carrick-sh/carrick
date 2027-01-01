@@ -857,6 +857,9 @@ fn starts() -> Vec<(String, Pipe)> {
 }
 
 /// The same for what goes between the pipe and a file.
+///
+/// Both shapes take the same steps, and only who may come in between differs. So this finds what an order can break, and no step that is wrong in itself, such as
+/// a wrong answer at a full pipe. The records have those: `filetopipe`.
 fn starts_with_files() -> Vec<(String, Pipe)> {
     let mut all = vec![];
     let mut add = |name: &str, pipe: Pipe| {

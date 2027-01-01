@@ -53,7 +53,9 @@ impl<S: Sys> Node<S> {
         let (Ok(end) | Err(end)) = end.map(|()| PipedEnd::Done);
         // Some has gone, and nobody had to wait for more.
         let end = match end {
-            PipedEnd::Pipe(End::WouldWait) if bytes > 0 => PipedEnd::Done,
+            PipedEnd::Pipe(End::WouldWait) if bytes > 0 && !wrong!(PartOfAFileIsNothing) => {
+                PipedEnd::Done
+            }
             PipedEnd::Done | PipedEnd::Pipe(_) | PipedEnd::File(_) => end,
         };
         Piped { bytes, end }
@@ -84,6 +86,11 @@ impl<S: Sys> Node<S> {
                 }
                 let Some(until) = until else {
                     return nothing(PipedEnd::Pipe(End::WouldWait));
+                };
+                let until = if wrong!(ASleepAtAPipeHearsNoSignal) {
+                    Until::default()
+                } else {
+                    until
                 };
                 if let Err(why) = pipe.waits(at, by.me, until) {
                     return nothing(PipedEnd::Pipe(why.into()));
@@ -151,7 +158,11 @@ fn fills<S: Sys>(
     let size = from.file.size_to_copy(at, by, waits_for_the_file);
     let size = size.map_err(|why| PipedEnd::File(CopyEnd::Source(why)))?;
     let mut left = Part {
-        len: from.len.min(IN_ONE_CALL),
+        len: if wrong!(ALongFileNeverPauses) {
+            from.len
+        } else {
+            from.len.min(IN_ONE_CALL)
+        },
         ..from
     };
     if left.at < size {
@@ -160,7 +171,7 @@ fn fills<S: Sys>(
     let mut hand = to.hand();
     loop {
         // Once something has gone in, it waits for nobody.
-        let until = until.filter(|_| *done == 0);
+        let until = until.filter(|_| *done == 0 || wrong!(ItWaitsWithItsSecondPage));
         let taken = to.takes(at, by.me, &mut hand, until);
         let taken = taken.map_err(PipedEnd::Pipe)?;
         if !wrong!(WhatWasReadCounts) {
@@ -178,7 +189,7 @@ fn fills<S: Sys>(
                     }
                 }
                 // What is in hand goes first. Then it finds the same again.
-                Err(_) if !hand.is_empty() => break,
+                Err(_) if !hand.is_empty() && !wrong!(ABadPageTakesTheOthersAlong) => break,
                 Err(why) if *done == 0 => return Err(why.into()),
                 Err(_) => return Ok(()),
             }
@@ -235,7 +246,7 @@ impl<S: Sys> Source<S> for FromAPipe<'_, S> {
         let (most, was_empty) = (self.most, &mut self.was_empty);
         self.pipe.lends(at, me, &mut self.rest, |lent, at| {
             let left = most.min(lent.bytes());
-            *was_empty = left == 0;
+            *was_empty = left == 0 && !wrong!(WhoeverComesTooLateHearsOfAnEnd);
             let mut from = FromItsTurn { lent, left };
             writes(at, &mut from);
             if from.left > 0 && wrong!(WhatTheFileDoesntTakeIsLost) {

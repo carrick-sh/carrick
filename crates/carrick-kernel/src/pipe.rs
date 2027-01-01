@@ -840,7 +840,8 @@ impl<S: Sys> Writer<S> {
         let begins = Begins::New;
         pipe.half
             .call(at, me, (pipe, Of::Writers), begins, |ring, at| {
-                if pipe.writers.is_alone(at) {
+                let in_hand = !hand.is_empty() && wrong!(PagesInHandAskNobody);
+                if pipe.writers.is_alone(at) && !in_hand {
                     return Err(End::NobodyReads);
                 }
                 let bytes = ring.takes(hand);

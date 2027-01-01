@@ -632,7 +632,9 @@ impl<S: Sys> Ring<S> {
                 page.grows = Grows::Yes
             }
             bytes = bytes.saturating_add(page.bytes.len());
-            self.came.once_more();
+            if self.len() == 0 || !wrong!(AFilesPageIsNoNews) {
+                self.came.once_more()
+            }
             self.push(page)
         }
         bytes

@@ -117,7 +117,7 @@ impl Pooled for Shelf {
 static MEETS: Mutex<Option<OtherChange>> = Mutex::new(None);
 type OtherChange = fn(&Shelf, &mut At<'_, PositionL>, &Asker<'_, Fake>, &Which);
 /// From this place on, nobody can read a file.
-static IS_DAMAGED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static IS_DAMAGED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Somebody else acts while a file is read, before its bytes go anywhere.
 pub static WHILE_READ: Mutex<Option<fn()>> = Mutex::new(None);
 static SHELVES: Pool<Shelf> = Pool::new::<Fake>();

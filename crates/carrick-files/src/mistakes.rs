@@ -138,6 +138,18 @@ carrick_wire::mistakes! {
     WhatTheFileDoesntTakeIsLost => ["carrick-ladder piped::a_pipe_goes_into_a_file" says "the tree is full"];
     /// Whoever puts a pipe's bytes into a file takes the file's turn before it has seen that there are any. So it waits for somebody's long write, although it mustn't wait.
     ASpliceAsksTheFileFirst => ["carrick-ladder piped::an_empty_pipe_is_seen_without_the_file" says "it waits for somebody's write to the file"];
+    /// Somebody has seen bytes in a pipe, and a reader takes them before it has the file's turn. It says 0, and a program takes that for the end of the pipe.
+    WhoeverComesTooLateHearsOfAnEnd => ["carrick-ladder piped::a_reader_is_faster_than_the_files_turn" says "nothing went"];
+    /// There was room for two pages of a file, and only one goes in. The call waits for a reader with the other one.
+    ItWaitsWithItsSecondPage => ["carrick-ladder piped::one_page_of_two_goes_in" says "it waits, and a page has gone in"];
+    /// The same, and the call says that it has to wait, as if nothing had gone.
+    PartOfAFileIsNothing => ["carrick-ladder piped::one_page_of_two_goes_in" says "4096 bytes"];
+    /// A file's second page can't be read, and so nobody gets the first one either.
+    ABadPageTakesTheOthersAlong => ["carrick-ladder piped::a_bad_page_comes_after_a_good_one" says "4096 bytes"];
+    /// Whoever sleeps at an empty pipe for a file hears no signal there.
+    ASleepAtAPipeHearsNoSignal => ["carrick-ladder piped::a_signal_ends_a_sleep_at_a_pipe" says "it sleeps, and a signal is there"];
+    /// One call puts a whole file into a pipe, however long that is.
+    ALongFileNeverPauses => ["carrick-ladder piped::a_call_takes_no_more_than_the_largest_pipe" says "1048576 bytes"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// Nobody asks how many files a tree may have.

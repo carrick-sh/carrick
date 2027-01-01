@@ -5,7 +5,7 @@
 use super::{
     Cx, Node, Through, in_the_kernel,
     memory::{NO_LIMIT, grows_for},
-    shelf::{self, WHILE_READ},
+    shelf::{self, IS_DAMAGED_FROM, WHILE_READ},
 };
 use carrick_arch::{CpuId, PAGE, Pages};
 use carrick_files::{
@@ -19,7 +19,7 @@ use carrick_ladder::{
     one_each::{Place, own_errands},
 };
 use carrick_mem::{AccessError, Ref, Tally};
-use carrick_sync::{Alerts, At, Current, Drain, StreamL, Until};
+use carrick_sync::{Alert, Alerts, At, Current, Drain, StreamL, Until};
 use carrick_wire::Racy;
 use std::{
     sync::{
@@ -230,6 +230,8 @@ fn a_pipe_goes_into_a_file() {
         cx.fills(&to, b"old");
         let pipe = cx.pipe(4);
         has_to_wait(&cx.out_of_it((&pipe, 9), &to, WriteAt::End, MUSTNT));
+        // Whoever wants nothing waits for nothing.
+        went(&cx.out_of_it((&pipe, 0), &to, WriteAt::End, WAITS), 0);
         assert_eq!(cx.when_written(&to), OLD, "nothing came");
 
         went(
@@ -474,4 +476,219 @@ fn whoever_sleeps_at_a_pipe_gets_its_bytes() {
             }
         },
     )
+}
+
+/// Each page is news for whoever watches, also if there were bytes before.
+#[test]
+fn a_files_page_is_news() {
+    in_the_kernel("piped::a_files_page_is_news", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        cx.fills(&file, b"ab");
+        let pipe = cx.pipe(4);
+        for what in ["the first page is news", "the second page is news too"] {
+            let before = pipe.reader.look(cx.at).news;
+            went(&cx.fills_the_pipe((&file, 0), 2, &pipe, MUSTNT), 2);
+            assert_ne!(pipe.reader.look(cx.at).news, before, "{what}")
+        }
+        pipe.reader.close(&mut cx.at.lend::<Drain>());
+        pipe.writer.close(&mut cx.at.lend::<Drain>())
+    })
+}
+
+/// A file's second page can't be read. The first one goes in, and the next call hears why there is no more.
+#[test]
+fn a_bad_page_comes_after_a_good_one() {
+    in_the_kernel("piped::a_bad_page_comes_after_a_good_one", |cx| {
+        let root = shelf::new_shelf(cx.at, 9111);
+        let file = shelf::new_file(cx, &root, b"file");
+        let text = text(2 * PAGE);
+        cx.fills(&file, &text);
+        IS_DAMAGED_FROM.store(PAGE as u64, Relaxed);
+        let pipe = cx.pipe(4);
+        went(&cx.fills_the_pipe((&file, 0), 9 * PAGE, &pipe, WAITS), PAGE);
+        let bad = cx.fills_the_pipe((&file, PAGE as u64), PAGE, &pipe, WAITS);
+        let hears = matches!(bad.end, PipedEnd::File(CopyEnd::Source(FileEnd::Damaged)));
+        assert!(hears && bad.bytes == 0, "the second page is bad: {bad:?}");
+        assert!(cx.reads(&pipe, 2 * PAGE) == text[..PAGE], "the first page");
+        pipe.reader.close(&mut cx.at.lend::<Drain>());
+        pipe.writer.close(&mut cx.at.lend::<Drain>());
+        assert_eq!(pipe.by.held(), Pages(0), "pages stayed behind")
+    })
+}
+
+/// However much room there is, a call comes back after as much as the largest pipe of Linux holds.
+#[test]
+fn a_call_takes_no_more_than_the_largest_pipe() {
+    const NAME: &str = "piped::a_call_takes_no_more_than_the_largest_pipe";
+    in_the_kernel(NAME, |cx| {
+        const MOST: usize = 256 * PAGE;
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        cx.fills(&file, &text(MOST + 5));
+        let pipe = cx.pipe(300);
+        went(
+            &cx.fills_the_pipe((&file, 0), usize::MAX, &pipe, WAITS),
+            MOST,
+        );
+        pipe.reader.close(&mut cx.at.lend::<Drain>());
+        pipe.writer.close(&mut cx.at.lend::<Drain>())
+    })
+}
+
+/// Somebody wants a pipe's bytes for a file, and a signal is there. It doesn't go to sleep, and nothing has gone.
+#[test]
+fn a_signal_ends_a_sleep_at_a_pipe() {
+    in_the_kernel("piped::a_signal_ends_a_sleep_at_a_pipe", |cx| {
+        const SIGNAL: Alert = Alert::new(3);
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        let pipe = cx.pipe(1);
+        cx.me.word().post(cx.at, SIGNAL);
+        let until = Some(Until {
+            deadline: None,
+            accept: Alerts::NONE.with(SIGNAL),
+        });
+        let sleeps = || panic!("it sleeps, and a signal is there");
+        let done = Fake::during(Place::FallsAsleep, sleeps, || {
+            cx.out_of_it((&pipe, 9), &file, WriteAt::End, until)
+        });
+        let PipedEnd::Pipe(End::Ended(why)) = &done.end else {
+            panic!("a signal ends it: {done:?}")
+        };
+        assert!(format!("{why:?}").contains("Attention"), "{done:?}");
+        assert_eq!(done.bytes, 0);
+        pipe.reader.close(&mut cx.at.lend::<Drain>());
+        pipe.writer.close(&mut cx.at.lend::<Drain>())
+    })
+}
+
+/// Somebody has seen a pipe's bytes, and waits for the file's turn. Meanwhile a reader takes them. That isn't the end of the pipe.
+#[test]
+fn a_reader_is_faster_than_the_files_turn() {
+    static FILE: Mutex<Option<Node>> = Mutex::new(None);
+    /// Somebody's write, which has the file's turn until the other CPU is in line for it.
+    struct Before(&'static [u8]);
+    impl Gives<Fake> for Before {
+        fn left(&self) -> usize {
+            self.0.len()
+        }
+        fn gives(
+            &mut self,
+            _: &mut At<'_, StreamL>,
+            _: &Current<'_, Fake>,
+            to: &Racy<'_>,
+        ) -> Result<(), AccessError> {
+            MEET.wait();
+            MEET.wait();
+            to.copy_from(self.0);
+            self.0 = &[];
+            Ok(())
+        }
+    }
+    const NAME: &str = "piped::a_reader_is_faster_than_the_files_turn";
+    on_two(NAME, |cx, cpu| {
+        let pipe = first_makes(cx, cpu, 2);
+        if cpu.0 == 0 {
+            MEET.wait();
+            let file = FILE.lock().expect("nobody panics").take();
+            let file = file.expect("the other one has made it");
+            let mut slept = false;
+            let sleeps = || {
+                slept = true;
+                MEET.wait();
+                // The other one leaves the turn, and reads.
+                MEET.wait();
+            };
+            let done = Fake::during(Place::FallsAsleep, sleeps, || {
+                cx.out_of_it((pipe, 9), &file, WriteAt::End, MUSTNT)
+            });
+            assert!(slept, "somebody else had the file's turn");
+            has_to_wait(&done);
+            cx.holds_bytes(&file, b"a");
+            pipe.reader.close(&mut cx.at.lend::<Drain>());
+            pipe.writer.close(&mut cx.at.lend::<Drain>())
+        } else {
+            cx.writes_pages(pipe, b"xy");
+            let root = cx.tree();
+            let file = cx.file(&root, "file");
+            *FILE.lock().expect("nobody panics") = Some(file.clone());
+            let to = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let by = &Asker::nobody(cx.me);
+            let done = file.write(cx.at, by, to, &mut Before(b"a"), Until::default());
+            assert_eq!(done.expect("there is room").count, 1);
+            assert_eq!(cx.reads(pipe, 9), b"xy");
+            MEET.wait();
+        }
+    })
+}
+
+/// The last reader goes while somebody fills pages from a file. They go nowhere, and nobody hears that they did.
+#[test]
+fn the_last_reader_goes_while_pages_are_filled() {
+    const NAME: &str = "piped::the_last_reader_goes_while_pages_are_filled";
+    on_two(NAME, |cx, cpu| {
+        let pipe = first_makes(cx, cpu, 2);
+        if cpu.0 == 0 {
+            let root = shelf::new_shelf(cx.at, 9112);
+            let file = shelf::new_file(cx, &root, b"file");
+            cx.fills(&file, b"ab");
+            *WHILE_READ.lock().expect("nobody panics") = Some(|| {
+                MEET.wait();
+                MEET.wait();
+            });
+            let gone = cx.fills_the_pipe((&file, 0), 2, pipe, WAITS);
+            let hears = matches!(gone.end, PipedEnd::Pipe(End::NobodyReads));
+            assert!(hears && gone.bytes == 0, "nobody reads any more: {gone:?}");
+            pipe.writer.close(&mut cx.at.lend::<Drain>());
+            assert_eq!(pipe.by.held(), Pages(0), "pages stayed behind")
+        } else {
+            MEET.wait();
+            pipe.reader.close(&mut cx.at.lend::<Drain>());
+            MEET.wait();
+        }
+    })
+}
+
+/// There was room for two pages, and another writer takes one of the two. So one page of the file goes in, and the call says so at once, also if it may wait.
+#[test]
+fn one_page_of_two_goes_in() {
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    static IS_OVER: AtomicBool = AtomicBool::new(false);
+    on_two("piped::one_page_of_two_goes_in", |cx, cpu| {
+        let pipe = first_makes(cx, cpu, 2);
+        let text = text(2 * PAGE);
+        if cpu.0 == 0 {
+            let root = shelf::new_shelf(cx.at, 9113);
+            let file = shelf::new_file(cx, &root, b"file");
+            cx.fills(&file, &text);
+            *WHILE_READ.lock().expect("nobody panics") = Some(|| {
+                if READS.fetch_add(1, SeqCst) == 1 {
+                    MEET.wait();
+                    MEET.wait();
+                }
+            });
+            went(&cx.fills_the_pipe((&file, 0), 2 * PAGE, pipe, WAITS), PAGE);
+            IS_OVER.store(true, SeqCst);
+            assert_eq!(pipe.by.held(), Pages(2), "the other page has gone back");
+            let mut want = b"x".to_vec();
+            want.extend(&text[..PAGE]);
+            assert!(cx.reads(pipe, 3 * PAGE) == want, "both pages");
+            pipe.reader.close(&mut cx.at.lend::<Drain>());
+            pipe.writer.close(&mut cx.at.lend::<Drain>())
+        } else {
+            MEET.wait();
+            cx.writes_pages(pipe, b"x");
+            MEET.wait();
+            while !IS_OVER.load(SeqCst) && !FakeCpu::sleeps_on(CpuId(0)) {
+                thread::yield_now()
+            }
+            let waits = !IS_OVER.load(SeqCst);
+            assert!(!waits, "it waits, and a page has gone in")
+        }
+    })
 }
