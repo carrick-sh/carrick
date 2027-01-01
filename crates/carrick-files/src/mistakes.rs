@@ -376,8 +376,8 @@ carrick_wire::mistakes! {
         "carrick-files a_first_write::ships::no_room_for_the_copy" says "there is no room"];
     /// Nobody copies, and a write goes to the image.
     AWriteGoesIntoTheImage => [
-        "carrick-files a_first_write::many::two_first_writers" says "the image has changed",
-        "carrick-files a_first_write::ships::two_first_writers" says "the image has changed"];
+        "carrick-files a_first_write::many::a_mapping_agrees_with_every_later_write" says "a mapping of the image has changed",
+        "carrick-files a_first_write::ships::a_mapping_agrees_with_every_later_write" says "a mapping of the image has changed"];
     /// A file gets a name in a folder that was removed just now, and nobody ever finds it again.
     ARenameDoesntAskTheTarget => [
         "carrick-files a_folder_over_another::many::a_rename_into_a_folder_that_goes" says "a file moves into a folder that has gone",
@@ -414,6 +414,32 @@ carrick_wire::mistakes! {
     ALaterCutLooksBeforeItsTurn => [
         "carrick-files a_first_write::many::two_cuts_after_a_write" says "what the looks saw",
         "carrick-files a_first_write::ships::two_cuts_after_a_write" says "what the looks saw"];
+    /// Whoever opens a file of the image for writing gets no bytes of its own, and hears that later.
+    AnOpenForWritingDoesntCopy => [
+        "carrick-files a_first_write::many::two_first_writers" says "whoever may write has no bytes to write to",
+        "carrick-files a_first_write::ships::two_first_writers" says "whoever may write has no bytes to write to"];
+    /// An open that fails in the copy still counts as one who has the file.
+    ARefusedOpenKeepsTheFile => [
+        "carrick-files a_first_write::many::whoever_copies_fails" says "who still keeps it",
+        "carrick-files a_first_write::ships::whoever_copies_fails" says "who still keeps it",
+        "carrick-files a_first_write::many::no_room_for_the_copy" says "who still keeps it",
+        "carrick-files a_first_write::ships::no_room_for_the_copy" says "who still keeps it"];
+    /// A mapping only ever asks the image, though the file has bytes of its own.
+    AMappingTakesTheImagesPages => [
+        "carrick-files a_first_write::many::a_mapping_agrees_with_every_later_write" says "what is in the writer's mapping",
+        "carrick-files a_first_write::ships::a_mapping_agrees_with_every_later_write" says "what is in the writer's mapping",
+        "carrick-files a_first_write::many::a_mapping_beside_a_first_open" says "a mapping misses what is written",
+        "carrick-files a_first_write::ships::a_mapping_beside_a_first_open" says "a mapping misses what is written"];
+    /// The hold that puts the copy in also writes what somebody had read before the copy.
+    TheCopyBringsBackWhatWas => [
+        "carrick-files a_first_write::many::a_name_goes_in_the_middle_of_a_copy" says "a name is there again",
+        "carrick-files a_first_write::ships::a_name_goes_in_the_middle_of_a_copy" says "a name is there again",
+        "carrick-files a_first_write::many::somebody_changes_the_rights_meanwhile" says "who may open it",
+        "carrick-files a_first_write::ships::somebody_changes_the_rights_meanwhile" says "who may open it"];
+    /// The look at a cut refuses after the copy, and nobody gives the room back.
+    ARefusedCutKeepsItsRoom => [
+        "carrick-files a_first_write::many::a_look_refuses_after_the_copy" says "how much room there is",
+        "carrick-files a_first_write::ships::a_look_refuses_after_the_copy" says "how much room there is"];
     /// Somebody gives a name to a file in a folder that has gone. The file has gone too, and is there again.
     ARenameDoesntAskTheSource => [
         "carrick-files a_folder_over_another::many::nobody_moves_out_of_a_folder_that_has_gone" says "it has a name",

@@ -162,7 +162,7 @@ The length and the pages of a file have one owner, its `MemObject`. Reads, write
 
 A tree of its own kind: memory above, any tree below. It holds only what differs.
 
-- **The first write copies a file up,** one copy at a time for each file, and the others wait. If the limit ends it, nothing has changed. The steps are below.
+- **The first open for writing copies a file up,** one copy at a time for each file, and the others wait. If the limit ends it, nothing has changed. The steps are below.
 - **The file's number stays,** and whoever had it open reads the new bytes *(record, #5813)*.
 - **A folder from the image may get another name.** Docker allows it on some machines and says EXDEV on others *(record, #5813)*.
 - **What earlier slices left for it:** each container has its own name and its own `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`; and a working folder that isn't there is made, as Docker does.
@@ -172,23 +172,40 @@ A tree of its own kind: memory above, any tree below. It holds only what differs
 
 **How a file of the image gets bytes of its own.** This comes before its code. The model in `carrick-files/tests/model/a_first_write.rs` is a sketch of it.
 
-*Who goes this way:* whoever changes the bytes for the first time. That is a write, a mapping that may write, and a cut, also `truncate` by a path and `O_TRUNC`. Whoever has nothing open there keeps the file for that long, with a record and one user.
+**The copy comes with the open for writing,** as on Linux, and not with the first write. So whoever has a descriptor that may write has the file's own bytes. A write, `ftruncate`, `fallocate` and a mapping through it never take the turn and never copy. A mapping finds the right bytes by one look.
 
-1. *A short look.* Whoever finds that the file has bytes of its own goes straight to them, and never takes the turn.
-2. *The turn.* It's a lock of a kind that we have (`Mutex`, at `NameL`): in order, and a kill ends the wait. Whoever has to copy brings one, and a hold puts it into the file's record or finds the one that is there.
-3. *In the turn they look once more.* So whoever has waited copies nothing again.
-4. *The copy.* They take room for all pages at once, and copy page by page into an object that nobody else knows. No short lock is held for that. After each page they pause and look for a kill. A page of the image may have to come from the host, and a kill ends that wait too.
-5. *One hold of the tree's lock (`TreeL`) puts the finished object in.* With that the file has changed, and has its bytes and its length. Nobody can see one of the three without the others. The turn leaves the record in the same hold: whoever still has it finds the bytes in step 3.
+*Who goes this way:*
+
+| | Copies |
+|---|---|
+| `open` with `O_WRONLY` or `O_RDWR`, also with `O_CREAT` that finds the file, and also of `/proc/self/fd/N`, whatever that one may do | the whole file |
+| `open` with `O_TRUNC`, also with `O_RDONLY`; `truncate` by a path | only what stays: with `O_TRUNC`, nothing |
+| `open` only for reading, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, `access` with `W_OK` | nothing *(asked once)* |
+| an open or a `truncate` that is refused: EMFILE, EACCES, EEXIST, ENOTDIR, ETXTBSY, EROFS, EINVAL for a length | nothing *(asked once, but for EROFS)* |
+| a device, a pipe with a name, a folder, a link | never: only files have bytes |
+| `chmod`, `chown`, `utimes`, `link`, `rename` | no bytes. Linux copies them here too: section 7 |
+
+So the order of an open is: its flags and the path's text, the descriptor's number, the walk, all checks, and then the copy. **Nothing but the copy itself and the record of the open file can fail after it.** An open may now hear ENOSPC, ENOMEM and EIO, and a kill ends it. A file that is made in the layer has its own bytes, none yet, from the hold on that makes it. So it never goes this way.
+
+1. *Kept first.* The open keeps the file, and has nobody's turn then. If `O_CREAT` finds the file, the folder's turn has ended before. The folder's turn and the copy's are at one level (`NameL`), so nobody can have both: that doesn't compile. From here on the file's name may go. The open still has the file, and copies it.
+2. *A short look.* Whoever finds that the file has bytes of its own is done, and never takes the turn.
+3. *The turn.* It's a lock of a kind that we have (`Mutex`, at `NameL`): in order, and a kill ends the wait. Whoever has to copy brings one, and a hold puts it into the file's record or finds the one that is there. In the turn they look once more. So whoever has waited copies nothing again.
+4. *The copy.* They take room for all pages at once, and **all that step 5 needs memory for**. Then they copy page by page into an object that nobody else knows. No short lock is held for that. After each page they pause and look for a kill. A page of the image may have to come from the host, and a kill ends that wait too.
+5. *One hold of the tree's lock (`TreeL`) puts the finished object in.* With that the file has its bytes and its length. Nobody can see one without the other. The turn leaves the record in the same hold: whoever still has it finds the bytes in step 3. **The hold writes back nothing that somebody has read before it.** Who may open the file, its times and its names may have changed during the copy, and they stay as they are then.
 6. *The turn is over.* Only then does anybody ask for the turn at the length (`SizeL`), which belongs to the new object. From there on all is as in a tree in memory.
 
-- **Who owns the length:** as long as the file has no bytes of its own, nobody changes its length without the turn of step 2. Once it has some, `SizeL` is the owner.
-- **A cut copies only what stays,** and a cut to nothing copies nothing. Its look comes in a hold of the object that is still private, just before step 5. What it sees can't change in between, because of the rule above. It says that nobody has *this object* mapped. Mappings of the image's pages stay the image's, and nobody counts those.
-- **If step 4 fails,** step 5 never comes. That may be for lack of room or of a frame, because the host can't read a page, or by a kill. The half copy and its room go, the file is as in the image, and whoever wanted to write hears why. The next one gets the turn and tries for itself.
-- **Whoever reads, looks or closes waits for nobody here.** A read finds out once where the bytes are. Somebody who has the file mapped from before keeps the image's pages *(record, #5813)*, and a new mapping has the new bytes.
-- **The last one who closes the file** leaves its own bytes there as long as the file has a name. Without a name they go in that same hold.
+- **The times:** the clock is asked in the hold of step 5. A cut sets both. An open without one sets only the time of the last change, and only if the layer has changed nothing about the file before. After a `chmod`, a `link` or a `rename` the open changes no time, and neither does a second open *(asked once)*.
+- **Who owns the length:** as long as the file has no bytes of its own, nobody changes its length without the turn of step 3. Once it has some, `SizeL` is the owner.
+- **A cut copies only what stays,** and a cut to nothing copies nothing. If it ends inside of a page, that page is copied up to there, and the rest of it is zeros. So is what lies behind the end of the file in its last page: nobody copies that from the image.
+- **A cut's look** comes in a hold of the object that is still private, just before step 5. What it sees can't change in between, because of the rule about the length. It says that nobody has *this object* mapped. Mappings of the image's pages stay the image's, and nobody counts those. If the look refuses, all goes as if step 4 had failed.
+- **If step 4 fails,** step 5 never comes. That may be for lack of room or of a frame, because the host can't read a page, or by a kill. The half copy and its room go, the turn is over, the file is as in the image, and whoever wanted to open it hears why, no longer keeps it, and their number is free. The next one gets the turn and tries for itself.
+- **Whoever reads, looks, maps or closes waits for nobody here.** A read finds out once where the bytes are. A descriptor that was opened for reading before the copy finds the new bytes at its next read *(record: `copyup`)*.
+- **A mapping finds the file's own bytes if it has some, and the image's pages otherwise.** It looks once, when it's made. So it agrees with every write, if somebody had opened the file for writing before *(asked once)*. One from before that keeps the image's pages *(record: `copyup`)*.
+- **The last one who closes the file** leaves its own bytes there as long as the file has a name, also if nobody has written a byte. Without a name they go in that same hold.
 - **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
+- **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and it says so.
 
-*Planted:* two holds in step 5; whoever has waited copies again; a half copy stays with its room; a failed copy keeps the turn; the last user takes the bytes along; and those of the sketch from before.
+*Planted:* an open for writing that doesn't copy; a refused open that copies; a mapping that takes the image's pages though the file has its own bytes; two holds in step 5; step 5 writes back what was read before; whoever has waited copies again; a half copy stays with its room; a failed copy keeps the turn; the last user takes the bytes along; and those of the sketch from before.
 
 ### 6.7 Files that are more than bytes
 
@@ -277,6 +294,10 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | A full tmpfs gives a short write, then ENOSPC; a touch of a hole is SIGBUS, for a read too; `read` of the hole gives zeros | 6.3, 6.4 | #5809 |
 | tmpfs without a limit says 0 in `statfs` | 6.4 | 6.0 |
 | A byte that a mapping writes behind the end of a file, which then grows: it stays on a tmpfs, and is gone on Docker's root *(the second half has a record, #5813)*. We always clear it, a difference on purpose | 6.3 | 6.0 |
+| The open for writing copies a file of the image, and sets only the time of its last change. A refused open, `O_PATH`, access mode 3 and `access` change nothing, and neither does an open after a `chmod`, `link` or `rename` | 6.6 | `copyup`, a new part |
+| A file of the image is open for writing. Every mapping that is made from then on agrees with what is written, also a private one that nobody has touched, and also if the writer had closed it and somebody else writes later. The only exception is a descriptor from before the first open | 6.6 | `copyup`, a new part |
+| With `RLIMIT_FSIZE` below the file's length, an open for writing that has to copy is EFBIG, with SIGXFSZ. An open with `O_TRUNC` isn't. Ours would say nothing, a difference on purpose: the program writes nothing by that open, and hears nothing of the kind on any other file system | 6.6 | `copyup`, a new part |
+| A file of the image is open for reading and loses its name. `fstat` still says 1 link, and opening `/proc/self/fd/N` for writing is EEXIST. Ours would say 0 links, and open it, as on a tmpfs: a difference on purpose | 6.6 | `copyup`, a new part |
 
 **Never asked, on any Linux:**
 
@@ -284,7 +305,8 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 - What a cut does to a private copy of the very page in which the file now ends.
 - What `flock` says after a fork in which the child lets go first, as a thread waits for the lock.
 - What a program hears whose working folder has been removed, for each call that takes a path.
-- What Docker's root says when it is full in the middle of a copy up.
+- What Docker's root says when it is full in the middle of a copy up. There `chmod`, `link`, `rename` and a cut to nothing need room, except that the cut copies no bytes. Here none of the four copies any.
+- What a reader finds who goes from page to page in one `read`, beside a cut of a file that has its own bytes.
 
 ## 8. The end of the slice
 
