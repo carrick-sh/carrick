@@ -47,6 +47,8 @@ impl FromArg for SocketFamily {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SocketKind {
     /// One of the page's types, or a number that is none.
+    ///
+    /// Bare: what the low bits of the argument say.
     kind: u32,
     flags: AcceptFlags,
 }
@@ -123,7 +125,7 @@ impl FromArg for Protocol {
 record! {
     /// A port as it goes over a wire: the high byte comes first. 0 is none.
     ///
-    /// Bare: the number's two halves.
+    /// Bare: `high` and `low` are the number's two halves.
     pub struct WirePort {
         high: u8,
         low: u8,
@@ -141,6 +143,7 @@ impl WirePort {
         NonZeroU16::new(u16::from(high) << 8 | u16::from(low))
     }
 }
+/// Bare: the number as people write it.
 impl From<Option<NonZeroU16>> for WirePort {
     fn from(nr: Option<NonZeroU16>) -> WirePort {
         let nr = nr.map_or(0, NonZeroU16::get);
@@ -156,6 +159,8 @@ record! {
 }
 record! {
     /// `struct sockaddr_in` of ip(7), the address of a socket of IPv4. A program may have written anything.
+    ///
+    /// Bare: `family` is the program's own number, and `rest` says nothing.
     pub struct SockaddrIn {
         family: u16,
         port: WirePort,
@@ -266,8 +271,8 @@ impl RoomFor {
         is_one.then_some(len.min(self.0 as usize))
     }
 }
+/// Bare: a count of bytes that have come.
 impl From<u32> for RoomFor {
-    /// Bare: a count of bytes that have come.
     fn from(bytes: u32) -> RoomFor {
         RoomFor(bytes)
     }
@@ -467,7 +472,7 @@ impl From<bool> for OptionNumber {
 record! {
     /// `struct linger` of socket(7): what a close does with bytes that are still on their way.
     ///
-    /// Bare: `seconds` is an `int`. Only 0 means something else than any other number, because a close here never waits.
+    /// Bare: `is_on` and `seconds` are numbers of C. Only 0 means something else than any other number, because a close here never waits.
     pub struct Linger {
         is_on: u32,
         seconds: u32,
