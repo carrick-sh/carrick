@@ -4,14 +4,16 @@ use crate::{
     Lasts, Listed, ListedEnd, Look, LookAtCut, LookAtMove, Made, Makes, Mark, Move, Name, New,
     NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps, Takes, Tree, TreeId, TreeSize,
     What, Which, Whose, WriteAt, WriteEnd,
-    names::{Aim, Begins, Called, Few, File, Full, Lists, Moves, NO_ENTRY, Names, Opened, Was},
+    names::{
+        Aim, Begins, Called, Few, File, FileNr, Full, Lists, Moves, NO_ENTRY, Names, Opened, Was,
+    },
 };
 use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
     Bytes, MemObject, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, as_dyn,
 };
 use carrick_sync::{At, Current, Drain, Level, MayAllocate, PositionL, Top, Until};
-use carrick_wire::{must, stop, wrong};
+use carrick_wire::{must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
 /// How many names, folders and records one hold or one part goes over. `no_change_of_a_name_is_a_long_hold` counts the steps of that.
@@ -343,20 +345,13 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         each: &mut Each<'_>,
     ) -> Result<ListedEnd<()>, FileEnd> {
         let (nr, mut after) = (folder::<S>(of)?.nr, after);
+        let mut some = [const { None }; LISTS];
         loop {
-            let (some, next) = self.some(at, by.whose, nr, after)?;
-            for One { name, attr, mark } in some.into_iter().flatten() {
-                let (nr, kind, owner) = attr;
-                let name = Name::new(&name.bytes);
-                let name = must(name.ok(), "it was one as it came");
-                let one = Listed {
-                    name,
-                    nr,
-                    kind,
-                    owner,
-                    mark,
-                };
-                if let ControlFlow::Break(()) = each(at, one) {
+            let next = self.some(at, by.whose, (nr, after), &mut some)?;
+            for one in &mut some {
+                if let Some(one) = one.take()
+                    && let ControlFlow::Break(()) = one.goes_to(at, each)
+                {
                     return Ok(ListedEnd::Break(()));
                 }
             }
@@ -517,32 +512,43 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         Err(ChangeEnd::NotThisKind)
     }
 }
-/// What one hold of a list has found, and where to go on.
-type Found<S> = ([Option<One<S>>; LISTS], Option<Mark>);
+impl<S: Sys> One<S> {
+    #[inline(never)]
+    fn goes_to(self, at: &mut At<'_, PositionL>, each: &mut Each<'_>) -> ControlFlow<()> {
+        let One { name, attr, mark } = self;
+        let (nr, kind, owner) = attr;
+        let name = Name::new(&name.bytes).ok();
+        let one = Listed {
+            name: must(name, "it was one as it came"),
+            nr,
+            kind,
+            owner,
+            mark,
+        };
+        each(at, one)
+    }
+}
 impl<S: Sys> MemoryTree<S> {
+    /// What one hold of a list finds, and where to go on.
     #[inline(never)]
     fn some(
         &self,
         at: &mut At<'_, PositionL>,
         whose: Whose,
-        of: crate::names::FileNr,
-        after: Mark,
-    ) -> Result<Found<S>, FileEnd> {
-        let mut some = [const { None }; LISTS];
-        let mut free = some.iter_mut();
+        (of, after): (FileNr, Mark),
+        to: &mut [Option<One<S>>; LISTS],
+    ) -> Result<Option<Mark>, FileEnd> {
         let tree = self.names.id;
-        let next = self
-            .names
+        let mut free = to.iter_mut();
+        self.names
             .list(at, of, after, &mut |at, one: Lists<'_, _, S>| {
                 let attr = one.file.attr(at, tree, whose);
-                let place = free.next();
-                let place = place.unwrap_or_else(|| stop("a hold lists no more than it may"));
+                let place = must(free.next(), "a hold lists no more than it may");
                 *place = Some(One {
                     name: one.name.clone(),
                     attr: (attr.id.nr, attr.kind, attr.owner),
                     mark: one.mark,
                 })
-            })?;
-        Ok((some, next))
+            })
     }
 }

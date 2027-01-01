@@ -16,7 +16,10 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounts;
-#[cfg_attr(test, expect(dead_code, reason = "only the model has a check of a whole tree"))]
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "only the model has a check of a whole tree")
+)]
 mod names;
 mod node;
 mod tree;

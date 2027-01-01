@@ -78,4 +78,18 @@ carrick_wire::mistakes! {
     NamesAreOrderedByTheirBytes => ["carrick-ladder no_change_of_a_name_is_a_long_hold" says "too many steps in one hold: a folder"];
     /// A name from one tree goes into a folder of another, which has never heard of that file.
     AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
+    /// Whoever moves a folder is killed in the middle of a long climb, and goes on to the top.
+    AClimbIsDeaf => ["carrick-ladder memory::a_climb_hears_a_kill" says "a climb goes on after a kill"];
+    /// Nobody asks how many files a tree may have.
+    ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
+    /// A full tree doesn't open what is in it, if somebody would have made it otherwise.
+    WhatIsThereNeedsRoomToo => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "what is there can still be opened"];
+    /// The tree says that a folder isn't empty, and the personality is never asked. It may have another answer.
+    AFullFolderIsNotLookedAt => ["carrick-ladder memory::a_look_comes_before_the_folder_is_full" says "a look sees that it's full"];
+    /// A program stands in a folder that somebody has removed. It can't go up any more.
+    ARemovedFolderForgetsWhereItWas => ["carrick-ladder memory::names_come_and_go" says "where it was"];
+    /// A folder has moved, and the way up from it is still the old one.
+    AFolderIsStillWhereItWas => ["carrick-ladder memory::a_rename_takes_all_along" says "where it is now"];
+    /// Two personalities have one place for the owner's bytes of a file.
+    BothHaveTheSameBytes => ["carrick-ladder memory::a_file_keeps_what_each_personality_says" says "that is the other one's"];
 }

@@ -84,6 +84,7 @@ impl Kept {
         let [first, second] = &mut self.owners;
         match whose {
             Whose::First => first,
+            Whose::Second if wrong!(BothHaveTheSameBytes) => first,
             Whose::Second => second,
         }
     }
@@ -249,6 +250,8 @@ struct Gone<N: Called, S: Sys> {
     _place: Option<ItsPlace<N, S>>,
     _folder: Option<Folder<N, S>>,
 }
+/// What had a name before, with the room that the new one didn't need.
+type Replaced<N, S> = (Option<Room<N, S>>, Entry<S>);
 /// All that something new needs. It comes before the hold.
 struct Needs<N: Called, S: Sys> {
     name: N,
@@ -316,6 +319,9 @@ pub struct Lists<'a, N, S: Sys> {
     pub mark: Mark,
 }
 
+/// Gets each name of a list, in the tree's hold.
+pub type EachOne<'a, N, S> = dyn FnMut(&mut At<'_, TreeL>, Lists<'_, N, S>) + 'a;
+
 pub struct Names<N: Called, S: Sys> {
     pub id: TreeId,
     all: Locked<All<N, S>, TreeL, S>,
@@ -372,7 +378,9 @@ impl<N: Called, S: Sys> All<N, S> {
         };
         file.changes(at, |kept| {
             kept.stamp(stamp);
-            kept.was_in = folder.as_ref().map(|folder| folder.above);
+            if !wrong!(ARemovedFolderForgetsWhereItWas) {
+                kept.was_in = folder.as_ref().map(|folder| folder.above)
+            }
             kept.links = match file.kind {
                 Kind::Folder => 0,
                 Kind::File | Kind::Link | Kind::Special => kept.links.saturating_sub(1),
@@ -392,7 +400,7 @@ impl<N: Called, S: Sys> All<N, S> {
         room: Room<N, S>,
         (folder, name): Place<N>,
         mut entry: Entry<S>,
-    ) -> Option<(Option<Room<N, S>>, Entry<S>)> {
+    ) -> Option<Replaced<N, S>> {
         let (nr, file, kind) = (entry.is.entry, entry.is.file.nr, entry.is.file.kind);
         let its = self.folders.get_mut(&folder);
         let its = must(its, "whoever puts has looked");
@@ -418,6 +426,7 @@ impl<N: Called, S: Sys> All<N, S> {
         }
         if kind == Kind::Folder
             && let Some(its) = self.folders.get_mut(&file)
+            && !wrong!(AFolderIsStillWhereItWas)
         {
             its.above = folder
         }
@@ -541,6 +550,9 @@ impl<N: Called, S: Sys> Names<N, S> {
         let mut needs = Some(needs);
         self.all.with(at, |all, at| {
             let its = all.folders.get(&folder).ok_or(ChangeEnd::FolderGone)?;
+            if !has_room && wrong!(WhatIsThereNeedsRoomToo) {
+                return Err(ChangeEnd::NoRoom);
+            }
             let name = needs.as_ref().map(|needs| &needs.name);
             if let Some(entry) = name.and_then(|name| its.names.get(name)) {
                 let names = all.has_names(&entry.is.file);
@@ -666,6 +678,9 @@ impl<N: Called, S: Sys> Names<N, S> {
             let place = all.place(&what)?;
             let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
             let names = all.has_names(&entry.is.file);
+            if names == HasNames::Yes && wrong!(AFullFolderIsNotLookedAt) {
+                return Err(ChangeEnd::NotEmpty);
+            }
             self.shows(at, folder, Some((&entry.is, names)), whose, look)?;
             if names == HasNames::Yes {
                 return Err(ChangeEnd::NotEmpty);
@@ -796,9 +811,12 @@ impl<N: Called, S: Sys> Names<N, S> {
     ) -> Result<Option<Place<N>>, Stays> {
         let place = all.place(&what.from)?;
         let (entry, from) = all.at(&place).ok_or(ChangeEnd::Missing)?;
-        let is_free = turn == Turn::IsTheirs
-            || wrong!(FoldersMoveWithoutATurn)
-            || place.0 == what.folder && wrong!(ARenameInsideTakesNoTurn);
+        let stays_inside = place.0 == what.folder;
+        let is_free = match turn {
+            Turn::IsTheirs => true,
+            Turn::IsNobodys if stays_inside && wrong!(ARenameInsideTakesNoTurn) => true,
+            Turn::IsNobodys => wrong!(FoldersMoveWithoutATurn),
+        };
         if entry.is.file.kind == Kind::Folder && !is_free {
             return Err(Stays::NeedsTheTurn);
         }
@@ -871,7 +889,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         at: &mut At<'_, H>,
         folder: FileNr,
         after: Mark,
-        each: &mut dyn FnMut(&mut At<'_, TreeL>, Lists<'_, N, S>),
+        each: &mut EachOne<'_, N, S>,
     ) -> Result<Option<Mark>, FileEnd> {
         self.all.with(at, |all, at| {
             let its = all.folders.get(&folder).ok_or(FileEnd::Gone)?;

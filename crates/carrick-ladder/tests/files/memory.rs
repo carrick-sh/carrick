@@ -153,7 +153,8 @@ fn names_come_and_go() {
             matches!(late, Err(ChangeEnd::FolderGone)),
             "a folder that has gone"
         );
-        assert!(cx.parent(&dir).expect("it was in the root").same(&root));
+        let above = cx.parent(&dir);
+        assert!(above.is_ok_and(|it| it.same(&root)), "where it was");
         assert!(cx.called(&dir).is_err(), "it has no name any more");
         assert!(cx.names(&root).is_empty(), "nothing is left");
     })
@@ -180,7 +181,8 @@ fn a_rename_takes_all_along() {
             called.above.same(&b) && &*called.name == b"other",
             "where it is now"
         );
-        assert!(cx.parent(&inner).expect("it's there").same(&b));
+        let above = cx.parent(&inner).expect("it's there");
+        assert!(above.same(&b), "where it is now");
         let links = |cx: &mut Cx<'_, '_, '_>, of| cx.attr(of).expect("it's there").links;
         assert_eq!(
             [links(cx, &a), links(cx, &b)],
@@ -245,8 +247,12 @@ fn a_look_comes_before_the_folder_is_full() {
         };
         let what = (Some(name(b"full")), Stamps::default());
         let end = root.remove(cx.at, by, what, until, refuses);
+        assert_eq!(
+            saw,
+            Some(HasNames::Yes),
+            "a look sees that it's full: {end:?}"
+        );
         assert!(matches!(end, Err(ChangeEnd::Refused(Refused))), "{end:?}");
-        assert_eq!(saw, Some(HasNames::Yes), "a look sees that it's full");
         let mut saw = None;
         let refuses = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
             saw = seen.there.map(|node| (seen.node.names, node.names));
@@ -358,7 +364,10 @@ fn a_tree_has_no_more_files_than_it_may() {
         );
         // What is there can still be opened.
         let there = cx.makes(&root, "one", NewKind::File);
-        assert!(matches!(&there, Ok(Made::There(it)) if it.same(&one)));
+        assert!(
+            matches!(&there, Ok(Made::There(it)) if it.same(&one)),
+            "what is there can still be opened"
+        );
         drop(there);
         // It counts until its last user has gone.
         cx.removes(&root, Some("one")).expect("it's there");
@@ -433,9 +442,11 @@ fn without_memory_nothing_changes() {
         let before = pieces();
         // A page full of pieces may still have some, so the requests are of a whole round.
         let round = |cx: &mut Cx<'_, '_, '_>| -> Result<(), FileEnd> {
-            let file = |why| match why {
-                ChangeEnd::File(why) => why,
-                other => panic!("nobody expects this: {other:?}"),
+            let file = |why| {
+                let ChangeEnd::File(why) = why else {
+                    panic!("nobody expects this: {why:?}")
+                };
+                why
             };
             let root = grows(cx, NO_LIMIT)?;
             let long = "n".repeat(255);

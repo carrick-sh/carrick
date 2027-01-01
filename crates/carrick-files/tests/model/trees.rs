@@ -58,7 +58,13 @@ impl From<ChangeEnd> for No {
             ChangeEnd::NotEmpty => No::HasNames,
             ChangeEnd::IntoItself => No::IntoItself,
             ChangeEnd::Refused(Refused) => No::Refused,
-            other => panic!("nobody expects this: {other:?}"),
+            ChangeEnd::File(_)
+            | ChangeEnd::ReadOnly
+            | ChangeEnd::Taken
+            | ChangeEnd::NoFolder
+            | ChangeEnd::OtherTree
+            | ChangeEnd::NotThisKind
+            | ChangeEnd::NoRoom => panic!("nobody expects this: {why:?}"),
         }
     }
 }
