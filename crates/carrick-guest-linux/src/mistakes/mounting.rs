@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     NoMountIsMade => ["carrick-guest-linux mounting::tests::a_mount_covers_a_folder" says "a mount on /folder"];
     /// Every mount has the same rights, whatever folder it covers.
     AMountHasTheUsualRights => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the mount that a link leads to"];
+    /// Nobody may write in a mount, whatever its rights say.
+    AMountIsOnlyRead => ["carrick-guest-linux mounting::tests::a_mount_covers_a_folder" says "who may write there"];
     /// Only root gets through a folder that was made for a mount.
     AFolderForAMountIsPrivate => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the folder on the way"];
     /// A mount without a place ends the launch as if there were no program.

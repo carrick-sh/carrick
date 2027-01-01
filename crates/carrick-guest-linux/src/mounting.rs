@@ -250,7 +250,12 @@ fn mount_memory<S: Sys>(
     let Called { above, name } = to.called;
     let name = must(Name::new(&name).ok(), "a folder has it");
     let covers = Some(&to.there.place.node());
-    let how = (Writable::Yes, kind);
+    let writable = if wrong!(AMountIsOnlyRead) {
+        Writable::No
+    } else {
+        Writable::Yes
+    };
+    let how = (writable, kind);
     let done = mounts.mount(&mut by.cx.at, above, name, covers, root, how);
     done.map(drop).map_err(not_mounted)
 }

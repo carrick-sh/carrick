@@ -395,7 +395,11 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         Ok(TreeSize {
             bytes: 0,
             files,
-            free: self.limits.bytes.map_or(free, |most| most.min(free)),
+            free: match self.limits.bytes {
+                Some(most) if wrong!(ALimitIsAlwaysFree) => most,
+                Some(most) => most.min(free),
+                None => free,
+            },
         })
     }
     fn attr(

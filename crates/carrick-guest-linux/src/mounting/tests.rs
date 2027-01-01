@@ -31,6 +31,11 @@ const NOEXEC: u64 = 8;
 const VALID: u64 = 0x20;
 const RELATIME: u64 = 0x1000;
 
+/// access(2): `W_OK`.
+const TO_WRITE: u32 = 2;
+/// open(2): `O_CREAT` and `O_RDWR`.
+const TO_MAKE: u32 = 0o102;
+
 fn at(path: &CStr) -> MountAt<'_> {
     MountAt {
         path,
@@ -138,8 +143,15 @@ fn a_mount_covers_a_folder() {
     alone("mounting::tests::a_mount_covers_a_folder", || {
         let mut host = boot_on(1);
         let mut texts = Texts::default();
-        let [root, one, other, covered] =
-            ["/", "/folder", "/other", "/other/covered"].map(|path| texts.at(path));
+        let [root, one, other, covered, etc, new] = [
+            "/",
+            "/folder",
+            "/other",
+            "/other/covered",
+            "/etc",
+            "/folder/new",
+        ]
+        .map(|path| texts.at(path));
         let steps = [
             &says(SYS_STAT, root, STAT)[..],
             &says(SYS_STAT, one, STAT),
@@ -147,7 +159,10 @@ fn a_mount_covers_a_folder() {
             &says(SYS_STATFS, one, STATFS),
             &says(SYS_STATFS, other, STATFS),
             &lists(other),
+            &says(SYS_STATFS, etc, STATFS),
             &[call(SYS_STAT, [covered, TO])],
+            &[call(SYS_OPEN, [new, TO_MAKE])],
+            &[root, one].map(|path| call(SYS_ACCESS, [path, TO_WRITE])),
         ]
         .concat();
         let mounts = [
@@ -156,6 +171,10 @@ fn a_mount_covers_a_folder() {
                 limit: None,
                 programs: Programs::MayRun,
                 ..at(c"/other")
+            },
+            MountAt {
+                limit: NonZeroU64::new(1 << 40).map(TreeLimit),
+                ..at(c"/etc")
             },
         ];
         let what = mounted(&mounts, c"/", &steps, &texts);
@@ -191,8 +210,22 @@ fn a_mount_covers_a_folder() {
             "without a limit it is as large as there is memory: {large:?}"
         );
         assert_eq!([small[7], large[7]], devices[1..], "the same device");
+        let (list, huge) = list.split_at(list.len() - STATFS);
         assert_eq!(names(list), [".", ".."], "a mount is empty");
-        assert_eq!(answers.last(), Some(&-2), "what is covered");
+        let huge: Words = Cursor::new(huge).take().expect("all of it");
+        assert!(
+            huge[2] == huge[3] && (256..=large[2]).contains(&huge[2]),
+            "a limit behind all memory is as large as there is memory: {huge:?}"
+        );
+        let [.., covered, new, root, one] = answers[..] else {
+            panic!("no answers: {answers:?}")
+        };
+        assert_eq!(covered, -2, "what is covered");
+        assert_eq!(
+            new, -38,
+            "a new file in a mount, which nobody has written yet"
+        );
+        assert_eq!([root, one], [-30, 0], "who may write there");
         stop(host)
     })
 }

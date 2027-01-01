@@ -71,7 +71,8 @@ pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
     } else {
         tree.get()
     };
-    // A program sees 20 bits. Those of trees in memory come round some day, and never to the numbers of an image or of `/proc`.
+    // A program sees 20 bits. Those of trees in memory come round some day, and never to the numbers of an image or of `/proc`. No
+    // test makes so many trees.
     let tree = match tree.checked_sub(TreeId::IN_MEMORY) {
         Some(nr) => TreeId::IN_MEMORY.saturating_add(nr % ALL_IN_MEMORY),
         None => tree,

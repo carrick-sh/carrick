@@ -152,7 +152,7 @@ fn opened<S: Sys, C: Cpu>(
 ) -> Result<OpenFile<S>, Early> {
     let kind = found.there.as_ref().map(|there| there.attr.kind);
     // Nobody has written yet how a program makes a file.
-    if found.makes_files && makes_one(how, kind) {
+    if found.makes_files && makes_one(how, kind) && !wrong!(ANewFileIsOnlyMissing) {
         return Err(Early::Unwritten);
     }
     let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
