@@ -282,6 +282,11 @@ impl<S: Sys> Mounts<S> {
             MountAs { writable, word },
         ))
     }
+    /// The root of a table that has nothing else. A table with the same root has the same place.
+    #[inline(never)]
+    pub(crate) fn only_root(root: Node<S>) -> Place<S> {
+        Mounts::new(root, Writable::No).root()
+    }
     pub(crate) fn mount(
         &mut self,
         at: &mut At<'_, impl carrick_sync::MayAllocate>,

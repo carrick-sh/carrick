@@ -14,7 +14,7 @@ use crate::{
     launch, memory,
     mounting::Trees,
     news::News,
-    node::{Mounts, Node},
+    node::{Mounts, Node, Place},
     paths,
     pipe::{self, Pipes},
     proc::Proc,
@@ -23,7 +23,7 @@ use crate::{
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::{AsTree, Writable};
+use carrick_files::AsTree;
 use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
@@ -62,8 +62,7 @@ impl<S: Sys> Linux<S> {
             Pool::listed::<S, _>(at)?,
             epoll::all_sets(kinds, at)?,
             Counters::new(kinds.rests()),
-            Self::keeps_families(kinds, at)?,
-            Self::keeps_trees(kinds, at)?,
+            Self::keeps(kinds, at)?,
         ))
     }
     fn keeps_families(
@@ -71,6 +70,14 @@ impl<S: Sys> Linux<S> {
         at: &mut At<'_, Top>,
     ) -> Result<&'static Families<S>, TakeError> {
         S::memory().keep(at, Families::new(kinds.rests()))
+    }
+    #[inline(never)]
+    fn keeps(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<(&'static Families<S>, &'static Trees<S>), TakeError> {
+        let families = Self::keeps_families(kinds, at)?;
+        Ok((families, Self::keeps_trees(kinds, at)?))
     }
     #[inline(never)]
     fn keeps_trees(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<&'static Trees<S>, TakeError> {
@@ -83,8 +90,7 @@ impl<S: Sys> Linux<S> {
         bells: Pool<Bell<S>>,
         sets: Lookouts<Sets, S>,
         counters: Counters<S>,
-        families: &'static Families<S>,
-        trees: &'static Trees<S>,
+        (families, trees): (&'static Families<S>, &'static Trees<S>),
     ) -> Self {
         Linux {
             bells,
@@ -302,6 +308,14 @@ impl<S: Sys> Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    /// A program is a file of an image, and so is all that it can see. The host has written it. If it's no image, that is no
+    /// program either.
+    #[inline(never)]
+    fn root_of(what: &Launch<S>) -> Result<Place<S>, StartError> {
+        let image = what.image.ok_or(StartError::BadProgram)?;
+        let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        Ok(Mounts::only_root(root))
+    }
     fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
@@ -313,12 +327,8 @@ where
         } else {
             payload.first().features
         };
-        // A program is a file of an image, and so is all that it can see. The host has written it. If it's no image, that is no
-        // program either.
-        let image = what.image.ok_or(StartError::BadProgram)?;
-        let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        let root = Self::root_of(what)?;
         let member = self.families.first(at)?;
-        let root = Mounts::new(root, Writable::No).root();
         let process = LinuxProcess {
             linux: self,
             features,

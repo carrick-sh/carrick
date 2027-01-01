@@ -7,7 +7,7 @@ use crate::{
     linux::LinuxThread,
     load::Steps,
     node::{Called, MountKind, Mounts, Node},
-    paths::{Last, Location, There, WalkEnd, walk},
+    paths::{Last, Location, Path, There, WalkEnd, walk},
     proc::Proc,
 };
 use carrick_arch::Arch;
@@ -96,17 +96,32 @@ fn covered<S: Sys>(
     mounts: &Mounts<S>,
     one: MountAt<'_>,
 ) -> Result<Covered<S>, StartError> {
-    let path = one.path.to_bytes();
-    let there = match folder(by, mounts, path)? {
-        Some(there) => there,
-        None => make_all(by, mounts, path)?,
-    };
+    let there = there_by_now(by, mounts, one.path.to_bytes())?;
+    let called = called(by, mounts, &there)?;
+    Ok(Covered { there, called })
+}
+#[inline(never)]
+fn called<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    mounts: &Mounts<S>,
+    there: &There<S>,
+) -> Result<Called<S>, StartError> {
     let called = mounts.called_by(by, &there.place).map_err(not_called)?;
-    Ok(Covered {
-        // A link may lead to the root.
-        called: called.ok_or(StartError::BadMount)?,
-        there,
-    })
+    // A link may lead to the root.
+    called.ok_or(StartError::BadMount)
+}
+/// Bare: a path as the launch has it.
+#[inline(never)]
+fn there_by_now<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    mounts: &Mounts<S>,
+    path: &[u8],
+) -> Result<There<S>, StartError> {
+    if let Some(there) = folder(by, mounts, path)? {
+        return Ok(there);
+    }
+    make_all(by, mounts, path)?;
+    folder(by, mounts, path)?.ok_or(StartError::BadMount)
 }
 /// The folder that this path leads to, if anything is there.
 ///
@@ -121,16 +136,24 @@ fn folder<S: Sys>(
     if !path.is_absolute() {
         return Err(StartError::BadMount);
     }
-    let [root, folder] = [(); 2].map(|()| mounts.root());
-    let found = walk(by, mounts, Location { root, folder }, &path, Last::Follow);
-    match found.and_then(|found| Ok(found.there()?)) {
+    match leads(by, mounts, &path) {
         Ok(there) if there.attr.kind == Kind::Folder => Ok(Some(there)),
         Ok(_) | Err(WalkEnd::Refused(Errno::ENOTDIR)) => Err(StartError::BadMount),
         Err(WalkEnd::Refused(Errno::ENOENT)) => Ok(None),
         Err(why) => Err(no_folder(no_file(why))),
     }
 }
-/// Makes each folder on this path that isn't there, and gives back the last. That works in a tree in memory, such as one that this launch has mounted
+#[inline(never)]
+fn leads<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    mounts: &Mounts<S>,
+    path: &Path<S>,
+) -> Result<There<S>, WalkEnd> {
+    let [root, folder] = [(); 2].map(|()| mounts.root());
+    let found = walk(by, mounts, Location { root, folder }, path, Last::Follow);
+    found.and_then(|found| Ok(found.there()?))
+}
+/// Makes each folder on this path that isn't there. That works in a tree in memory, such as one that this launch has mounted
 /// before. An image can't be changed.
 ///
 /// Bare: a path as the launch has it.
@@ -139,8 +162,7 @@ fn make_all<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     mounts: &Mounts<S>,
     path: &[u8],
-) -> Result<There<S>, StartError> {
-    let mut last = None;
+) -> Result<(), StartError> {
     let mut before = &b"/"[..];
     let ends = path
         .iter()
@@ -149,16 +171,21 @@ fn make_all<S: Sys>(
         .filter(|(_, byte)| **byte == b'/');
     for end in ends.map(|(at, _)| at).chain([path.len()]) {
         let all = must(path.get(..end), "an end is in the path");
-        last = match folder(by, mounts, all)? {
-            None => {
-                make_one(by, mounts, before, all)?;
-                folder(by, mounts, all)?
-            }
-            there => there,
-        };
+        if !is_there(by, mounts, all)? {
+            make_one(by, mounts, before, all)?
+        }
         before = all
     }
-    last.ok_or(StartError::BadMount)
+    Ok(())
+}
+/// Bare: a path as the launch has it.
+#[inline(never)]
+fn is_there<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    mounts: &Mounts<S>,
+    path: &[u8],
+) -> Result<bool, StartError> {
+    Ok(folder(by, mounts, path)?.is_some())
 }
 /// Makes the last folder of `all`. All `before` it is there.
 ///
@@ -173,6 +200,18 @@ fn make_one<S: Sys>(
     let above = folder(by, mounts, before)?.ok_or(StartError::BadMount)?;
     let name = all.rsplit(|byte| *byte == b'/').next();
     let name = name.and_then(|name| Name::new(name).ok());
+    let made = make_in(by, &above, name.ok_or(StartError::BadMount)?);
+    if wrong!(AMountThatIsNowhereIsNoProgram) {
+        return made.or(Err(StartError::NotFound));
+    }
+    made
+}
+#[inline(never)]
+fn make_in<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    above: &There<S>,
+    name: Name<'_>,
+) -> Result<(), StartError> {
     let now = by.cx.kernel().now().wall;
     let mode = if wrong!(AFolderForAMountIsPrivate) {
         Mode(0o700)
@@ -180,7 +219,7 @@ fn make_one<S: Sys>(
         Mode(0o755)
     };
     let new = New {
-        name: name.ok_or(StartError::BadMount)?,
+        name,
         kind: NewKind::Folder,
         runnable: false,
         owner: OwnerBytes::of(&roots(mode)),
@@ -193,11 +232,7 @@ fn make_one<S: Sys>(
             node: all_at(now),
         },
     };
-    let made = above.place.node().make_for_a_mount(by, new);
-    if wrong!(AMountThatIsNowhereIsNoProgram) {
-        return made.or(Err(StartError::NotFound));
-    }
-    made
+    above.place.node().make_for_a_mount(by, new)
 }
 #[inline(never)]
 fn mount_memory<S: Sys>(
