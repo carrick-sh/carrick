@@ -1,9 +1,9 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it isn't built yet, so each is empty.
 use crate::{
-    Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Held, Kind,
-    Lasts, Listed, ListedEnd, Look, LookAtCut, LookAtMove, Made, Makes, Mark, Move, Name, New,
-    NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps, Takes, Tree, TreeId, TreeSize,
-    What, Which, Whose, WriteEnd, WriteTo, Written,
+    Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Held, Keeps,
+    Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, LookAtMove, Made, Makes, Mark, MayWrite, Move,
+    Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps, Takes, TakesNotes,
+    Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     names::{
         Aim, Begins, Called, Few, File, FileNr, Files, Full, Lists, Moves, NO_ENTRY, Names, Opened,
         Was,
@@ -271,6 +271,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         Can {
             data: Data::InPlace,
             nodes: Lasts::AsLongAsItsTree,
+            notes: TakesNotes::Yes,
             makes: Makes {
                 files: true,
                 folders: true,
@@ -298,7 +299,12 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: Until,
     ) -> Result<TreeSize, FileEnd> {
         let files = self.purse.many().saturating_add(1);
-        Ok(TreeSize { bytes: 0, files })
+        // Nobody can write yet.
+        Ok(TreeSize {
+            bytes: 0,
+            files,
+            free: 0,
+        })
     }
     fn attr(
         &self,
@@ -407,8 +413,15 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             Kind::Folder | Kind::Link | Kind::Special => Err(FileEnd::OtherKind.into()),
         }
     }
-    fn object(&self, _: &mut At<'_, PositionL>, _: &Which) -> Result<Ref<MemObject<S>>, FileEnd> {
-        Err(FileEnd::OtherKind)
+    fn object(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: MayWrite,
+        _: Until,
+    ) -> Result<Ref<MemObject<S>>, ChangeEnd> {
+        Err(FileEnd::OtherKind.into())
     }
 
     fn make(
@@ -443,12 +456,13 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         &self,
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
-        what: What<'_>,
+        (what, _): (What<'_>, Keeps),
         _: Until,
         look: &mut Look<'_>,
-    ) -> Result<(), ChangeEnd> {
+    ) -> Result<Which, ChangeEnd> {
         let (What::Name(of, _) | What::Opened(of)) = what;
-        (self.names).ask(at, (self.aim(what)?, file(of)), by.whose, look)
+        let found = (self.names).ask(at, (self.aim(what)?, file(of)), by.whose, look)?;
+        Ok(found.map_or_else(|| of.clone(), which))
     }
     fn remove(
         &self,
@@ -465,15 +479,15 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         &self,
         at: &mut At<'_, Drain>,
         whose: Whose,
-        what: What<'_>,
+        of: &Which,
         stamps: Stamps,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         let whose = match whose {
             Whose::Second if wrong!(ALateRemoveAsksTheOther) => Whose::First,
-            whose => whose,
+            Whose::First | Whose::Second => whose,
         };
-        self.removes(at, what, (stamps, whose), look)
+        self.removes(at, What::Opened(of), (stamps, whose), look)
     }
     fn rename(
         &self,

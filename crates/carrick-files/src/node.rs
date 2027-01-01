@@ -1,8 +1,8 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, Change, ChangeEnd, Custody, IfThere, Lasts, Link, Look, LookAtCut,
-    LookAtMove, Made, Move, Name, New, NewTimes, OwnerBytes, Stamps, SyncLevel, Takes, Tree,
-    WallTime, What, Which, Whose, WriteEnd, WriteTo, Written,
+    Asker, Asks, BadImage, Can, Change, ChangeEnd, Custody, IfThere, Keeps, Lasts, Link, Look,
+    LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes, OwnerBytes,
+    Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd, WriteTo, Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
@@ -123,14 +123,49 @@ pub struct TreeSize {
     pub bytes: u64,
     /// Bare: how many files, folders, links and devices there are.
     pub files: u64,
+    /// How many more bytes a file may still get here, by the tree's own limit or by the machine's, whichever is less. 0 if nobody can write.
+    ///
+    /// Bare: a count of bytes.
+    pub free: u64,
 }
 /// Where a list goes on: behind one name, whatever has been added or removed since. 0 is the beginning. That it's a number,
 /// and which one, says nothing.
+///
+/// **It's always below 2^62.** Programs get it as a signed number, and a tree over another one needs a bit to say in which of the two it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(
     /// Bare: a number that programs keep, and give back.
-    pub u64,
+    u64,
 );
+impl Mark {
+    /// The beginning of a folder.
+    pub const FIRST: Mark = Mark(0);
+    /// Nothing comes behind it, in any folder.
+    pub const LAST: Mark = Mark((1 << 62) - 1);
+    /// What a program gives back. `None` if nobody can have got that.
+    ///
+    /// Bare: a number that programs keep, and give back.
+    pub fn new(nr: u64) -> Option<Mark> {
+        if nr <= Mark::LAST.0 || wrong!(AMarkTakesAllBits) {
+            Some(Mark(nr))
+        } else {
+            None
+        }
+    }
+    /// For a tree, which counts its names and never gets so far.
+    ///
+    /// Bare: as in [`Self::new`].
+    pub fn at(nr: u64) -> Mark {
+        match Mark::new(nr) {
+            Some(mark) => mark,
+            None => stop("no folder has so many names"),
+        }
+    }
+    /// Bare: as in [`Self::new`].
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 /// One name in a folder.
 #[derive(Clone, Copy, Debug)]
 pub struct Listed<'a> {
@@ -279,10 +314,23 @@ impl<S: Sys> Node<S> {
     ) -> Result<(), FileEnd> {
         self.ask_its_tree(|tree, which| tree.write_text(&mut at.lend(), by, which, bytes))
     }
-    /// Whether two nodes are the very same: of one tree, and there the same (with the birth, if it has one).
+    /// Whether two nodes are the very same: of one tree, and there the same file. It may have been opened by different names, or be only a number in one
+    /// of the two. Two with a birth are the same only if that is the same too.
     pub fn same(&self, other: &Node<S>) -> bool {
-        let same = self.ask_its_tree(|_, one| other.ask_its_tree(|_, other| one.same(other)));
-        same && self.is_beside(other)
+        if !self.is_beside(other) {
+            return false;
+        }
+        self.ask_its_tree(|tree, one| {
+            other.ask_its_tree(|_, other| match (one, other) {
+                (Which::Key(one), Which::Key(other)) => one == other,
+                (Which::Held(one, _), Which::Held(other, _)) if wrong!(EachNameIsAFile) => {
+                    one == other
+                }
+                (Which::Key(_) | Which::Held(..), Which::Key(_) | Which::Held(..)) => {
+                    tree.id(one) == tree.id(other)
+                }
+            })
+        })
     }
     pub fn id(&self) -> FileId {
         self.ask_its_tree(|tree, which| tree.id(which))
@@ -437,12 +485,17 @@ impl<S: Sys> Node<S> {
             ReadEnd::Memory(_) => stop("the kernel can write to its own memory"),
         })
     }
-    /// For a mapping of a file. Whoever maps it twice gets pages that agree.
+    /// [`Tree::object`], for a mapping of a file. Whoever maps it twice gets pages that agree.
     pub fn object<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-    ) -> Result<Ref<MemObject<S>>, FileEnd> {
-        self.ask_its_tree(|tree, which| tree.object(&mut at.lend(), which))
+        by: &Asker<'_, S>,
+        writes: MayWrite,
+        until: Until,
+    ) -> Result<Ref<MemObject<S>>, ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Object, until)?;
+        self.ask_its_tree(|tree, which| tree.object(&mut at.lend(), by, which, writes, until))
     }
     /// Where a link leads. All of it: at least one byte and at most [`LONGEST_TARGET`](carrick_wire::image::LONGEST_TARGET),
     /// without a zero.
@@ -495,19 +548,38 @@ impl<S: Sys> Node<S> {
         let made = self.ask_its_tree(|tree, which| tree.make(at, by, which, new, until, look))?;
         Ok(made.map(|which| self.beside(which)))
     }
-    /// [`Tree::ask`] about this name in this folder, or about itself.
+    /// [`Tree::make_nameless`]: a file that has no name, of the tree that this folder is in.
+    pub fn make_nameless<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        new: NewNameless,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Node<S>, ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::MakeNameless, until)?;
+        let at = &mut at.lend();
+        let made =
+            self.ask_its_tree(|tree, which| tree.make_nameless(at, by, which, new, until, look));
+        Ok(self.beside(made?))
+    }
+    /// [`Tree::ask`] about this name in this folder, or about itself. **From here on what it gives back is kept.**
     pub fn ask<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
         name: Option<Name<'_>>,
+        keeps: Keeps,
         until: Until,
         look: &mut Look<'_>,
-    ) -> Result<(), ChangeEnd> {
+    ) -> Result<Node<S>, ChangeEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Ask, until)?;
         let at = &mut at.lend();
-        self.ask_its_tree(|tree, which| tree.ask(at, by, what(which, name), until, look))
+        let kept = self
+            .ask_its_tree(|tree, which| tree.ask(at, by, (what(which, name), keeps), until, look));
+        Ok(self.beside(kept?))
     }
     /// [`Tree::remove`] of this name in this folder, or of the entry by which this was opened.
     pub fn remove<H: MayWaitForever>(
@@ -523,15 +595,15 @@ impl<S: Sys> Node<S> {
         let at = &mut at.lend();
         self.ask_its_tree(|tree, which| tree.remove(at, by, what(which, name), stamps, until, look))
     }
-    /// [`Tree::remove_now`], for a drain point.
+    /// [`Tree::remove_now`] of what this was opened by, for a drain point.
     pub fn remove_now(
         &self,
         at: &mut At<'_, Drain>,
         whose: Whose,
-        (name, stamps): (Option<Name<'_>>, Stamps),
+        stamps: Stamps,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
-        self.ask_its_tree(|tree, which| tree.remove_now(at, whose, what(which, name), stamps, look))
+        self.ask_its_tree(|tree, which| tree.remove_now(at, whose, which, stamps, look))
     }
     /// [`Tree::rename`] of this name in this folder, or of the entry by which this was opened.
     pub fn rename<H: MayWaitForever>(

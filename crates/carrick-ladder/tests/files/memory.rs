@@ -2,9 +2,9 @@
 //! `carrick-files`, and how long a hold is in `fake_names.rs`.
 use super::{Cx, Node, in_the_kernel};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, HasNames, IfThere, Kind, Limits, Made, Mark, MemoryTrees, Name, New,
-    NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, Seen, SeenMove, SeenThere, Stamps,
-    Target, TreeId, WallTime, Whose,
+    Asker, ChangeEnd, FileEnd, HasNames, IfThere, Keeps, Kind, Limits, Made, Mark, MemoryTrees,
+    Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, Seen, SeenMove, SeenThere,
+    Stamps, Target, TreeId, WallTime, Whose,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -328,7 +328,12 @@ fn a_file_keeps_what_each_personality_says() {
         let note = Ref::new(cx.at, &NOTES, Mine).expect("there is memory");
         let mut note = Some(as_dyn!(note, dyn Note));
         let marks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
-            *seen.node.expect("it's there").notes.of(Whose::Second) = note.take();
+            *seen
+                .node
+                .expect("it's there")
+                .notes
+                .expect("it takes them")
+                .of(Whose::Second) = note.take();
             Ok(())
         };
         let times = NewTimes {
@@ -352,11 +357,19 @@ fn a_file_keeps_what_each_personality_says() {
         let mut saw = None;
         let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
             let notes = seen.node.expect("it's there").notes;
+            let notes = notes.expect("it takes them");
             saw = Some([Whose::First, Whose::Second].map(|it| notes.of(it).is_some()));
             Ok(())
         };
-        root.ask(cx.at, &first, Some(name(b"other")), until, looks)
-            .expect("it's there");
+        root.ask(
+            cx.at,
+            &first,
+            Some(name(b"other")),
+            Keeps::File,
+            until,
+            looks,
+        )
+        .expect("it's there");
         assert_eq!(saw, Some([false, true]), "whose note is there");
     })
 }
@@ -503,10 +516,10 @@ fn a_long_way_up_ends_in_parts() {
 }
 
 /// What a file and its folder say about when they were changed.
-fn changed(cx: &mut Cx<'_, '_, '_>, of: &Node) -> u64 {
+fn changed(cx: &mut Cx<'_, '_, '_>, of: &Node) -> i64 {
     cx.attr(of).expect("somebody has it").times.changed.0
 }
-fn at(folder: u64, node: u64) -> Stamps {
+fn at(folder: i64, node: i64) -> Stamps {
     let changed = |at| NewTimes {
         changed: Some(WallTime(at)),
         ..NewTimes::default()
@@ -558,8 +571,15 @@ fn a_look_comes_once() {
         };
         let by = &Asker::nobody(cx.me);
         let target = to(&b, b"a", IfThere::Refuse);
-        root.rename(cx.at, by, Some(name(b"a")), target, Until::default(), counts)
-            .expect("the name is free");
+        root.rename(
+            cx.at,
+            by,
+            Some(name(b"a")),
+            target,
+            Until::default(),
+            counts,
+        )
+        .expect("the name is free");
         assert_eq!(looks, 1, "how often a personality is asked")
     })
 }
@@ -583,10 +603,57 @@ fn what_goes_later_is_looked_at_for_its_own() {
             saw = seen.node.map(|node| node.attr.owner);
             Ok(())
         };
-        file.remove_now(&mut cx.at.lend(), Whose::Second, NOW, looks)
+        file.remove_now(&mut cx.at.lend(), Whose::Second, Stamps::default(), looks)
             .expect("it's there");
         assert_eq!(saw, Some(theirs), "whose bytes a late look sees");
         assert!(cx.names(&root).is_empty())
+    })
+}
+
+/// What is open stays what it is, also without a name. A look gets no entry for it then.
+#[test]
+fn an_open_file_without_a_name() {
+    in_the_kernel("memory::an_open_file_without_a_name", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        let by = &Asker::nobody(cx.me);
+        let until = Until::default();
+        let found = root.ask(cx.at, by, Some(name(b"file")), Keeps::File, until, &mut may);
+        assert!(
+            found.is_ok_and(|it| it.same(&file)),
+            "what has the name is kept"
+        );
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen
+                .node
+                .map(|node| (node.entry.is_some(), node.attr.links));
+            Ok(())
+        };
+        file.ask(cx.at, by, None, Keeps::File, until, looks)
+            .expect("it has a name");
+        assert_eq!(saw, Some((true, 1)), "it has an entry");
+        cx.removes(&root, Some("file")).expect("it's there");
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen
+                .node
+                .map(|node| (node.entry.is_some(), node.attr.links));
+            Ok(())
+        };
+        let kept = file.ask(cx.at, by, None, Keeps::File, until, looks);
+        let kept = kept.expect("its name has gone, and it's open");
+        assert!(kept.same(&file));
+        let change = carrick_files::Change {
+            runnable: Some(true),
+            ..carrick_files::Change::default()
+        };
+        file.change(cx.at, by, change, until, looks)
+            .expect("its name has gone, and it's open");
+        assert_eq!(saw, Some((false, 0)), "no entry is left");
+        assert!(cx.attr(&file).expect("it's open").runnable);
+        let gone = cx.removes(&file, None);
+        assert!(matches!(gone, Err(ChangeEnd::Missing)), "{gone:?}")
     })
 }
 

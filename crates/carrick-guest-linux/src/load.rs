@@ -299,7 +299,7 @@ where
         Opened::read_node(by, &Node::from_raw(file.clone()))
     }
     pub(crate) fn read_node(by: &mut impl Loader<S>, file: &Node<S>) -> Result<Opened<S>, FileEnd> {
-        let object = by.with(|at, _| file.object(at))?;
+        let object = file.object_by(by)?;
         let size = file.attr_by(by)?.size;
         let head = size.min(HEAD as u64);
         let first = FileRange::new(FileOffset(0), head, size);

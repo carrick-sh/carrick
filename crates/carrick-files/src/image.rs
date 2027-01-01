@@ -1,7 +1,9 @@
 //! A packed image's tables, one record at a time.
 use crate::{
-    Asker, Asks, Attr, Can, Custody, Each, FileEnd, FileId, Key, Kind, Lasts, Listed, ListedEnd,
-    Mark, ReadEnd, RowNr, Takes, Times, Tree, TreeId, TreeSize, Which,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, FileEnd, FileId, Keeps, Key, Kind, Lasts,
+    Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr, Takes, Times, Tree, TreeId, TreeSize,
+    Which,
+    tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
 use carrick_sync::{At, Current, PositionL, Top, Until};
@@ -50,6 +52,7 @@ impl Reader {
                 .tables
                 .nodes()
                 .saturating_sub(wrong!(NobodyCountsTheRoot).into()),
+            free: 0,
         }
     }
     /// Bare: a file's, or a name's that nobody has looked at yet.
@@ -150,7 +153,7 @@ impl Reader {
             nr: to.get().into(),
             kind: kind_of(what),
             owner: node.facts().owner,
-            mark: Mark(mark.into()),
+            mark: Mark::at(mark.into()),
         })
     }
     /// The folder that `folder` is in, and what it's called there. `None` for the root. Whoever has a folder came through that
@@ -322,7 +325,7 @@ impl<S: Sys> Tree<S> for Image {
     ) -> Result<ListedEnd<()>, FileEnd> {
         let (reader, folder) = self.folder(of)?;
         // An image's mark is how many names came before it. No folder has as many as the largest number.
-        let mut place = u32::try_from(after.0).unwrap_or(u32::MAX);
+        let mut place = u32::try_from(after.get()).unwrap_or(u32::MAX);
         // So the order is looked at across two calls too.
         let mut before = match place.checked_sub(1).and_then(|last| folder.name(last)) {
             Some(last) if !wrong!(ACallForgetsTheOrder) => Some(reader.name(last)?.0),
@@ -385,11 +388,34 @@ impl<S: Sys> Tree<S> for Image {
         }
         Ok(some.len())
     }
-    fn object(&self, at: &mut At<'_, PositionL>, of: &Which) -> Result<Ref<MemObject<S>>, FileEnd> {
-        match self.reader()?.node(nr(of))?.1 {
-            What::File(bytes) => Ok(MemObject::of_file(at, self.0, bytes)?),
-            What::Folder(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
+    fn object(
+        &self,
+        at: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        of: &Which,
+        writes: MayWrite,
+        _: Until,
+    ) -> Result<Ref<MemObject<S>>, ChangeEnd> {
+        let (_, what) = self
+            .reader()
+            .and_then(|all| all.node(nr(of)))
+            .map_err(FileEnd::from)?;
+        match (what, writes) {
+            (What::File(bytes), MayWrite::No) => Ok(MemObject::of_file(at, self.0, bytes)?),
+            (What::File(_), MayWrite::Yes) => Err(ChangeEnd::ReadOnly),
+            (What::Folder(_) | What::Link(_) | What::Special, _) => Err(FileEnd::OtherKind.into()),
         }
+    }
+    #[inline(never)]
+    fn ask(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (what, _): (tree::What<'_>, Keeps),
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        ask_where_nobody_writes(self, at, by, what, until, look)
     }
 }
 /// Nothing if that is behind the end.

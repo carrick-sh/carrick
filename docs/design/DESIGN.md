@@ -748,14 +748,14 @@ One trait, `Tree`, in `carrick-files`. The code decides the signatures.
 
 | Half | What it has | Who implements it |
 |---|---|---|
-| Reading | `attr`, `alive`, `parent`, `above`, `find`, `list`, `read`, `object` (to map it), `target` (of a link) | every tree |
+| Reading | `attr`, `alive`, `parent`, `above`, `find`, `ask` (a look, and the file is kept), `list`, `read`, `object` (to map it), `target` (of a link) | every tree |
 | Texts | `text`, `write_limit`, `write_text` | a tree that makes its files as somebody asks |
-| Writing | `make`, `ask`, `remove`, `remove_now` (at a drain point), `rename`, `link`, `change` (attributes), `write`, `cut` (to a length), `sync` | a tree that can be written. For the others the trait itself answers "read-only", and a `sync` has nothing to do |
+| Writing | `make`, `make_nameless`, `remove`, `remove_now` (at a drain point), `rename`, `link`, `change` (attributes), `write`, `cut` (to a length), `sync` | a tree that can be written. For the others the trait itself answers "read-only", and a `sync` has nothing to do |
 | About itself | `can`, `custody`, `id`, `lasts`, `space` | every tree |
 
 - **Every operation can wait and can end early,** as `Node`'s do now (4.10, rule 1). An image and a memory tree never wait.
-- **A tree says what a node keeps** (`Which`): a key, which is only a number, or a count on the tree's own record of the file. With a record, a file whose last name has gone lives until its last user goes.
-- **A personality looks in the very hold that makes a change,** and may refuse. It sees what has the name now, with its attributes and those of the folder, whether there are names in it, and whether somebody has it mapped. A tree asks it once at most, and only when nothing else is in the way. Only for a folder with names in it does the look come first, because a personality may have more than one word for that. The trait has the whole order of the answers. It takes no memory and waits for nobody.
+- **A tree says what a node keeps** (`Which`): a key, which is only a number, or a count on the tree's own record of the file. With a record, a file whose last name has gone lives until its last user goes. What a look-up finds may be only a number. `ask` gives it back kept, so whoever opens something asks.
+- **A personality looks in the very hold that makes a change,** and may refuse. It sees what has the name now, with its attributes and those of the folder, whether there are names in it, and whether somebody has it mapped. A tree asks it once at most, and only when nothing else is in the way. Only for a folder with names in it does the look come first, because a personality may have more than one word for that. The trait has the whole order of the answers. It takes no memory and waits for nobody. A tree's lock is apart from the kernel's one lock, so behind it a look takes only an object's.
 - **The look says which entry it is.** An entry is one name of one file. It keeps its number when it gets another name or goes to another folder, and nobody gets the number again while the tree lives. So a personality can mark one name of a file and not all of them. A file that is open knows by which entry that was, and `remove` can take that one away wherever it has gone since.
 - **A file's record has a place for one note of each of two personalities.** It is set in a look and goes with the record, so nobody keeps a map that has to hear of a file's end.
 - **The four kinds:**
@@ -788,7 +788,7 @@ Container::new(image)
 
 **What a tree can do: `Can`**
 
-One record, in neutral words. A tree says the same each time. Today it has only what somebody asks: whether a file's bytes are in place or one text, whether its files last as long as the tree, what can be made in it, and whether `remove_now` works. The rest of this table comes with the first call that needs it.
+One record, in neutral words. A tree says the same each time. Today it has only what somebody asks: whether a file's bytes are in place or one text, whether its files last as long as the tree, whether a personality can leave a note at one, what can be made in it, and whether `remove_now` works. The rest of this table comes with the first call that needs it.
 
 | About | What it says |
 |---|---|
@@ -812,7 +812,7 @@ One record, in neutral words. A tree says the same each time. Today it has only 
 These follow the six of 4.10.
 
 7. **Writing can wait too.** Every operation of the writing half takes what a wait needs, and can end early, though a memory tree never does.
-8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. A test holds this, as `the_core_names_no_linux` holds its rule: `nobody_asks_which_kind_a_tree_is`.
+8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. Two nodes are the same file if they are in one tree and have the same number, which no two files share that somebody still has. A test holds this, as `the_core_names_no_linux` holds its rule: `nobody_asks_which_kind_a_tree_is`.
 9. **An answer of Linux's that depends on the file system comes from `Can`,** and never from a kind.
 10. **A layer takes any two trees.**
 11. **Who may remember what is the custody's to say.** Frozen: for ever. Owned: yes, and written back later. Shared: nothing (charter, point 11). Code that keeps a name, an attribute or a page asks the custody first. Slice 6 has no such code for a memory tree, because that tree is the store.
@@ -851,7 +851,6 @@ The plan on #5439 answers these. What is built already says so here.
 
 - *What `statfs` says a host tree is:* the name of the file system under it, or one of carrick's. A live folder calls itself a network file system (4.10), so that tools poll. Decided with slice 9. The memory tree says what Linux's tmpfs says.
 - *Whether two containers may have the same memory tree.* Nothing forbids it, since containers in one machine trust each other. It's built when a program needs it.
-- *What an image costs behind the trait.* It answers thousands of lookups for each exec, so the extra step is measured with the first real program that shows it. Slice 3's exact counts have stayed.
 - *Rights.* Every program is root until slice 7. A host tree that can be written comes after that.
 
 ## 5. Six traces, end to end

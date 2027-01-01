@@ -128,7 +128,6 @@ pub struct Files<S: Sys> {
     ways_up: Pool<WayUp<S>>,
 }
 impl<S: Sys> Files<S> {
-    #[expect(clippy::new_without_default, reason = "it's made once, in a `static`")]
     pub const fn new() -> Self {
         Files {
             files: Pool::new::<S>(),
@@ -244,7 +243,7 @@ impl<N: Called, S: Sys> Folder<N, S> {
             itself,
             names: Map::new(),
             list: Map::new(),
-            next: Mark(1),
+            next: behind(Mark::FIRST),
         }
     }
     fn has_names(&self) -> bool {
@@ -259,7 +258,8 @@ impl<N: Called, S: Sys> Folder<N, S> {
 }
 /// A mark only grows, by one for each name that comes. So it never comes round.
 fn behind(mark: Mark) -> Mark {
-    Mark(mark.0.saturating_add(1))
+    let next = mark.get().saturating_add(1);
+    Mark::at(next.min(Mark::LAST.get()))
 }
 struct All<N: Called, S: Sys> {
     folders: Map<FileNr, Folder<N, S>, S>,
@@ -540,7 +540,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 entry: (entry != NO_ENTRY).then_some(entry),
                 names,
                 mapped: Mapped::No,
-                notes: &mut notes,
+                notes: Some(&mut notes),
             },
         );
         file.changes(at, |kept| core::mem::swap(&mut kept.notes, &mut notes));
@@ -662,28 +662,34 @@ impl<N: Called, S: Sys> Names<N, S> {
             Some(entry.is.clone())
         })
     }
-    /// Only a look.
+    /// Only a look. It gives back what has the name, or `None` for what is open already.
     pub fn ask<H: Level>(
         &self,
         at: &mut At<'_, H>,
         (what, open): (Aim<'_, N>, &File<S>),
         whose: Whose,
         look: &mut Look<'_>,
-    ) -> Result<(), ChangeEnd> {
+    ) -> Result<Option<Opened<S>>, ChangeEnd> {
         self.all.with(at, |all, at| {
             if let Aim::Entry(NO_ENTRY) = what {
-                return self.shows_alone(all, at, (NO_ENTRY, open), whose, look);
+                self.shows_alone(all, at, (NO_ENTRY, open), whose, look)?;
+                return Ok(None);
             }
             let place = match (&what, all.place(&what)) {
                 // It's open, and its name has gone.
                 (Aim::Entry(_), Err(ChangeEnd::Missing)) if !wrong!(AskingNeedsAName) => {
-                    return self.shows_alone(all, at, (NO_ENTRY, open), whose, look);
+                    self.shows_alone(all, at, (NO_ENTRY, open), whose, look)?;
+                    return Ok(None);
                 }
                 (_, place) => place?,
             };
             let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
             let names = all.has_names(&entry.is.file);
-            self.shows(at, folder, Some((&entry.is, names)), whose, look)
+            self.shows(at, folder, Some((&entry.is, names)), whose, look)?;
+            Ok(match what {
+                Aim::Name(..) => Some(entry.is.clone()),
+                Aim::Entry(_) => None,
+            })
         })
     }
     /// For what was asked for by itself, and not by a name.
@@ -1070,7 +1076,7 @@ impl<N: Called, S: Sys> All<N, S> {
         }
         self.gets(at, folder, is.file.kind, stamps.folder);
         // Its mark comes as it goes in.
-        let (mark, is_new) = (Mark(0), is.clone());
+        let (mark, is_new) = (Mark::FIRST, is.clone());
         let none = self.puts(room, (folder, name), Entry { mark, is: is_new });
         drop(none);
         is
@@ -1120,10 +1126,12 @@ impl<N: Called, S: Sys> Names<N, S> {
         self.all.with(at, |all, at| {
             let mut here = Some(FileNr::ROOT);
             let [mut entries, mut folders, mut named] = [0_usize; 3];
+            // A folder without a name has a wrong count too, and that says less.
+            let mut counts = Ok(());
             while let Some(nr) = here {
                 let folder = all.folders.get(&nr).ok_or("a folder is nowhere")?;
                 folders = folders.saturating_add(1);
-                let mut mark = Mark(1);
+                let mut mark = behind(Mark::FIRST);
                 let mut links = 2_u32;
                 while let Some((next, name)) = folder.list.starting_at(&mark) {
                     let entry = folder.names.get(name).ok_or("a listed name isn't there")?;
@@ -1150,13 +1158,14 @@ impl<N: Called, S: Sys> Names<N, S> {
                     mark = behind(*next)
                 }
                 if folder.itself.file.kept.with(at, |kept, _| kept.links) != links {
-                    return Err("a folder is wrong about how many are in it");
+                    counts = Err("a folder is wrong about how many are in it")
                 }
                 here = (all.folders.starting_at(&nr.next())).map(|(nr, _)| *nr)
             }
             if named.saturating_add(1) != folders {
                 return Err("a folder is there, and has no name");
             }
+            counts?;
             // Each goes up to the top, in no more steps than there are folders.
             let mut next = FileNr::ROOT;
             while let Some((&nr, _)) = all.folders.starting_at(&next) {

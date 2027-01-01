@@ -1,8 +1,6 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
-use super::names::{
-    Aim, Begins, Called, Few, File, FileNr, Files, Left, Moves, Names, Opened, Was,
-};
+use super::names::{Aim, Begins, Called, Few, FileNr, Files, Left, Moves, Names, Opened, Was};
 use super::wrong;
 use carrick_files::{
     ChangeEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
@@ -198,7 +196,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
     }
     /// All names that a list of this folder has, one hold for each.
     fn lists(&self, folder: FileNr) -> Vec<(Name, FileNr)> {
-        let (mut all, mut behind) = (Vec::new(), Mark(0));
+        let (mut all, mut behind) = (Vec::new(), Mark::FIRST);
         loop {
             let each = &mut |_: &mut At<'_, TreeL>, one: super::names::Lists<'_, _, _>| {
                 all.push((*one.name, one.file.nr))
@@ -371,7 +369,12 @@ fn an_open_beside_a_remove<const SHIPS: bool>() {
         let other = on_another_cpu(tree, move |tree| {
             let mut note = Some(as_dyn!(note, dyn Note));
             let opens = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
-                *seen.node.expect("it's there").notes.of(WE) = note.take();
+                *seen
+                    .node
+                    .expect("it's there")
+                    .notes
+                    .expect("it takes them")
+                    .of(WE) = note.take();
                 Ok(())
             };
             // The root is only for a question about the root.
@@ -380,13 +383,14 @@ fn an_open_beside_a_remove<const SHIPS: bool>() {
                 return Err(No::NotThere);
             };
             let is_open = tree.names.ask(&mut top(), (place, &any.file), WE, opens);
+            let is_open = is_open.map(drop);
             drop((note, any));
             drains::<SHIPS>();
             Ok(is_open?)
         });
         let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
             let notes = seen.node.expect("it's there").notes;
-            if notes.of(WE).is_some() {
+            if notes.expect("it takes them").of(WE).is_some() {
                 Err(Refused)
             } else {
                 Ok(())
