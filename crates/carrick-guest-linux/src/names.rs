@@ -217,31 +217,46 @@ fn make_any<S: Sys>(
     };
     made_nowhere(cx, me, (&folder, name))?;
     if wants == Wants::AFolder {
-        // Only a folder may have a name with a slash behind it.
-        return Err(if is_there(cx, me, (&folder, name))? {
-            Errno::EEXIST
-        } else {
-            Errno::ENOENT
-        }
-        .into());
+        return Err(only_a_folder(cx, me, (&folder, name)));
     }
-    let rights = (mode.rights()).of_a_new(kind, me.process.paths.mask(&mut cx.at));
+    let new = new_one(cx, me, (kind, mode.rights()), device);
+    match make(cx, me, (&folder, name), new)? {
+        Made::New(_) => Ok(()),
+        Made::There(_) => Err(Errno::EEXIST.into()),
+    }
+}
+/// Only a folder may have a name with a slash behind it. What anything else hears depends on whether the name is free.
+#[inline(never)]
+fn only_a_folder<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: (&Place<S>, Name<'_>),
+) -> Early {
+    match is_there(cx, me, place) {
+        Ok(true) => Errno::EEXIST.into(),
+        Ok(false) => Errno::ENOENT.into(),
+        Err(why) => why,
+    }
+}
+/// What goes to the tree for it. Only a device keeps its number.
+fn new_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (kind, rights): (FileKind, Rights),
+    device: Device,
+) -> (NewKind<'static>, Mode, Device) {
     let rights = if wrong!(ANewPipeForgetsTheMask) {
-        mode.rights().of(kind)
+        rights.of(kind)
     } else {
-        rights
+        rights.of_a_new(kind, me.process.paths.mask(&mut cx.at))
     };
-    let new = match kind {
+    match kind {
         FileKind::Characters | FileKind::Blocks => (NewKind::Special, rights, device),
         FileKind::Pipe if wrong!(APipeHasADevice) => (NewKind::Special, rights, device),
         FileKind::File => (NewKind::File, rights, Device::NONE),
         FileKind::Pipe | FileKind::Socket | FileKind::Folder | FileKind::Link => {
             (NewKind::Special, rights, Device::NONE)
         }
-    };
-    match make(cx, me, (&folder, name), new)? {
-        Made::New(_) => Ok(()),
-        Made::There(_) => Err(Errno::EEXIST.into()),
     }
 }
 /// Where nothing can be made, whoever makes something hears first that the name isn't free. Otherwise it's EROFS, and in `/proc` ENOENT
