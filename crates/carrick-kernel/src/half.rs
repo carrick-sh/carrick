@@ -15,7 +15,7 @@ use carrick_sync::{
     At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, SizeL, Top, Until,
 };
 use carrick_wire::{Racy, check, must, wrong};
-use core::ops::Range;
+use core::{mem::take, ops::Range};
 
 /// Why a call is over.
 #[derive(Debug)]
@@ -135,7 +135,7 @@ pub struct Left {
     pub has_room_again: bool,
 }
 /// Those of one side.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Of {
     Readers,
     Writers,
@@ -211,7 +211,12 @@ impl<S: Sys> Half<S> {
             Of::Readers => &self.readers,
             Of::Writers => &self.writers,
         };
-        line.with(at, me, until, |(), at| {
+        let in_line = if wrong!(OnlyTheFirstHearsOfItsTime) {
+            Until::default()
+        } else {
+            until
+        };
+        line.with(at, me, in_line, |(), at| {
             if wrong!(TheNextOneDoesntLook) {
                 shows.sleeps(at, me, of, until)?
             }
@@ -265,6 +270,9 @@ impl<S: Sys> Half<S> {
                 has_room_again,
             };
             rounds = shows.shows(at, left);
+            if wrong!(TheRestIsToldInTheTurn) {
+                shows.tells_the_rest(at, take(&mut rounds))
+            }
             end
         });
         if wrong!(AnErrorForgetsTheRest) && end.as_ref().map_or(true, Result::is_err) {
@@ -533,13 +541,15 @@ impl<S: Sys> Ring<S> {
     ///
     /// With [`Pieces::Whole`] the odd bytes of a long write go in at its beginning, or at its end.
     ///
-    /// Bare: `done` counts bytes.
+    /// It takes no new page once `done` has come to `until`.
+    ///
+    /// Bare: `done` and `until` count bytes.
     pub fn write(
         &mut self,
         at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        begins: Begins,
+        (begins, until): (Begins, usize),
         done: &mut usize,
     ) -> Result<(), Stops> {
         if wrong!(AWriteTakesASpare) {
@@ -570,7 +580,7 @@ impl<S: Sys> Ring<S> {
             self.came.once_more();
             *done = done.saturating_add(to.len())
         }
-        while from.left() > 0 {
+        while from.left() > 0 && *done < until {
             if !self.has_room() {
                 self.grows(at)?
             }

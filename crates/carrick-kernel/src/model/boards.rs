@@ -16,7 +16,8 @@ use std::{
 
 crate::scenarios! {
     a_rest_is_finished_later = a_rest_is_finished_later::<SHIPS>, None;
-    two_threads_change_one_board = two_threads_change_one_board::<SHIPS>, Some(3);
+    two_threads_change_one_board = || two_threads_change_one_board::<SHIPS>(&[ONE, TWO, ONE, TWO]), Some(3);
+    a_change_as_the_last_part_ends = || two_threads_change_one_board::<SHIPS>(&[TWO, TWO]), None;
     a_call_changes_it_beside_a_rest = a_call_changes_it_beside_a_rest::<SHIPS>, Some(3);
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -109,9 +110,12 @@ fn a_rest_is_finished_later<const SHIPS: bool>() {
         goes_back::<SHIPS>()
     })
 }
-/// The second thread changes the board while the first one has the rest, or the other way round. Some wait for each flag.
-fn two_threads_change_one_board<const SHIPS: bool>() {
-    with::<SHIPS>(&[ONE, TWO, ONE, TWO], |board, world, _| {
+/// The second thread changes the board while the first one has the rest, or the other way round.
+///
+/// If both who wait want only what the second one brings, few steps are left, and this tries every order. A limit on forced switches leaves out the one
+/// that matters: the second thread comes right after the first one has looked at its last.
+fn two_threads_change_one_board<const SHIPS: bool>(waits: &[Flags]) {
+    with::<SHIPS>(waits, |board, world, _| {
         let its = board.clone();
         beside::<SHIPS>(move || {
             runs(world.me(1));

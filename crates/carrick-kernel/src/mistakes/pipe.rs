@@ -6,6 +6,10 @@ carrick_wire::mistakes! {
     AWriteTakesASpare => ["carrick-ladder a_pipe_costs_exactly_this" says "100 rounds of pipe on 1 CPUs"];
     /// A short write waits for a free page, although it fits into the last one.
     NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
+    /// Somebody may wait only so long, and stands behind another one. They hear of their time only once they are the first.
+    OnlyTheFirstHearsOfItsTime => ["carrick-ladder whoever_stands_behind_hears_of_its_time" says "every CPU is idle"];
+    /// A turn has many to tell, and goes on with that before it's over. Everybody else waits for the turn meanwhile.
+    TheRestIsToldInTheTurn => ["carrick-ladder the_rest_is_told_without_the_turn" says "the turn isn't free"];
     /// Whoever comes to the front of the line sleeps, and doesn't look whether it can go.
     TheNextOneDoesntLook => ["carrick-ladder whoever_comes_to_the_front_looks" says "every CPU is idle"];
     /// A write puts some pages into the pipe and then fails, and nobody hears of those pages.

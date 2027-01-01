@@ -5,6 +5,7 @@
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
     StreamEnd, finishes,
+    half::{self, Half, Left, Of, Pieces, Ring},
     lookout::{self, Times},
     pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Writer},
 };
@@ -16,8 +17,8 @@ use carrick_ladder::{
 };
 use carrick_mem::{STEPS_OF_A_LOOK, Space, Tally, Transfer, UserRange};
 use carrick_sync::{
-    A_PORTION, Alerts, At, Current, ObjectL, SizeL, Top, Until, Watch, WatchSet, Watched,
-    wait_any_of,
+    A_PORTION, Alerts, At, Current, Ended, MayAllocate, ObjectL, PositionL, Round, SizeL, Ticks,
+    Top, Until, Watch, WatchSet, Watched, wait_any_of,
 };
 use carrick_wire::{Count, Racy};
 use std::{
@@ -457,6 +458,91 @@ fn a_byte_with_a_long_list_takes_short_holds() {
                 }
                 meet(&asleep)
             }
+        }
+    })
+}
+/// Somebody sleeps first in line. Whoever stands behind may wait only until a time that has come already, and hears of that there.
+#[test]
+fn whoever_stands_behind_hears_of_its_time() {
+    let sleeps = Barrier::new();
+    on("whoever_stands_behind_hears_of_its_time", 2, |program| {
+        if program.cpu == 0 {
+            let asleep = || {
+                meet(&sleeps);
+                meet(&sleeps)
+            };
+            let bytes = program.falls_asleep(asleep, |program| program.reads(Begins::New, FULL));
+            assert_eq!(bytes, b"a")
+        } else {
+            meet(&sleeps);
+            let Ends { reader, .. } = program.ends();
+            let now = Until {
+                deadline: Some(Ticks(0)),
+                accept: Alerts::NONE,
+            };
+            let mut its = program.memory(0, FULL);
+            let Moved { bytes, end } =
+                reader.read(program.at, program.me, &mut its, Begins::New, |_| Some(now));
+            let is_late = matches!(end, End::Ended(StreamEnd::Ended(Ended::TimedOut)));
+            assert!(bytes == 0 && is_late, "{bytes}: {end:?}");
+            program.writes(Begins::New, b'a', 1);
+            meet(&sleeps)
+        }
+    })
+}
+/// Whoever has a half without any gates. It only says when it is to tell the rest.
+struct Tells<'a>(&'a (dyn Fn() + Sync));
+impl half::Shows<Fake> for Tells<'_> {
+    fn shows(&self, _: &mut At<'_, SizeL>, _: Left) -> [Round; 2] {
+        Default::default()
+    }
+    fn tells_the_rest<H: MayAllocate>(&self, _: &mut At<'_, H>, _: [Round; 2]) {
+        (self.0)()
+    }
+    fn sleeps(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Current<'_, Fake>,
+        _: Of,
+        _: Until,
+    ) -> Result<(), Ended> {
+        unreachable!("nobody waits here")
+    }
+}
+/// A turn tells the rest of those who watch. Somebody else takes the next turn meanwhile, and doesn't wait for that.
+#[test]
+fn the_rest_is_told_without_the_turn() {
+    let (half, comes) = (Mutex::new(None), Barrier::new());
+    on("the_rest_is_told_without_the_turn", 2, |program| {
+        let nothing = |_: &mut Ring<Fake>, _: &mut At<'_, SizeL>| Ok::<_, Ended>(());
+        if program.cpu == 0 {
+            let by = Tally::new(program.at).expect("there is memory");
+            let new = Half::new(program.at, Pages(1), Pieces::Whole, by);
+            let its = Arc::new(new.expect("there is memory"));
+            *half.lock().unwrap() = Some(its.clone());
+            let tells = Tells(&|| {
+                meet(&comes);
+                meet(&comes)
+            });
+            let done = its.turn(program.at, program.me, &tells, nothing);
+            done.expect("nobody is killed");
+            meet(&comes)
+        } else {
+            meet(&comes);
+            let its: Arc<Half<Fake>> = half.lock().unwrap().take().expect("a half");
+            let mut slept = false;
+            let asleep = || {
+                slept = true;
+                meet(&comes)
+            };
+            let done = Fake::during(Place::FallsAsleep, asleep, || {
+                its.turn(program.at, program.me, &Tells(&|| ()), nothing)
+            });
+            done.expect("nobody is killed");
+            assert!(!slept, "the turn isn't free");
+            meet(&comes);
+            drop(its);
+            meet(&comes)
         }
     })
 }

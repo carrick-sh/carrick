@@ -536,7 +536,7 @@ impl<S: Sys> Writer<S> {
                     return Err(End::NobodyReads);
                 }
                 let before = bytes;
-                let wrote = ring.write(at, me, from, begins, &mut bytes);
+                let wrote = ring.write(at, me, from, (begins, usize::MAX), &mut bytes);
                 #[cfg(carrick_planted)]
                 if wrong!(AWatcherIsBlindAfterAFailedWrite) && wrote.is_err() {
                     let seen = &pipe.readers.seen;
