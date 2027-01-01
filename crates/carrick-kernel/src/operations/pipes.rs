@@ -108,7 +108,13 @@ impl From<Moved> for Tried {
             // `Pause` is only for whoever may wait, and here nobody may.
             End::WouldWait | End::Pause => SoFar::NotYet,
             End::NobodyReads | End::NobodyWrites => SoFar::NobodyIsThere,
+            End::Ended(StreamEnd::Ended(_)) if wrong!(AKilledTryHasFailed) => {
+                SoFar::Failed(Failed::Fault)
+            }
             End::Ended(StreamEnd::Ended(_)) => SoFar::IsKilled,
+            End::NoPage | End::Ended(StreamEnd::NoMemory) if wrong!(NoMemoryIsABadAddress) => {
+                SoFar::Failed(Failed::Fault)
+            }
             End::NoPage | End::Ended(StreamEnd::NoMemory) => SoFar::Failed(Failed::NoMemory),
             End::Ended(StreamEnd::Fault | StreamEnd::Host(_)) => SoFar::Failed(Failed::Fault),
         };
@@ -126,4 +132,45 @@ fn looks_for_bytes<S: Sys>(from: &Reader<S>, at: &mut At<'_, Top>) -> Moved {
         There::Nothing => End::WouldWait,
     };
     Moved { bytes: 0, end }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use carrick_sync::Ended;
+    use carrick_wire::HostError;
+
+    /// Each end of a call at a pipe, and what an operation makes of it.
+    ///
+    /// Only a wait can make a kill, and no test can. Any other end of a wait stands for it: no try has a time or hears of news, so all of them mean
+    /// the same.
+    #[test]
+    fn each_end_of_a_try_keeps_its_meaning() {
+        let all = [
+            (End::Done, SoFar::Done),
+            (End::WouldWait, SoFar::NotYet),
+            (End::Pause, SoFar::NotYet),
+            (End::NobodyReads, SoFar::NobodyIsThere),
+            (End::NobodyWrites, SoFar::NobodyIsThere),
+            (End::NoPage, SoFar::Failed(Failed::NoMemory)),
+            (
+                End::Ended(StreamEnd::NoMemory),
+                SoFar::Failed(Failed::NoMemory),
+            ),
+            (End::Ended(StreamEnd::Fault), SoFar::Failed(Failed::Fault)),
+            (
+                End::Ended(StreamEnd::Host(HostError::Closed)),
+                SoFar::Failed(Failed::Fault),
+            ),
+            (
+                End::Ended(StreamEnd::Ended(Ended::TimedOut)),
+                SoFar::IsKilled,
+            ),
+        ];
+        for (bytes, (end, so_far)) in all.into_iter().enumerate() {
+            let what = std::format!("{end:?}");
+            let its = Tried::from(Moved { bytes, end });
+            assert_eq!(its, Tried { bytes, so_far }, "{what}")
+        }
+    }
 }
