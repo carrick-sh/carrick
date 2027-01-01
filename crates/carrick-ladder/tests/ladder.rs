@@ -736,6 +736,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Creat
         | Call::Mkdir
         | Call::Mkdirat
+        | Call::Mknod
+        | Call::Mknodat
         | Call::Rmdir
         | Call::Unlink
         | Call::Unlinkat

@@ -60,6 +60,7 @@ mod futex;
 mod launch;
 mod links;
 mod linux;
+mod listed;
 mod load;
 mod long_list;
 mod machine;

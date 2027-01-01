@@ -217,9 +217,8 @@ impl Takes {
             | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions"
             | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
             | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
-            | "Removes" | "ChangeFlags" | "LinkFlags" | "MayReplace" | "NewUser" | "NewGroup" => {
-                &[Choice]
-            }
+            | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "LinkFlags"
+            | "MayReplace" | "NewUser" | "NewGroup" => &[Choice],
             _ => return None,
         })
     }

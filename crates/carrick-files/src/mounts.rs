@@ -121,6 +121,12 @@ struct Mount<S: Sys> {
     how: MountAs,
 }
 
+/// One of the mounts in a table.
+pub struct Mounted<S: Sys> {
+    pub root: Place<S>,
+    /// The mount that it's mounted in. `/` is in none.
+    pub on: Option<MountNr>,
+}
 /// Why [`Mounts::mount`] could not attach another tree.
 #[derive(Debug, PartialEq, Eq)]
 pub enum MountError {
@@ -238,6 +244,17 @@ impl<S: Sys> Mounts<S> {
         Ok(nr)
     }
 
+    /// All of them, in the order in which they were mounted. `/` is the first.
+    pub fn all(&self) -> impl Iterator<Item = Mounted<S>> {
+        let all = core::iter::once(&self.root).chain(self.others.iter());
+        all.map(|mount| Mounted {
+            root: Place {
+                mount: mount.nr,
+                node: mount.root.clone(),
+            },
+            on: mount.on.as_ref().map(|on| on.parent.mount),
+        })
+    }
     /// Whether the mount of `place` permits writes.
     pub fn writable(&self, place: &Place<S>) -> Writable {
         self.find_mount(place.mount)

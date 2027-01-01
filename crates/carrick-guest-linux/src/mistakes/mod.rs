@@ -23,6 +23,7 @@ mod futex;
 mod launch;
 mod links;
 mod linux;
+mod listed;
 mod load;
 mod machine;
 mod memory;
@@ -76,6 +77,7 @@ carrick_wire::mistakes_of!(
     launch,
     links,
     linux,
+    listed,
     load,
     machine,
     memory,

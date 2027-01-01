@@ -171,7 +171,7 @@ fn goes<S: Sys>(
     let stamps = Stamps {
         folder: written_at(now),
         node: NewTimes {
-            changed: Some(now),
+            changed: Some(now).filter(|_| !wrong!(WhatMovesKeepsItsTime)),
             ..NewTimes::default()
         },
     };

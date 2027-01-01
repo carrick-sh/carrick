@@ -19,7 +19,7 @@ carrick_wire::mistakes! {
         "carrick-ladder vfork::two_in_one_memory_wake_each_other" says "who is where after",
         "carrick-ladder vfork::two_in_one_memory_wake_each_other_without_the_flag" says "who is where after"];
     /// Memory that two processes share is taken for each one's own. So one never wakes the other.
-    SharedMemoryIsOnesOwn => ["carrick-ladder cases_that_run_already_n_z" says "sharedanonfutexfork: not as on Linux"];
+    SharedMemoryIsOnesOwn => ["carrick-ladder cases_that_run_already_s_z" says "sharedanonfutexfork: not as on Linux"];
     /// Somebody sleeps at zeros of its own that it can't write to. Linux says EFAULT.
     WhoCantWriteCanSleep => ["carrick-ladder cases_that_run_already_a_m" says "futex: not as on Linux"];
     /// A signal's handler has run, and a sleep with a time begins again. Linux says EINTR.

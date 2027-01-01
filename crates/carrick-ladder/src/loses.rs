@@ -51,7 +51,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_inotify_init1, "inotify_init1"),
     (libc::SYS_memfd_create, "memfd_create"),
     (libc::SYS_mincore, "mincore"),
-    (libc::SYS_mknodat, "mknodat"),
     (libc::SYS_mlock, "mlock"),
     (libc::SYS_mlock2, "mlock2"),
     (libc::SYS_mlockall, "mlockall"),
@@ -89,7 +88,6 @@ const LATER: &[(libc::c_long, &str)] = &[
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[
     (libc::SYS_eventfd, "eventfd"),
     (libc::SYS_inotify_init, "inotify_init"),
-    (libc::SYS_mknod, "mknod"),
     (libc::SYS_select, "select"),
     (libc::SYS_signalfd, "signalfd"),
 ];
