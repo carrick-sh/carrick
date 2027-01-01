@@ -4,7 +4,18 @@ set -eu
 echo "git $*" >> "$ROOM/calls"
 case "${1-}" in
 rev-parse)
-    [ "${FAKE_BAD_BASE-}" != "1" ]
+    case "${2-}" in
+    --git-common-dir)
+        mkdir -p "$ROOM/git-common"
+        echo "$ROOM/git-common"
+        ;;
+    HEAD)
+        echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
+        ;;
+    *)
+        [ "${FAKE_BAD_BASE-}" != "1" ]
+        ;;
+    esac
     ;;
 merge-base)
     [ "${FAKE_BAD_BASE-}" != "1" ]
@@ -12,6 +23,11 @@ merge-base)
     ;;
 symbolic-ref)
     echo "${FAKE_BRANCH:-work/fake}"
+    ;;
+status)
+    if [ -n "${FAKE_DIRTY-}" ]; then
+        printf '%s\n' "$FAKE_DIRTY"
+    fi
     ;;
 diff)
     if [ -n "${FAKE_DIFF-}" ]; then

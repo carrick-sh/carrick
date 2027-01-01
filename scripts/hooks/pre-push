@@ -1,0 +1,63 @@
+#!/bin/sh
+# Pre-push hook: refuses pushing new commits that do not have a receipt from
+# `scripts/before-push.sh` in `$(git rev-parse --git-common-dir)/carrick-before-push`.
+#
+# Turn on once per clone:
+#   git config core.hooksPath scripts/hooks
+#
+# Allowed without a receipt:
+#   - deleting a remote ref (local_sha is all zeros)
+#   - pushing tags (refs/tags/*)
+#   - pushing a commit that the remote already has (e.g. a new branch name at an existing commit)
+#   - pushing only to ask real Linux for records: `FOR_ASK=1 git push ...`
+#
+# Compatible with POSIX sh, bash 3.2, and BSD/macOS tools.
+set -eu
+
+remote="${1:-origin}"
+zero="0000000000000000000000000000000000000000"
+common_dir=$(git rev-parse --git-common-dir)
+receipt="$common_dir/carrick-before-push"
+
+already_on_remote() {
+    sha="$1"
+    rsha="$2"
+    if [ "$rsha" != "$zero" ] && git merge-base --is-ancestor "$sha" "$rsha" 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$(git for-each-ref --contains="$sha" "refs/remotes/$remote" 2>/dev/null)" ]; then
+        return 0
+    fi
+    return 1
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ -n "$local_ref" ] || continue
+    if [ "$local_sha" = "$zero" ]; then
+        continue
+    fi
+    case "$local_ref" in
+    refs/tags/*)
+        continue
+        ;;
+    esac
+    if already_on_remote "$local_sha" "$remote_sha"; then
+        continue
+    fi
+    if [ "${FOR_ASK:-}" = "1" ]; then
+        echo "pre-push: allowed $local_sha for ask-linux (FOR_ASK=1); the pull request still needs a receipt from scripts/before-push.sh" >&2
+        continue
+    fi
+    kind=""
+    if [ -f "$receipt" ]; then
+        kind=$(awk -v sha="$local_sha" '$1 == sha { k = $2 } END { print k }' "$receipt")
+    fi
+    if [ -z "$kind" ]; then
+        echo "pre-push: no receipt for $local_sha ($local_ref). Run: sh scripts/before-push.sh" >&2
+        echo "pre-push: (if this push is only to ask real Linux for records: FOR_ASK=1 git push ...)" >&2
+        exit 1
+    fi
+    if [ "$kind" != "all" ]; then
+        echo "pre-push: $local_sha passed with $kind (--near mistakes over cap; GitHub will run them)" >&2
+    fi
+done

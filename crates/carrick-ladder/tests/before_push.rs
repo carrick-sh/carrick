@@ -4,9 +4,12 @@
 #![cfg(not(target_os = "none"))]
 
 use carrick_ladder::folder::Folder;
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
+use carrick_wire::wrong;
 use std::{env, fs, path::Path, process::Command};
 
-fn ran(envs: &[(&str, &str)], args: &[&str]) -> (bool, String, String) {
+fn ran_full(envs: &[(&str, &str)], args: &[&str]) -> (bool, String, String, String) {
     let ladder = Path::new(env!("CARGO_MANIFEST_DIR"));
     let path = env::var("PATH").expect("PATH");
     let room = Folder::new("before-push").expect("a folder");
@@ -18,13 +21,25 @@ fn ran(envs: &[(&str, &str)], args: &[&str]) -> (bool, String, String) {
             format!("{}:{path}", ladder.join("tests/before_push").display()),
         )
         .env("ROOM", &*room);
+    if wrong!(ReceiptOnDirtyTree) {
+        cmd.env("CARRICK_BEFORE_PUSH_DIRTY_RECEIPT", "1");
+    } else {
+        cmd.env_remove("CARRICK_BEFORE_PUSH_DIRTY_RECEIPT");
+    }
     for (k, v) in envs {
         cmd.env(k, v);
     }
     let out = cmd.output().expect("sh");
     let said = String::from_utf8([out.stdout, out.stderr].concat()).expect("text");
     let calls = fs::read_to_string(room.join("calls")).unwrap_or_default();
-    (out.status.success(), said, calls)
+    let receipt =
+        fs::read_to_string(room.join("git-common/carrick-before-push")).unwrap_or_default();
+    (out.status.success(), said, calls, receipt)
+}
+
+fn ran(envs: &[(&str, &str)], args: &[&str]) -> (bool, String, String) {
+    let (ok, said, calls, _) = ran_full(envs, args);
+    (ok, said, calls)
 }
 
 #[test]
@@ -259,4 +274,195 @@ fn custom_base_uses_merge_base_and_runs_all_expected_checks() {
         "{calls}"
     );
     assert!(said.contains("did not try:"), "{said}");
+}
+
+#[test]
+fn dirty_tree_writes_no_receipt() {
+    let (ok, said, _, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tdocs/linux.md"),
+            ("FAKE_DIRTY", " M docs/linux.md"),
+        ],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        receipt.is_empty(),
+        "must not write a receipt while dirty: {receipt:?}\n{said}"
+    );
+    assert!(said.contains("working tree is dirty"), "{said}");
+}
+
+#[test]
+fn text_only_change_writes_all_receipt() {
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let (ok, said, _, receipt) = ran_full(
+        &[("FAKE_DIFF", "M\tdocs/linux.md"), ("FAKE_HEAD", sha)],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert_eq!(receipt.trim(), format!("{sha} all"), "{said}");
+}
+
+#[test]
+fn over_cap_skips_mistakes_run_and_writes_not_tried_receipt() {
+    let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let (ok, said, calls, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tcrates/carrick-kernel/src/lib.rs"),
+            ("FAKE_HEAD", sha),
+            ("CARRICK_BEFORE_PUSH_CAP", "2"),
+            (
+                "FAKE_MISTAKES_LIST",
+                "try     carrick_kernel::A: touched\ntry     carrick_kernel::B: touched\nnew     carrick_kernel::C: added",
+            ),
+        ],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        calls.contains("--bin mistakes -- list --since origin/main --near"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("--bin mistakes -- --since origin/main --near"),
+        "should skip full run over cap: {calls}"
+    );
+    assert!(said.contains("3 --near mistakes (over cap 2)"), "{said}");
+    assert_eq!(receipt.trim(), format!("{sha} 3-not-tried"), "{said}");
+}
+
+fn git_in(dir: &Path, envs: &[(&str, &str)], args: &[&str]) -> (bool, String) {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args(args).env_remove("FOR_ASK");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("git");
+    let text = String::from_utf8([out.stdout, out.stderr].concat()).expect("utf8");
+    (out.status.success(), text)
+}
+
+fn make_repo_with_hook(room: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let ladder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let hooks = ladder.join("../../scripts/hooks");
+    let remote = room.join("remote.git");
+    let work = room.join("work");
+    assert!(git_in(room, &[], &["init", "--bare", remote.to_str().unwrap()]).0);
+    assert!(
+        git_in(
+            room,
+            &[],
+            &["clone", remote.to_str().unwrap(), work.to_str().unwrap()]
+        )
+        .0
+    );
+    assert!(git_in(&work, &[], &["config", "user.email", "t@example.com"]).0);
+    assert!(git_in(&work, &[], &["config", "user.name", "Test"]).0);
+    fs::write(work.join("a.txt"), "one\n").expect("write");
+    assert!(git_in(&work, &[], &["add", "a.txt"]).0);
+    assert!(git_in(&work, &[], &["commit", "-m", "initial"]).0);
+    assert!(git_in(&work, &[], &["push", "-u", "origin", "HEAD:main"]).0);
+    assert!(
+        git_in(
+            &work,
+            &[],
+            &["config", "core.hooksPath", hooks.to_str().unwrap()]
+        )
+        .0
+    );
+    (remote, work)
+}
+
+#[test]
+fn pre_push_refuses_new_commit_without_receipt_and_allows_with_receipt() {
+    let room = Folder::new("pre-push-hook").expect("a folder");
+    let (_remote, work) = make_repo_with_hook(&room);
+
+    fs::write(work.join("a.txt"), "two\n").expect("write");
+    assert!(git_in(&work, &[], &["commit", "-am", "second"]).0);
+    let (_, sha1_raw) = git_in(&work, &[], &["rev-parse", "HEAD"]);
+    let sha1 = sha1_raw.trim().to_string();
+
+    // Refused without a receipt.
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/test"]);
+    assert!(!ok, "push without receipt must fail: {out}");
+    assert!(out.contains("scripts/before-push.sh"), "{out}");
+
+    // Write `all` receipt into git-common-dir and push succeeds.
+    let (_, common_raw) = git_in(&work, &[], &["rev-parse", "--git-common-dir"]);
+    let receipt = work.join(common_raw.trim()).join("carrick-before-push");
+    fs::write(&receipt, format!("{sha1} all\n")).expect("write receipt");
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/test"]);
+    assert!(ok, "push with all receipt must succeed: {out}");
+
+    // A new commit invalidates the old receipt.
+    fs::write(work.join("a.txt"), "three\n").expect("write");
+    assert!(git_in(&work, &[], &["commit", "-am", "third"]).0);
+    let (_, sha2_raw) = git_in(&work, &[], &["rev-parse", "HEAD"]);
+    let sha2 = sha2_raw.trim().to_string();
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/test"]);
+    assert!(!ok, "new commit without receipt must fail: {out}");
+
+    // Write `N-not-tried` receipt: push succeeds and prints the note.
+    fs::write(&receipt, format!("{sha1} all\n{sha2} 25-not-tried\n")).expect("write receipt");
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/test"]);
+    assert!(ok, "push with N-not-tried receipt must succeed: {out}");
+    assert!(out.contains("25-not-tried"), "{out}");
+}
+
+#[test]
+fn pre_push_allows_worktree_for_ask_existing_commit_tag_and_delete() {
+    let room = Folder::new("pre-push-cases").expect("a folder");
+    let (_remote, work) = make_repo_with_hook(&room);
+
+    // Existing remote commit pushed under a new branch name passes without a receipt.
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "HEAD:work/alias"]);
+    assert!(ok, "existing commit on new branch must pass: {out}");
+
+    // Tag passes without a receipt.
+    assert!(git_in(&work, &[], &["tag", "v0"]).0);
+    let (ok, out) = git_in(&work, &[], &["push", "origin", "v0"]);
+    assert!(ok, "tag push must pass: {out}");
+
+    // Delete push passes without a receipt.
+    let (ok, out) = git_in(&work, &[], &["push", "origin", ":work/alias"]);
+    assert!(ok, "delete push must pass: {out}");
+
+    // FOR_ASK=1 passes without a receipt and prints the commit + reminder.
+    fs::write(work.join("a.txt"), "ask\n").expect("write");
+    assert!(git_in(&work, &[], &["commit", "-am", "ask"]).0);
+    let (_, ask_sha_raw) = git_in(&work, &[], &["rev-parse", "HEAD"]);
+    let ask_sha = ask_sha_raw.trim().to_string();
+    let (ok, out) = git_in(
+        &work,
+        &[("FOR_ASK", "1")],
+        &["push", "origin", "HEAD:work/ask"],
+    );
+    assert!(ok, "FOR_ASK=1 push must pass: {out}");
+    assert!(out.contains(&ask_sha), "{out}");
+    assert!(out.contains("still needs a receipt"), "{out}");
+
+    // Receipt in --git-common-dir works across worktrees.
+    let wt = room.join("wt");
+    assert!(
+        git_in(
+            &work,
+            &[],
+            &["worktree", "add", "-b", "wt-br", wt.to_str().unwrap()]
+        )
+        .0
+    );
+    fs::write(wt.join("a.txt"), "wt\n").expect("write");
+    assert!(git_in(&wt, &[], &["commit", "-am", "wt"]).0);
+    let (_, wt_sha_raw) = git_in(&wt, &[], &["rev-parse", "HEAD"]);
+    let wt_sha = wt_sha_raw.trim().to_string();
+    let (ok, out) = git_in(&wt, &[], &["push", "origin", "HEAD:work/wt"]);
+    assert!(!ok, "worktree push without receipt must fail: {out}");
+
+    let (_, common_raw) = git_in(&work, &[], &["rev-parse", "--git-common-dir"]);
+    let receipt = work.join(common_raw.trim()).join("carrick-before-push");
+    fs::write(&receipt, format!("{wt_sha} all\n")).expect("write receipt");
+    let (ok, out) = git_in(&wt, &[], &["push", "origin", "HEAD:work/wt"]);
+    assert!(ok, "worktree push with common-dir receipt must pass: {out}");
 }

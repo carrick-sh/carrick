@@ -41,6 +41,7 @@ mod ships;
 mod soft_arm64;
 mod sources;
 mod take;
+mod tests_before_push;
 mod tests_layers;
 mod tests_only_builds;
 mod tests_soft_arm64;
@@ -94,6 +95,7 @@ carrick_wire::mistakes_of!(
     soft_arm64,
     sources,
     take,
+    tests_before_push,
     tests_layers,
     tests_only_builds,
     tests_soft_arm64,
