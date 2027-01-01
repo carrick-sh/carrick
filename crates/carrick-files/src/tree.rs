@@ -11,7 +11,9 @@ use crate::{
     Asker, Asks, Attr, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name, OwnerBytes,
     ReadEnd, TreeSize, WallTime,
 };
-use carrick_mem::{AccessError, Array, Bytes, MemObject, Ref, Sys, TakeError, Transfer, UserRange};
+use carrick_mem::{
+    AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
+};
 use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
 };
@@ -20,7 +22,7 @@ use core::{any::Any, ops::ControlFlow};
 
 /// What a tree has of one file for as long as somebody uses it, also when its last name has gone. A tree in memory has its record of the file
 /// here. An image has nothing: all of it stays.
-pub trait Held: Any + Send + Sync {}
+pub trait Held: Itself + Send + Sync {}
 
 /// One file, folder, link or device of a tree. What it means, only that tree knows.
 #[derive(Clone)]
@@ -236,13 +238,15 @@ pub struct Seen<'a> {
     /// **After a yes nothing may fail any more, so these numbers are true when the hold ends.** A personality with a table of its own, such as of who
     /// has what open, puts the new one in during the look, and nobody finds the file before its record. After a no nobody gets the file's number, and
     /// the entry's goes to the next one that is made.
-    pub new: Option<SeenNew>,
+    pub new: Option<SeenNew<'a>>,
 }
-/// What something new will be called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeenNew {
+/// What something new will be called, and whose it will be.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SeenNew<'a> {
     pub file: FileId,
     pub entry: EntryNr,
+    /// [`New::owner`], and the look may change it. Only here it sees the folder's as it is, so what something new has from its folder is never an old one.
+    pub owner: &'a mut OwnerBytes,
 }
 /// The same for [`Tree::rename`], and [`Tree::link`].
 pub struct SeenMove<'a> {
@@ -308,6 +312,8 @@ pub struct NewTimes {
     pub written: Option<WallTime>,
     pub changed: Option<WallTime>,
 }
+/// Says the [`NewTimes`] of a file whose bytes change. It's asked once, in the file's turn: whoever gets that later never brings an older time.
+pub type SaysTimes<'a> = dyn Fn() -> NewTimes + 'a;
 /// [`NewTimes`] of the folders, and of what is in them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stamps {
@@ -349,7 +355,7 @@ pub struct New<'a> {
     pub name: Name<'a>,
     pub kind: NewKind<'a>,
     pub runnable: bool,
-    /// For whoever [asks](Asker::whose).
+    /// For whoever [asks](Asker::whose). The look [can still change it](SeenNew::owner).
     pub owner: OwnerBytes,
     /// Of what is new, and of its folder.
     pub stamps: Stamps,
@@ -421,15 +427,15 @@ pub enum WriteAt {
     End,
 }
 /// Where bytes go, and what goes with them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriteTo {
+#[derive(Clone, Copy)]
+pub struct WriteTo<'a> {
     pub at: WriteAt,
     /// How long the file may get by this: no byte goes behind it. Only the tree knows where the end is by then. If not one byte has room before it,
     /// that's [`ChangeEnd::TooLarge`].
     ///
     /// Bare: a file's length in bytes.
     pub most: u64,
-    pub times: NewTimes,
+    pub times: &'a SaysTimes<'a>,
 }
 /// What is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -674,7 +680,10 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         of: &Which,
         until: Until,
     ) -> Result<Which, FileEnd>;
-    /// The same with its name there. `None` for the root.
+    /// The same with its name there, as both are now. `None` for the root.
+    ///
+    /// A tree that keeps its files knows this of any of them, by the entry by which it was opened: where that is now, or [`FileEnd::Gone`]. In others
+    /// a file can have several names, and nobody knows which one is meant: [`FileEnd::OtherKind`].
     fn above(
         &self,
         at: &mut At<'_, PositionL>,
@@ -717,8 +726,10 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ///
     /// That may take long, and it happens on this CPU. So nobody has a lock here, not even a file's position, and [`read`](Self::read) doesn't do it.
     ///
+    /// Nobody may leave it out, or a tree over another one could lose it in silence.
+    ///
     /// Bare: a place in the file, and a count of bytes.
-    fn wanted_soon(&self, _at: &mut At<'_, Top>, _of: &Which, _from: u64, _len: usize) {}
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize);
     /// As many bytes from there on as `to` has left. Fewer only at the end of the file.
     ///
     /// Bare: a place in the file, and a count of bytes.
@@ -894,7 +905,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        _to: WriteTo,
+        _to: WriteTo<'_>,
         _from: &mut dyn Gives<S>,
         _until: Until,
     ) -> Result<Written, WriteEnd> {
@@ -911,7 +922,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        (_len, _times): (u64, NewTimes),
+        (_len, _times): (u64, &SaysTimes<'_>),
         _until: Until,
         _look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {

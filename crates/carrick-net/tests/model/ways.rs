@@ -2,7 +2,10 @@
 //! the code does what the sketch says where two CPUs meet: at a close, at an end, and as somebody falls asleep.
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
-use super::way::{BeforeABreak, By, Connected, Direction, Moved, Shows, Waits, Ways, Why};
+use super::{
+    Direction, Shows, Waits,
+    way::{BeforeABreak, By, Connected, Moved, Ways, Why},
+};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
     drain_here, finishes,
@@ -137,7 +140,7 @@ fn with<const SHIPS: bool>(
     let at = &mut top();
     let bytes = &Tally::new(at).expect("there is memory");
     let itself = &Ref::new(at, purses, Purse::new(bytes.clone())).expect("there is memory");
-    let ends = ways.connects(at, Pages(1), [(); 2].map(|()| By { bytes, itself }));
+    let ends = ways.pair(at, Pages(1), [(); 2].map(|()| By { bytes, itself }));
     goes_back::<SHIPS>(());
     does(world, programs, ends.expect("there is memory"));
     join_all::<SHIPS>();
@@ -247,7 +250,7 @@ fn two_watch<const SHIPS: bool>(waits: Waits) {
                 let me = world.me(who);
                 runs(world.me(who));
                 {
-                    let watch = pin!(its.watch(&me, waits));
+                    let watch = pin!(its.face().watched(&me, waits));
                     let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                     let came = wait_any(&mut top(), &me, &set, Until::default());
                     assert_eq!(came.expect("nobody is killed"), 0)
@@ -310,7 +313,7 @@ fn a_break_beside_an_end<const SHIPS: bool>() {
             runs(world.me(1));
             // It only watches. A read would wait for the turn, and that is over once both faces say it.
             {
-                let watch = pin!(other.watch(&second.me, Waits::ToRead));
+                let watch = pin!(other.face().watched(&second.me, Waits::ToRead));
                 let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                 let came = wait_any(&mut top(), &second.me, &set, Until::default());
                 assert_eq!(came.expect("nobody is killed"), 0)

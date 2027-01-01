@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     StreamEnd, drain_here, lookout,
-    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, There, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Others, Pipes, Reader, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
@@ -278,7 +278,7 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
         let came = wait_any(&mut top(), &second.me, &set, Until::default());
         assert_eq!(came.expect("nobody ends it"), 0);
         let seen = its.look(&mut top());
-        assert!(seen.others_gone, "it wakes for a byte");
+        assert!(seen.others == Others::Gone, "it wakes for a byte");
         assert!(seen.there == There::Something, "a byte is left");
         drop((second, its));
         drains::<SHIPS>()

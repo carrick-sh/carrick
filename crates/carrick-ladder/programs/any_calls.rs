@@ -104,13 +104,14 @@ static LIST: Input = Input(UnsafeCell::new(List {
 static READABLE: Memory<PAGE> = Memory([0xa5; PAGE]);
 const ITS_PATH: &CStr = c"/any_calls";
 /// One every 64 bytes, for a call that wants a path.
+/// One of them is in a folder that it may write: nobody has that name at first, and some calls make it, change it or remove it.
 const SOME_PATHS: [&CStr; 8] = [
     ITS_PATH,
     c"/",
     c".",
     c"..",
     c"any_calls",
-    c"/nowhere",
+    c"/dev/shm/one",
     c"/any_calls/",
     c"",
 ];

@@ -3,7 +3,7 @@ use crate::{
     Image,
     mounts::{BadMount, Memory, Mount, in_order},
 };
-use carrick::LaunchSpec;
+use carrick::{LaunchSpec, MostThreads};
 use carrick_linux_abi::{Features, First, HOST_NAME, LINUX, MountAt, MountList, Payload};
 use carrick_wire::wrong;
 use std::{
@@ -11,6 +11,7 @@ use std::{
     error::Error,
     ffi::{CStr, CString},
     fmt,
+    num::NonZeroU32,
 };
 
 /// How an image wants its own program to be started. An image that `carrick-oci` has packed brings what its author has
@@ -71,6 +72,8 @@ pub struct Container {
     pub features: Features,
     /// What lies over the image: [`mount`](Container::mount) adds one. In whatever order they are here, `/a` never covers `/a/b`.
     pub mounts: Vec<Mount>,
+    /// So many threads and processes may it have: [`most_threads`](Container::most_threads). `None` is no limit.
+    pub most_threads: Option<MostThreads>,
 }
 impl Container {
     /// As the image itself wants to be started, with all of Linux that carrick has. An image that says nothing about it has
@@ -85,6 +88,7 @@ impl Container {
             user: settings.user.clone(),
             features: Features::default(),
             mounts: Vec::new(),
+            most_threads: None,
             image,
         }
     }
@@ -125,6 +129,17 @@ impl Container {
         let path = path.into();
         self.mounts.push(Mount { path, tree });
         self
+    }
+    /// It may have so many threads and processes together, as with Docker's `--pids-limit`. Whoever wants one more hears EAGAIN. 0 is no limit.
+    ///
+    /// A child that has ended counts until somebody has waited for it: fork(2).
+    #[must_use]
+    pub fn most_threads(self, many: u32) -> Container {
+        let most_threads = NonZeroU32::new(many).map(MostThreads::of);
+        Container {
+            most_threads,
+            ..self
+        }
     }
     /// Root runs it, whoever the image names. That gives the program more rights in its container than the image's author
     /// had in mind.
@@ -176,6 +191,7 @@ impl Container {
         let payload = payload(&first, args, &env).ok_or(BadContainer::TooLong)?;
         Ok(LaunchSpec {
             image: (!wrong!(TheImageStaysAtHome)).then(|| self.image.shared()),
+            most_threads: self.most_threads.filter(|_| !wrong!(TheLimitStaysAtHome)),
             ..LaunchSpec::new(LINUX, payload)
         })
     }
@@ -357,6 +373,19 @@ mod tests {
         // So a machine sees that two launches have the same one.
         assert!(Arc::ptr_eq(&file, &image.shared()));
         assert_eq!(launch.personality, LINUX);
+    }
+    /// Whoever asks for none has no limit, and 0 is none either, as with Docker.
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_launch_takes_its_limit_along() {
+        let one = Container::new(empty()).command(["/it"]);
+        let most = |one: Container| {
+            let launch = one.launch().expect("a command");
+            launch.most_threads.map(MostThreads::count)
+        };
+        assert_eq!(most(one.clone()), None);
+        assert_eq!(most(one.clone().most_threads(0)), None);
+        assert_eq!(most(one.most_threads(7)), Some(7), "the limit goes along");
     }
     /// What the kernel gets, it can read, and it's what the container asked for.
     #[test]

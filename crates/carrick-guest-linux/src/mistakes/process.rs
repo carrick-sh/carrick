@@ -152,6 +152,8 @@ carrick_wire::mistakes! {
             says "the child has the new action, and not the word before it"];
     /// The container has as many threads and processes as it may, and whoever wants a child hears that there is no memory.
     AFullContainerLacksMemoryForAChild => ["carrick-ladder a_linux_program_hears_that_it_has_too_many" says "how it ended"];
+    /// A child has ended, nobody has waited for it, and its container already has room for another one.
+    AnEndedChildHasNoPlace => ["carrick-ladder a_linux_program_hears_that_it_has_too_many" says "how it ended"];
     /// The same for whoever wants a thread.
     AFullContainerLacksMemoryForAThread => ["carrick-ladder a_linux_program_hears_that_it_has_too_many" says "how it ended"];
 }

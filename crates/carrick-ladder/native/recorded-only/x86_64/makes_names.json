@@ -1,0 +1,42 @@
+{
+  "program": "makes_names",
+  "arch": "x86_64",
+  "program_sha256": "d45dd79a89b0e27de4ceb5a6a80b5322b11d4b4480dd6bbba660fc0e7cd99df7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3444,
+  "stdout_sha256": "d4286ef2d7d17ccba706bbae0df0d096ac8c69db1871f622ffeefaa73bac9cc9",
+  "stdout": "a new name:\n  mkdir 0\n  rmdir -2\n  unlink -2\n  O_CREAT 1\n  O_CREAT and O_EXCL 1\n  O_CREAT and O_DIRECTORY -22\na new name and a slash:\n  mkdir 0\n  rmdir -2\n  unlink -2\n  O_CREAT -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_DIRECTORY -22\na file:\n  mkdir -17\n  rmdir -20\n  unlink 0\n  O_CREAT 1\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\na file and a slash:\n  mkdir -17\n  rmdir -20\n  unlink -20\n  O_CREAT -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_DIRECTORY -22\na folder:\n  mkdir -17\n  rmdir 0\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\na folder and a slash:\n  mkdir -17\n  rmdir 0\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -21\n  O_CREAT and O_DIRECTORY -22\na folder that isn't empty:\n  mkdir -17\n  rmdir -39\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthis folder:\n  mkdir -17\n  rmdir -22\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthis folder and a slash:\n  mkdir -17\n  rmdir -22\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\na folder itself:\n  mkdir -17\n  rmdir -22\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthe folder above:\n  mkdir -17\n  rmdir -39\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nabove a folder:\n  mkdir -17\n  rmdir -39\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nthe root:\n  mkdir -17\n  rmdir -16\n  unlink -21\n  O_CREAT -21\n  O_CREAT and O_EXCL -17\n  O_CREAT and O_DIRECTORY -22\nin no folder:\n  mkdir -2\n  rmdir -2\n  unlink -2\n  O_CREAT -2\n  O_CREAT and O_EXCL -2\n  O_CREAT and O_DIRECTORY -22\nin a file:\n  mkdir -20\n  rmdir -20\n  unlink -20\n  O_CREAT -20\n  O_CREAT and O_EXCL -20\n  O_CREAT and O_DIRECTORY -22\nno path:\n  mkdir -2\n  rmdir -2\n  unlink -2\n  O_CREAT -2\n  O_CREAT and O_EXCL -2\n  O_CREAT and O_DIRECTORY -22\na name that is too long:\n  mkdir -36\n  rmdir -36\n  unlink -36\n  O_CREAT -36\n  O_CREAT and O_EXCL -36\n  O_CREAT and O_DIRECTORY -22\na path from nowhere:\n  mkdir -14\n  unlink -14\n  unlink with a flag that there isn't -22\n  in a folder that isn't open -9\na new name in the root:\n  mkdir -30\n  rmdir -30\n  unlink -30\n  O_CREAT and O_EXCL -30\na folder of the root:\n  mkdir -17\n  rmdir -30\n  unlink -30\n  O_CREAT and O_EXCL -17\nwhere a tree begins:\n  mkdir -17\n  rmdir -30\n  unlink -30\n  O_CREAT and O_EXCL -17\nwhere another one begins:\n  mkdir -17\n  rmdir -16\n  unlink -21\n  O_CREAT and O_EXCL -17\na new name in /proc:\n  mkdir -2\n  rmdir -2\n  unlink -2\n  O_CREAT and O_EXCL -2\na file of /proc:\n  mkdir -17\n  rmdir -1\n  unlink -1\n  O_CREAT and O_EXCL -17\na umask of 0:\n  a file may 4095\n  a folder may 1023\na umask of 022:\n  a file may 4077\n  a folder may 1005\na umask of 0777:\n  a file may 3584\n  a folder may 512\nin a folder that gives its group:\n  a file's group 7\n  it may 4077\n  a folder's group 7\n  it may 1024\n  and if it gives it no more 0\na file that nobody may write:\n  whoever makes it may 1\nthe links of a folder:\n  an empty one 2\n  with a folder and a file 3\n  without them 2\n  of a file that is still open 0\n  of a folder that is still open 0\n  a file there -2\n  a folder there -2\n  the name is free again 1\nthe older calls:\n  mkdir 0\n  again -17\n  it may 493\n  creat 1\n  again 1\n  of a folder -21\n  a read of what it opens -9\n  rmdir of one that isn't empty -39\n  unlink of it -21\n  unlink 0\n  rmdir 0\n  again -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9a21a713741d067f496904996ac1880bd1d4abab05abec644ef50029e643606b",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      80,
+      83,
+      84,
+      85,
+      87,
+      95,
+      257,
+      258,
+      260,
+      262,
+      263,
+      268
+    ],
+    "unnoticed": []
+  }
+}

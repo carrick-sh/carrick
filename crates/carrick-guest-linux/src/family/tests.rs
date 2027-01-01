@@ -18,13 +18,14 @@ use carrick_ladder::{
 use carrick_linux_abi::{
     ExitCode, FromArg, Group, SigAction, SigActionFlag, SigCode, SigInfo, SignalSet, Uid, WaitidOptions,
 };
-use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD, as_dyn};
+use carrick_mem::{Bytes, MostThreads, STEPS_IN_ONE_HOLD, Tally, as_dyn};
 use carrick_wire::End;
 use carrick_sync::{Node, Observer};
 use std::{
     boxed::Box,
     collections::{BTreeMap, BTreeSet},
     iter,
+    num::NonZeroU32,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -3108,6 +3109,28 @@ fn tkill_finds_a_thread_in_one_hold() {
 
             a_thread_goes(at, first, tid);
             assert_eq!(taken(at, first), []);
+        })
+    })
+}
+/// A program sees that its thread has gone, and there is room for a new one in its container: `task_limit`.
+#[test]
+fn a_threads_place_goes_with_its_number() {
+    alone("family::tests::a_threads_place_goes_with_its_number", || {
+        first_process(|at, first| {
+            let tally = Tally::<Fake>::new(at).expect("there is memory");
+            let most = NonZeroU32::new(1).map(MostThreads::of);
+            let mut place = Tally::one_more_thread(&tally, most);
+            assert!(place.is_some(), "there is room for one");
+            assert!(Tally::one_more_thread(&tally, most).is_none(), "and for no more");
+            let tid = has_a_thread(at, first);
+            let nth = first.find(at, tid).expect("it's there").nth;
+            let its = Called::new(pid(tid.get()), nth.expect("its process lives"));
+            first.takes_no_more(&mut at.lend(), its.nth);
+            let goes = first.thread_goes_with(&mut at.lend(), &its, Goes::ItAlone, &mut place);
+            assert_eq!(goes, Ok(()), "it has no children");
+            assert_eq!(first.find(at, tid), None, "its number has gone");
+            let new = Tally::one_more_thread(&tally, most);
+            assert!(new.is_some(), "a thread has gone, and its place is still taken");
         })
     })
 }
@@ -6244,7 +6267,7 @@ fn proc_task_list_across_portions_keeps_all() {
     )
 }
 
-/// Listing `/proc` with more processes than fit into one `Portion` emits `"self"` and every PID
+/// Listing `/proc` with more processes than fit into one `Portion` emits each fixed name and every PID
 /// without losing any at a full portion boundary (#5480 P1.2).
 #[test]
 fn proc_root_list_portions() {
@@ -6265,7 +6288,7 @@ fn proc_root_list_portions() {
             expected.sort();
             let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
-            let mut seen_self = false;
+            let mut fixed = Vec::new();
             let mut listed = Vec::new();
             let mut mark = Mark::at(0);
             let mut po = Portion::new();
@@ -6274,10 +6297,9 @@ fn proc_root_list_portions() {
                 let more = MadeUp::list(&proc, &mut at.lend(), &by, root, mark, &mut po).unwrap();
                 for e in po.iter() {
                     let s = core::str::from_utf8(e.name.bytes()).unwrap();
-                    if s == "self" {
-                        seen_self = true;
-                    } else {
-                        listed.push(s.parse::<u32>().unwrap());
+                    match s {
+                        "self" | "mounts" => fixed.push(std::string::String::from(s)),
+                        number => listed.push(number.parse::<u32>().unwrap()),
                     }
                 }
                 match more {
@@ -6285,7 +6307,8 @@ fn proc_root_list_portions() {
                     More::No => break,
                 }
             }
-            assert!(seen_self, "self must appear in /proc listing");
+            fixed.sort();
+            assert_eq!(fixed, ["mounts", "self"], "each fixed name once");
             assert_eq!(listed, expected, "all processes listed through Portion");
 
             drop(proc);

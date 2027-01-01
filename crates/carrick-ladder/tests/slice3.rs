@@ -166,9 +166,15 @@ fn cases_that_run_already_a_m() {
     })
 }
 #[test]
-fn cases_that_run_already_n_z() {
+fn cases_that_run_already_n_r() {
     all_of(HostClock::AsItIs, |arch| {
-        named::asked(named::run_already_n_z(arch))
+        named::asked(named::run_already_n_r(arch))
+    })
+}
+#[test]
+fn cases_that_run_already_s_z() {
+    all_of(HostClock::AsItIs, |arch| {
+        named::asked(named::run_already_s_z(arch))
     })
 }
 /// A sleep until a time of the wall clock ends when that clock shows it. While the host's clock is corrected that is sooner or later than by a
@@ -238,12 +244,29 @@ fn restarts_is_right(rounds: u32) {
         })
     }
 }
-/// `docs/design/SLICE4.md`, 4.13, wants a thousand rounds on each backend. A pull request takes this much.
-///
-/// No mistake: `cases_that_run_already` has the same program, and this is only more rounds of it.
+/// `docs/design/SLICE4.md`, 4.13, wants a thousand rounds on each backend. A pull request takes fifty,
+/// split across three tests (17 + 17 + 16) so each `soft-arm64` part stays well under 60% of its limit (#5935).
+const RESTARTS_PARTS: [u32; 3] = [17, 17, 16];
+
+/// No mistake: `cases_that_run_already` has the same program, and these are only more rounds of it.
 #[test]
-fn restarts_is_right_fifty_times() {
-    restarts_is_right(50)
+fn restarts_is_right_first_17() {
+    restarts_is_right(RESTARTS_PARTS[0])
+}
+/// No mistake: as above.
+#[test]
+fn restarts_is_right_second_17() {
+    restarts_is_right(RESTARTS_PARTS[1])
+}
+/// No mistake: as above.
+#[test]
+fn restarts_is_right_third_16() {
+    restarts_is_right(RESTARTS_PARTS[2])
+}
+/// No mistake: checks that the split parts still add up to fifty rounds (#5935).
+#[test]
+fn restarts_parts_add_up_to_fifty() {
+    assert_eq!(RESTARTS_PARTS.iter().sum::<u32>(), 50);
 }
 /// The whole one.
 ///

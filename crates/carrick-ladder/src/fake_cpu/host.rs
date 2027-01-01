@@ -245,6 +245,17 @@ impl Host {
             .wait_while(|power| power.halted.is_empty() && !self.machine.waits_for_a_host(power));
         self.has_not_given_up(&rests)
     }
+    /// Every CPU that is in [`idle`](carrick_arch::Arch::idle) now. Whoever is in this list and in a later one has slept on all the time.
+    pub fn naps(&self) -> Vec<Nap> {
+        let all = self.machine.cpus.iter();
+        let naps = all.map(|one| {
+            Nap(
+                one.head.id,
+                one.naps.load(std::sync::atomic::Ordering::Acquire),
+            )
+        });
+        naps.filter(|nap| !nap.1.is_multiple_of(2)).collect()
+    }
     /// The latest trace notes of each CPU, oldest first.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         trace(&self.machine.ram, self.machine.record())
@@ -522,6 +533,10 @@ impl Host {
         )
     }
 }
+
+/// One sleep of one CPU. The next one of the same CPU is another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nap(CpuId, usize);
 
 /// How often that has happened, over all CPUs. For a test that is itself in the kernel, and [`Host::counts`] for one outside.
 pub fn total(what: Count) -> u64 {

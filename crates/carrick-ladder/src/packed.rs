@@ -4,9 +4,12 @@
 //! `official`.
 
 use crate::{
+    directly::{its_limit, its_mounts},
     early::{self, Early},
+    facts::Tasks,
     images::{self, Official},
     programs::{Case, Input, TargetArch, named},
+    run::places_for,
     yardstick::{self, Entry},
 };
 use carrick::{LaunchSpec, Stdin};
@@ -41,10 +44,13 @@ impl ForCarrick {
             entries.push(Entry { path, ..program })
         }
         unpacked(&mut packer, &yardstick::archive(&entries)?[..])?;
+        for case in early.cases(arch) {
+            places_for(its_mounts(case), &mut packer)
+        }
         let image = Image::of(packer).map_err(io::Error::other)?;
         Ok(ForCarrick { image, ours })
     }
-    /// The case as process 1 of a container, as Docker starts it, with the variables that its record names.
+    /// The case as process 1 of a container, as Docker starts it, with the variables that its record names and its trees in memory.
     pub fn launch(&self, case: &Case) -> LaunchSpec {
         let texts = |all: Vec<String>| -> Vec<CString> {
             let all = all.into_iter().map(CString::new);
@@ -59,7 +65,9 @@ impl ForCarrick {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
-            ..crate::run::by_its_name(
+            most_threads: its_limit(case).and_then(Tasks::most),
+            ..crate::run::with_trees(
+                its_mounts(case),
                 carrick_linux::Features::default(),
                 self.image.clone(),
                 &args,

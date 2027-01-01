@@ -235,6 +235,7 @@ fn each_kind_is_linuxs() {
         (libc::S_IFBLK, libc::DT_BLK, FileKind::Blocks),
         (libc::S_IFREG, libc::DT_REG, FileKind::File),
         (libc::S_IFLNK, libc::DT_LNK, FileKind::Link),
+        (libc::S_IFSOCK, libc::DT_SOCK, FileKind::Socket),
     ];
     for bits in 0..16 {
         let mode = bits << 12;
