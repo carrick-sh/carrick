@@ -1133,13 +1133,26 @@ fn no_change_in_a_layer_is_a_long_hold() {
             };
             let (_, steps) = Fake::longest_hold(|| cx.makes(&folder, &long, kind).map(drop));
             counts("make", steps);
+            if n % 4 == 0 {
+                let file = cx.keeps(&folder, Some(name)).expect("it's there");
+                let second = format!("{name:y>250}");
+                let (done, steps) = Fake::longest_hold(|| cx.links(&file, (&folder, &second)));
+                done.expect("it's free");
+                counts("a second name", steps)
+            }
             let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(name)));
             done.expect("it's there");
             counts("a name of the image goes", steps)
         }
         let (all, steps) = Fake::longest_hold(|| cx.names(&folder));
-        assert_eq!(all.len(), MANY_NAMES);
+        assert_eq!(all.len(), MANY_NAMES + MANY_NAMES / 4);
         counts("list", steps);
+        for name in names.iter().step_by(4) {
+            let second = format!("{name:y>250}");
+            let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(&second)));
+            done.expect("it's there");
+            counts("the last name of a file of the image goes", steps)
+        }
         for name in names.iter().step_by(2) {
             let long = format!("{name:x>250}");
             let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(&long)));
