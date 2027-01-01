@@ -38,7 +38,7 @@ pub trait Pooled: Send + Sync + 'static {
     fn last(&mut self, at: &mut At<'_, Drain>);
 }
 
-/// What a [`Ref`] points at. Public only for [`as_dyn!`].
+/// What a [`Ref`] points at. Public only for `as_dyn!`.
 #[doc(hidden)]
 #[repr(C)]
 pub struct Inner<T: ?Sized> {
@@ -130,7 +130,7 @@ impl<T: ?Sized> Ref<T> {
         // SAFETY: this count keeps it.
         unsafe { self.0.as_ref() }
     }
-    /// Keeps the count. Only for [`as_dyn!`].
+    /// Keeps the count. Only for `as_dyn!`.
     #[doc(hidden)]
     pub fn into_inner(self) -> *mut Inner<T> {
         ManuallyDrop::new(self).0.as_ptr()
@@ -152,7 +152,7 @@ impl<T: Any> Itself for T {
     }
 }
 impl<T: Pooled> Ref<T> {
-    /// The way back from [`as_dyn!`]: a new `Ref` to the same object, if it's a `T`. No method, so that it hides none of `T`'s.
+    /// The way back from `as_dyn!`: a new `Ref` to the same object, if it's a `T`. No method, so that it hides none of `T`'s.
     pub fn back<U: Itself + ?Sized>(this: &Ref<U>) -> Option<Ref<T>> {
         let is = U::its_type(this) == TypeId::of::<T>() || wrong!(AnyWayBackIsRight);
         is.then(|| {

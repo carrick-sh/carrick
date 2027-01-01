@@ -375,6 +375,22 @@ impl<S: Sys> MemoryTree<S> {
         };
         Ok(Inside::Way(Ref::new(at, self.ways, its)?))
     }
+    /// What is in something new.
+    #[inline(never)]
+    fn inside(
+        &self,
+        at: &mut At<'_, PositionL>,
+        kind: NewKind<'_>,
+    ) -> Result<Inside<S>, ChangeEnd> {
+        Ok(match kind {
+            NewKind::File => {
+                let by = Some(&self.by).filter(|_| !wrong!(ATreesBytesCountForNobody));
+                Inside::Bytes(MemObject::of_bytes(at, self.room.clone(), by)?)
+            }
+            NewKind::Link(way) => self.way(at, way)?,
+            NewKind::Folder | NewKind::Special => Inside::Nothing,
+        })
+    }
     /// For one more file, and its name.
     fn shares(&self, kind: Kind) -> Result<Shares<S>, Full> {
         let name = Some(self.place()?);
@@ -618,14 +634,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             stamps: new.stamps,
         };
         let room = &|| self.shares(kind);
-        let has = match new.kind {
-            NewKind::File => {
-                let by = Some(&self.by).filter(|_| !wrong!(ATreesBytesCountForNobody));
-                Inside::Bytes(MemObject::of_bytes(at, self.room.clone(), by)?)
-            }
-            NewKind::Link(way) => self.way(at, way)?,
-            NewKind::Folder | NewKind::Special => Inside::Nothing,
-        };
+        let has = self.inside(at, new.kind)?;
         let (was, is) = (self.names).make(at, place, (begins, by.whose, has), room, look)?;
         Ok(match was {
             Was::Made => Made::New(which(is)),
