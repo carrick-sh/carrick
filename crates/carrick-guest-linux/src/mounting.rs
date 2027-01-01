@@ -1,8 +1,11 @@
 //! What is mounted in a container. Its first thread makes that table before the program begins, and nobody ever changes it: no program may mount.
 //!
+//! Every container has `/proc`, `/dev` and `/dev/shm`, as in Docker, and then what its launch asks for.
+//!
 //! It's made here and not as the container is admitted, because a mount's path is walked, and whoever walks may have to wait for the host.
 use crate::{
     LinuxRegs,
+    devices::MemDevice,
     launch::{no_file, path_of},
     linux::LinuxThread,
     load::Steps,
@@ -18,10 +21,11 @@ use carrick_files::{
 use carrick_kernel::Secret;
 use carrick_linux_abi::{
     Device, Errno, FileKind, FileSystemKind, Gid, MOST_MOUNTS, Mode, MountAt, MountList, Owner,
-    TreeLimit, Uid,
+    Programs, TreeLimit, Uid,
 };
 use carrick_mem::{Ref, Sys, TakeError};
 use carrick_wire::{StartError, WallTime, builds_if, must, wrong};
+use core::num::NonZeroU64;
 
 /// Trees in memory, and a secret of this machine for all of them.
 pub(crate) struct Trees<S: Sys> {
@@ -46,15 +50,19 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     const {
-        // The root and `/proc` are there too.
+        // The root, `/proc`, `/dev` and `/dev/shm` are there too.
         builds_if(
-            MOST_MOUNTS + 2 <= carrick_files::Mounts::<S>::MAX_MOUNTS,
+            MOST_MOUNTS + 4 <= carrick_files::Mounts::<S>::MAX_MOUNTS,
             "a launch may ask for more than there is room for",
         )
     }
     let root = me.process.paths.now(&mut by.cx.at).root;
     let mut mounts = Mounts::new(root.node(), Writable::No);
     mount_proc(by, me, &mut mounts)?;
+    mount_devices(by, me, &mut mounts)?;
+    if !wrong!(NothingIsSharedInMemory) {
+        mount_memory(by, me, &mut mounts, SHARED)?
+    }
     for one in asked.iter() {
         if wrong!(NoMountIsMade) {
             break;
@@ -83,6 +91,35 @@ where
     let name = must(Name::new(b"proc").ok(), "a name");
     let (top, how) = (mounts.root(), (Writable::Yes, FileSystemKind::Proc));
     let done = mounts.mount(&mut by.cx.at, top, name, None, tree, how);
+    done.map(drop).map_err(not_mounted)
+}
+/// How much fits into `/dev`, and how much into `/dev/shm` *(Docker 26)*.
+const ROOM: Option<TreeLimit> = Some(TreeLimit(
+    NonZeroU64::new(64 << 20).expect("it isn't nothing"),
+));
+/// Where shm_open(3) makes its files. Everybody may write there, as its folder in `/dev` says.
+const SHARED: MountAt<'_> = MountAt {
+    path: c"/dev/shm",
+    limit: ROOM,
+    programs: Programs::NeverRun,
+};
+/// `/dev`, a tree in memory. It hides what an image has there.
+#[inline(never)]
+fn mount_devices<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    mounts: &mut Mounts<S>,
+) -> Result<(), StartError> {
+    let root = grow(by, me, ROOM, OwnerBytes::of(&roots(Mode(0o755))))?;
+    for (device, name) in MemDevice::ALL {
+        let name = must(Name::new(name).ok(), "a name");
+        make_in(by, &root, name, (NewKind::Special, device.owner()))?
+    }
+    let shared = (NewKind::Folder, roots(Mode(0o1777)));
+    make_in(by, &root, must(Name::new(b"shm").ok(), "a name"), shared)?;
+    let name = must(Name::new(b"dev").ok(), "a name");
+    let (top, how) = (mounts.root(), (Writable::Yes, FileSystemKind::Devices));
+    let done = mounts.mount(&mut by.cx.at, top, name, None, root, how);
     done.map(drop).map_err(not_mounted)
 }
 /// The folder where a mount goes, and the one that it is in.
@@ -200,7 +237,14 @@ fn make_one<S: Sys>(
     let above = folder(by, mounts, before)?.ok_or(StartError::BadMount)?;
     let name = all.rsplit(|byte| *byte == b'/').next();
     let name = name.and_then(|name| Name::new(name).ok());
-    let made = make_in(by, &above, name.ok_or(StartError::BadMount)?);
+    let mode = if wrong!(AFolderForAMountIsPrivate) {
+        Mode(0o700)
+    } else {
+        Mode(0o755)
+    };
+    let name = name.ok_or(StartError::BadMount)?;
+    let new = (NewKind::Folder, roots(mode));
+    let made = make_in(by, &above.place.node(), name, new);
     if wrong!(AMountThatIsNowhereIsNoProgram) {
         return made.or(Err(StartError::NotFound));
     }
@@ -209,20 +253,16 @@ fn make_one<S: Sys>(
 #[inline(never)]
 fn make_in<S: Sys>(
     by: &mut Steps<'_, '_, S>,
-    above: &There<S>,
+    above: &Node<S>,
     name: Name<'_>,
+    (kind, owner): (NewKind<'_>, Owner),
 ) -> Result<(), StartError> {
     let now = by.cx.kernel().now().wall;
-    let mode = if wrong!(AFolderForAMountIsPrivate) {
-        Mode(0o700)
-    } else {
-        Mode(0o755)
-    };
     let new = New {
         name,
-        kind: NewKind::Folder,
+        kind,
         runnable: false,
-        owner: OwnerBytes::of(&roots(mode)),
+        owner: OwnerBytes::of(&owner),
         stamps: Stamps {
             folder: NewTimes {
                 written: Some(now),
@@ -232,7 +272,7 @@ fn make_in<S: Sys>(
             node: all_at(now),
         },
     };
-    above.place.node().make_for_a_mount(by, new)
+    above.make_for_a_mount(by, new)
 }
 #[inline(never)]
 fn mount_memory<S: Sys>(
@@ -327,4 +367,4 @@ fn not_mounted(why: MountError) -> StartError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

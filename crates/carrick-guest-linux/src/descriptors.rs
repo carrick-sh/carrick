@@ -8,6 +8,7 @@
 use super::{
     bell::Bell,
     counter::{Counter, Seen},
+    devices::MemDevice,
     epoll::{Set, Watchers},
     fewer_in_the_model,
     news::Watches,
@@ -48,9 +49,9 @@ pub(crate) struct OpenFile<S: Sys> {
     kept_attr: Option<Attr>,
 }
 pub(crate) enum What<S: Sys> {
-    /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
-    /// same one.
-    Null(Option<Place<S>>),
+    /// null(4) and its like. Whoever has opened one by its path has still the file that is there: `cp` looks whether `stat` and `fstat` mean
+    /// the same one. Without a place it's the null device that a program begins with, if nobody has given it an input or wants its output.
+    Device(MemDevice, Option<Place<S>>),
     /// The program's standard input, from the host.
     Input(Ref<Stream<S>>),
     /// Its standard output or its error output, to the host.
@@ -126,7 +127,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
         // First, so that no set hears of this file's own end.
         self.watchers.close(at);
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Device(..) | What::Input(_) | What::Output(_) => {}
             What::Counter(_) | What::Somebody(_) | What::Signals(_) => {}
             What::Timer(bell) => bell.close(at),
             What::File(..) | What::Folder(..) | What::Place(_) => {}
@@ -206,15 +207,15 @@ impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
     pub(crate) fn info(&self) -> Result<FileInfo, NoInfo<'_, S>> {
         Ok(match &self.what {
-            What::Null(None) => the_null_device(),
-            What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
+            What::Device(_, None) => the_null_device(),
+            What::Device(_, Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
-            | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
+            | What::Device(_, Some(place)) => return Err(NoInfo::Of(place)),
             What::Counter(_)
             | What::Timer(_)
             | What::Set(_)
@@ -228,8 +229,12 @@ impl<S: Sys> OpenFile<S> {
     /// by how late it is, so their own files say that.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
+            // Only its bytes, and nothing about room *(Linux 6.12)*.
+            What::Device(MemDevice::Random, _) if !wrong!(RandomIsPolledAsAnyFile) => {
+                PollEvent::IN.with(PollEvent::RDNORM)
+            }
             // Whoever reads or writes there never waits.
-            What::Null(_) | What::File(..) | What::Folder(..) => PollEvent::IN
+            What::Device(..) | What::File(..) | What::Folder(..) => PollEvent::IN
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),

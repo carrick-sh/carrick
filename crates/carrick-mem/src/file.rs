@@ -13,6 +13,10 @@
 //! file. So whoever takes a mapping away flushes before it lets go of the file. Whoever touches a page asks the file in the same hold of the
 //! memory's list in which the entry goes in, and the file says no behind its end.
 //!
+//! **A private mapping** shows the same pages, and no entry there allows a write. Whoever writes gets a copy, and that stands in the memory's list. A
+//! cut takes the copies behind the new end too, and can't wait for memory. So no two memories share a list that has any, and a fork makes one for the
+//! child. At its end the child asks each such file how long it is: a cut may have been there before the child had anything.
+//!
 //! **A cut** first makes the file shorter, in one hold, and from then on nobody finds a page behind the end. Then it goes over all memories, from
 //! the newest to the oldest, and takes the entries out. So it meets none that was made after it began, and those need no visit: they ask for the new length. In
 //! each memory it has the `change`, so no mapping moves away from it, and it flushes. Only then do the pages go, and only then the turn.
@@ -805,6 +809,10 @@ impl<S: Sys> Data<S> {
             Ok((must(has.frame(nr), "it has just come"), Came::Now))
         })
     }
+    /// The first page that is behind its end.
+    pub(crate) fn end<H: Level>(&self, at: &mut At<'_, H>) -> PageNr {
+        self.has.with(at, |has, _| has.pages())
+    }
     /// Which pages from `first` on are there, one for each place.
     pub(crate) fn those_there<H: Level>(
         &self,
@@ -911,8 +919,6 @@ impl<S: Sys> MemObject<S> {
     /// No file is longer: a place in one is a number with a sign, for the programs.
     pub const LONGEST: u64 = i64::MAX as u64;
     /// An empty one, in a tree that has so much `room`. Its pages count `for_whom`, each once, until they go.
-    ///
-    /// Nobody can have a private mapping of it yet: a cut doesn't know how to take the copies away.
     pub fn of_bytes<H: MayAllocate>(
         at: &mut At<'_, H>,
         room: Ref<TreeRoom<S>>,

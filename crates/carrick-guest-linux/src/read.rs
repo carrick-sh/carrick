@@ -8,6 +8,7 @@ use crate::{
     args::not_copied,
     arguments,
     descriptors::{Next, OpenFile, Reads, TextState, What},
+    devices,
     folders::in_turn,
     linux::{Early, LinuxThread},
     node::{NodeReadEnd, Place},
@@ -331,7 +332,10 @@ pub(crate) fn pread64<S: Sys>(
     from.behind(whole.len() as u64).ok_or(Errno::EINVAL)?;
     let (file, reads) = match open.what() {
         What::File(file, reads) => (file, reads),
-        What::Null(_) => return Ok(ByteCount::capped(0)),
+        What::Device(device, _) => {
+            let (all, _) = split(whole, ByteCount::MAX);
+            return devices::read(cx, me, *device, iter::once(all));
+        }
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
         What::Input(_)
@@ -434,7 +438,7 @@ pub(crate) fn lseek<S: Sys>(
     let (whence, by) = (args.whence.read()?, args.by.read());
     match open.what() {
         // An eventfd has no places either, as `pread64` says of it. But it's 0 for every place, and no error.
-        What::Null(_) | What::Counter(_) | What::Signals(_) => Ok(Position::START),
+        What::Device(..) | What::Counter(_) | What::Signals(_) => Ok(Position::START),
         // Nobody has asked Linux yet.
         What::Timer(_) => Err(Early::Unwritten),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {

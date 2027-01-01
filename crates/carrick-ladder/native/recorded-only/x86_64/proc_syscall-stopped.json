@@ -1,7 +1,7 @@
 {
   "program": "proc_syscall",
   "arch": "x86_64",
-  "program_sha256": "455d877b729d0808a5b651d101e3143cab5d9fd5ca1dd40a36535c8613d8a110",
+  "program_sha256": "3d33d6b582e9e0a421d7084b67d1bc1375f43e87bef7ad3d1ea0d047fd0d101f",
   "args": [
     "stopped"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ba2efcf80202ce48409decb9baebe72d82bd30cee305344e1196269341f42926",
+    "by_sha256": "cab2d8087739bdc4bdfa21fa21f9ffe186481d8e9987b1007667165cf61353be",
     "noticed": [
       0,
       1,

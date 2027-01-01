@@ -1,0 +1,47 @@
+{
+  "program": "telemetrymap",
+  "arch": "x86_64",
+  "program_sha256": "8b12c7827769924ba33720e9bbc7d807a9366e0b8c555dbdaf76b1d3e1aa9968",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 272,
+  "stdout_sha256": "8a6cd64e022758225157dea11fdc3012a6ac6a06dc7fc627bf762ea64576c080",
+  "stdout": "len=16384\nbefore=[true, false] slot 0 value 0\nafter=[true, true] slot 2112 value 1\nthread=[true, true] slot 2112 value 1\nthread=[true, true] slot 2112 value 1\nthread=[true, true] slot 2112 value 1\nthread=[true, true] slot 2112 value 1\nin_the_file=[1, 0, 0, 0, 0, 0, 0, 0]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bc31ac8abcd4463cb2c5dc13a9650d19407791800e12612691e7f39e2a71a6a5",
+    "noticed": [
+      1,
+      2,
+      3,
+      5,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      18,
+      56,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

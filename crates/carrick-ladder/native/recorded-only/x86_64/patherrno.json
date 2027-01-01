@@ -1,0 +1,44 @@
+{
+  "program": "patherrno",
+  "arch": "x86_64",
+  "program_sha256": "1bf480c8dc49f3479edd2757475c6571a349f5ebd1b6209083c5600ab1c68a95",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 249,
+  "stdout_sha256": "73386fbf6036893bdf266eecd07c1174f9010cce98818a2b36ea2ce99f50be6e",
+  "stdout": "name_of_255_enoent=true\nname_of_256_enametoolong=true\nmkdir_256_enametoolong=true\nmkdir_255=0\npath_of_4095=0\npath_of_4096_enametoolong=true\nfile=0\nbelow_a_file_enotdir=true\nfile_with_a_stroke_enotdir=true\nempty_enoent=true\nbelow_nothing_enoent=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9d4941449752c3b82dcbbf23410dc6e915b51d5a78ff411893bfa97bf8e261fd",
+    "noticed": [
+      1,
+      2,
+      3,
+      4,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

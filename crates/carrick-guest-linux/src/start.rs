@@ -4,12 +4,10 @@
 use crate::{
     Arg, GetrandomBuffer, LengthOf, LinuxRegs, Place, PlaceOrNull,
     about::Stays,
-    args::not_copied,
-    arguments,
+    arguments, devices,
     family::FoundAbout,
     linux::{Early, LinuxThread},
-    process, signal,
-    write::split,
+    process,
 };
 use carrick_arch::{Arch, UserVa};
 use carrick_kernel::Cx;
@@ -17,9 +15,9 @@ use carrick_linux_abi::{
     ArchPrctl, ByteCount, Errno, GetrandomFlags, HOST_NAME, Resource, Rlimit, RobustList, Tid,
     UtsText, Utsname, Word,
 };
-use carrick_mem::{AccessError, Sys, Transfer, UserRange};
-use carrick_wire::{Racy, must, wrong};
-use core::ffi::CStr;
+use carrick_mem::Sys;
+use carrick_wire::{must, wrong};
+use core::{ffi::CStr, iter};
 
 arguments! {
     pub(crate) struct ArchPrctlArgs {
@@ -180,8 +178,6 @@ arguments! {
         flags: GetrandomFlags | EINVAL,
     }
 }
-/// So many random bytes cross the kernel's own stack at once. That is small.
-const PIECE: usize = 512;
 /// getrandom(2). The flags (EINVAL) come before the buffer (EFAULT), which is a `buffer_of_getrandom`.
 ///
 /// If there is a hole in the buffer, the program gets every byte before it, and hears how many. It's EFAULT only if that
@@ -195,47 +191,7 @@ pub(crate) fn getrandom<S: Sys>(
     let GetrandomArgs { to, flags } = args;
     flags.read()?;
     let to = to.read()?;
-    let mut bytes = [0; PIECE];
-    let done = random_bytes(cx, me, to, &mut bytes);
-    // The program's keys may be among the last ones. These writes are volatile, or the compiler would leave them out.
-    Racy::of(&mut bytes).copy_from(&[0; PIECE]);
-    done
-}
-/// Through `bytes`, which still has some of them afterwards.
-///
-/// Bare: random bytes, which mean nothing to us.
-fn random_bytes<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    mut rest: UserRange,
-    bytes: &mut [u8; PIECE],
-) -> Result<ByteCount, Early> {
-    let mut done = 0usize;
-    while !rest.is_empty() {
-        let (piece, later) = split(rest, PIECE);
-        rest = later;
-        let ours = must(bytes.get_mut(..piece.len()), "a piece is no longer");
-        if done == 0 || !wrong!(EveryPieceIsTheSame) {
-            cx.kernel().random(&mut cx.at, ours)
-        }
-        let mut to = Transfer::new(&cx.space, piece);
-        match to.put(&mut cx.at, &cx.me, &Racy::of(ours)) {
-            Ok(()) => done = done.saturating_add(piece.len()),
-            Err(AccessError::Fault { done: some }) if done > 0 || some > 0 => {
-                if wrong!(AHoleLosesTheCount) {
-                    return Err(Errno::EFAULT.into());
-                }
-                done = done.saturating_add(some);
-                break;
-            }
-            Err(why) => return Err(not_copied(cx, why).into()),
-        }
-        // It can go on for 2 GiB, and nothing in it waits.
-        if !rest.is_empty() && !wrong!(RandomNeverBreathes) {
-            signal::breathe(cx, me)?
-        }
-    }
-    Ok(ByteCount::capped(done))
+    devices::random(cx, me, iter::once(to))
 }
 arguments! {
     pub(crate) struct UnameArgs { to: Place<Utsname> }

@@ -644,7 +644,7 @@ impl<S: Sys> Wanted<S> {
             },
             What::File(_, crate::descriptors::Reads::Text(_)) => None,
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF.into()),
-            What::Null(_)
+            What::Device(..)
             | What::Input(_)
             | What::Output(_)
             | What::Reading(_)

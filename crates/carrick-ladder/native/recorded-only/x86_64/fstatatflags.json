@@ -1,0 +1,43 @@
+{
+  "program": "fstatatflags",
+  "arch": "x86_64",
+  "program_sha256": "291102e1166bf19820472928652f1ae6c319b8163b8947585957d10f2c35f916",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 54,
+  "stdout_sha256": "e5040dbbd2ac192bf489b3d65cb971e675fb2d97753a8106f2251482e612dc27",
+  "stdout": "badflags_einval=true\ngoodflags_ok=true\nis_a_file=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f4b8cad7b8f99ce7f73b67c3da4060c75301c35a92d6f55b7b2b672f0be5be96",
+    "noticed": [
+      1,
+      2,
+      3,
+      4,
+      7,
+      9,
+      10,
+      13,
+      87,
+      158,
+      262
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
