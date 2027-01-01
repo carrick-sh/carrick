@@ -52,6 +52,8 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+#[expect(dead_code, reason = "its calls come next (#5819, 6.7)")]
+mod fifo;
 #[expect(dead_code, reason = "its calls come with 6.7 (#5819)")]
 mod file_locks;
 mod file_systems;
