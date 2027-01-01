@@ -127,10 +127,10 @@ carrick_wire::mistakes! {
     AFolderMadeAgainIsTheOldOne => [
         "carrick-files a_folder_over_another::many::a_folder_is_made_again" says "what the image had is there again",
         "carrick-files a_folder_over_another::ships::a_folder_is_made_again" says "what the image had is there again"];
-    /// A name that was gone is made again, and is in the list where the image has it. Whoever has passed that misses the file that has the name now.
+    /// A name that was gone is made again, and is in the list where the image has it. Whoever has got its file by the old name already gets it again.
     ANameThatWasGoneGetsItsOldPlace => [
-        "carrick-files a_folder_over_another::many::a_list_beside_a_name_that_was_gone" says "a file is there all the time, and isn't in the list",
-        "carrick-files a_folder_over_another::ships::a_list_beside_a_name_that_was_gone" says "a file is there all the time, and isn't in the list"];
+        "carrick-files a_folder_over_another::many::a_list_beside_a_name_that_was_gone" says "a file comes by its old name and its new one",
+        "carrick-files a_folder_over_another::ships::a_list_beside_a_name_that_was_gone" says "a file comes by its old name and its new one"];
     /// Another file gets a name of the image that is there. The name comes to the end of the list, and somebody finds it twice.
     ATakenNameGetsANewPlace => [
         "carrick-files a_folder_over_another::many::a_list_beside_a_name_that_is_taken" says "how often a name comes",
@@ -171,4 +171,56 @@ carrick_wire::mistakes! {
     AWriteGoesIntoTheImage => [
         "carrick-files a_first_write::many::two_first_writers" says "the image has changed",
         "carrick-files a_first_write::ships::two_first_writers" says "the image has changed"];
+    /// A program that lists a folder and renames each file it gets is never done.
+    AListOverAnImageHasNoEnd => [
+        "carrick-files a_folder_over_another::many::a_list_that_renames_what_it_gets" says "a list has a name that it has given itself",
+        "carrick-files a_folder_over_another::ships::a_list_that_renames_what_it_gets" says "a list has a name that it has given itself"];
+    /// A file gets a name in a folder that was removed just now, and nobody ever finds it again.
+    ARenameDoesntAskTheTarget => [
+        "carrick-files a_folder_over_another::many::a_rename_into_a_folder_that_goes" says "a file moves into a folder that has gone",
+        "carrick-files a_folder_over_another::ships::a_rename_into_a_folder_that_goes" says "a file moves into a folder that has gone"];
+    /// A folder gets the name of one that has files in it, and they are lost.
+    AFullFolderIsReplaced => [
+        "carrick-files a_folder_over_another::many::a_rename_over_a_folder_that_gets_a_name" says "a folder goes, and a name in it is lost",
+        "carrick-files a_folder_over_another::ships::a_rename_over_a_folder_that_gets_a_name" says "a folder goes, and a name in it is lost"];
+    /// A program works in a folder that moves and is removed, and `..` leads to where the image had it.
+    AKeptFolderForgetsItsPlace => [
+        "carrick-files a_folder_over_another::many::somebody_has_a_folder_that_goes" says "`..` leads to where the folder was last",
+        "carrick-files a_folder_over_another::ships::somebody_has_a_folder_that_goes" says "`..` leads to where the folder was last"];
+    /// A program works in a folder that was removed, and can still make files there.
+    AKeptFolderTakesAName => [
+        "carrick-files a_folder_over_another::many::somebody_has_a_folder_that_goes" says "a folder that has gone takes a name, because somebody has it",
+        "carrick-files a_folder_over_another::ships::somebody_has_a_folder_that_goes" says "a folder that has gone takes a name, because somebody has it"];
+    /// A folder of the image counts as empty, and all that the image has in it goes too.
+    NobodyCountsWhatTheImageHas => [
+        "carrick-files a_folder_over_another::many::a_folder_that_only_the_image_fills" says "a folder goes with what the image has in it",
+        "carrick-files a_folder_over_another::ships::a_folder_that_only_the_image_fills" says "a folder goes with what the image has in it"];
+    /// Whoever has looked up a folder before it was removed still finds the image's files in it.
+    AGoneFolderIsLookedInto => [
+        "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "somebody finds what the image has in a folder that has gone",
+        "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "somebody finds what the image has in a folder that has gone"];
+    /// Somebody asks for a file and mayn't have it, and its record stays for ever.
+    ARefusedOneLeavesItsRecord => [
+        "carrick-files a_file_is_kept::many::somebody_who_may_not_beside_a_last_user" says "nobody has the file, and its record is there",
+        "carrick-files a_file_is_kept::ships::somebody_who_may_not_beside_a_last_user" says "nobody has the file, and its record is there"];
+    /// A file of the image gives its name to another one. Whoever looked it up before still opens it.
+    AReplacedFileStays => [
+        "carrick-files a_file_is_kept::many::a_look_up_beside_a_rename_over_it" says "it was replaced, and somebody finds it",
+        "carrick-files a_file_is_kept::ships::a_look_up_beside_a_rename_over_it" says "it was replaced, and somebody finds it"];
+    /// A file without a name is opened anew, because somebody still has it.
+    ANamelessFileIsFound => [
+        "carrick-files a_file_is_kept::many::nobody_finds_a_kept_file_without_a_name" says "it has no name any more, and somebody finds it",
+        "carrick-files a_file_is_kept::ships::nobody_finds_a_kept_file_without_a_name" says "it has no name any more, and somebody finds it"];
+    /// Somebody has written to a program, and nobody can ever start it again.
+    AWritersNoteStays => [
+        "carrick-files a_file_is_kept::many::a_writer_goes_and_it_runs" says "nobody writes to it any more, and it can't run",
+        "carrick-files a_file_is_kept::ships::a_writer_goes_and_it_runs" says "nobody writes to it any more, and it can't run"];
+    /// A cut asks whether it may before it has its turn, and then once more.
+    ACutLooksBeforeItsTurn => [
+        "carrick-files a_first_write::many::two_cuts" says "how often a look runs",
+        "carrick-files a_first_write::ships::two_cuts" says "how often a look runs"];
+    /// A read goes from the image's bytes to the file's own between two pages.
+    AReaderLooksForEachPage => [
+        "carrick-files a_first_write::many::a_reader_beside_a_cut" says "a reader gets half of a file",
+        "carrick-files a_first_write::ships::a_reader_beside_a_cut" says "a reader gets half of a file"];
 }
