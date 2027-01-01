@@ -3,7 +3,7 @@
 //! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
-use crate::{Asker, Called, FileEnd, FileId, Lasts, Name, Node};
+use crate::{Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, Node};
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
@@ -79,6 +79,20 @@ impl<S: Sys> Place<S> {
     }
     pub fn id(&self) -> FileId {
         self.node.id()
+    }
+    /// [`Node::make`] in this folder. What is there then was reached through the same mount. Whoever calls this has looked first whether
+    /// [something is mounted](Mounts::is_mounted_on) on that name.
+    pub fn make<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        new: New<'_>,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Made<Place<S>>, ChangeEnd> {
+        let made = self.node.make(at, by, new, until, look)?;
+        let mount = self.mount;
+        Ok(made.map(|node| Place { mount, node }))
     }
     /// Whether two places refer to the same node in the same mount.
     pub fn same(&self, other: &Place<S>) -> bool {
@@ -338,6 +352,12 @@ impl<S: Sys> Mounts<S> {
             },
             name,
         }))
+    }
+
+    /// Whether something is mounted on this name. A table never changes, so the answer stays true. Whoever wants to take the name away, or to give it
+    /// away, has to ask.
+    pub fn is_mounted_on(&self, folder: &Place<S>, name: Name<'_>) -> bool {
+        self.mounted_on(folder, name).is_some()
     }
 
     fn find_mount(&self, nr: MountNr) -> Option<&Mount<S>> {

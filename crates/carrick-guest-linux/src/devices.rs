@@ -58,7 +58,8 @@ impl MemDevice {
     }
     /// What a file in a tree is, wherever that is. `None` for any other device and for a pipe.
     pub(crate) fn of(owner: &Owner) -> Option<MemDevice> {
-        let is_one = owner.mode == owner.mode.of_a(FileKind::Characters);
+        let is_one = owner.mode == owner.mode.of_a(FileKind::Characters)
+            || wrong!(ABlockDeviceIsTheNullDevice);
         let mut all = MemDevice::ALL.into_iter().map(|(device, _)| device);
         all.find(|device| is_one && device.number() == owner.is)
     }

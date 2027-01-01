@@ -110,7 +110,8 @@ fn mount_devices<S: Sys>(
     me: &LinuxThread<S>,
     mounts: &mut Mounts<S>,
 ) -> Result<(), StartError> {
-    let root = grow(by, me, ROOM, OwnerBytes::of(&roots(Mode(0o755))))?;
+    let limit = ROOM.filter(|_| !wrong!(DevicesHaveNoLimit));
+    let root = grow(by, me, limit, OwnerBytes::of(&roots(Mode(0o755))))?;
     for (device, name) in MemDevice::ALL {
         let name = must(Name::new(name).ok(), "a name");
         make_in(by, &root, name, (NewKind::Special, device.owner()))?

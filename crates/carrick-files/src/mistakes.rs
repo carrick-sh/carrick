@@ -130,6 +130,8 @@ carrick_wire::mistakes! {
     ARenameSetsNoTimes => ["carrick-ladder memory::a_change_of_a_name_sets_the_times" says "a rename over a file"];
     /// A folder needs a turn to move, and its personality is asked before that and again with it.
     ATurnIsLookedAtToo => ["carrick-ladder memory::a_look_comes_once" says "how often a personality is asked"];
+    /// The look says whose a new file is, and it stays what it was to be before. So in a folder that gives its group nothing has it.
+    ALookDecidesForNobody => ["carrick-ladder memory::a_look_knows_what_is_made" says "whose the look made it"];
     /// Somebody makes a file, and the look hears the number of the entry that came before this one.
     ALookHearsTheEntryBefore => ["carrick-ladder memory::a_look_knows_what_is_made" says "what the look heard"];
     /// Something is removed at a drain point, and the look sees the other personality's bytes.

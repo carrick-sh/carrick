@@ -96,9 +96,53 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, `O_TMPFILE` is ENOSYS, and nobody can put a byte into a file yet. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
+
+- **`creat`, only on x86-64:** `open` to write, with `O_CREAT` and `O_TRUNC`.
+
+- **`mkdir`, only on x86-64:** The same as `mkdirat`, from the current folder.
+
+- **`mkdirat`:** All of it, in a tree in memory. The image is only for reading: EROFS, and EEXIST for what is there *(record: `makes_names`)*.
+
+- **`rmdir`, only on x86-64:** The same as `unlinkat` with `AT_REMOVEDIR`. A folder on which something is mounted keeps its name: EBUSY.
+
+- **`unlink`, only on x86-64:** The same as `unlinkat` without a flag.
+
+- **`unlinkat`:** All of it, in a tree in memory, for the name of a file and with `AT_REMOVEDIR` for a folder. In the image it's EROFS *(record: `makes_names`)*. A file that somebody has open stays until they close it.
+
+- **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
+
+- **`fchmod`:** The same. Of a pipe, an input or an output it's ENOSYS, and that is counted. On Linux it works.
+
+- **`fchmodat`:** The same as `chmod`.
+
+- **`fchmodat2`:** The same, and of a pipe as `fchmod`.
+
+- **`chown`, only on x86-64:** All of it, in a tree in memory. Every program is root, so it may give a file to anybody. A file no longer runs as its owner then, also if nothing else changes *(record: `changes_files`)*.
+
+- **`lchown`, only on x86-64:** The same, for a link itself.
+
+- **`fchown`:** The same. Of a pipe as `fchmod`.
+
+- **`fchownat`:** The same, and of a pipe as `fchmod`.
+
+- **`utime`, only on x86-64:** The same as `utimensat`, in whole seconds.
+
+- **`utimes`, only on x86-64:** The same, in microseconds.
+
+- **`futimesat`, only on x86-64:** The same, in microseconds, and from a folder.
+
+- **`utimensat`:** All of it, in a tree in memory. In the image it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
+
+- **`listxattr`:** There are no extended attributes, so the list is empty. The other calls for them are ENOSYS.
+
+- **`llistxattr`:** The same.
+
+- **`flistxattr`:** The same.
+
+- **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
 - **`lseek`:** All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
 
@@ -152,7 +196,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
 
-- **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
+- **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. No two files share blocks, so `FICLONE` is EOPNOTSUPP, and `cp` then copies. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
@@ -246,7 +290,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
 
-- **`umask`:** It remembers the mask. Nobody can make a file yet that would need it.
+- **`umask`:** All of it, for new files and folders.
 
 - **`uname`:** All of it. See "Different on purpose" for what it says.
 
@@ -554,7 +598,7 @@ such a file. Docker mounts several files over each image, and carrick mounts onl
 
 | Where | What is there | Under Docker |
 |---|---|---|
-| `/dev/null` | The null device. No program sees it there, because `/dev` is mounted over it | The same |
+| `/dev/null` | The null device. No program sees it there, because `/dev` is mounted over it | Docker mounts over it too |
 | `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
 | `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
 | `/etc/resolv.conf` | Nothing | The host's name servers |
@@ -1066,7 +1110,10 @@ Nobody has chosen these for good. Don't rely on them.
   Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
 
 - **Trees in memory over an image.**
-  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. But no program can make a file there yet, and `open` with `O_CREAT` is ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
+
+- **When something was last read.**
+  `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
@@ -1078,7 +1125,10 @@ Nobody has chosen these for good. Don't rely on them.
   `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names.
 
 - **Files from after April 2262, or before September 1677.**
-  They have the last time, or the first one, that a packed image can hold.
+  They have the last time, or the first one, that a packed image can hold. So has a file to which a program gives such a time. On Linux it goes by the file system: one in memory keeps any time.
+
+- **Rights and owners in `/proc`.**
+  Nobody can change them: EPERM. Linux takes a `chmod`, `chown` or `utimensat` of most files there, and the file forgets it sooner or later.
 
 - **A `read` that stops early.**
   It does at a hole in its memory, or if a signal ends its process while it copies more than 1 MiB. If another process reads through the same descriptor meanwhile, the bytes behind that place are passed over, and neither gets them. The other one can also hear that the file has ended while there are bytes left. On Linux it reads them. If it seeks meanwhile to just where this read would have ended, the next read still begins where this one stopped.
@@ -1124,7 +1174,7 @@ Nobody has chosen these for good. Don't rely on them.
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
-  `memfd_create` and no System V shared memory. `/dev/shm` is there, and no program can make a file in it yet, so `shm_open` fails.
+  `memfd_create` and no System V shared memory. `/dev/shm` is there, and `shm_open` makes a file in it, but `ftruncate` is ENOSYS, so the file stays empty.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

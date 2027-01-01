@@ -1,0 +1,36 @@
+{
+  "program": "stands_in_it",
+  "arch": "x86_64",
+  "program_sha256": "f39872a4ae8d120270e0c512da2ad4882a0b38cf372956f5d234a5153c22aefc",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 442,
+  "stdout_sha256": "ed1d1b99295b9c1914bab177f4d6f6f7ff8ba91f5dd6fe95d13899caa6eaa443",
+  "stdout": "rmdir of where it is 0\nand of the one above 0\nin a folder without a name:\n  getcwd -2\n  names of it 0\n  a new folder in it -2\n  the one above 1\na child that is there too, and that never was:\n  clone -14\n  getcwd -2\n  names of it 0\n  a new folder in it -2\n  the one above 1\none that was, and has ended:\n  getcwd -2\n  names of it 0\n  a new folder in it -2\n  the one above 1\n  getcwd -2\n  names of it 0\n  a new folder in it -2\n  the one above 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "22f5eb12b5f56ca72883eb50304bf5cfa0f12f81e52b7be5d60ec09508015371",
+    "noticed": [
+      1,
+      3,
+      56,
+      61,
+      79,
+      80,
+      257,
+      258,
+      262,
+      263
+    ],
+    "unnoticed": []
+  }
+}

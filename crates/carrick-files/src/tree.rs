@@ -236,13 +236,15 @@ pub struct Seen<'a> {
     /// **After a yes nothing may fail any more, so these numbers are true when the hold ends.** A personality with a table of its own, such as of who
     /// has what open, puts the new one in during the look, and nobody finds the file before its record. After a no nobody gets the file's number, and
     /// the entry's goes to the next one that is made.
-    pub new: Option<SeenNew>,
+    pub new: Option<SeenNew<'a>>,
 }
-/// What something new will be called.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SeenNew {
+/// What something new will be called, and whose it will be.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SeenNew<'a> {
     pub file: FileId,
     pub entry: EntryNr,
+    /// [`New::owner`], and the look may change it. Only here it sees the folder's as it is, so what something new has from its folder is never an old one.
+    pub owner: &'a mut OwnerBytes,
 }
 /// The same for [`Tree::rename`], and [`Tree::link`].
 pub struct SeenMove<'a> {
@@ -349,7 +351,7 @@ pub struct New<'a> {
     pub name: Name<'a>,
     pub kind: NewKind<'a>,
     pub runnable: bool,
-    /// For whoever [asks](Asker::whose).
+    /// For whoever [asks](Asker::whose). The look [can still change it](SeenNew::owner).
     pub owner: OwnerBytes,
     /// Of what is new, and of its folder.
     pub stamps: Stamps,

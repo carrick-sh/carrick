@@ -5,6 +5,27 @@ carrick_wire::mistakes! {
         says "how the parent ended"];
     /// `CLONE_FS` does nothing: the child has its own folder and umask.
     CloneFsIsForgotten => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
+    /// A process that is refused before it begins is counted in its parent's folder for ever. So the parent's own end isn't the last one there.
+    ARefusedChildKeepsItsFolder => [
+        "carrick-guest-linux paths::tests::stands::a_refused_child_stands_nowhere" says "REST: something ends in parts, and no thread is behind it",
+        "carrick-guest-linux paths::tests::stands::a_fork_that_begins_again_counts_one_child" says "REST: something ends in parts, and no thread is behind it",
+    ];
+    /// Two processes are in one folder, and only the first one is counted. Whoever ends first takes the folder from the other.
+    ASharedFolderCountsOnce => [
+        "carrick-guest-linux paths::tests::stands::a_child_that_ends_takes_nobody_with_it" says "a process is somewhere until it ends",
+    ];
+    /// Nobody counts a child. So it never leaves its folder, and nobody else does it for it.
+    AChildIsNotCounted => [
+        "carrick-guest-linux paths::tests::stands::a_child_stays_where_its_parent_was" says "REST: something ends in parts, and no thread is behind it",
+    ];
+    /// A child with a folder of its own begins with as many as are in its parent's. It's the only one there, and nobody notices that it is the last one.
+    ACopyIsCountedTwice => [
+        "carrick-guest-linux paths::tests::stands::a_child_stays_where_its_parent_was" says "REST: something ends in parts, and no thread is behind it",
+    ];
+    /// Two processes are in one folder, and the first one that ends lets go of it.
+    TheFirstToEndTakesTheFolder => [
+        "carrick-guest-linux paths::tests::stands::a_child_that_ends_takes_nobody_with_it" says "a process is somewhere until it ends",
+    ];
     /// `CLONE_FS` does nothing for a child in its parent's memory.
     ItsMemoryIsAllThatItLends => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
     /// Each child has its parent's folder and umask, and moves it.
