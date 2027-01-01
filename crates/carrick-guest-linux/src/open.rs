@@ -304,6 +304,10 @@ fn empties<S: Sys>(
     Ok(())
 }
 /// What open(2) finds there.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "whoever calls `opened` takes it apart at once, and most are files"
+)]
 enum AtTheEnd<S: Sys> {
     Open(OpenFile<S>),
     /// A pipe with a name. It's open once somebody has the other end: [`named_pipe`].

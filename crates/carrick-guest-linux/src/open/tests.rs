@@ -829,17 +829,15 @@ fn a_pipe_with_a_name_has_the_ends_that_it_was_opened_for() {
             // `struct pollfd`: a descriptor, what counts there, and room for what there is.
             let mut polls = |fd: u32, counts: u16| {
                 let at = texts.at("");
-                texts.0.extend(fd.to_le_bytes());
-                texts.0.extend(counts.to_le_bytes());
-                texts.0.extend([0; 2]);
+                texts.0.extend(bytes_of(&[fd]));
+                texts.0.extend(bytes_of(&[counts, 0]));
                 call(SYS_POLL, [at + 1, 1, 0])
             };
             let [may_read, may_write] = [1, 4].map(|counts| polls(3, counts));
             // `struct epoll_event`.
             let mut event = |counts: u32| {
                 let at = texts.at("");
-                texts.0.extend(counts.to_le_bytes());
-                texts.0.extend([0; 8]);
+                texts.0.extend(bytes_of(&[counts, 0, 0]));
                 at + 1
             };
             let [to_read, to_write] = [1, 4].map(&mut event);
