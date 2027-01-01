@@ -2,7 +2,7 @@
 //! `carrick-files`, and how long a hold is in `fake_names.rs`.
 use super::{Cx, Node, in_the_kernel};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made, Mark,
+    Asker, ChangeEnd, FileEnd, Finds, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made, Mark,
     MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, SameNames, Seen,
     SeenMove, SeenThere, Stamps, Target, TreeId, WallTime, Whose,
 };
@@ -771,6 +771,33 @@ fn large(rest: &[u8]) -> Letter {
         },
         [] => panic!("nothing is left of this name"),
     }
+}
+/// A personality asks the tree once and then relies on it. So what it says is what a look-up does, for both kinds of tree.
+#[test]
+fn a_tree_says_which_names_it_finds() {
+    in_the_kernel("memory::a_tree_says_which_names_it_finds", |cx| {
+        for (same, finds) in [
+            (SameNames::Bytes, Finds::TheExactName),
+            (SameNames::Letters(large), Finds::NamesInAnyLetters),
+        ] {
+            let by = Tally::new(cx.at).expect("there is memory");
+            let root = grows_with(cx, by, (NO_LIMIT, same)).expect("there is memory");
+            let file = cx.file(&root, "name");
+            let by = &Asker::nobody(cx.me);
+            let until = Until::default();
+            let there = root.ask(cx.at, by, Some(name(b"NAME")), Keeps::File, until, &mut may);
+            let does = match there {
+                Ok(it) if it.same(&file) => Finds::NamesInAnyLetters,
+                Err(ChangeEnd::Missing) => Finds::TheExactName,
+                other => panic!("neither: {:?}", other.map(drop)),
+            };
+            assert_eq!(
+                (root.can().finds, does),
+                (finds, finds),
+                "what it says, and what it does"
+            );
+        }
+    })
 }
 /// In such a tree each name is there once, however somebody writes it. It stays as it was made, until somebody gives it other letters.
 #[test]

@@ -63,6 +63,8 @@ pub struct Can {
     pub makes: Makes,
     /// Whether [`Tree::remove_now`] works.
     pub removes_now: Removes,
+    /// What a look-up of one name is sure to find.
+    pub finds: Finds,
 }
 impl Can {
     /// Nobody can change it, and all that is in it stays.
@@ -72,7 +74,17 @@ impl Can {
         notes: TakesNotes::No,
         makes: Makes::NOTHING,
         removes_now: Removes::No,
+        finds: Finds::TheExactName,
     };
+}
+/// Whether a tree finds a name that is there in other letters, such as `A` for `a`. It's for a personality whose programs expect that. In a tree that
+/// doesn't, it has to go through the folder's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finds {
+    /// The name with these bytes. A host's folder may find others too, but it can't promise that.
+    TheExactName,
+    /// Also one in other letters. Whoever made the tree has said [which are the same](crate::SameNames::Letters).
+    NamesInAnyLetters,
 }
 /// How a file's bytes are read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

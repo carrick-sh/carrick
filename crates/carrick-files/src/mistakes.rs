@@ -130,6 +130,8 @@ carrick_wire::mistakes! {
     ALookSeesHowANameIsWritten => ["carrick-ladder memory::letters_that_are_the_same" says "one name in other letters is two"];
     /// A file is to be called `A` and no longer `a`. That is its own name, so nothing happens.
     OtherLettersAreNothingNew => ["carrick-ladder memory::letters_that_are_the_same" says "its own name isn't taken"];
+    /// A tree finds names in any letters, and says that it finds only the exact one. So somebody goes through each list for nothing.
+    ATreeHidesThatItKnowsLetters => ["carrick-ladder memory::a_tree_says_which_names_it_finds" says "what it says, and what it does"];
     /// A file takes the name of another one in other letters, and a list still shows the old ones.
     AReplacedNameKeepsItsLetters => ["carrick-ladder memory::letters_that_are_the_same" says "a replaced name has the new letters"];
     /// A folder has moved, and the way up from it is still the old one.

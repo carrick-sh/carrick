@@ -4,12 +4,12 @@ use super::{WRITE, at as path, in_the_kernel, packed, range, root_of};
 use carrick_arch::{PAGE, Pages, UserVa, VaRange};
 use carrick_files::{
     Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, EntryNr, FileEnd, FileId,
-    Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look, LookAtChange,
-    LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move, Name, New,
-    NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused, Removes,
-    RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes, TakesNotes,
-    Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt, WriteEnd,
-    WriteTo, Written,
+    Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
+    LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
+    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused,
+    Removes, RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes,
+    TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt,
+    WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -234,6 +234,7 @@ impl Tree<Fake> for Shelf {
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
+            finds: Finds::TheExactName,
         }
     }
     fn custody(&self) -> Custody {
