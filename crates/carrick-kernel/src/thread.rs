@@ -1094,7 +1094,7 @@ impl<'a, S: Sys> Exiting<'a, S> {
     }
     /// The place that this thread has in its container. It counts until whoever takes it here drops it, and otherwise until the thread retires. So a
     /// personality that lets others see when a thread has gone can give the place back by then. `None` if somebody has taken it before, and for a thread
-    /// that is its process's place too: that one [stays longer](LastOut::place).
+    /// that is its process's place too: that one [stays longer](crate::LastOut::place).
     pub fn place(&mut self) -> Option<OneThread<S>> {
         if wrong!(AThreadTakesNoPlaceAlong) {
             return None;
