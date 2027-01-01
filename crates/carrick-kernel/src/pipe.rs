@@ -303,6 +303,10 @@ impl<S: Sys> Side<S> {
     fn is_alone<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.seen.reads(at).others == Ends(0)
     }
+    /// For an end that is being opened.
+    fn finds<H: Level>(&self, at: &mut At<'_, H>) -> Found {
+        self.seen.reads(at).finds()
+    }
     /// The other side has one more. That's no news: no byte has come by it, and no room.
     fn another_comes(&self, at: &mut At<'_, Top>) {
         let round = self.seen.changes(at, |seen| {
@@ -313,8 +317,12 @@ impl<S: Sys> Side<S> {
                 seen.news.once_more()
             }
         });
-        self.seen.goes_on(at, round)
+        if !wrong!(AnOpenForgetsTheRest) {
+            self.seen.goes_on(at, round)
+        }
     }
+    /// The other side has one less. With the last one, whoever waits for the end hears of it, a portion in each hold. If somebody comes back meanwhile,
+    /// those who haven't heard yet sleep on. That's right: whoever looks now finds somebody there.
     fn another_goes(&self, at: &mut At<'_, Drain>) -> Looked {
         self.seen.changes_at_a_drain(at, |seen| {
             let fewer = seen.others.0.checked_sub(1);
@@ -431,25 +439,30 @@ impl<S: Sys> Pipe<S> {
         Writer(this.clone(), this.opens(at, Of::Writers))
     }
     /// The same, but only if somebody reads. Otherwise it was never there, and nobody hears of it.
+    ///
+    /// One look decides, and its end keeps what that found. With a second look it could find that the last reader has gone meanwhile, and take that
+    /// for somebody who hasn't come yet.
     pub fn writes_if_read(this: &Ref<Self>, at: &mut At<'_, Top>) -> Option<Writer<S>> {
-        if wrong!(ARefusedOpenWasThere) {
-            let writer = Self::writes(this, at);
-            if this.writers.is_alone(at) {
-                writer.close(&mut at.lend());
+        let found = match this.writers.finds(at) {
+            Found::Nobody(_) if wrong!(ARefusedOpenWasThere) => {
+                Self::writes(this, at).close(&mut at.lend());
                 return None;
             }
-            return Some(writer);
-        }
-        (!this.writers.is_alone(at)).then(|| Self::writes(this, at))
+            Found::Nobody(_) => return None,
+            Found::Somebody if wrong!(AnOpenLooksTwice) => return Some(Self::writes(this, at)),
+            Found::Somebody => Found::Somebody,
+        };
+        this.readers.another_comes(at);
+        Some(Writer(this.clone(), found))
     }
     /// It notes what it finds, and only then says that it's there. The other way round, somebody could hear of it, come and go in between, and it
     /// would wait for the next one.
     fn opens(&self, at: &mut At<'_, Top>, of: Of) -> Found {
-        let its = &self.side(of).seen;
-        let found = its.reads(at).finds();
+        let its = self.side(of);
+        let found = its.finds(at);
         self.side(of.others()).another_comes(at);
         if wrong!(AnOpenLooksTooLate) {
-            return its.reads(at).finds();
+            return its.finds(at);
         }
         found
     }
