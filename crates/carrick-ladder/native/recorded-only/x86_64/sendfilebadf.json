@@ -1,0 +1,44 @@
+{
+  "program": "sendfilebadf",
+  "arch": "x86_64",
+  "program_sha256": "6d0739171748724ec96f85aff40bec9af22c116de8e9807d5aaf2b7e43b91ac4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 270,
+  "stdout_sha256": "4cf02e5d9693d5cd88030a0f18b0148cb8fe69f22abcb9ce3f5fc32f72dcc9bc",
+  "stdout": "from_one_that_only_writes=-1 errno=9 at=None place=0\nto_one_that_only_reads=-1 errno=9 at=None place=0\nall=8 errno=0 at=None place=8\nat_the_end=0 errno=0 at=None place=8\ngiven=4 errno=0 at=Some(8) place=8\ngiven_below_0=-1 errno=22 at=Some(-1) place=8\nbytes=sendfilefile\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "01ba1dcc7681eebe373cc0e9ec34c7b78f94553b49023b458cdb9a2bc8341b8f",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      40,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

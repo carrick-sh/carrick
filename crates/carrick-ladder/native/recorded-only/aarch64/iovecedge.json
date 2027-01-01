@@ -1,7 +1,7 @@
 {
   "program": "iovecedge",
   "arch": "aarch64",
-  "program_sha256": "da5861503454942e98f59546e56653732336ada5516c2fc82a44774ea1a60048",
+  "program_sha256": "0161c354032fbad581b883df9833c4afbd59f7f51375eae4b3ccf57325ba88c3",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -11,23 +11,26 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 142,
-  "stdout_sha256": "bb96e749cd0a880fa6a58b7cfb965e977ccba619b39037f8a681ef2273da6811",
-  "stdout": "zero_len_iovec_skipped_rc_is_8=true\noversized_iovlen_errno_einval=true\nbad_ptr_errno_efault=true\ngood_then_bad_rc=8\nfile_has=abcdefghabcdefgh\n",
+  "stdout_bytes": 279,
+  "stdout_sha256": "2f20199013b854948a36c27510ff6d92359e8c86c470a69998512c556536fda9",
+  "stdout": "zero_len_iovec_skipped_rc_is_8=true\noversized_iovlen_errno_einval=true\nbad_ptr_errno_efault=true\ngood_then_bad_rc=8\ngood_then_half_bad_rc=6\nthe_place_is=22\nreadv_rc=7 errno=0 first=abc edge=defg\nthen_the_place_is=7\nreadv_bad_ptr_errno_efault=true\nfile_has=abcdefghabcdefghabedge\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "feec54dc86a98daad8c82f98099057debe813f322d5b6ff4eba4c20dc677486a",
+    "by_sha256": "db9c4d6a6abb493bbd630fed23a5b2b9f74a7aaa9c2da0d8fd1af47b702533b2",
     "noticed": [
       35,
       56,
       57,
+      62,
       63,
       64,
+      65,
       66,
       73,
       134,
+      215,
       222,
       226
     ],
@@ -35,8 +38,7 @@
       96,
       132,
       135,
-      214,
-      215
+      214
     ]
   }
 }

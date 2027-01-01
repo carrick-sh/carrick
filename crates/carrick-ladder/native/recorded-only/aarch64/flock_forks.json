@@ -1,0 +1,39 @@
+{
+  "program": "flock_forks",
+  "arch": "aarch64",
+  "program_sha256": "7484c802f804659d1ef6705066a482f974e0cf33effecd97a2a20b02dfdd6d0f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 483,
+  "stdout_sha256": "2dc00b7dc753f97ec752b7b5954f3f540e716ed7e30afd760337a6ff8590eaba",
+  "stdout": "a child unlocks, and a thread of its parent waits:\n  it unlocks 0\n  the thread gets 0\n  somebody else gets -11\na child closes the file, and ends:\n  it closes 0\n  somebody else gets -11\n  the thread still waits 1\n  its parent closes too, and the thread gets 0\n  and once that is closed, somebody else 0\nthe child is there before the thread gets the lock:\n  the thread gets 0\n  all of its parent's are closed, and somebody else gets -11\n  the child has ended, and somebody else gets 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1c0b254079ad49a65e2622f4c85cc14603c1a91d49a139e395b7978c4f8e0691",
+    "noticed": [
+      32,
+      35,
+      56,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

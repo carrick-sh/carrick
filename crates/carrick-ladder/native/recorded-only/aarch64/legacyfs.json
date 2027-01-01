@@ -1,0 +1,52 @@
+{
+  "program": "legacyfs",
+  "arch": "aarch64",
+  "program_sha256": "f9671dfc8628d1ed8443fd8aa368d11061e22945fa5cc392ab5aceada466020f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 140,
+  "stdout_sha256": "0a71ab4c635d494074aa6bf0c59120697d7b29f96a8fef4aa9c7479d4b7b07e9",
+  "stdout": "creat mode=100644 flags=1\nchmod mode=100600\nchown=5:6\nlink=2\nunlink=1\nreadlink=f\nrename=2 0\nmknod mode=10644\ncreat_again size=0 mode=100600\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3532951d4bb413a3c1577438774beebc413e86b7bd05235bcd564beb676da0a4",
+    "noticed": [
+      25,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      48,
+      53,
+      54,
+      56,
+      57,
+      64,
+      73,
+      78,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      166,
+      214,
+      215
+    ]
+  }
+}
