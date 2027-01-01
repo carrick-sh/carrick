@@ -7,7 +7,7 @@ use carrick_mem::{
     AccessError, Array, Counted, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt,
     WriteEnd, Written,
 };
-use carrick_sync::{At, SizeL, Until};
+use carrick_sync::{Alert, Alerts, At, Ended, SizeL, Until};
 use carrick_wire::{Count, Racy};
 use core::{
     array,
@@ -38,6 +38,9 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_kill_ends_a_long_write" => alone(cx, a_kill_ends_a_long_write),
         "a_long_read_gives_way_and_ends" => alone(cx, a_long_read_gives_way_and_ends),
         "a_cut_gives_room_back_last" => alone(cx, a_cut_gives_room_back_last),
+        "a_long_cut_in_a_block_takes_all" => alone(cx, a_long_cut_in_a_block_takes_all),
+        "a_cut_keeps_the_turn" => a_cut_keeps_the_turn(cx),
+        "a_wait_for_the_turn_ends" => a_wait_for_the_turn_ends(cx),
         "two_at_the_end_lose_nothing" => two_at_the_end_lose_nothing(cx),
         _ => return false,
     }
@@ -587,15 +590,28 @@ fn a_cut_gives_room_back_last(cx: &mut Cx) {
     assert_eq!(room.taken(), Pages(1), "room after the cut")
 }
 
-/// The first CPU writes at the end, and is in the middle of it. The second one wants to, and waits. So the end isn't yet where it will be. Both do
-/// that again and again, and in the end every line is there, each whole.
-fn two_at_the_end_lose_nothing(cx: &mut Cx) {
-    static BOTH: Meeting = Meeting::new("two write at the end of a file");
-    static FILE: AtomicPtr<File> = AtomicPtr::new(null_mut());
-    const LINE: usize = 24;
-    let (rounds, cpu) = (cx.rounds(), cx.cpu.0 as usize);
+/// A cut ends in the middle of a page in the middle of a block. More pages go from that block than go in one hold, and all of the next one.
+fn a_long_cut_in_a_block_takes_all(cx: &mut Cx) {
+    const PAGES: usize = 1_500;
+    const STAY: usize = 700;
     let room = room(cx, None);
-    let made = (cpu == 0).then(|| file(cx, &room, None));
+    let file = file(cx, &room, None);
+    let to = (WriteAt::End, ANY, PAGES * PAGE);
+    let written = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut nothing);
+    assert_eq!(written.expect("there is room").count, PAGES * PAGE);
+    cut(cx, &file, (STAY * PAGE + 1) as u64);
+    let stay = Pages(STAY + 1);
+    assert_eq!(file.pages(&mut cx.at), stay, "pages that a long cut leaves");
+    assert_eq!(room.taken(), stay, "and their room");
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(stay.0 + 2), "with two lists")
+}
+
+/// Two CPUs have one file.
+fn with_one_file(cx: &mut Cx, body: impl FnOnce(&mut Cx, &File)) {
+    static FILE: AtomicPtr<File> = AtomicPtr::new(null_mut());
+    let room = room(cx, None);
+    let made = (cx.cpu.0 == 0).then(|| file(cx, &room, None));
     if let Some(made) = &made {
         FILE.store(from_ref(made).cast_mut(), Release)
     }
@@ -605,44 +621,144 @@ fn two_at_the_end_lose_nothing(cx: &mut Cx) {
         .expect("the first one has brought it")
         .clone();
     cx.meet();
-    let mut stays = (cpu == 0).then(|| BOTH.stays(rounds));
-    let mut comes = (cpu == 1).then(|| BOTH.comes(rounds));
-    for round in 0..rounds as usize {
-        let line = [(round % 251) as u8 + 1; LINE];
-        if let Some(both) = &mut stays {
-            let to = (WriteAt::End, ANY, LINE);
-            let mut done = 0;
-            let written = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
-                if done == 0 {
-                    both.stay()
-                }
-                to.copy_from(&line[done..done + to.len()]);
-                done += to.len();
-                (to.len(), Ok(()))
-            });
-            written.expect("there is room");
-        } else if let Some(both) = &mut comes {
-            both.wait();
-            let written = OneEach::during(Place::HasToWait, &mut || both.come(), || {
-                write(cx, &file, WriteAt::End, &line)
-            });
-            let end = written.expect("there is room").end;
-            let want = ((round + 1) * 2 * LINE) as u64;
-            assert_eq!(end, want, "the second one goes behind the first")
-        }
-        cx.meet();
-        cx.round_done()
-    }
-    if cpu == 0 {
-        for round in 0..rounds as usize {
-            let mut lines = [0; 2 * LINE];
-            let got = read(cx, &file, (round * 2 * LINE) as u64, &mut lines);
-            assert_eq!(got, 2 * LINE, "how many lines there are");
-            same(&lines, &[(round % 251) as u8 + 1; 2 * LINE])
-        }
-    }
+    body(cx, &file);
     cx.meet();
     drop((file, made));
     cx.drain();
     cx.meet()
+}
+
+/// While the pages of a cut go, a write waits. So nobody makes the file longer before they have gone.
+fn a_cut_keeps_the_turn(cx: &mut Cx) {
+    static GOES: Meeting = Meeting::new("somebody writes while a cut goes on");
+    let rounds = cx.rounds();
+    with_one_file(cx, |cx, file| {
+        let mut stays = (cx.cpu.0 == 0).then(|| GOES.stays(rounds));
+        let mut comes = (cx.cpu.0 == 1).then(|| GOES.comes(rounds));
+        for _ in 0..rounds {
+            if cx.cpu.0 == 0 {
+                write(cx, file, WriteAt::Place(0), &[1; 2 * PAGE]).expect("there is room");
+            }
+            cx.meet();
+            if let Some(goes) = &mut stays {
+                let back = Place::Counts(Count::FrameBack);
+                OneEach::during(back, || goes.stay(), || cut(cx, file, 0))
+            } else if let Some(goes) = &mut comes {
+                goes.wait();
+                let mut waited = false;
+                let waits = || {
+                    waited = true;
+                    goes.come()
+                };
+                let end = OneEach::during(Place::HasToWait, waits, || {
+                    write(cx, file, WriteAt::End, b"x")
+                });
+                assert!(waited, "a write goes on beside a cut");
+                assert_eq!(end.expect("there is room").end, 1, "it's empty by then")
+            }
+            cx.meet();
+            cx.round_done()
+        }
+    })
+}
+
+/// Whoever waits for the file's turn hears what ends the wait, and has changed nothing. The other CPU has the turn until then.
+fn a_wait_for_the_turn_ends(cx: &mut Cx) {
+    static HAS: Meeting = Meeting::new("a wait for the turn ends while another has it");
+    const CALLED: Alert = Alert::new(3);
+    let rounds = cx.rounds();
+    with_one_file(cx, |cx, file| {
+        let mut stays = (cx.cpu.0 == 0).then(|| HAS.stays(rounds));
+        let mut comes = (cx.cpu.0 == 1).then(|| HAS.comes(rounds));
+        let until = Until {
+            accept: Alerts::NONE.with(CALLED),
+            ..Until::default()
+        };
+        for round in 0..rounds {
+            if let Some(has) = &mut stays {
+                let to = (WriteAt::Place(0), ANY, 1);
+                let written =
+                    file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
+                        has.stay();
+                        (to.len(), Ok(()))
+                    });
+                written.expect("there is room");
+            } else if let Some(has) = &mut comes {
+                has.wait();
+                cx.me.word().post(&mut cx.at, CALLED);
+                let sleeps = || panic!("it sleeps, and was called before");
+                let waits = || {
+                    if round % 2 == 0 {
+                        let to = (WriteAt::End, ANY, 9);
+                        let end = file.write(&mut cx.at, &cx.me, to, until, &mut nothing);
+                        match end {
+                            Err(WriteEnd::Ended(why)) => why,
+                            other => panic!("a write has no turn: {other:?}"),
+                        }
+                    } else {
+                        let end = file.cut(&mut cx.at, &cx.me, 9, until, |_, _| Ok::<_, ()>(()));
+                        match end {
+                            Err(CutEnd::Ended(why)) => why,
+                            other => panic!("a cut has no turn: {other:?}"),
+                        }
+                    }
+                };
+                let end = OneEach::during(Place::FallsAsleep, sleeps, waits);
+                assert!(matches!(end, Ended::Attention(_)), "{end:?}");
+                assert!(cx.me.word().take_alert(CALLED), "it's still there");
+                has.come()
+            }
+            cx.meet();
+            assert_eq!(file.len(&mut cx.at), 1, "nothing else has come");
+            cx.meet();
+            cx.round_done()
+        }
+    })
+}
+
+/// The first CPU writes at the end, and is in the middle of it. The second one wants to, and waits. So the end isn't yet where it will be. Both do
+/// that again and again, and in the end every line is there, each whole.
+fn two_at_the_end_lose_nothing(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("two write at the end of a file");
+    const LINE: usize = 24;
+    let (rounds, cpu) = (cx.rounds(), cx.cpu.0 as usize);
+    with_one_file(cx, |cx, file| {
+        let mut stays = (cpu == 0).then(|| BOTH.stays(rounds));
+        let mut comes = (cpu == 1).then(|| BOTH.comes(rounds));
+        for round in 0..rounds as usize {
+            let line = [(round % 251) as u8 + 1; LINE];
+            if let Some(both) = &mut stays {
+                let to = (WriteAt::End, ANY, LINE);
+                let mut done = 0;
+                let written =
+                    file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
+                        if done == 0 {
+                            both.stay()
+                        }
+                        to.copy_from(&line[done..done + to.len()]);
+                        done += to.len();
+                        (to.len(), Ok(()))
+                    });
+                written.expect("there is room");
+            } else if let Some(both) = &mut comes {
+                both.wait();
+                let written = OneEach::during(Place::HasToWait, &mut || both.come(), || {
+                    write(cx, file, WriteAt::End, &line)
+                });
+                let end = written.expect("there is room").end;
+                let want = ((round + 1) * 2 * LINE) as u64;
+                assert_eq!(end, want, "the second one goes behind the first")
+            }
+            cx.meet();
+            cx.round_done()
+        }
+        if cpu == 0 {
+            for round in 0..rounds as usize {
+                let mut lines = [0; 2 * LINE];
+                let got = read(cx, file, (round * 2 * LINE) as u64, &mut lines);
+                assert_eq!(got, 2 * LINE, "how many lines there are");
+                same(&lines, &[(round % 251) as u8 + 1; 2 * LINE])
+            }
+        }
+    })
 }

@@ -264,6 +264,9 @@ mod rows {
         a_list_takes_room_too: 1;
         a_refusal_gives_room_back: 1;
         a_cut_gives_room_back_last: 1;
+        a_long_cut_in_a_block_takes_all: 1;
+        a_cut_keeps_the_turn: 200;
+        a_wait_for_the_turn_ends: 200;
         two_at_the_end_lose_nothing: 200;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;

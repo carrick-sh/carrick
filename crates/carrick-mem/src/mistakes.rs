@@ -40,6 +40,12 @@ carrick_wire::mistakes! {
     ALongReadKeepsItsCpu => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "how often it gives way"];
     /// The lists of a file's pages take no place in the machine's room, and a file with many holes takes more than its pages say.
     AListTakesNoRoom => ["carrick-ladder rows::a_list_takes_room_too" says "places for pages and lists"];
+    /// A cut gives the file's turn back, and only then do its pages go. Somebody makes the file longer meanwhile.
+    ACutEndsItsTurnFirst => ["carrick-ladder rows::a_cut_keeps_the_turn" says "a write goes on beside a cut"];
+    /// Somebody waits for a file's turn and hears nothing but a kill.
+    AWaitForTheTurnIsDeaf => ["carrick-ladder rows::a_wait_for_the_turn_ends" says "it sleeps, and was called before"];
+    /// A cut takes only as many pages as go in one hold, and those behind them stay.
+    ACutIsOneHold => ["carrick-ladder rows::a_long_cut_in_a_block_takes_all" says "pages that a long cut leaves"];
     /// A cut gives the room of its pages back first, and only then are their frames on their way.
     RoomGoesBeforeItsPages => ["carrick-ladder rows::a_cut_gives_room_back_last" says "room while the pages go"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.

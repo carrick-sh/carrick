@@ -303,6 +303,13 @@ pub enum CutEnd<R> {
 fn page_of(place: u64) -> (PageNr, usize) {
     (PageNr(place / PAGE as u64), index(place % PAGE as u64))
 }
+/// What ends a wait for the file's turn.
+fn hears(until: Until) -> Until {
+    if wrong!(AWaitForTheTurnIsDeaf) {
+        return Until::default();
+    }
+    until
+}
 /// So many pages go in one hold of the lock.
 const IN_ONE_HOLD: usize = 64;
 /// After so many pages a long read or write gives way once.
@@ -609,6 +616,7 @@ impl<S: Sys> Data<S> {
         until: Until,
         from: &mut NextBytes<'_, S>,
     ) -> Result<Written, WriteEnd> {
+        let until = hears(until);
         let early = wrong!(TheEndIsFoundBeforeTheTurn).then(|| self.len(at));
         self.turn.with(at, me, until, |(), at| {
             let begin = match to {
@@ -827,6 +835,24 @@ impl<S: Sys> Data<S> {
         self.has
             .with(at, |has, _| nr < has.pages() && has.frame(nr).is_some())
     }
+    /// The pages from `first` on, portion by portion. Nobody finds them any more.
+    #[inline(never)]
+    fn lets_all_go<H: MayAllocate>(&self, at: &mut At<'_, H>, first: PageNr) {
+        let mut gone = Gone {
+            list: None,
+            some: [const { PageSlot::empty() }; IN_ONE_HOLD],
+            room: Places::NONE,
+        };
+        while !wrong!(ACutKeepsItsPages)
+            && self.has.with(at, |has, _| has.lets_go(first, &mut gone)) > Pages(0)
+        {
+            gone.go(&self.room);
+            if wrong!(ACutIsOneHold) {
+                break;
+            }
+            S::pauses(&mut at.lend())
+        }
+    }
     /// See [`MemObject::cut`].
     ///
     /// Bare: a file's length in bytes.
@@ -841,7 +867,7 @@ impl<S: Sys> Data<S> {
         if to > MemObject::<S>::LONGEST {
             return Err(CutEnd::TooLarge);
         }
-        let cut = self.turn.with(at, me, until, |(), at| {
+        let cut = self.turn.with(at, me, hears(until), |(), at| {
             let (last, within) = page_of(to);
             let first = PageNr(last.0 + u64::from(within > 0));
             let mapped = self.has.with(at, |has, at| {
@@ -857,19 +883,14 @@ impl<S: Sys> Data<S> {
             if mapped == Maps::Somebody && !wrong!(ACutVisitsNobody) {
                 self.leaves_all_memories(at, me, first)
             }
-            let mut gone = Gone {
-                list: None,
-                some: [const { PageSlot::empty() }; IN_ONE_HOLD],
-                room: Places::NONE,
-            };
-            while !wrong!(ACutKeepsItsPages)
-                && self.has.with(at, |has, _| has.lets_go(first, &mut gone)) > Pages(0)
-            {
-                gone.go(&self.room);
-                S::pauses(&mut at.lend())
+            if !wrong!(ACutEndsItsTurnFirst) {
+                self.lets_all_go(at, first)
             }
             Ok(())
         });
+        if wrong!(ACutEndsItsTurnFirst) {
+            self.lets_all_go(at, page_of(to).0)
+        }
         match cut {
             Ok(done) => done.map_err(CutEnd::Refused),
             Err(why) => Err(CutEnd::Ended(why)),

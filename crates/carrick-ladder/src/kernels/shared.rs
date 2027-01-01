@@ -80,5 +80,8 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_list_takes_room_too"),
     each_cpu("a_refusal_gives_room_back"),
     each_cpu("a_cut_gives_room_back_last"),
+    each_cpu("a_long_cut_in_a_block_takes_all"),
+    each_cpu("a_cut_keeps_the_turn"),
+    each_cpu("a_wait_for_the_turn_ends"),
     each_cpu("two_at_the_end_lose_nothing"),
 ];

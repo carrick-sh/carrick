@@ -293,6 +293,18 @@ fn a_cut_gives_room_back_last() {
     passes("a_cut_gives_room_back_last", 1);
 }
 #[test]
+fn a_long_cut_in_a_block_takes_all() {
+    passes("a_long_cut_in_a_block_takes_all", 1);
+}
+#[test]
+fn a_cut_keeps_the_turn() {
+    passes("a_cut_keeps_the_turn", 200);
+}
+#[test]
+fn a_wait_for_the_turn_ends() {
+    passes("a_wait_for_the_turn_ends", 200);
+}
+#[test]
 fn two_at_the_end_lose_nothing() {
     passes("two_at_the_end_lose_nothing", 1000);
 }
