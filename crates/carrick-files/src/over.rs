@@ -22,9 +22,9 @@
 //!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, LookAtChange,
-    Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId,
-    WallTime, Whose,
+    Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look,
+    LookAtChange, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps,
+    Times, TreeId, WallTime, Whose,
     names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
     wrong,
 };
@@ -1236,17 +1236,10 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     ) -> Result<(), ChangeEnd> {
         let mut room = Some(Vacant::new(at)?);
         self.all.with(at, |all, at| {
-            let entry = all.aimed(aim).ok().map(|here| here.entry);
-            let sees = self.sees(all, (file, entry), below, None, whose)?;
             if wrong!(ARefusedChangeLeavesARecord) {
                 all.own(file, &mut room, below);
             }
-            let seen = Seen {
-                folder: None,
-                node: Some(sees.node(&mut all.known(file).notes)),
-                new: None,
-            };
-            let change = look(at, seen)?;
+            let change = self.looked_at(all, at, (file, below), aim, whose, look)?;
             if wrong!(AChangeMakesAnotherRecord) {
                 all.known(file).notes = Notes::new()
             }
@@ -1260,6 +1253,26 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             own.stamp(change.times);
             Ok(())
         })
+    }
+    /// What a look at a change says.
+    #[inline(never)]
+    fn looked_at(
+        &self,
+        all: &mut All<N, B, S>,
+        at: &mut At<'_, TreeL>,
+        (file, below): (FileNr, Option<&Attr>),
+        aim: &Aim<'_, N>,
+        whose: Whose,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<Change, ChangeEnd> {
+        let entry = all.aimed(aim).ok().map(|here| here.entry);
+        let sees = self.sees(all, (file, entry), below, None, whose)?;
+        let seen = Seen {
+            folder: None,
+            node: Some(sees.node(&mut all.known(file).notes)),
+            new: None,
+        };
+        Ok(look(at, seen)?)
     }
     /// What a look-up must never do.
     #[cfg(carrick_planted)]
