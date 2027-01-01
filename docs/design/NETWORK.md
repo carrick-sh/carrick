@@ -1,6 +1,6 @@
 # The network inside the machine
 
-**The plan for #5840.** Programs in one machine talk to each other over loopback: ports, listeners, and streams with two directions. All of it is in the guest kernel, and the host is never asked. The rules for every piece are in `SLICES.md`. "D4.6" is section 4.6 of `DESIGN.md`.
+**The plan for #5840.** Programs in one machine talk to each other over loopback: ports, listeners, and streams with two directions. All of it is in the guest kernel, and the host is never asked. The rules for every piece are in `SLICES.md`.
 
 Nothing here is built. No signature on this page has been compiled.
 
