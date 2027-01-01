@@ -1192,7 +1192,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Bytes in files.** A program can make files and folders in its root, remove them, empty a file and change its rights,
   owners and times. But there is no `write` to a file yet (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
-  In a container's root there are no second names (`link`), no symbolic links, no other names (`rename`) and no `O_TMPFILE` yet.
+  In a container's root nothing gets another name (`rename`) yet, and there is no `O_TMPFILE`.
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,

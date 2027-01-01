@@ -25,6 +25,8 @@ use carrick_wire::Count;
 mod first_open;
 #[path = "rights.rs"]
 mod rights;
+#[path = "second_names.rs"]
+mod second_names;
 
 static LAYERS: Layers<Fake> = Layers::new();
 /// No image has it, and no other tree here.
@@ -342,7 +344,6 @@ fn all_other_changes_are_still_to_come() {
         let all = [
             (folder.make_nameless(cx.at, by, nameless, until, &mut may)).map(drop),
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
-            file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
         ];
         for (which, end) in all.into_iter().enumerate() {
             assert!(
@@ -785,12 +786,18 @@ fn without_memory_no_name_changes() {
                 let (dir, new) = (format!("d{n}"), format!("new{n}"));
                 // Each of these changes the folder by one name, or not at all.
                 type Step<'a> = &'a dyn Fn(&mut Cx<'_, '_, '_>) -> Result<(), ChangeEnd>;
-                let steps: [Step<'_>; 5] = [
+                let second = format!("second{n}");
+                let steps: [Step<'_>; 7] = [
+                    &|cx| {
+                        let file = cx.keeps(&folder, Some(n))?;
+                        cx.links(&file, (&folder, &second))
+                    },
                     &|cx| cx.makes(&folder, &new, NewKind::Folder).map(drop),
                     &|cx| cx.removes(&folder, Some(n)),
                     &|cx| cx.makes(&folder, n, NewKind::File).map(drop),
                     &|cx| cx.removes(&folder, Some(&dir)),
                     &|cx| cx.removes(&folder, Some(&new)),
+                    &|cx| cx.removes(&folder, Some(&second)),
                 ];
                 for step in steps {
                     let was = cx.names(&folder).len();

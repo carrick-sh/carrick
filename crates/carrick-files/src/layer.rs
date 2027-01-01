@@ -1,7 +1,7 @@
 //! A container's root: a layer over a tree that nobody changes (plan of 6.6 on #5819). Each container has its own, and together they have one tree below.
 //!
-//! **Files, folders and links can be made and removed, and a file can be written.** Every other change is still
-//! [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
+//! **Files, folders and links can be made and removed, a file can be written, and it can get other attributes and more names.** To move a name, and to make a
+//! file without one, is still [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
 //! **A look-up gives a number:** the one that the tree below has for a file, or a new one above all of those. It takes no memory and leaves nothing.
 //! Whoever keeps a file has it as [`Which::Held`].
@@ -9,10 +9,10 @@
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Gives, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
-    Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd,
-    Removes, RowNr, SameNames, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId,
-    TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    Frozen, Gives, Held, Keeps, Key, Kind, Lasts, Link, Listed, ListedEnd, Look, LookAtChange,
+    LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind,
+    NewTimes, Node, ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Stamps, Takes,
+    TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     memory::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
@@ -118,6 +118,10 @@ impl<S: Sys> Layers<S> {
     ///
     /// Bare: bytes.
     pub const RECORDS: [usize; 4] = ItsNames::<S>::SIZES;
+    /// What counts for one more name of a file, beside [what each name has](Self::A_NAME).
+    ///
+    /// Bare: bytes.
+    pub const A_SECOND_NAME: usize = ItsNames::<S>::A_NAME;
     /// What counts for a name beside its own bytes.
     ///
     /// Bare: bytes.
@@ -715,6 +719,19 @@ impl<S: Sys> Layer<S> {
         let aim = Aim::Entry(entry, asked.map(Asked::place::<S>));
         (self.names).change(at, (file, below.as_ref()), &aim, by.whose, look)
     }
+    #[inline(never)]
+    fn links(
+        &self,
+        at: &mut At<'_, PositionL>,
+        its: (FileNr, Option<&Attr>),
+        asked: &Asked<'_>,
+        (stamps, whose): (Stamps, Whose),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let name = self.name(at, asked.name)?;
+        let what = (name, stamps, whose);
+        (self.names).link(at, &asked.place(), its, what, look)
+    }
     /// What one hold of a list finds, and where to go on.
     #[inline(never)]
     fn some(
@@ -1013,6 +1030,26 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<(), ChangeEnd> {
         let asked = self.asks_entry(at, by, of, until)?;
         self.changes(at, by, (of, asked.as_ref()), until, look)
+    }
+    /// One of the image gets a record for it, and no bytes of its own.
+    fn link(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: Link<'_>,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let (_, keeper) = must(
+            keeper::<S>(what.file),
+            "whoever gives a file a name has it open",
+        );
+        let file = keeper.file();
+        let below = self.attr_below(at, by, file, until)?;
+        let place = (nr::<S>(what.folder), what.name);
+        let asked = self.asks_to_change(at, by, place, until)?;
+        let stamps = (what.stamps, by.whose);
+        self.links(at, (file, below.as_ref()), &asked, stamps, look)
     }
     fn for_writing(
         &self,

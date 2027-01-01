@@ -47,6 +47,7 @@ carrick_kernel::scenarios! {
     a_mapping_beside_a_first_open = a_mapping_beside_an_open::<SHIPS>, Some(2), Some(2);
     a_name_goes_in_the_middle_of_a_copy = a_name_goes::<SHIPS>, Some(3), Some(3);
     another_name_goes_in_the_middle_of_a_copy = another_name_goes::<SHIPS>, Some(3), Some(3);
+    another_name_comes_in_the_middle_of_a_copy = another_name_comes::<SHIPS>, Some(3), Some(3);
     its_rights_change_in_the_middle_of_a_copy = its_rights_change::<SHIPS>, Some(3), Some(3);
     a_look_refuses_after_the_copy = a_look_refuses::<SHIPS>, Some(2), Some(2);
     somebody_found_the_turn_and_stands_still = somebody_found_the_turn::<SHIPS>, Some(3), Some(3);
@@ -812,6 +813,24 @@ fn another_name_goes<const SHIPS: bool>() {
             )
         },
         |file: &File<SHIPS>| assert!(file.own(&mut top()).is_some(), "it still has a name"),
+    )
+}
+/// The file gets a second name in the middle of the copy. That changes the file too, and both names stay.
+fn another_name_comes<const SHIPS: bool>() {
+    let stays = |file: &File<SHIPS>| {
+        let attr = file.attr();
+        assert_eq!(attr.links, 2, "a second name is lost");
+        let before = WallTime(0);
+        assert_eq!(
+            attr.times.changed, before,
+            "an open changes a file that has changed"
+        )
+    };
+    while_somebody_copies(
+        ONE_NAME,
+        |file: &File<SHIPS>| with_it_open(file, || assert_eq!(file.layer.links(FILE, G), Ok(()))),
+        stays,
+        stays,
     )
 }
 /// Somebody changes the file's rights in the middle of the copy. They stay, and so does the time that came with them.

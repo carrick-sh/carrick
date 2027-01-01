@@ -18,13 +18,16 @@
 //! **A list has two halves:** the names that the tree below has in the folder, where it has them, and then the layer's own, in the order in which they came.
 //! A name that was gone and is made again is one of the layer's own. Somebody may have passed its old place already, and would miss a file that is there.
 //!
+//! **A file of the tree below may get a name of the layer's own.** Then it has a record here, and the room for "gone" waits in it, because the tree below knows
+//! nothing of that name, and its removal brings nothing. Whoever gives the name brings the room. No other way to a record has to know of it.
+//!
 //! **A file of the tree below gets bytes of its own when somebody opens it for writing:** `first_open.rs`.
 //!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, LookAtChange,
-    Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId,
-    WallTime, Whose,
+    LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
+    Stamps, Times, TreeId, WallTime, Whose,
     names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
     wrong,
 };
@@ -32,7 +35,7 @@ use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Array, Map, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{At, AtomU64, Drain, Law, Level, Locked, MayAllocate, ObjectL, TreeL};
 use carrick_wire::must;
-use core::sync::atomic::Ordering::Relaxed;
+use core::{mem::replace, sync::atomic::Ordering::Relaxed};
 
 #[path = "first_open.rs"]
 mod first_open;
@@ -112,6 +115,8 @@ struct Own<B: Below, S: Sys> {
     runnable: bool,
     /// Of each personality.
     owners: [OwnerBytes; 2],
+    /// Room to write down that the file is gone. One of the tree below has it as soon as a name of the layer's own leads to it.
+    gone: RoomToGo<S>,
     _share: Share<S>,
 }
 impl<B: Below, S: Sys> Own<B, S> {
@@ -124,6 +129,7 @@ impl<B: Below, S: Sys> Own<B, S> {
             links: below.links,
             runnable: below.runnable,
             owners: [below.owner; 2],
+            gone: None,
             _share: share,
         }
     }
@@ -136,6 +142,7 @@ impl<B: Below, S: Sys> Own<B, S> {
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
             owners: [OwnerBytes::ZERO; 2],
+            gone: None,
             _share: share,
         };
         *own.owner(whose) = its.owner;
@@ -175,17 +182,19 @@ impl<B: Below, S: Sys> Own<B, S> {
         }
     }
 }
-enum Is {
+enum Is<S: Sys> {
     /// `mark` is its place in the layer's half of the list.
     There {
         entry: EntryNr,
         file: FileNr,
         mark: Mark,
+        /// Of that place, and of the one where the entry is found by its number.
+        _share: Share<S>,
     },
     Gone,
 }
 struct Entry<S: Sys> {
-    is: Is,
+    is: Is<S>,
     /// The tree below has this name here too. So if it goes, "gone" stays.
     covers: bool,
     _share: Share<S>,
@@ -350,6 +359,8 @@ impl<N: Called, B: Below, S: Sys> Keeper<N, B, S> {
 
 /// Room for a record. It's taken once it's used, and what is left goes after the hold.
 type Room<K, V, S> = Option<Vacant<K, V, S>>;
+/// Room to write down that a file of the tree below has no name any more.
+type RoomToGo<S> = Room<FileNr, Share<S>, S>;
 /// Who keeps a file, and room for its record.
 #[cfg(carrick_planted)]
 type KeepsIn<N, B, S> = (Keeps<N, B, S>, Room<FileNr, Known<N, B, S>, S>);
@@ -360,24 +371,28 @@ struct FolderRoom<N: Called, B: Below, S: Sys> {
     folder: Room<FileNr, Folder<N, B, S>, S>,
     own: Room<FileNr, Own<B, S>, S>,
 }
-/// All that something new needs.
-struct Needs<N: Called, B: Below, S: Sys> {
+/// All that a name of the layer's own needs.
+struct ForAName<N: Called, B: Below, S: Sys> {
     name: N,
     names: Room<N, Entry<S>, S>,
     list: Room<Mark, N, S>,
     place: Room<EntryNr, Named<N>, S>,
+    /// Of the folder that it goes into.
+    its_room: FolderRoom<N, B, S>,
+}
+/// All that something new needs.
+struct Needs<N: Called, B: Below, S: Sys> {
+    name: ForAName<N, B, S>,
     own: Room<FileNr, Own<B, S>, S>,
     folder: Room<FileNr, Folder<N, B, S>, S>,
     rest: Option<ItsRest<N, B, S>>,
     bytes: Option<B::Bytes>,
-    /// Of the folder that it goes into.
-    its_room: FolderRoom<N, B, S>,
 }
 /// All that a name of the tree below needs to go. One of the layer's own needs nothing.
 pub struct Rooms<N: Called, B: Below, S: Sys> {
     name: N,
     names: Room<N, Entry<S>, S>,
-    gone: Room<FileNr, Share<S>, S>,
+    gone: RoomToGo<S>,
     own: Room<FileNr, Own<B, S>, S>,
     rest: Option<ItsRest<N, B, S>>,
     /// Of the folder that it's in.
@@ -425,6 +440,7 @@ impl Sees {
 }
 /// What has left the maps. Whoever took it out drops it after the hold.
 struct Out<N: Called, B: Below, S: Sys> {
+    _was: Option<Is<S>>,
     _name: Taken<N, Entry<S>, S>,
     _listed: Taken<Mark, N, S>,
     _place: Taken<EntryNr, Named<N>, S>,
@@ -437,6 +453,7 @@ struct Out<N: Called, B: Below, S: Sys> {
 impl<N: Called, B: Below, S: Sys> Out<N, B, S> {
     const fn nothing() -> Self {
         Out {
+            _was: None,
             _name: None,
             _listed: None,
             _place: None,
@@ -705,28 +722,52 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
         place: &Place<'_, N>,
         new: &mut Needs<N, B, S>,
         (begins, whose): (&Begins, Whose),
-        Found { entry, file }: Found,
+        found: Found,
     ) {
-        let name = new.name.clone();
-        // Its place in the list and where its entry is count with it.
-        let share = self.share::<(FileNr, Own<B, S>), (Mark, N, EntryNr, Named<N>)>();
+        let file = found.file;
+        let share = self.share::<FileNr, Own<B, S>>();
         let own = Own::new((begins, new.bytes.take()), whose, share);
         (self.own).insert(must(new.own.take(), ROOM), file, own);
         if let Some(room) = new.folder.take() {
             let share = self.folders_share();
-            let above = Some((place.folder, name.clone()));
+            let above = Some((place.folder, new.name.name.clone()));
             let its = Folder::new(above, new.rest.take(), share);
             self.folders.insert(room, file, its);
         }
+        let more = u32::from(begins.kind == Kind::Folder);
+        self.gets_a_name(place, &mut new.name, found, (more, begins.stamps.folder));
+        self.made = self.made.saturating_add(1)
+    }
+    /// A name for what has a record already. It's free, and the folder is there. That gets so many links more.
+    ///
+    /// Bare: as in [`Attr`].
+    fn gets_a_name(
+        &mut self,
+        place: &Place<'_, N>,
+        new: &mut ForAName<N, B, S>,
+        Found { entry, file }: Found,
+        (more, stamp): (u32, NewTimes),
+    ) {
+        let name = new.name.clone();
         let its_place = (place.folder, name.clone());
         (self.places).insert(must(new.place.take(), ROOM), entry, its_place);
         let share = self.share::<N, Entry<S>>();
+        let its_share = if wrong!(ASecondNameCountsNothing) {
+            Purse::also(&self.purse, 0)
+        } else {
+            self.share::<(Mark, N), (EntryNr, Named<N>)>()
+        };
         let its = self.folder(place.folder, &mut new.its_room.folder);
         its.own = its.own.saturating_add(1);
         let mark = its.next;
         its.next = behind(mark);
         (its.list).insert(must(new.list.take(), ROOM), mark, name.clone());
-        let is = Is::There { entry, file, mark };
+        let is = Is::There {
+            entry,
+            file,
+            mark,
+            _share: its_share,
+        };
         match its.names.get_mut(&name) {
             // It was gone. The record of that is this one's now.
             Some(one) => one.is = is,
@@ -740,11 +781,9 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
                 its.names.insert(room, name, one);
             }
         }
-        let more = u32::from(begins.kind == Kind::Folder);
         let links = |links: u32| links.saturating_add(more);
         let its = (place.folder, place.its);
-        self.changes_in(its, &mut new.its_room.own, links, begins.stamps.folder);
-        self.made = self.made.saturating_add(1)
+        self.changes_in(its, &mut new.its_room.own, links, stamp)
     }
     /// An entry goes for good. One of the tree below needs `rooms`.
     fn forgets(
@@ -772,7 +811,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
                     out._listed = its.list.take(&mark)
                 }
                 if one.covers {
-                    one.is = Is::Gone
+                    out._was = Some(replace(&mut one.is, Is::Gone))
                 } else {
                     out._name = its.names.take(&name)
                 }
@@ -836,7 +875,9 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
             return (kind, false);
         }
         if self.is_below(file) && !wrong!(OnlyTheNameIsGone) {
-            let gone = rooms.as_mut().and_then(|rooms| rooms.gone.take());
+            // By a name of the layer's own nobody brings any, so it waits here.
+            let waits = (self.own.get_mut(&file)).and_then(|own| own.gone.take());
+            let gone = waits.or_else(|| rooms.as_mut()?.gone.take());
             let share = if wrong!(WhatHasGoneCountsForNobody) {
                 Purse::also(&self.purse, 0)
             } else {
@@ -922,13 +963,18 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             few,
         }
     }
+    /// What counts for a name, also for one more of the same file. Its own bytes count beside that.
+    ///
+    /// Bare: bytes.
+    pub const A_NAME: usize =
+        size_of::<(N, Entry<S>)>() + size_of::<((Mark, N), (EntryNr, Named<N>))>();
     /// What counts for a new file, for one that is a folder, for a name that the tree below has and that has gone, and for a removal that may come later. The
     /// names' own bytes count beside that.
     ///
     /// Bare: bytes.
     pub const SIZES: [usize; 4] = {
         let entry = size_of::<(N, Entry<S>)>();
-        let file = entry + size_of::<((FileNr, Own<B, S>), (Mark, N, EntryNr, Named<N>))>();
+        let file = Self::A_NAME + size_of::<(FileNr, Own<B, S>)>();
         let [keeper, record] = Keeper::<N, B, S>::SIZES;
         let folder = file + size_of::<(FileNr, Folder<N, B, S>)>() + keeper + record;
         let gone = entry + size_of::<(FileNr, Share<S>)>();
@@ -1376,6 +1422,85 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         Ok(look(at, seen)?)
     }
     #[inline(never)]
+    fn for_a_name<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        place: &Place<'_, N>,
+        name: N,
+    ) -> Result<ForAName<N, B, S>, TakeError> {
+        Ok(ForAName {
+            name,
+            names: Some(Vacant::new(at)?),
+            list: Some(Vacant::new(at)?),
+            place: Some(Vacant::new(at)?),
+            its_room: self.folder_room(at, place.its)?,
+        })
+    }
+    /// One more name for a file that somebody keeps. A folder gets none, and neither does what has lost its last one. It copies no bytes.
+    #[inline(never)]
+    pub fn link<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        place: &Place<'_, N>,
+        (file, below): (FileNr, Option<&Attr>),
+        (name, stamps, whose): (N, Stamps, Whose),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let mut needs = self.for_a_name(at, place, name)?;
+        // What isn't used goes back after the hold.
+        let mut own = Some(Vacant::new(at)?);
+        let mut gone = Some(Vacant::new(at)?);
+        self.all.with(at, |all, at| {
+            self.may_link(all, at, place, (file, below), whose, look)?;
+            let entry = all.next.entry;
+            all.next.entry = EntryNr(entry.0.wrapping_add(1));
+            let is_below = all.is_below(file);
+            let own = all.own(file, &mut own, below);
+            if !wrong!(ASecondNameIsNoLink) {
+                own.links = own.links.saturating_add(1)
+            }
+            own.stamp(stamps.node);
+            if is_below && own.gone.is_none() && !wrong!(ASecondNameBringsNoRoom) {
+                own.gone = gone.take()
+            }
+            let found = Found { entry, file };
+            all.gets_a_name(place, &mut needs, found, (0, stamps.folder));
+            Ok(())
+        })
+    }
+    #[inline(never)]
+    fn may_link(
+        &self,
+        all: &mut All<N, B, S>,
+        at: &mut At<'_, TreeL>,
+        place: &Place<'_, N>,
+        (file, below): (FileNr, Option<&Attr>),
+        whose: Whose,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        all.is_a_folder(place.folder)?;
+        match all.at(place) {
+            Ok(_) => return Err(ChangeEnd::Taken),
+            Err(ChangeEnd::Missing) => {}
+            Err(why) => return Err(why),
+        }
+        let sees = self.sees(all, (file, None), below, None, whose)?;
+        if sees.attr.kind == Kind::Folder {
+            return Err(ChangeEnd::NotThisKind);
+        }
+        if !all.is_there(file) && !wrong!(WhatHasGoneGetsAName) {
+            return Err(ChangeEnd::Missing);
+        }
+        let to = all.attr(self.id, place.folder, place.its, whose);
+        let seen = SeenMove {
+            from: None,
+            to: &to,
+            node: sees.node(&mut all.known(file).notes),
+            there: None,
+        };
+        Ok(look(at, seen)?)
+    }
+    #[inline(never)]
     fn needs<H: MayAllocate>(
         this: &Names<N, B, S>,
         at: &mut At<'_, H>,
@@ -1383,15 +1508,11 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         (name, kind): (N, Kind),
     ) -> Result<Needs<N, B, S>, TakeError> {
         let mut needs = Needs {
-            name,
-            names: Some(Vacant::new(at)?),
-            list: Some(Vacant::new(at)?),
-            place: Some(Vacant::new(at)?),
+            name: this.for_a_name(at, place, name)?,
             own: Some(Vacant::new(at)?),
             folder: None,
             rest: None,
             bytes: None,
-            its_room: this.folder_room(at, place.its)?,
         };
         if kind == Kind::Folder {
             needs.folder = Some(Vacant::new(at)?);
@@ -1714,6 +1835,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
                     entry,
                     file,
                     mark: its_own,
+                    ..
                 }) = its.names.get(name).map(|one| &one.is)
                 else {
                     return Err("a list has a name that has gone");
@@ -1724,6 +1846,12 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
                 }
                 if !self.is_there(*file) {
                     return Err("a name leads to a file that has gone");
+                }
+                let Some(record) = self.own.get(file) else {
+                    return Err("a name of the layer's own leads to a file without a record");
+                };
+                if self.is_below(*file) && record.gone.is_none() {
+                    return Err("the last name of a file has no room to go");
                 }
                 own = own.saturating_add(1);
                 behind_it = behind(mark)

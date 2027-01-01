@@ -2,6 +2,7 @@
 use super::{
     layers::{FileNr, Image, Kind, Made, No, Use, What},
     machine::{Root, on_another_cpu},
+    over,
     real::{Real, finishes},
 };
 use carrick_files::Change;
@@ -14,6 +15,7 @@ carrick_kernel::scenarios! {
     a_refused_one_beside_a_last_user = a_refused_one_beside_a_last_user::<SHIPS>, Some(3), Some(3);
     it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(2), Some(2);
+    one_more_name_beside_the_last_remove = one_more_name::<SHIPS>, Some(3), Some(3);
     a_name_goes_and_comes_again = a_name_goes_and_comes_again::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_write_and_a_remove = a_look_up_beside_a_write::<SHIPS>, Some(3), Some(3);
     a_write_beside_a_last_user = a_write_beside_a_last_user::<SHIPS>, Some(3), Some(3);
@@ -283,6 +285,41 @@ fn a_look_up_beside_a_remove<const SHIPS: bool>() {
         let (was_over, found) = other.hears();
         let is_right = found == Err(No::NotThere) || !was_over && found == Ok(nr);
         assert!(is_right, "it has gone, and somebody finds it: {found:?}")
+    })
+}
+/// A file of the image gets one more name, and somebody removes its only one. Either it had two meanwhile, or it has gone and gets none. Its new name can go
+/// too, though the image knows nothing of it.
+fn one_more_name<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let has = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let nr = has.nr();
+        let other = on_another_cpu(layer, move |layer| {
+            assert_eq!(layer.removes(F), Ok(()));
+            layer.attr(nr, over::Has::ItsNumber).map(|attr| attr.links)
+        });
+        let linked = layer.links(nr, G);
+        let between = other.hears();
+        let links = layer.attr(nr, over::Has::TheFile).map(|attr| attr.links);
+        let found = layer.finds(G);
+        let is_right = match linked {
+            // It may have got its second name only after they looked.
+            Ok(()) => between == Ok(1) && (links, found) == (Ok(1), Ok(nr)),
+            Err(No::NotThere) => between.is_err() && (links, found) == (Ok(0), Err(No::NotThere)),
+            Err(_) => false,
+        };
+        assert!(
+            is_right,
+            "a file without a name gets one: {linked:?}, {between:?} and then {links:?}, {found:?}"
+        );
+        drop(has);
+        finishes::<SHIPS>();
+        layer.is_right();
+        if linked.is_ok() {
+            assert_eq!(layer.removes(G), Ok(()), "its last name goes")
+        }
+        assert_eq!(layer.finds(G), Err(No::NotThere));
+        let found = layer.keeps(What::Looked(nr), Use::Reads);
+        assert_eq!(found.map(|it| it.nr()).err(), Some(No::NotThere))
     })
 }
 /// The name of `f` goes while somebody has it open, and a new file gets that. Whoever had it goes on with the old one, and nobody comes to them any more. When

@@ -313,6 +313,18 @@ impl<const SHIPS: bool> Real<SHIPS> {
         finishes::<SHIPS>();
         Ok(made?)
     }
+    /// One more name for a file that somebody keeps.
+    pub fn links(&self, file: FileNr, place: Name) -> Result<(), No> {
+        let its = self.0.below().attr_of(file);
+        let done = self.with_place(place, |to| {
+            let what = (place.1, STAMPS, WE);
+            (self.0).link(&mut top(), to, (file, its.as_ref()), what, &mut |_, _| {
+                Ok(())
+            })
+        });
+        finishes::<SHIPS>();
+        Ok(done?)
+    }
     pub fn removes(&self, place: Name) -> Result<(), No> {
         let at = &mut top();
         let done = self.with_place(place, |its| {

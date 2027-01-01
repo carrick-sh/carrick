@@ -131,15 +131,24 @@ carrick_wire::mistakes! {
     /// A link may lead to nothing at all, and its way may be longer than any program can read.
     ALinkLeadsAnywhere => ["carrick-ladder memory::a_link_leads_somewhere" says "no link leads there"];
     /// A file gets one more name, and says that it has as many as before. Its first name that goes takes it away.
-    ASecondNameIsNoLink => ["carrick-ladder memory::a_file_has_more_than_one_name" says "how many names it has"];
+    ASecondNameIsNoLink => [
+        "carrick-ladder memory::a_file_has_more_than_one_name" says "how many names it has",
+        "carrick-ladder layer::second_names::a_file_has_more_than_one_name" says "how many names it has"];
+    /// A file of an image gets a name that the image knows nothing of. Once that is the last one, it can't go without memory.
+    ASecondNameBringsNoRoom => [
+        "carrick-ladder layer::second_names::a_last_name_goes_without_memory" says "the room came before the hold",
+        "carrick-files a_file_is_kept::many::one_more_name_beside_the_last_remove" says "has no room to go"];
     /// Somebody still has a file whose last name has gone, and gives it a new one.
     WhatHasGoneGetsAName => [
         "carrick-ladder memory::a_file_has_more_than_one_name" says "a file without a name gets one",
-        "carrick-files trees::many::one_more_name_beside_a_remove" says "a file without a name gets one"];
+        "carrick-files trees::many::one_more_name_beside_a_remove" says "a file without a name gets one",
+        "carrick-ladder layer::second_names::not_every_file_gets_a_second_name" says "a file without a name gets one",
+        "carrick-files a_file_is_kept::many::one_more_name_beside_the_last_remove" says "a file without a name gets one"];
     /// A file has a great many names, and nobody pays for what they take.
     ASecondNameCountsNothing => [
         "carrick-ladder memory::a_file_has_more_than_one_name" says "what more names take",
-        "carrick-ladder memory::each_name_is_one_of_its_files" says "a full tree takes one more name"];
+        "carrick-ladder memory::each_name_is_one_of_its_files" says "a full tree takes one more name",
+        "carrick-ladder layer::second_names::second_names_count_and_leave_nothing" says "second names count"];
     /// A file whose last name has gone is still there for whoever has it open, and its tree counts it no more. So nobody ever finds the tree full.
     WhatHasNoNameIsNoFile => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "somebody has it open"];
     /// Nobody pays for where a link leads, and that may be as much as a page.
@@ -460,6 +469,8 @@ carrick_wire::mistakes! {
     AChangeDuringTheCopyIsMissed => [
         "carrick-files a_first_write::many::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
         "carrick-files a_first_write::ships::another_name_goes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
+        "carrick-files a_first_write::ships::another_name_comes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
+        "carrick-files a_first_write::many::another_name_comes_in_the_middle_of_a_copy" says "an open changes a file that has changed",
         "carrick-files a_first_write::many::its_rights_change_in_the_middle_of_a_copy" says "when it has changed",
         "carrick-files a_first_write::ships::its_rights_change_in_the_middle_of_a_copy" says "when it has changed"];
     /// A personality refuses a change of rights, and the layer takes the file for a changed one.
