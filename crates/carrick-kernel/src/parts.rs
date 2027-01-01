@@ -1,5 +1,5 @@
 //! Something of another crate's whose end may be long, such as all names of a tree of files. The kernel's own things with such an end have
-//! [`InParts`] themselves.
+//! `InParts` themselves.
 use crate::lookout::{InParts, ends_in_parts, ends_later, goes_on};
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, NextPart};
