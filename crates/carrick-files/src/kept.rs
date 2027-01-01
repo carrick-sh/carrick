@@ -81,6 +81,12 @@ impl<S: Sys> Pooled for Keeper<S> {
         self.of.loses(at, self.file)
     }
 }
+impl<S: Sys> Keeper<S> {
+    /// Each of them counts for a record too, though those of one file share it. So nobody has to say who had it first.
+    ///
+    /// Bare: so many bytes of its own, and so many of the record.
+    pub const SIZES: [usize; 2] = [size_of::<Keeper<S>>(), size_of::<(FileNr, Known)>()];
+}
 impl<S: Sys> Kept<S> {
     pub fn new(keepers: &'static Pool<Keeper<S>>, purse: Ref<Purse<S>>) -> Self {
         Kept {
@@ -98,8 +104,12 @@ impl<S: Sys> Kept<S> {
     ) -> Result<(Ref<Keeper<S>>, R), TakeError> {
         // What isn't used goes back after the hold.
         let mut room = Some(Vacant::new(at)?);
-        // Each of them counts for a record too, though those of one file share it. So nobody has to say who had it first.
-        let bytes = size_of::<Keeper<S>>().saturating_add(size_of::<(FileNr, Known)>());
+        let [keeper, record] = Keeper::<S>::SIZES;
+        let bytes = if wrong!(ARecordCountsForNobody) {
+            keeper
+        } else {
+            keeper.saturating_add(record)
+        };
         let bytes = if wrong!(AnOpenFileCountsForNobody) {
             0
         } else {

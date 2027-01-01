@@ -4,8 +4,8 @@ use super::{ABOUT, Cx, Node, at as path, here, in_the_kernel, one_of_each, packe
 use carrick_files::{
     Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
     Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless, NewTimes,
-    NewTree, NoLayer, Note, OwnerBytes, Refused, SameNames, Seen, SeenNode, Stamps, TakesNotes,
-    Target, TreeId, Whose,
+    NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode, Stamps,
+    TakesNotes, Target, TreeId, Whose,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -196,6 +196,76 @@ fn a_note_stays_as_long_as_somebody_has_the_file() {
         },
     )
 }
+/// A note is at one file and at no other. Whoever has that file open sees it, and who asks for it once more keeps it as the first one did.
+#[test]
+fn each_file_has_its_own_note() {
+    in_the_kernel("layer::each_file_has_its_own_note", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let folder = cx.go(&root, "a");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let note = Ref::new(cx.at, &RUNS, Runs).expect("there is memory");
+        let mut note = Some(as_dyn!(note, dyn Note));
+        let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            let notes = seen.node.and_then(|node| node.notes);
+            *notes.expect("it has a place").of(Whose::First) = note.take();
+            Ok(())
+        };
+        let called = Some(name(b"file"));
+        let first = folder.ask(cx.at, by, called, Keeps::File, until, look);
+        let first = first.expect("it's there");
+        let has_one =
+            |node: SeenNode<'_>| (node.notes).is_some_and(|notes| notes.of(Whose::First).is_some());
+        for other in ["b", "link", "null"] {
+            assert!(
+                !cx.sees(&folder, other, has_one),
+                "another file has the note"
+            )
+        }
+        let mut sees_it = false;
+        let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            sees_it = seen.node.is_some_and(has_one);
+            Ok(())
+        };
+        let again = first.ask(cx.at, by, None, Keeps::File, until, look);
+        let again = again.expect("it's open");
+        assert!(sees_it, "whoever has it open sees the note");
+        drop(first);
+        settles(cx);
+        let is_there = cx.sees(&folder, "file", has_one);
+        assert!(is_there, "who asked once more keeps it too");
+        drop(again);
+        settles(cx);
+        assert_eq!(RUNS.live(), 0)
+    })
+}
+/// By a folder's owner and rights a personality decides who may open or remove a name there. So a look sees that one, and a name that isn't there is
+/// missing and nothing else.
+#[test]
+fn a_look_sees_the_folder() {
+    in_the_kernel("layer::a_look_sees_the_folder", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        for (path, called) in [("a", "file"), ("a", "b"), ("a/b", "c")] {
+            let folder = cx.go(&root, path);
+            let want = cx.attr(&folder).expect("it's whole");
+            assert_eq!(want.id.tree, ITS_NUMBER);
+            let mut its = None;
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                its = seen.folder.copied();
+                Ok(())
+            };
+            let called = Some(name(called.as_bytes()));
+            let kept = folder.ask(cx.at, by, called, Keeps::File, until, look);
+            kept.expect("it's there");
+            assert_eq!(its, Some(want), "the folder that a look sees");
+            let no = cx.keeps(&folder, Some("nobody")).map(drop);
+            assert!(
+                matches!(no, Err(ChangeEnd::Missing)),
+                "nobody has that name: {no:?}"
+            )
+        }
+    })
+}
 /// A file is the same whether it's open or only looked up. Its tree is the layer, and all else that a look sees is the image's.
 #[test]
 fn what_is_kept_is_what_was_looked_up() {
@@ -337,9 +407,12 @@ fn an_open_file_counts_and_keeps_its_layer() {
         let all: Vec<_> = (0..MANY)
             .map(|_| cx.keeps(&root, Some("a")).expect("it's there"))
             .collect();
-        let held = by.held().0;
-        // An object of 64 bytes at least for each.
-        assert!(held >= MANY * 64 / 4096, "{MANY} opens count {held} pages");
+        let [theirs, record] = Layers::<Fake>::AN_OPEN_FILE;
+        // A record has at least the number of its file, two notes and a count.
+        assert!(record >= size_of::<(u64, Notes, u32)>());
+        assert!(theirs >= size_of::<(u64, Ref<Tally<Fake>>)>());
+        let (held, all_bytes) = (by.held().0, MANY * (theirs + record));
+        assert_eq!(held, all_bytes.div_ceil(4096), "{MANY} opens count");
         drop(root);
         settles(cx);
         assert!(

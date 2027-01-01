@@ -25,7 +25,7 @@ impl<S: Sys> Held for Keeper<S> {}
 pub struct NewLayer<S: Sys> {
     /// No other tree of this machine has it. Files of two containers are never the same, also over one image.
     pub id: TreeId,
-    /// Whose memory it is.
+    /// Who pays for each file that somebody keeps. The layer itself counts for nobody: it has a few hundred bytes, as each container does.
     pub by: Ref<Tally<S>>,
 }
 /// Why there is no layer.
@@ -48,6 +48,10 @@ pub struct Layers<S: Sys> {
     purses: Pool<Purse<S>>,
 }
 impl<S: Sys> Layers<S> {
+    /// What counts for each file that somebody keeps.
+    ///
+    /// Bare: bytes, of theirs and of the file's record.
+    pub const AN_OPEN_FILE: [usize; 2] = Keeper::<S>::SIZES;
     #[expect(clippy::new_without_default, reason = "it's made once, in a `static`")]
     pub const fn new() -> Self {
         Layers {
@@ -123,6 +127,9 @@ impl<S: Sys> Layer<S> {
         }
     }
     fn nr(&self, key: Key) -> FileNr {
+        if wrong!(AllFilesHaveOneRecord) {
+            return FileNr(7);
+        }
         FileNr(self.tree().id(&Which::Key(key)).nr)
     }
     /// All that the tree below has to say comes before the hold.
@@ -148,7 +155,15 @@ impl<S: Sys> Layer<S> {
             )
         };
         if let Some(keeper) = keeper::<S>(which) {
+            if wrong!(AnOpenFileShowsNoNotes) {
+                let alone = Kept::keeps(&self.kept, at, (FileNr(0), keeper.key), look)?;
+                alone.1?;
+                return Ok(which.clone());
+            }
             self.kept.looks(at, keeper.file, look)?;
+            if wrong!(AnOpenFileComesBackAsANumber) {
+                return Ok(below::<S>(which));
+            }
             return Ok(which.clone());
         }
         let key = which.key();
@@ -302,8 +317,17 @@ impl<S: Sys> Tree<S> for Layer<S> {
             What::Opened(which) => return self.looks(at, by, (None, which), until, look),
         };
         let found = self.tree().find(at, by, &below::<S>(folder), name, until)?;
-        let found = found.ok_or(ChangeEnd::Missing)?;
-        let folder = self.attr(at, by, folder, until)?;
-        self.looks(at, by, (Some(&folder), &found), until, look)
+        let missing = if wrong!(AMissingNameIsReadOnly) {
+            ChangeEnd::ReadOnly
+        } else {
+            ChangeEnd::Missing
+        };
+        let found = found.ok_or(missing)?;
+        let mut folder = self.attr(at, by, folder, until)?;
+        if wrong!(ALookSeesTheImagesFolder) {
+            folder.id.tree = self.tree().id(&found).tree
+        }
+        let folder = (!wrong!(ALookSeesNoFolder)).then_some(&folder);
+        self.looks(at, by, (folder, &found), until, look)
     }
 }

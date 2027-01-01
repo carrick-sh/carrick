@@ -158,6 +158,20 @@ carrick_wire::mistakes! {
     ALayerLiesOverAnything => ["carrick-ladder layer::a_layer_lies_over_what_nobody_changes" says "somebody can change what is below"];
     /// A container opens files for ever, and none of that memory is its own.
     AnOpenFileCountsForNobody => ["carrick-ladder layer::an_open_file_counts_and_keeps_its_layer" says "200 opens count"];
+    /// An open file counts, and its record doesn't.
+    ARecordCountsForNobody => ["carrick-ladder layer::an_open_file_counts_and_keeps_its_layer" says "200 opens count"];
+    /// Somebody writes to one file of a container, and so no other file there can be run.
+    AllFilesHaveOneRecord => ["carrick-ladder layer::each_file_has_its_own_note" says "another file has the note"];
+    /// Somebody looks at a file that they have open, and doesn't see what is noted there.
+    AnOpenFileShowsNoNotes => ["carrick-ladder layer::each_file_has_its_own_note" says "whoever has it open sees the note"];
+    /// Somebody asks for what they have open once more, and gets only its number. They take the file for theirs, and it goes with the first one.
+    AnOpenFileComesBackAsANumber => ["carrick-ladder layer::each_file_has_its_own_note" says "who asked once more keeps it too"];
+    /// A personality decides by the folder who may take a name away, and a look shows none.
+    ALookSeesNoFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
+    /// The same, and it is the folder of another tree.
+    ALookSeesTheImagesFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
+    /// Somebody opens a name that isn't there, and hears that nobody can write.
+    AMissingNameIsReadOnly => ["carrick-ladder layer::a_look_sees_the_folder" says "nobody has that name"];
     /// The last user says that they go, and takes the record out in the next hold. Meanwhile somebody else has opened the file.
     TheLastUserTakesTwoHolds => [
         "carrick-files a_file_is_kept::many::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",
