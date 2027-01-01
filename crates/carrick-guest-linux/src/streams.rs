@@ -29,7 +29,7 @@ use carrick_mem::{Pool, Pooled, Purse, Ref, Sys, TakeError, Tally};
 use carrick_net::{
     Accepted, Began, By, CantListen, Connected, Direction, End, Face, Faces, Host, IfFull, Its,
     ItsClaim, Lets, Listeners, Listening, Most, Net, Network, No, NoPort, Ours, Phase, Port,
-    PortRange, ROOM, Ready, Room, Shows, Signs, Stands, Takes, Waits, Wants, Ways, Which, Who,
+    PortRange, Question, ROOM, Ready, Room, Shows, Stands, Takes, Waits, Wants, Ways, Which, Who,
     connects,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, Mutex, NameL, ObjectL, Top, Watched};
@@ -842,16 +842,18 @@ impl<S: Sys> Socket<S> {
         me: &Current<'a, S>,
         counts: PollEvents,
     ) -> impl Watched<S> + use<'a, S> {
-        let asked = Signs {
-            bytes: (counts.has(PollEvent::IN) || counts.has(PollEvent::RDNORM))
-                && !wrong!(ASleeperHearsOfNobodyWhoComes),
-            no_more_bytes: counts.has(PollEvent::RDHUP),
-            room: (counts.has(PollEvent::OUT) || counts.has(PollEvent::WRNORM))
-                && !wrong!(ASleeperHearsOfNoRoom),
-            // `says` has HUP for it, and nobody has to ask for that.
-            is_new: true,
+        // Both ends look with `says`.
+        let finds = |shows: &Shows, counts: u32| {
+            let counts = PollEvents::kept(counts);
+            says(*shows).only(counts) != PollEvents::NONE
         };
-        self.face.watched(me, Waits::AnyOf(asked))
+        let counts = if wrong!(ASleeperIsntToldWhatItAsksFor) {
+            PollEvents::NONE
+        } else {
+            counts
+        };
+        self.face
+            .watched(me, Waits::For(Question::new(counts.to_keep(), finds)))
     }
 }
 /// Where a stream can go: the machine's own addresses. Without a network there is no way to anybody else: connect(2).

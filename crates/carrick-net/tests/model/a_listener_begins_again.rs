@@ -2,7 +2,6 @@
 use super::{
     Phase,
     a_listener_goes::{come, is_whole},
-    face::Signs,
     listener::{Began, CantListen, IfFull, No},
     server::{Close, Fate, Here, Server, all, closes, fate, goes_back, looks, most, this},
 };
@@ -159,18 +158,14 @@ fn after_a_refused_connect<const SHIPS: bool>() {
     })
 }
 /// Nobody listens where a socket connects. Its thread hears that, and the socket is as good as new. Another one polls it, and has seen that it connects.
-/// As `poll` does on Linux, it finds something to say of a new socket. So it mustn't sleep there, whenever it comes.
+/// As `poll` does on Linux, a look finds something to say of a new socket too. So the thread mustn't sleep there, whenever it comes.
 fn a_watcher_beside_a_refusal<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let client = here.client();
         let (face, its) = (client.face.clone(), client.face.clone());
         here.beside(move |here| {
             if looks(&its).phase == Phase::Connecting {
-                let asked = Signs {
-                    is_new: true,
-                    ..Signs::default()
-                };
-                let shows = here.waits_for_any_of(1, &its, asked);
+                let shows = here.waits_for(1, &its, |shows, _| shows.phase != Phase::Connecting);
                 assert_ne!(shows.phase, Phase::Connecting, "it wakes too early")
             }
             goes_back::<SHIPS>(its)

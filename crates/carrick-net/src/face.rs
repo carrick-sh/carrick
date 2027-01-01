@@ -138,7 +138,10 @@ impl Shows {
                 is_another || has_an_answer && self.as_of > change
             }
             Waits::News { came, room_came } => self.came > came || self.room_came > room_came,
-            Waits::AnyOf(asked) => self.has_any_of(asked),
+            Waits::For(question) => {
+                let has_an_opinion = self.phase == Phase::New && wrong!(ANewOneKeepsItsWatcher);
+                question.is_answered(self) && !has_an_opinion && !wrong!(AWatcherNeverFindsAnything)
+            }
         }
     }
     /// No more bytes come, or this end wants none.
@@ -153,13 +156,6 @@ impl Shows {
     pub fn is_over(&self) -> bool {
         let is_broken = self.comes == Direction::Broken || self.goes == Direction::Broken;
         is_broken || self.reads_to_an_end() && self.sends_no_more() || self.phase.is_over()
-    }
-    fn has_any_of(&self, asked: Signs) -> bool {
-        asked.bytes && self.has(Waits::ToRead)
-            || asked.no_more_bytes && self.reads_to_an_end() && !wrong!(NobodyHearsOfAnEndAlone)
-            || asked.room && self.has(Waits::ToWrite)
-            || asked.is_new && self.phase == Phase::New && !wrong!(ANewOneKeepsItsWatcher)
-            || self.is_over() && !wrong!(WhoeverAsksForNothingSleepsOn)
     }
     pub(crate) fn hears_of_what_comes(&mut self, what: Direction) {
         if self.comes == Direction::Open || wrong!(ABreakTakesThePlaceOfAnEnd) {
@@ -239,7 +235,7 @@ impl Shows {
     }
 }
 /// What somebody waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum Waits {
     /// Bytes, or that none can come any more.
     ToRead,
@@ -251,21 +247,25 @@ pub enum Waits {
     SomebodySince(Change),
     /// One of the two kinds of news came more often than so.
     News { came: Times, room_came: Times },
-    /// One of these signs is there, or it's over.
-    AnyOf(Signs),
+    /// A look finds something of what was asked.
+    For(Question),
 }
-/// What somebody asks for who waits for several things at once. That it's over counts without asking.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Signs {
-    /// Something to read, or somebody to accept, or that none can come any more.
-    pub bytes: bool,
-    /// Only that none can come any more.
-    pub no_more_bytes: bool,
-    /// Room, or that nobody wants any more.
-    pub room: bool,
-    /// It doesn't even connect. A socket is new again once its refused connect has been heard of, which another thread may do just before this one sleeps.
-    /// Nobody may come for a new one, so whoever finds something to say of it has to ask for this.
-    pub is_new: bool,
+/// What somebody looks for who waits for several things at once. **Whoever looks and whoever waits ask the very same,** so nobody sleeps beside something
+/// that a look finds, or wakes for something that it doesn't.
+#[derive(Clone, Copy, Debug)]
+pub struct Question {
+    /// Bare: it means something only to whoever asks.
+    asked: u32,
+    finds: fn(&Shows, u32) -> bool,
+}
+impl Question {
+    /// Bare: what was asked goes to `finds` as it is, and it's nobody else's business.
+    pub const fn new(asked: u32, finds: fn(&Shows, u32) -> bool) -> Question {
+        Question { asked, finds }
+    }
+    fn is_answered(self, shows: &Shows) -> bool {
+        (self.finds)(shows, self.asked)
+    }
 }
 impl State for Shows {
     type Shared = Rounds;

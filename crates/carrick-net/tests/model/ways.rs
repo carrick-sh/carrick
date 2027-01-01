@@ -3,7 +3,7 @@
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
 use super::{
-    Direction, Shows, Signs, Waits,
+    Direction, Question, Shows, Waits,
     way::{BeforeABreak, By, Connected, Moved, Ways, Why},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
@@ -242,7 +242,7 @@ fn a_reader_beside_the_last_byte<const SHIPS: bool>() {
 /// Two threads watch one end, and each hold looks at one of them. One byte comes, or a full connection is read. Both hear of it.
 fn two_watch<const SHIPS: bool>(waits: Waits) {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
-        if waits == Waits::ToWrite {
+        if matches!(waits, Waits::ToWrite) {
             let why = first.writes(&one, PAGE);
             assert!(matches!(why, Why::Done), "{why:?}")
         }
@@ -260,7 +260,7 @@ fn two_watch<const SHIPS: bool>(waits: Waits) {
                 goes_back::<SHIPS>(its)
             })
         }
-        if waits == Waits::ToWrite {
+        if matches!(waits, Waits::ToWrite) {
             assert_eq!(first.reads(&other).bytes, PAGE)
         } else {
             let why = first.writes(&other, 1);
@@ -315,27 +315,28 @@ enum Sign {
     /// It hears only what nobody has to ask for.
     None,
 }
+impl Sign {
+    fn finds(self) -> fn(&Shows, u32) -> bool {
+        match self {
+            Sign::NoMoreBytes => |shows, _| shows.reads_to_an_end(),
+            Sign::None => |shows, _| shows.is_over(),
+        }
+    }
+}
 /// A `poll` that asks for one sign, or for none. The other end sends a byte first, which wakes nobody here, and then it ends its sending, or breaks off.
 fn watches_for_one<const SHIPS: bool>(sign: Sign) {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
         beside::<SHIPS>(move || {
             runs(world.me(1));
             {
-                let asked = Signs {
-                    no_more_bytes: sign == Sign::NoMoreBytes,
-                    ..Signs::default()
-                };
-                let watch = pin!(other.face().watched(&second.me, Waits::AnyOf(asked)));
+                let asked = Waits::For(Question::new(0, sign.finds()));
+                let watch = pin!(other.face().watched(&second.me, asked));
                 let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                 let came = wait_any(&mut top(), &second.me, &set, Until::default());
                 assert_eq!(came.expect("nobody is killed"), 0)
             }
             let shows = looks(&other);
-            let has_come = match sign {
-                Sign::NoMoreBytes => shows.reads_to_an_end(),
-                Sign::None => shows.is_over(),
-            };
-            assert!(has_come, "it wakes too early: {shows:?}");
+            assert!(sign.finds()(&shows, 0), "it wakes too early: {shows:?}");
             goes_back::<SHIPS>((second, other))
         });
         let why = first.writes(&one, 1);

@@ -250,7 +250,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getsockname`:** All of it.
 
-- **`getpeername`:** All of it.
+- **`getpeername`:** All of it, but that it still names the other end when the connection is over. Linux 7.0 says ENOTCONN then.
 
 - **`setsockopt`:** `SO_REUSEADDR` and `SO_LINGER`. What a linger does comes with the bytes. Any other option is ENOPROTOOPT, as if Linux didn't know it, and nothing is counted.
 
@@ -1060,6 +1060,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **A socket can't forget its peer.**
   On Linux a `connect` to an address of the family `AF_UNSPEC` takes a stream back to what it was before *(record: `tcp_forgets`)*. Here it's EAFNOSUPPORT, and nothing changes. No program that we know asks for it, and it would end a connection in the middle of other threads' calls.
+
+- **No socket meets itself.**
+  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. Nobody has asked real Linux yet.
 
 - **No stream waits at an address of many machines.**
   Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.

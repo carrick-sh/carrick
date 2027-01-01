@@ -3,7 +3,7 @@
 //! Each has its memory before the CPUs begin. Otherwise most of the orders would be those of the heap.
 use super::{
     Direction, Face, Faces, OneLife, Phase, Shows,
-    face::{Signs, Waits},
+    face::{Question, Waits},
     listener::{
         self, Accepted, Began, CantListen, IfFull, Listeners, Listening, Most, Net, No, Ready,
         Stands, Stood, connects,
@@ -415,11 +415,16 @@ impl<const SHIPS: bool> Here<SHIPS> {
             assert_eq!(came.expect("nobody ends it"), 0)
         }
     }
-    /// As `poll` does: it sleeps until one of these is there.
-    pub fn waits_for_any_of(&self, who: usize, face: &Face<Lo<SHIPS>>, asked: Signs) -> Shows {
+    /// As `poll` does: it sleeps until a look finds this.
+    pub fn waits_for(
+        &self,
+        who: usize,
+        face: &Face<Lo<SHIPS>>,
+        finds: fn(&Shows, u32) -> bool,
+    ) -> Shows {
         let me = self.world.me(who);
         {
-            let watch = pin!(face.watched(&me, Waits::AnyOf(asked)));
+            let watch = pin!(face.watched(&me, Waits::For(Question::new(0, finds))));
             let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
             let came = wait_any(&mut top(), &me, &set, Until::default());
             assert_eq!(came.expect("nobody ends it"), 0)
