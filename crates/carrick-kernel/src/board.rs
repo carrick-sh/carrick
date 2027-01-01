@@ -10,7 +10,7 @@
 //! sees all that the other one changed before it asked. `model/boards.rs` tries that.
 use crate::{
     AllIdle, Finding,
-    lookout::{InParts, goes_on, goes_on_later},
+    lookout::{InParts, ends_later, goes_on},
 };
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{
@@ -67,8 +67,8 @@ impl<T: OnlyLooks + Sync, S: Sys> Board<T, S> {
     pub fn changes_at_a_drain(this: &Ref<Self>, at: &mut At<'_, Drain>, f: impl FnOnce(&mut T)) {
         let left = this.says.changes_at_a_drain(at, f);
         if this.has_to_go_on(at, left) {
-            // SAFETY: it has just been on nobody's way.
-            unsafe { goes_on_later(this.clone(), at) }
+            // It has just been on nobody's way.
+            ends_later(this.clone())
         }
     }
     /// Somebody is left, and no other thread has them.

@@ -1,5 +1,29 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A page of a file in memory goes, and the tree and the machine never hear that there is room again.
+    APageKeepsItsRoom => ["carrick-ladder rows::a_full_tree_says_how_much_is_in" says "room again after"];
+    /// Each tree of files may have seven eighths of the machine's memory, and not all of them together.
+    EachTreeHasAllForItself => ["carrick-ladder rows::all_files_leave_some_memory" says "two trees without a limit take"];
+    /// A file in memory takes frames, and its container doesn't hear of them.
+    AFilesPageIsntCounted => ["carrick-ladder rows::a_file_does_what_bytes_do" says "what its container holds"];
+    /// A file gets shorter and then longer, and the old bytes are there again.
+    TheOldRestShowsAgain => ["carrick-ladder rows::a_longer_file_shows_zeros" says "an old byte is there again"];
+    /// A read gives what is behind the end of a file, as far as its page goes.
+    ReadGoesToTheEndOfThePage => ["carrick-ladder rows::a_file_does_what_bytes_do" says "how long it is"];
+    /// A file gets shorter and keeps the pages behind its end.
+    ACutKeepsItsPages => ["carrick-ladder rows::a_file_does_what_bytes_do" says "how many pages it has"];
+    /// Two write at the end of a file. Both look where that is, and only then does one wait for the other.
+    TheEndIsFoundBeforeTheTurn => ["carrick-ladder rows::two_at_the_end_lose_nothing" says "the second one goes behind the first"];
+    /// A file is longer before the bytes are in, and somebody reads zeros that nobody has written.
+    TheLengthComesBeforeTheBytes => ["carrick-ladder rows::bytes_come_before_the_length" says "how long it is while they come"];
+    /// Somebody is killed in the middle of a long write, and goes on to its last byte.
+    ALongWriteIsDeaf => ["carrick-ladder rows::a_kill_ends_a_long_write" says "pages after a kill"];
+    /// The same for a read.
+    ALongReadIsDeaf => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "pages read after a kill"];
+    /// Somebody reads a file from one end to the other, and no other thread gets the CPU meanwhile.
+    ALongReadKeepsItsCpu => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "how often it gives way"];
+    /// A cut gives the room of its pages back first, and only then are their frames on their way.
+    RoomGoesBeforeItsPages => ["carrick-ladder rows::a_cut_gives_room_back_last" says "room while the pages go"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
     ARefusedPageIsNew => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
     /// A page is there, and it may not be used like that. The program hears that nothing is there.

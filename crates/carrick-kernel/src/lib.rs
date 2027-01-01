@@ -31,6 +31,7 @@ extern crate self as carrick_kernel;
 pub mod lookout;
 pub mod operations;
 mod panic;
+pub mod parts;
 mod picker;
 pub mod pipe;
 mod process;
