@@ -6,6 +6,7 @@ use crate::{
     args::list_of_pieces,
     arguments,
     descriptors::{Copying, FileFlags, Files, NoChange, Numbers, OpenFile, What},
+    devices::{self, MemDevice},
     eventfd,
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
@@ -39,9 +40,12 @@ impl<S: Sys> OfProcess<S> {
         [input, out, err]: &[Option<Ref<Stream<S>>>; 3],
     ) -> Result<Self, TakeError> {
         let first = OfProcess { open: Files::new() };
-        let output = |to: &Option<_>| to.clone().map_or(What::Null(None), What::Output);
+        let output = |to: &Option<_>| {
+            to.clone()
+                .map_or(What::Device(MemDevice::Null, None), What::Output)
+        };
         let input = input.clone().filter(|_| !wrong!(NobodyHandsTheInputOver));
-        let input = input.map_or(What::Null(None), What::Input);
+        let input = input.map_or(What::Device(MemDevice::Null, None), What::Input);
         first.opens(at, pool, input, Access::Read)?;
         first.opens(at, pool, output(out), Access::Write)?;
         first.opens(at, pool, output(err), Access::Write)?;
@@ -90,7 +94,11 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
     ) -> Result<(), TakeError> {
-        let input = Ref::new(at, pool, OpenFile::new(What::Null(None), Access::Read))?;
+        let input = Ref::new(
+            at,
+            pool,
+            OpenFile::new(What::Device(MemDevice::Null, None), Access::Read),
+        )?;
         let any = Numbers {
             from: Fd::STDIN,
             below: Limit::INFINITY,
@@ -117,7 +125,7 @@ arguments! {
 fn cannot_read<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
         What::Set(_) | What::Somebody(_) => true,
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
@@ -215,8 +223,7 @@ fn take<S: Sys>(
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     match file.what() {
-        // Its end, before the first byte. So it never looks at the buffer's bytes.
-        What::Null(_) => Ok(ByteCount::capped(0)),
+        What::Device(device, _) => devices::read(cx, me, *device, buffers),
         What::Reading(end) => {
             let len = if wrong!(AReadEndsWithAPage) {
                 len.min(PAGE)
@@ -534,7 +541,7 @@ where
     let (now, kept) = (file.flags(&mut cx.at), file.kept());
     let (access, more) = match file.what() {
         // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
-        What::Null(_) | What::File(..) | What::Folder(..) => {
+        What::Device(..) | What::File(..) | What::Folder(..) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
         What::Input(_)
@@ -564,17 +571,19 @@ where
         .fold(OpenFlags::new(access), OpenFlags::with)
 }
 /// `F_SETFL`. It keeps the access, and forgets what it can't change. The null device can't do without the page cache
-/// (EINVAL), and has nobody to signal. What Linux would keep and we don't have is unwritten.
+/// (EINVAL), and has nobody to signal. Nor can its like. What Linux would keep and we don't have is unwritten.
 fn set_flags<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
     file: &OpenFile<S>,
     to: OpenFlags<C>,
 ) -> Result<(), Early> {
     let unwritten = match file.what() {
-        What::Null(_) | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
+        What::Device(..) | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
             return Err(Errno::EINVAL.into());
         }
-        What::Null(_) => to.has(OpenFlag::NOATIME),
+        // These two keep it, and nobody has written yet whom they would signal.
+        What::Device(MemDevice::Random | MemDevice::Urandom, _) if to.has(OpenFlag::ASYNC) => true,
+        What::Device(..) => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
         // An input or an output is a pipe to the program.
         What::Input(_)
@@ -642,6 +651,10 @@ fn ioctl_one<S: Sys>(
         Err(why) => Err(why),
     };
     let file = not_a_place(open.get(at, fd)?)?;
+    let what = match (what, file.what()) {
+        (Err(_), What::Device(device, _)) => Err(device.unknown_control()),
+        (what, _) => what,
+    };
     match what? {
         IoctlFile::Nonblocking => Ok(IoctlOne::Nonblocking(file)),
         IoctlFile::Ready => Ok(IoctlOne::Ready(file)),
@@ -671,7 +684,8 @@ pub(crate) fn ioctl<S: Sys>(
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
                 What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
-                What::Null(_) | What::Folder(..) | What::Place(_) => {
+                What::Device(device, _) => return Err(device.unknown_control().into()),
+                What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
@@ -717,7 +731,7 @@ pub(crate) fn fadvise64<S: Sys>(
 ) -> Result<(), Early> {
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     match file.what() {
-        What::Null(_) | What::File(..) | What::Folder(..) => {}
+        What::Device(..) | What::File(..) | What::Folder(..) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());

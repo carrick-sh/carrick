@@ -24,12 +24,12 @@ use std::{string::String, vec, vec::Vec};
 const TO: u32 = DATA + PAGE as u32;
 const MIB: u64 = 1 << 20;
 /// statfs(2): `TMPFS_MAGIC`, and the flags of a mount.
-const TMPFS: u64 = 0x0102_1994;
-const NOSUID: u64 = 2;
-const NODEV: u64 = 4;
-const NOEXEC: u64 = 8;
-const VALID: u64 = 0x20;
-const RELATIME: u64 = 0x1000;
+pub(crate) const TMPFS: u64 = 0x0102_1994;
+pub(crate) const NOSUID: u64 = 2;
+pub(crate) const NODEV: u64 = 4;
+pub(crate) const NOEXEC: u64 = 8;
+pub(crate) const VALID: u64 = 0x20;
+pub(crate) const RELATIME: u64 = 0x1000;
 
 /// access(2): `W_OK`.
 const TO_WRITE: u32 = 2;
@@ -79,21 +79,21 @@ fn image() -> Packer<'static> {
     packer
 }
 /// Says all that came of these calls: what each has put at [`TO`], which is so many bytes.
-fn says(n: u32, path: u32, len: usize) -> [Step; 2] {
+pub(crate) fn says(n: u32, path: u32, len: usize) -> [Step; 2] {
     [call(n, [path, TO]), call(SYS_WRITE, [1, TO, len as u32])]
 }
-const STAT: usize = size_of::<StatX86>();
-const STATFS: usize = size_of::<Statfs>();
-type Words = [u64; STATFS / 8];
+pub(crate) const STAT: usize = size_of::<StatX86>();
+pub(crate) const STATFS: usize = size_of::<Statfs>();
+pub(crate) type Words = [u64; STATFS / 8];
 /// What `stat` says: the device, the rights with the kind, and whose it is.
 #[derive(Debug, PartialEq, Eq)]
-struct Its {
-    device: u64,
-    mode: u64,
-    user: u64,
-    group: u64,
+pub(crate) struct Its {
+    pub(crate) device: u64,
+    pub(crate) mode: u64,
+    pub(crate) user: u64,
+    pub(crate) group: u64,
 }
-fn its(bytes: &[u8]) -> Its {
+pub(crate) fn its(bytes: &[u8]) -> Its {
     let words: [u64; STAT / 8] = Cursor::new(bytes).take().expect("all of it");
     let low = |word: u64| word & 0xffff_ffff;
     Its {
@@ -104,7 +104,7 @@ fn its(bytes: &[u8]) -> Its {
     }
 }
 /// The names in this folder. It's the first file that the program opens.
-fn lists(path: u32) -> [Step; 4] {
+pub(crate) fn lists(path: u32) -> [Step; 4] {
     const FOLDER: u32 = 3;
     const LEN: u32 = PAGE as u32 / 2;
     /// Nobody else writes here, so behind a list are zeros. A program lists one folder at most.
@@ -116,7 +116,7 @@ fn lists(path: u32) -> [Step; 4] {
         call(SYS_CLOSE, [FOLDER]),
     ]
 }
-fn names(mut list: &[u8]) -> Vec<String> {
+pub(crate) fn names(mut list: &[u8]) -> Vec<String> {
     /// `d_reclen` and `d_name` in getdents(2).
     const LEN: usize = 16;
     const NAME: usize = 19;
