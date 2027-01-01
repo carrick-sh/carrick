@@ -1604,7 +1604,11 @@ carrick_wire::mistakes! {
     AShareStaysCounted => ["carrick-ladder a_program_has_so_many_operations" says "there is room again"];
     /// A container may have one more, and two CPUs both see that. Each takes it.
     TwoGetTheLastOne => ["carrick-kernel model::lookouts::many::the_last_one_that_it_may_watch" says "so many have got the last one",
-        "carrick-kernel model::lookouts::ships::the_last_one_that_it_may_watch" says "so many have got the last one"];
+        "carrick-kernel model::lookouts::ships::the_last_one_that_it_may_watch" says "so many have got the last one",
+        "carrick-kernel model::threads::many::the_last_place" says "so many have got the last place",
+        "carrick-kernel model::threads::ships::the_last_place" says "so many have got the last place"];
+    /// Each container may have so many threads and processes, and all of them are counted as one.
+    AllContainersCountAsOne => ["carrick-ladder each_container_has_its_own_places" says "no room for Inside"];
     /// A pipe goes with all that's in it, and its container seems to hold that for ever.
     WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "what somebody holds for it",
         "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];

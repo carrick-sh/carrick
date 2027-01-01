@@ -543,6 +543,7 @@ impl KinThread {
         let ready = ready.map_err(|why| match why {
             NoFork::Killed(why) => why,
             NoFork::NoMemory => panic!("no memory for a child"),
+            NoFork::TooMany => unreachable!("there is no limit"),
         })?;
         self.kin.family.with(&mut cx.at, |_, at| {
             let forked = ready.commit(at, |_| Ok::<_, Killed>(()))?;
@@ -561,6 +562,7 @@ impl KinThread {
             Ok(ready) => ready,
             Err(NoFork::Killed(_)) => return assert_eq!(self.how, 0, "nobody has killed it yet"),
             Err(NoFork::NoMemory) => panic!("no memory for a child"),
+            Err(NoFork::TooMany) => unreachable!("there is no limit"),
         };
         kill_if(&mut cx.at.lend(), 1);
         let made = self.kin.family.with(&mut cx.at, |_, at| {
@@ -681,6 +683,7 @@ impl KinThread {
                 None
             }
             Err(NoFork::NoMemory) => Some(got() - before),
+            Err(NoFork::TooMany) => unreachable!("there is no limit"),
             Err(NoFork::Killed(_)) => panic!("nobody kills the parent"),
         }
     }
@@ -709,6 +712,7 @@ impl KinThread {
                     Ok(ready) => Some(ready),
                     Err(NoFork::Killed(_)) => return,
                     Err(NoFork::NoMemory) => panic!("no memory for a child"),
+                    Err(NoFork::TooMany) => unreachable!("there is no limit"),
                 }
             }
             if late {

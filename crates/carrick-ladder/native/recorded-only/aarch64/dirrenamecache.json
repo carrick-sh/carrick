@@ -1,0 +1,46 @@
+{
+  "program": "dirrenamecache",
+  "arch": "aarch64",
+  "program_sha256": "a010ce9e9988c968c665ef731cfc45703aab62997f20316b13acef28e5154a39",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 160,
+  "stdout_sha256": "c4fd4f69bef0b569ca222ffb8c26c9b9ba1dcd94504143bb4bdd372efcb96ffe",
+  "stdout": "old_path_gone=true\nnew_path_same=true\ncontent_followed=true\nold_open_enoent=true\nrecreated_dir_is_empty=true\nrecreated_names=0\nrecreated_dir_itself_exists=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9e4d0a6283f47cb848fa544bfdc01eac7f9228e15056b43cf341cd877479ffde",
+    "noticed": [
+      34,
+      35,
+      38,
+      56,
+      57,
+      61,
+      63,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      25,
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
