@@ -51,7 +51,7 @@ A server and its clients run in one container. They find each other at `127.0.0.
 
 **A close ends no wait by itself.** Linux lets a thread go on that sleeps in `accept`, `recv`, `send` or `connect` while another one closes the number: a client still gets in, bytes still come, and all that the sender had is still sent *(`tcp_sleepers`)*. So a call has the open file for as long as it runs, sleeping or not. The socket goes with the last of them, and that is a number or a call. Until then a listener listens and keeps its port. If a call is the last one, its end is the close, also if the end is a kill. So step 3 of section 6 mustn't sleep there either. The close of the number only takes the number away, and no call has to know whether others are in there. `way_sketch.rs` tries it *(`a_call_has_the_socket_too`)*.
 
-**On Windows a close does end what waits** *(Windows)*. So the core has both: a socket can be told to end its waits, and then each of them comes back with "ended", once. The NT personality says so when the last handle of a socket goes, and Linux never does. A second handle keeps the socket as it is. Those calls leave as if there were nothing for them, and the last one ends the connection in the same way.
+**On Windows a close does end what waits** *(Windows)*. So the core has both: a socket can be told to end its waits, and then each of them comes back with "ended", once. The NT personality says so when the last handle of a socket goes, and Linux never does. A second handle keeps the socket as it is. **What waits at that moment makes it a break:** each call that is sent away says so at its face before it leaves, and the last one ends the connection in the same way *(Windows)*. If a program cancels its calls first, the close is clean. **A program that ends with a socket open breaks it off as well,** also if nothing waits and everything is read *(Windows)*. On Linux that is a close like any other. So whoever lets the last handle go says `breaks_off_when_it_goes` first. Nobody sees that word before the last one has gone, so it needs no hold together with the going.
 
 **An accept makes the socket,** from memory that it took before it looked. Windows wants the end for an accept to be there before the connection *(Windows)*. That is its own object, with an empty place for a `Socket`. The accept fills that place, and if the object is closed before, the accept ends. So the core needs no second kind of accept.
 
@@ -311,7 +311,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 - A receive of 0 bytes takes nothing, and ends when bytes, an end or a break are there. Several may end on the same byte. Pipes have this already, and the trait keeps it.
 - An operation says when it is made whether it wants the bytes before a break, because the break may come long after.
-- The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side only if bytes are unread, or if the personality breaks off.
+- The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side if an operation still waited, if bytes are unread, or if the personality breaks off.
 
 It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *Planted:* an operation that ends with its handle and not with the socket; only the first receive of 0 bytes hears of a byte.
 

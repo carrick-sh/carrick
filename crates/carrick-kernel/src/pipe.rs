@@ -27,7 +27,7 @@
 pub use crate::half::{Begins, End, Moved, NoRoom};
 use crate::{
     AllIdle, Finding,
-    half::{Half, Left, Of, Ring, Shows, Turn, UNTIL_A_PAUSE},
+    half::{Half, Left, Of, Pieces, Ring, Shows, Turn, UNTIL_A_PAUSE},
     lookout::{self, Sight, Times},
 };
 use carrick_arch::Pages;
@@ -59,7 +59,7 @@ impl<S: Sys> Pipes<S> {
         by: &Ref<Tally<S>>,
     ) -> Result<(Reader<S>, Writer<S>), TakeError> {
         let pipe = Pipe {
-            half: Half::new(at, room, by.clone())?,
+            half: Half::new(at, room, Pieces::Whole, by.clone())?,
             readers: Side::new(There::Nothing, Pipe::<S>::readers_go_on),
             writers: Side::new(There::Something, Pipe::<S>::writers_go_on),
             by: by.clone(),
@@ -536,7 +536,7 @@ impl<S: Sys> Writer<S> {
                     return Err(End::NobodyReads);
                 }
                 let before = bytes;
-                let wrote = ring.write(at, me, from, begins, &mut bytes);
+                let wrote = ring.write(at, me, from, (begins, usize::MAX), &mut bytes);
                 #[cfg(carrick_planted)]
                 if wrong!(AWatcherIsBlindAfterAFailedWrite) && wrote.is_err() {
                     let seen = &pipe.readers.seen;

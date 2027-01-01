@@ -203,6 +203,10 @@ impl<S: Sys> Held<S> {
     pub fn nothing(by: Ref<Tally<S>>) -> Held<S> {
         Held { by, here: Pages(0) }
     }
+    /// Whom they count for.
+    pub fn by(&self) -> &Ref<Tally<S>> {
+        &self.by
+    }
     /// So many are here.
     pub fn here(&self) -> Pages {
         self.here
