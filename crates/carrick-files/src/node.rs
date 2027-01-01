@@ -2,8 +2,8 @@
 use crate::{
     Asker, Asks, BadImage, Can, ChangeEnd, Custody, Gives, IfThere, Keeps, Lasts, Link, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
-    OwnerBytes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd, WriteTo,
-    Written,
+    OwnerBytes, SaysTimes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd,
+    WriteTo, Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
@@ -491,12 +491,12 @@ impl<S: Sys> Node<S> {
         until: Until,
     ) -> Result<usize, ReadEnd> {
         if !wrong!(AReadTellsTheHostNothing) {
-            self.ask_its_tree(|tree, which| tree.wanted_soon(at, which, from, to.left()))
+            self.wanted_soon(at, from, to.left())
         }
         self.read_in_a_turn(at, me, from, to, until)
     }
     /// The same for whoever has a file's position, or the turn of another file, which gets these bytes. Others may wait for those, so the host hears
-    /// of nothing.
+    /// of nothing. Whoever can says it [before](Self::wanted_soon).
     ///
     /// Bare: a place in the file, and a count of bytes.
     pub fn read_in_a_turn<H: MayWaitForever>(
@@ -511,6 +511,12 @@ impl<S: Sys> Node<S> {
         crate::later::wait(at, me, crate::later::Op::Read, until)?;
         self.ask_its_tree(|tree, which| tree.read(&mut at.lend(), me, which, from, to, until))
     }
+    /// [`Tree::wanted_soon`], for whoever will [read in a turn](Self::read_in_a_turn).
+    ///
+    /// Bare: a place in the file, and a count of bytes.
+    pub fn wanted_soon(&self, at: &mut At<'_, Top>, from: u64, len: usize) {
+        self.ask_its_tree(|tree, which| tree.wanted_soon(at, which, from, len))
+    }
     /// The same for the kernel's own eyes: the head of a program, and the first line of a script.
     ///
     /// Bare: a place in the file, and bytes that mean something only to the caller.
@@ -524,7 +530,7 @@ impl<S: Sys> Node<S> {
     ) -> Result<usize, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::LookAt, until)?;
-        self.ask_its_tree(|tree, which| tree.wanted_soon(at, which, from, to.len()));
+        self.wanted_soon(at, from, to.len());
         let mut to = Ours { to, done: 0 };
         let at = &mut at.lend();
         let read = self.ask_its_tree(|tree, which| tree.read(at, me, which, from, &mut to, until));
@@ -715,7 +721,7 @@ impl<S: Sys> Node<S> {
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
-        to: WriteTo,
+        to: WriteTo<'_>,
         from: &mut dyn Gives<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
@@ -730,7 +736,7 @@ impl<S: Sys> Node<S> {
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
-        to: (u64, NewTimes),
+        to: (u64, &SaysTimes<'_>),
         until: Until,
         look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {

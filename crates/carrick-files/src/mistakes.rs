@@ -104,6 +104,22 @@ carrick_wire::mistakes! {
     AWriteLeavesTheTimes => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
     /// The times come when a write is over. So somebody who looks at a long one sees a file that grows and that nobody has written to.
     TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// A write, or a cut, asks the clock and waits for the file's turn then. Whoever was faster has a later time, and the file's goes backwards.
+    TheTimeIsFromBeforeTheTurn => ["carrick-ladder bytes::whoever_is_later_brings_a_later_time" says "the time of whoever came last"];
+    /// A file gets longer than whoever writes to it may make it.
+    AWriteForgetsItsEnd => ["carrick-ladder bytes::what_cant_be_written" says "up to the end that it may have"];
+    /// A limit that isn't a whole number of pages gives less than somebody asked for.
+    ALimitIsRoundedDown => ["carrick-ladder bytes::a_limit_ends_with_a_page" says "more than one page"];
+    /// `statfs` doesn't count what the files of other trees have taken.
+    OtherFilesTakeNothing => ["carrick-ladder bytes::what_others_have_isnt_free" says "the other tree has all that files may have"];
+    /// `statfs` doesn't count what programs have taken.
+    OtherMemoryTakesNothing => ["carrick-ladder bytes::what_others_have_isnt_free" says "nobody has more than a few pages"];
+    /// Whoever asks before a change hears that no program has the file mapped, and one has.
+    ALookSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look sees"];
+    /// The same for whoever makes it shorter.
+    ACutSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look at a cut sees"];
+    /// The host brings what lies behind a file in its image, and nobody has asked for it.
+    AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// A link in a tree in memory says that it's empty.

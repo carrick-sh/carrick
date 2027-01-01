@@ -4,8 +4,8 @@ use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Gives, Held,
     Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
     Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes,
-    SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteAt,
-    WriteEnd, WriteTo, Written,
+    SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose,
+    WriteAt, WriteEnd, WriteTo, Written,
     names::{
         Aim, Another, Begins, Called, Few, File, FileNr, Files, Full, Inside, Lists, Moves,
         NO_ENTRY, Names, Opened, Shares, Was, Way,
@@ -17,7 +17,7 @@ use carrick_mem::{
     Bytes, CutEnd, Maps, MemObject, Piece, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally,
     TreeRoom, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, Level, MayAllocate, PagesL, PositionL, SizeL, Until};
+use carrick_sync::{At, Current, Drain, Level, MayAllocate, PagesL, PositionL, SizeL, Top, Until};
 use carrick_wire::{Racy, image::LONGEST_TARGET, must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
@@ -199,7 +199,12 @@ pub struct Limits {
 ///
 /// Bare: a count of bytes.
 fn pages_for(bytes: u64) -> Pages {
-    Pages(usize::try_from(bytes.div_ceil(PAGE as u64)).unwrap_or(usize::MAX))
+    let pages = if wrong!(ALimitIsRoundedDown) {
+        bytes.checked_div(PAGE as u64).unwrap_or_default()
+    } else {
+        bytes.div_ceil(PAGE as u64)
+    };
+    Pages(usize::try_from(pages).unwrap_or(usize::MAX))
 }
 /// What a tree begins with.
 pub struct NewTree<S: Sys> {
@@ -470,7 +475,13 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         let files_may = TreeRoom::<S>::of_all().0;
         let all = files_may.saturating_sub(TreeRoom::<S>::taken_of_all().0);
         let machine = S::memory().frames.free(&mut at.lend()).0;
-        let free = own.min(all).min(machine);
+        let mut free = own;
+        if !wrong!(OtherFilesTakeNothing) {
+            free = free.min(all)
+        }
+        if !wrong!(OtherMemoryTakesNothing) {
+            free = free.min(machine)
+        }
         Ok(TreeSize {
             bytes: bytes(taken),
             files,
@@ -584,6 +595,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             Inside::Bytes(_) | Inside::Nothing => Err(FileEnd::OtherKind),
         }
     }
+    /// All of it is there.
+    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(
         &self,
         at: &mut At<'_, SizeL>,
@@ -734,7 +747,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
         of: &Which,
-        to: WriteTo,
+        to: WriteTo<'_>,
         from: &mut dyn Gives<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
@@ -743,10 +756,18 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             WriteAt::Place(place) => carrick_mem::WriteAt::Place(place),
             WriteAt::End => carrick_mem::WriteAt::End,
         };
-        let to_write = (place, to.most, from.left());
+        let most = if wrong!(AWriteForgetsItsEnd) {
+            u64::MAX
+        } else {
+            to.most
+        };
+        let to_write = (place, most, from.left());
         // Also if nothing gets in, for lack of room or of a program's memory: Linux sets them first.
         let (late, never) = (wrong!(TheTimesComeAtTheEnd), wrong!(AWriteLeavesTheTimes));
-        let stamps = |at: &mut At<'_, SizeL>| file::<S>(of).stamps(at, to.times);
+        let early = wrong!(TheTimeIsFromBeforeTheTurn).then(to.times);
+        let stamps = |at: &mut At<'_, SizeL>| {
+            file::<S>(of).stamps(at, early.unwrap_or_else(to.times));
+        };
         let begins = &mut |at: &mut At<'_, SizeL>| {
             if !late && !never {
                 stamps(at)
@@ -774,18 +795,19 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
         of: &Which,
-        (to, times): (u64, NewTimes),
+        (to, times): (u64, &SaysTimes<'_>),
         until: Until,
         look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {
         let looks = |at: &mut At<'_, PagesL>, carrick_mem::Cut { from, to, mapped }| {
             let mapped = match mapped {
-                Maps::Somebody => Mapped::Yes,
-                Maps::Nobody => Mapped::No,
+                Maps::Somebody if !wrong!(ACutSeesNoMapping) => Mapped::Yes,
+                Maps::Somebody | Maps::Nobody => Mapped::No,
             };
             look(at, SeenCut { from, to, mapped })
         };
-        let stamps = |at: &mut At<'_, SizeL>| file::<S>(of).stamps(at, times);
+        let early = wrong!(TheTimeIsFromBeforeTheTurn).then(times);
+        let stamps = |at: &mut At<'_, SizeL>| file::<S>(of).stamps(at, early.unwrap_or_else(times));
         let cut = data::<S>(of)?.cut(at, by.me, to, until, looks, stamps);
         cut.map_err(|why| match why {
             CutEnd::Refused(why) => why.into(),

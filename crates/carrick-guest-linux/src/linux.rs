@@ -604,19 +604,21 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             Status::try_from(end).ok(),
             "no Linux process ends like that",
         );
-        // Before anybody hears of the end, who may want the place at once. On Linux a child counts for as long as nobody has waited for it, and here
-        // it doesn't yet: that wants the place beside what is left of the child.
-        drop(last.place());
+        // It counts for as long as nobody has waited for it: what is left of it keeps the place.
+        let mut place = last.place();
+        if wrong!(AnEndedChildHasNoPlace) {
+            place = None
+        }
         let member = &self.family.member;
         let somebody_hears = member.has_a_parent(&mut last.at());
         // Before its files are closed, or somebody could hear of that and still find the list.
         member.about.has_ended(&mut last.at());
         // It may have had very many children, and they go a few at a time.
-        let leaves = |last: &mut LastOut<'_, S>| {
+        let mut leaves = |last: &mut LastOut<'_, S>| {
             let its = last.spent();
             member.has_used(&mut last.at(), its);
             S::after_the_last_count();
-            while !member.leaves(&mut last.at(), how) {
+            while !member.leaves_with(&mut last.at(), how, &mut place) {
                 if !wrong!(AParentsEndNeverPauses) {
                     last.pauses()
                 }
