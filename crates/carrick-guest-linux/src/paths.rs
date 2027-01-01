@@ -20,7 +20,7 @@ pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo, Umask};
 use carrick_mem::{Array, Bytes, NoMemory, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{must, stop, wrong};
+use carrick_wire::{check, must, stop, wrong};
 use core::{ffi::CStr, mem::replace};
 
 /// The path that a program gave: 1 to 4095 bytes, and then its zero.
@@ -108,6 +108,8 @@ pub(crate) struct Found<S: Sys> {
     pub(crate) there: Option<There<S>>,
     /// Whether the target mount permits writes.
     pub(crate) writable: Writable,
+    /// Whether files can be made in the last folder.
+    pub(crate) makes_files: bool,
     /// A folder, if it ended with a slash, or a link at its end did.
     pub(crate) wants: Wants,
 }
@@ -178,8 +180,8 @@ pub(crate) fn find<S: Sys>(
     last: Last,
 ) -> Result<Found<S>, Early> {
     let location = begin(cx, me, to, path)?;
-    let mounts = me.process.paths.mounts();
-    let found = walk(&mut Steps::new(cx, me), mounts, location, path, last);
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    let found = walk(&mut Steps::new(cx, me), &mounts, location, path, last);
     found.map_err(|why| walk_end(cx, me, why))
 }
 /// The same for whoever wants [what is there](Found::there).
@@ -438,6 +440,7 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
         };
         Ok(Found {
             writable: self.mounts.writable(&self.here.place),
+            makes_files: self.here.place.makes_files(),
             wants: self.wants,
             there: there.then_some(self.here),
         })
@@ -705,6 +708,8 @@ impl<S: Sys> Clone for Location<S> {
 /// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
 pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
 struct Now<S: Sys> {
+    /// The container's table, which never changes. `None` until the [first thread has made it](crate::mounting), before its program begins.
+    mounts: Option<Ref<Mounts<S>>>,
     location: Location<S>,
     mask: Umask,
 }
@@ -725,24 +730,29 @@ pub(crate) enum Stands {
 }
 /// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
-    mounts: Ref<Mounts<S>>,
     stand: Ref<Stand<S>>,
 }
 impl<S: Sys> OfProcess<S> {
-    /// In the root of the mount table, with the usual umask.
+    /// In the root, with the usual umask. Nothing is mounted yet, and until [`sees`](OfProcess::sees) nobody may ask for a mount.
     pub(crate) fn new(
         at: &mut At<'_, Top>,
         pool: &'static Pool<Stand<S>>,
-        mounts: Ref<Mounts<S>>,
+        root: Place<S>,
     ) -> Result<OfProcess<S>, TakeError> {
-        let root = mounts.root();
         let folder = root.clone();
         let now = Now {
+            mounts: None,
             location: Location { root, folder },
             mask: Umask::USUAL,
         };
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
-        Ok(OfProcess { mounts, stand })
+        Ok(OfProcess { stand })
+    }
+    /// From now on these are its mounts. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
+    /// finished.
+    pub(crate) fn sees<H: Level>(&self, at: &mut At<'_, H>, mounts: Ref<Mounts<S>>) {
+        let before = (self.stand.0).with(at, |now, _| now.mounts.replace(mounts));
+        check(before.is_none(), "a container's mounts never change")
     }
     /// For a child: fork(2) and clone(2). It has the mount table with its parent.
     pub(crate) fn copy(
@@ -751,12 +761,12 @@ impl<S: Sys> OfProcess<S> {
         pool: &'static Pool<Stand<S>>,
         stands: Stands,
     ) -> Result<OfProcess<S>, TakeError> {
-        let mounts = self.mounts.clone();
         let stand = match stands {
             Stands::WithItsParent if !wrong!(CloneFsIsForgotten) => self.stand.clone(),
             Stands::ByItself if wrong!(EveryChildStandsWithItsParent) => self.stand.clone(),
             Stands::WithItsParent | Stands::ByItself => {
                 let mut now = self.stand.0.with(at, |now, _| Now {
+                    mounts: now.mounts.clone(),
                     location: now.location.clone(),
                     mask: now.mask,
                 });
@@ -766,10 +776,11 @@ impl<S: Sys> OfProcess<S> {
                 Ref::new(at, pool, Stand(Locked::new(now)))?
             }
         };
-        Ok(OfProcess { mounts, stand })
+        Ok(OfProcess { stand })
     }
-    pub(crate) fn mounts(&self) -> &Mounts<S> {
-        &self.mounts
+    pub(crate) fn mounts<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Mounts<S>> {
+        let mounts = (self.stand.0).with(at, |now, _| now.mounts.clone());
+        must(mounts, "the first thread has made the table")
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
     pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {

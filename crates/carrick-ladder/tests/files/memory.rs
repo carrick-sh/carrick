@@ -18,7 +18,10 @@ use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
-const NO_LIMIT: Limits = Limits { files: None };
+const NO_LIMIT: Limits = Limits {
+    files: None,
+    bytes: None,
+};
 fn name(name: &[u8]) -> Name<'_> {
     Name::new(name).expect("a name")
 }
@@ -460,7 +463,14 @@ fn a_list_ends_where_the_folder_ended() {
 #[test]
 fn a_tree_has_no_more_files_than_it_may() {
     in_the_kernel("memory::a_tree_has_no_more_files_than_it_may", |cx| {
-        let root = grows(cx, Limits { files: Some(2) }).expect("there is memory");
+        let root = grows(
+            cx,
+            Limits {
+                files: Some(2),
+                ..NO_LIMIT
+            },
+        )
+        .expect("there is memory");
         let (one, _two) = (cx.file(&root, "one"), cx.folder(&root, "two"));
         cx.settles();
         let full = cx.makes(&root, "three", NewKind::File);
@@ -486,6 +496,25 @@ fn a_tree_has_no_more_files_than_it_may() {
         drop((one, full));
         cx.settles();
         cx.file(&root, "three");
+    })
+}
+
+/// How much fits goes by the limit, and by how much the machine still has.
+#[test]
+fn a_limit_is_no_more_than_there_is() {
+    in_the_kernel("memory::a_limit_is_no_more_than_there_is", |cx| {
+        const SMALL: u64 = 1 << 16;
+        const HUGE: u64 = 1 << 40;
+        let [all, small, huge] = [None, Some(SMALL), Some(HUGE)].map(|bytes| {
+            let root = grows(cx, Limits { bytes, ..NO_LIMIT });
+            let root = root.expect("there is memory");
+            let by = Asker::nobody(cx.me);
+            let size = root.whole_tree(cx.at, &by, Until::default());
+            size.expect("it's there").free
+        });
+        assert!((SMALL..HUGE).contains(&all), "all memory: {all}");
+        assert_eq!(small, SMALL, "a small limit");
+        assert!(huge <= all, "a limit behind all memory: {huge} of {all}");
     })
 }
 

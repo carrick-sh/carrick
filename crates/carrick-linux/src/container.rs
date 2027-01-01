@@ -1,7 +1,10 @@
 //! What to run in an image.
-use crate::Image;
+use crate::{
+    Image,
+    mounts::{BadMount, Memory, Mount, in_order},
+};
 use carrick::LaunchSpec;
-use carrick_linux_abi::{Features, First, HOST_NAME, LINUX, Payload};
+use carrick_linux_abi::{Features, First, HOST_NAME, LINUX, MountAt, MountList, Payload};
 use carrick_wire::wrong;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -66,6 +69,8 @@ pub struct Container {
     /// What it and all its children have of Linux. If one is off, they see a Linux that was built without it, and none of them
     /// can switch it on again.
     pub features: Features,
+    /// What lies over the image: [`mount`](Container::mount) adds one. In whatever order they are here, `/a` never covers `/a/b`.
+    pub mounts: Vec<Mount>,
 }
 impl Container {
     /// As the image itself wants to be started, with all of Linux that carrick has. An image that says nothing about it has
@@ -79,6 +84,7 @@ impl Container {
             folder: settings.folder.clone(),
             user: settings.user.clone(),
             features: Features::default(),
+            mounts: Vec::new(),
             image,
         }
     }
@@ -96,6 +102,29 @@ impl Container {
             args,
             ..self
         }
+    }
+    /// An empty tree in memory lies at this path when the program starts, and covers what the image has there.
+    ///
+    /// The folder has to be in the image, or else the launch ends with [`StartError::BadMount`](carrick::StartError::BadMount). In another mount
+    /// it's made, and belongs to root. The tree's own root belongs to root too, and gets the rights that the folder has.
+    ///
+    /// **No program can make a file there yet.**
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use carrick_linux::{Container, Image, Memory, Size};
+    ///
+    /// let build = Container::new(Image::pack("rootfs")?)
+    ///     .mount("/tmp", Memory::with_limit(Size::mib(64)?))
+    ///     .mount("/work", Memory::without_limit().may_run());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn mount(mut self, path: impl Into<Vec<u8>>, tree: Memory) -> Container {
+        let path = path.into();
+        self.mounts.push(Mount { path, tree });
+        self
     }
     /// Root runs it, whoever the image names. That gives the program more rights in its container than the image's author
     /// had in mind.
@@ -128,10 +157,17 @@ impl Container {
         args.extend(self.args);
         let (args, env) = (all_text(args)?, all_text(environment(self.env))?);
         let path = args.first().ok_or(BadContainer::NoCommand)?;
+        let placed = in_order(&self.mounts).map_err(|(mount, why)| BadContainer::Mount {
+            path: mount.path.clone(),
+            why,
+        })?;
+        let told: Vec<MountAt<'_>> = placed.iter().map(|one| one.told()).collect();
+        let mut room = vec![0; MountList::len(&told).ok_or(BadContainer::TooLong)?];
         let first = First {
             path,
             folder: &text(folder)?,
             features: self.features,
+            mounts: MountList::write(&told, &mut room).ok_or(BadContainer::TooLong)?,
         };
         let args = match wrong!(OnlyItsNameGoesAlong) {
             false => &args,
@@ -220,6 +256,13 @@ pub enum BadContainer {
     User(Vec<u8>),
     /// There are 2³² arguments or more, or as many variables.
     TooLong,
+    /// Nothing can be mounted there.
+    Mount {
+        /// As you gave it.
+        path: Vec<u8>,
+        /// What is wrong with it.
+        why: BadMount,
+    },
 }
 impl fmt::Display for BadContainer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -246,6 +289,11 @@ impl fmt::Display for BadContainer {
                 user.escape_ascii()
             ),
             BadContainer::TooLong => f.write_str("there are too many arguments or variables"),
+            BadContainer::Mount { path, why } => write!(
+                f,
+                "nothing can be mounted at \"{}\": {why}",
+                path.escape_ascii()
+            ),
         }
     }
 }
@@ -263,9 +311,13 @@ fn payload(first: &First<'_>, args: &[CString], env: &[CString]) -> Option<Vec<u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Packer, without};
-    use carrick_linux_abi::Feature;
-    use std::sync::Arc;
+    use crate::{
+        Packer,
+        mounts::{BadSize, Size},
+        without,
+    };
+    use carrick_linux_abi::{Feature, Programs, TreeLimit};
+    use std::{num::NonZeroU64, sync::Arc};
 
     fn empty() -> Image {
         Image::of(Packer::new()).expect("an image with nothing in it")
@@ -282,6 +334,7 @@ mod tests {
             path: args[0],
             folder,
             features,
+            mounts: MountList::default(),
         };
         let mut wanted = vec![0; Payload::len(&first, args, env).expect("it's short")];
         Payload::write(&first, args, env, &mut wanted).expect("room");
@@ -454,5 +507,93 @@ mod tests {
             zero.to_string(),
             r#"no program can get "a\x00b", because of the zero in it"#
         );
+    }
+    /// In which order the kernel gets them, and with what.
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn mounts_go_along_and_the_outer_one_first() {
+        let small = Memory::with_limit(Size::mib(1).expect("more than 0"));
+        let one = Container::new(empty())
+            .command(["sh"])
+            .mount("/a//b/./c/", small)
+            .mount("/a", Memory::without_limit().may_run())
+            .mount("/z/y", small);
+        let launch = one.launch().expect("a command");
+        let payload = Payload::read(&launch.payload).expect("a payload");
+        let all: Vec<_> = payload.first().mounts.iter().collect();
+        let limit = NonZeroU64::new(1 << 20).map(TreeLimit);
+        let of = |path, limit, programs| MountAt {
+            path,
+            limit,
+            programs,
+        };
+        assert_eq!(
+            all,
+            [
+                of(c"/a", None, Programs::MayRun),
+                of(c"/z/y", limit, Programs::NeverRun),
+                of(c"/a/b/c", limit, Programs::NeverRun),
+            ],
+            "the outer one comes first"
+        );
+    }
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_place_that_no_mount_can_have_is_named() {
+        let any = Memory::without_limit();
+        let refused = |paths: &[&str]| {
+            let all = paths
+                .iter()
+                .fold(Container::new(empty()).command(["sh"]), |one, path| {
+                    one.mount(*path, any)
+                });
+            match all.launch().map(drop) {
+                Err(BadContainer::Mount { path, why }) => {
+                    assert_eq!(&path, paths[paths.len() - 1].as_bytes());
+                    why
+                }
+                other => panic!("nobody says what is wrong with {paths:?}: {other:?}"),
+            }
+        };
+        assert_eq!(refused(&["work"]), BadMount::NotAbsolute);
+        assert_eq!(refused(&[""]), BadMount::NotAbsolute);
+        assert_eq!(refused(&["/a/../b"]), BadMount::HasDots);
+        assert_eq!(refused(&["/a\0b"]), BadMount::HasZero);
+        for reserved in ["/", "//.", "/proc", "/proc/1", "/dev", "/dev/"] {
+            assert_eq!(refused(&[reserved]), BadMount::Reserved, "{reserved}");
+        }
+        assert_eq!(refused(&["/a", "/b", "//a/."]), BadMount::Twice);
+        let name = "x".repeat(4095);
+        assert_eq!(refused(&[&format!("/{name}")]), BadMount::TooLong);
+        let many: Vec<String> = (0..61).map(|n| format!("/{n}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert_eq!(refused(&many), BadMount::TooMany);
+
+        let fine = ["/dev/shm", "/devices", "/process", &name[..4094]];
+        let fine = fine.map(|path| {
+            if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            }
+        });
+        let all = (fine.iter()).fold(Container::new(empty()).command(["sh"]), |one, path| {
+            one.mount(path.as_str(), any)
+        });
+        all.launch().expect("none of them is anybody's");
+        let why = BadContainer::Mount {
+            path: b"/\xff".into(),
+            why: BadMount::Reserved,
+        };
+        assert_eq!(
+            why.to_string(),
+            r#"nothing can be mounted at "/\xff": that place belongs to the container itself"#
+        );
+    }
+    #[test]
+    fn a_limit_is_never_nothing() {
+        assert_eq!((Size::bytes(0), Size::mib(0)), (Err(BadSize), Err(BadSize)));
+        assert_eq!(Size::mib(1 << 44), Err(BadSize), "it would be 0 again");
+        assert_eq!(Size::mib(1), Size::bytes(1 << 20));
     }
 }
