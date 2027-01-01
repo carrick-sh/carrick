@@ -1030,7 +1030,7 @@ fn writes(
 ) -> Result<(), FileEnd> {
     use carrick_files::{
         Change, ChangeEnd, IfThere, New, NewKind, NewTimes, Seen, SeenCut, SeenMove, Stamps,
-        SyncLevel, Target, WriteAt, WriteEnd, later::Op,
+        SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
     };
     let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
     let (stamps, times) = (Stamps::default(), NewTimes::default());
@@ -1061,7 +1061,17 @@ fn writes(
         Op::Change => file.change(at, by, Change::default(), until, look),
         Op::Write => {
             let mut from = Transfer::new(space, range(0, 0));
-            let written = file.write(at, by, (WriteAt::End, times), &mut from, until);
+            let written = file.write(
+                at,
+                by,
+                WriteTo {
+                    at: WriteAt::End,
+                    most: u64::MAX,
+                    times,
+                },
+                &mut from,
+                until,
+            );
             written.map(drop).map_err(|why| match why {
                 WriteEnd::Change(why) => why,
                 WriteEnd::Memory(why) => panic!("nothing is copied: {why:?}"),

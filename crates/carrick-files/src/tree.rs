@@ -12,8 +12,8 @@ use crate::{
     TreeSize, WallTime,
 };
 use carrick_mem::{AccessError, Array, Bytes, MemObject, Ref, Sys, TakeError, Transfer, UserRange};
-use carrick_sync::{At, Current, Drain, PagesL, PositionL, Top, TreeL, Until};
-use carrick_wire::{Racy, stop};
+use carrick_sync::{At, Current, Drain, PagesL, PositionL, SizeL, Top, TreeL, Until};
+use carrick_wire::{Racy, stop, wrong};
 use core::{any::Any, ops::ControlFlow};
 
 /// What a tree has of one file for as long as somebody uses it, also when its last name has gone. A tree in memory has its record of the file
@@ -47,6 +47,7 @@ impl Which {
     pub fn same(&self, other: &Which) -> bool {
         match (self, other) {
             (Which::Key(one), Which::Key(other)) => one == other,
+            (Which::Held(one, _), Which::Held(other, _)) if wrong!(EachNameIsAFile) => one == other,
             (Which::Held(_, one), Which::Held(_, other)) => {
                 core::ptr::addr_eq(&raw const **one, &raw const **other)
             }
@@ -200,7 +201,14 @@ pub struct SeenMove<'a> {
     /// What gets the name.
     pub node: SeenNode<'a>,
     /// What has it now.
-    pub there: Option<SeenNode<'a>>,
+    pub there: Option<SeenThere<'a>>,
+}
+/// What has the new name already.
+pub enum SeenThere<'a> {
+    Another(SeenNode<'a>),
+    /// The very file that gets the name, by this entry. What there is to know of it is said already. It's the same entry if the name stays as it is,
+    /// and then a move that may go on changes nothing.
+    ItIsTheSame(EntryNr),
 }
 /// The same for [`Tree::cut`].
 #[derive(Clone, Copy, Debug)]
@@ -217,6 +225,9 @@ pub struct SeenCut {
 pub struct Refused;
 /// **A personality looks, in the very hold that makes the change.** It may refuse. It takes no memory and waits for nobody. It may take short locks
 /// behind [`TreeL`], and look something up, but it walks along nothing. A tree asks it once at most, and only when nothing else is in the way.
+///
+/// **But a look comes before [`ChangeEnd::NotEmpty`].** It sees whether there are names in the folder, and can say no with a word of its own: Linux
+/// tells an `unlink` of a full folder from an `rmdir`. If it allows it, the tree still says no.
 pub type Look<'a> = dyn FnMut(&mut At<'_, TreeL>, Seen<'_>) -> Result<(), Refused> + 'a;
 /// As [`Look`].
 pub type LookAtMove<'a> = dyn FnMut(&mut At<'_, TreeL>, SeenMove<'_>) -> Result<(), Refused> + 'a;
@@ -228,10 +239,13 @@ pub type LookAtCut<'a> = dyn FnMut(&mut At<'_, PagesL>, SeenCut) -> Result<(), R
 pub enum What<'a> {
     Name(&'a Which, Name<'a>),
     /// **The entry by which it was opened,** wherever it has gone since. If that has been removed, it's [`ChangeEnd::Missing`], also if the file
-    /// has other names.
+    /// has other names. A root has no entry. So nobody can remove it or give it a name, and that's `Missing` too, but [`Tree::ask`] works.
     Opened(&'a Which),
 }
 /// Which times change with something, and to what. Only whoever asks for the change knows.
+///
+/// A file's length may change in a hold of its own. So for a moment somebody may see the new length with the old times, but never once the change is
+/// over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NewTimes {
     pub made: Option<WallTime>,
@@ -320,6 +334,27 @@ pub enum WriteAt {
     /// Wherever that is by then. It's found and written under one turn, so two who write there never write over each other.
     End,
 }
+/// Where bytes go, and what goes with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteTo {
+    pub at: WriteAt,
+    /// How long the file may get by this: no byte goes behind it. Only the tree knows where the end is by then. If not one byte has room before it,
+    /// that's [`ChangeEnd::TooLarge`].
+    ///
+    /// Bare: a file's length in bytes.
+    pub most: u64,
+    pub times: NewTimes,
+}
+/// What is in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// Behind the last byte. Whoever wrote at the end goes on from there.
+    ///
+    /// Bare: a place in the file.
+    pub end: u64,
+    /// Bare: a count of bytes.
+    pub count: usize,
+}
 /// How much of a file has to be where its tree is kept, and not only in memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncLevel {
@@ -350,6 +385,8 @@ pub enum ChangeEnd {
     NotThisKind,
     /// The tree is as large as it may be.
     NoRoom,
+    /// It would be longer than whoever asks may make it: [`WriteTo::most`].
+    TooLarge,
     Refused(Refused),
 }
 impl From<FileEnd> for ChangeEnd {
@@ -390,6 +427,13 @@ pub trait Takes<S: Sys> {
         me: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError>;
+    /// The same for bytes that a program may change meanwhile, because it has that page of the file mapped.
+    fn takes_racy(
+        &mut self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        bytes: &Racy<'_>,
+    ) -> Result<(), AccessError>;
 }
 impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
     fn left(&self) -> usize {
@@ -403,15 +447,24 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
     ) -> Result<(), AccessError> {
         self.put_bytes(at, me, bytes)
     }
+    fn takes_racy(
+        &mut self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        bytes: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        self.put(at, me, bytes)
+    }
 }
 /// Where they come from.
 pub trait Gives<S: Sys> {
     /// Bare: a count of bytes.
     fn left(&self) -> usize;
-    /// Fills all of `to`. What was there before a fault stays.
+    /// Fills all of `to`. If that fails, [`left`](Self::left) has gone down by as much as did come, and those bytes are at the front of `to`. A tree
+    /// asks for them in its turn at [`SizeL`], so nobody else changes the file meanwhile.
     fn gives(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError>;
@@ -422,7 +475,7 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Gives<S> for Transfer<'_, S, L> {
     }
     fn gives(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
@@ -554,7 +607,15 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         Err(FileEnd::OtherKind)
     }
 
-    // Writing.
+    // Writing. Whoever asks hears the first of these that is so, in this order:
+    //
+    // 1. This tree can't be written, or the two are in different trees.
+    // 2. A wait has ended, there is no memory, or the tree has no room. All that a change needs is there before its hold.
+    // 3. In the hold: the folder is none or has gone, the tree can't have this kind, the name is missing or taken, a folder would go into itself.
+    // 4. What the look says.
+    // 5. There are names in the folder that should go.
+    //
+    // So nothing but the last can come after a look that has said yes. A look that sees names there and still says yes leaves no mark.
     /// Makes something new in a folder. **If the name isn't free, the look sees what has it, and that is opened,** all in one step.
     fn make(
         &self,
@@ -590,10 +651,12 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
-    /// The same at a drain point, for whoever takes away a name as a program ends. It never waits. [`Can::removes_now`] says whether it works.
+    /// The same at a drain point, for whoever takes away a name as a program ends. It never waits. [`Can::removes_now`] says whether it works. Nobody
+    /// runs there, so it says itself [whose](Asker::whose) bytes the look sees.
     fn remove_now(
         &self,
         _at: &mut At<'_, Drain>,
+        _whose: Whose,
         _what: What<'_>,
         _stamps: Stamps,
         _look: &mut Look<'_>,
@@ -635,19 +698,23 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     /// Writes what `from` has, one after the other, and says how much is in. That is less only if something came in the way, and an error only if
     /// nothing is in.
     ///
-    /// Bare: a count of bytes.
+    /// **All that a program writes with one call is one call here,** however long. Otherwise what somebody else writes at the end could come in
+    /// between. Between two pages a tree stops for a kill by itself.
     fn write(
         &self,
         _at: &mut At<'_, Top>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        (_to, _times): (WriteAt, NewTimes),
+        _to: WriteTo,
         _from: &mut dyn Gives<S>,
         _until: Until,
-    ) -> Result<usize, WriteEnd> {
+    ) -> Result<Written, WriteEnd> {
         Err(ChangeEnd::ReadOnly.into())
     }
     /// Makes a file so long, shorter or longer. Afterwards nobody sees a byte behind the end, in no mapping either.
+    ///
+    /// This look sees no notes, because it takes no lock. A personality that has to know one marks the file with [`Self::ask`] before, and takes the
+    /// mark away after.
     ///
     /// Bare: a file's length in bytes.
     fn cut(

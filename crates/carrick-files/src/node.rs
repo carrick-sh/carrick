@@ -2,7 +2,7 @@
 use crate::{
     Asker, Asks, BadImage, Can, Change, ChangeEnd, Custody, IfThere, Lasts, Link, Look, LookAtCut,
     LookAtMove, Made, Move, Name, New, NewTimes, OwnerBytes, Stamps, SyncLevel, Takes, Tree,
-    WallTime, What, Which, WriteAt, WriteEnd,
+    WallTime, What, Which, Whose, WriteEnd, WriteTo, Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
@@ -10,7 +10,7 @@ use carrick_mem::{
     UserRange,
 };
 use carrick_sync::{At, Current, Drain, Ended, MayWaitForever, PositionL, Top, Until};
-use carrick_wire::{image::NodeNr, must, stop, wrong};
+use carrick_wire::{Racy, image::NodeNr, must, stop, wrong};
 use core::ops::ControlFlow;
 
 /// A tree, and which one of it. An image is a small value and stays for as long as the machine, so nobody counts who uses it. All other trees are
@@ -88,6 +88,15 @@ impl Times {
             read: time,
             written: time,
             changed: time,
+        }
+    }
+    /// Those that have moved are the new ones.
+    pub fn with(self, new: NewTimes) -> Times {
+        Times {
+            made: new.made.unwrap_or(self.made),
+            read: new.read.unwrap_or(self.read),
+            written: new.written.unwrap_or(self.written),
+            changed: new.changed.unwrap_or(self.changed),
         }
     }
 }
@@ -461,7 +470,14 @@ impl<S: Sys> Node<S> {
             return Err(ChangeEnd::OtherTree);
         }
         self.ask_its_tree(|tree, which| {
-            (to.folder).ask_its_tree(|_, folder| ask(tree, which, folder, &to))
+            (to.folder).ask_its_tree(|_, folder| {
+                let folder = if wrong!(AFileIsItsOwnFolder) {
+                    which
+                } else {
+                    folder
+                };
+                ask(tree, which, folder, &to)
+            })
         })
     }
     /// [`Tree::make`] in this folder.
@@ -511,11 +527,11 @@ impl<S: Sys> Node<S> {
     pub fn remove_now(
         &self,
         at: &mut At<'_, Drain>,
-        name: Option<Name<'_>>,
-        stamps: Stamps,
+        whose: Whose,
+        (name, stamps): (Option<Name<'_>>, Stamps),
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
-        self.ask_its_tree(|tree, which| tree.remove_now(at, what(which, name), stamps, look))
+        self.ask_its_tree(|tree, which| tree.remove_now(at, whose, what(which, name), stamps, look))
     }
     /// [`Tree::rename`] of this name in this folder, or of the entry by which this was opened.
     pub fn rename<H: MayWaitForever>(
@@ -576,16 +592,14 @@ impl<S: Sys> Node<S> {
         self.ask_its_tree(|tree, which| tree.change(at, by, which, change, until, look))
     }
     /// [`Tree::write`].
-    ///
-    /// Bare: a count of bytes.
     pub fn write<L: Iterator<Item = UserRange>>(
         &self,
         at: &mut At<'_, Top>,
         by: &Asker<'_, S>,
-        to: (WriteAt, NewTimes),
+        to: WriteTo,
         from: &mut Transfer<'_, S, L>,
         until: Until,
-    ) -> Result<usize, WriteEnd> {
+    ) -> Result<Written, WriteEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Write, until).map_err(ChangeEnd::File)?;
         self.ask_its_tree(|tree, which| tree.write(at, by, which, to, from, until))
@@ -652,6 +666,21 @@ impl<S: Sys> Takes<S> for Ours<'_> {
         let end = self.done.saturating_add(bytes.len());
         let to = self.to.get_mut(self.done..end);
         must(to, "a tree gives no more than was asked for").copy_from_slice(bytes);
+        self.done = end;
+        Ok(())
+    }
+    fn takes_racy(
+        &mut self,
+        _: &mut At<'_, Top>,
+        _: &Current<'_, S>,
+        bytes: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        let end = self.done.saturating_add(bytes.len());
+        let to = must(
+            self.to.get_mut(self.done..end),
+            "a tree gives no more than was asked for",
+        );
+        bytes.move_to(&Racy::of(to));
         self.done = end;
         Ok(())
     }

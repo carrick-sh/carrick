@@ -1,21 +1,26 @@
 //! A small tree that can be written, for what [`Tree`] promises to a personality: the look, its notes, the number of an entry, and a file that
 //! lives until its last user has gone. The tree in memory is another one, and comes with its own tests.
-use super::{at as path, in_the_kernel, packed, root_of};
+use super::{WRITE, at as path, in_the_kernel, packed, range, root_of};
+use carrick_arch::{PAGE, Pages, UserVa, VaRange};
 use carrick_files::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, EntryNr, FileEnd, FileId, HasNames,
-    Held, IfThere, Key, Kind, Lasts, ListedEnd, Look, LookAtMove, Made, Makes, Mapped, Mark, Move,
-    Name, New, NewKind, Node, Note, Notes, OwnerBytes, ReadEnd, Refused, Removes, RowNr, Seen,
-    SeenMove, SeenNode, Stamps, Takes, Target, Times, Tree, TreeId, TreeSize, WallTime, What,
-    Which, Whose,
+    Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, EntryNr, FileEnd, FileId,
+    Gives, HasNames, Held, IfThere, Key, Kind, Lasts, Link, ListedEnd, Look, LookAtCut, LookAtMove,
+    Made, Makes, Mapped, Mark, Move, Name, New, NewKind, NewTimes, Node, Note, Notes, OwnerBytes,
+    ReadEnd, Refused, Removes, RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps,
+    SyncLevel, Takes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt,
+    WriteEnd, WriteTo, Written,
 };
-use carrick_ladder::{fake_cpu::Fake, one_each::own_errands};
-use carrick_mem::{Bytes, MemObject, Pool, Pooled, Ref, as_dyn};
-use carrick_sync::{At, Current, Drain, Law, Level, Locked, PositionL, Top, TreeL, Until};
+use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
+use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
+use carrick_sync::{
+    At, Current, Drain, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
+};
+use carrick_wire::Racy;
 use std::{
     any::Any,
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
 
@@ -23,7 +28,31 @@ const ROOT: Key = Key::row(RowNr::new(0));
 
 /// What the tree has of one file. Its fields are under the tree's lock, and the mutex only says so to the compiler.
 struct Record {
+    /// 0 until it has a name.
+    nr: AtomicU64,
     kept: Mutex<Kept>,
+    /// Whoever has this turn may write and change the length.
+    turn: carrick_sync::Mutex<(), SizeL, Fake>,
+    bytes: Locked<Contents, PagesL, Fake>,
+}
+/// A file's bytes.
+struct Contents(Vec<u8>);
+impl Law for Contents {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl Record {
+    fn new(attr: Attr) -> Record {
+        let notes = Notes::new();
+        Record {
+            nr: AtomicU64::new(0),
+            kept: Mutex::new(Kept { attr, notes }),
+            turn: carrick_sync::Mutex::new(()),
+            bytes: Locked::new(Contents(Vec::new())),
+        }
+    }
+    fn len<H: Level>(&self, at: &mut At<'_, H>) -> u64 {
+        self.bytes.with(at, |Contents(bytes), _| bytes.len() as u64)
+    }
 }
 struct Kept {
     attr: Attr,
@@ -95,19 +124,27 @@ fn place_of(names: &Names, what: What<'_>) -> Option<usize> {
     let mut entries = names.entries.iter();
     entries.position(|entry| match what {
         What::Name(_, name) => entry.name == name.bytes(),
-        What::Opened(of) => entry.nr == of.held().0,
+        What::Opened(Which::Held(nr, _)) => entry.nr == *nr,
+        What::Opened(Which::Key(_)) => false,
     })
 }
 /// What a look sees of an entry.
-fn seen<R>(entry: &Entry, look: impl FnOnce(SeenNode<'_>) -> R) -> R {
+fn seen<R>(
+    at: &mut At<'_, TreeL>,
+    entry: &Entry,
+    look: impl FnOnce(&mut At<'_, TreeL>, SeenNode<'_>) -> R,
+) -> R {
+    let size = entry.file.len(at);
     let Kept { attr, notes } = &mut *entry.file.kept.lock().expect("nobody else is here");
-    look(SeenNode {
+    attr.size = size;
+    let node = SeenNode {
         attr,
         entry: Some(entry.nr),
         names: HasNames::No,
         mapped: Mapped::No,
         notes,
-    })
+    };
+    look(at, node)
 }
 impl Tree<Fake> for Shelf {
     fn can(&self) -> Can {
@@ -129,7 +166,7 @@ impl Tree<Fake> for Shelf {
             tree: self.id,
             nr: match of {
                 Which::Key(_) => 1,
-                Which::Held(entry, _) => entry.0 + 1,
+                Which::Held(..) => record(of).nr.load(Relaxed) + 1,
             },
         }
     }
@@ -154,8 +191,12 @@ impl Tree<Fake> for Shelf {
         if matches!(of, Which::Key(_)) {
             return Ok(self.attr_of_the_root());
         }
-        let kept = &record(of).kept;
-        Ok((self.names).with(at, |_, _| kept.lock().expect("nobody else is here").attr))
+        let it = record(of);
+        Ok(self.names.with(at, |_, at| {
+            let size = it.len(at);
+            let attr = it.kept.lock().expect("nobody else is here").attr;
+            Attr { size, ..attr }
+        }))
     }
     fn alive(
         &self,
@@ -219,14 +260,19 @@ impl Tree<Fake> for Shelf {
     }
     fn read(
         &self,
-        _: &mut At<'_, Top>,
-        _: &Current<'_, Fake>,
-        _: &Which,
-        _: u64,
-        _: &mut dyn Takes<Fake>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, Fake>,
+        of: &Which,
+        from: u64,
+        to: &mut dyn Takes<Fake>,
         _: Until,
     ) -> Result<usize, ReadEnd> {
-        Ok(0)
+        let bytes = record(of).bytes.with(at, |Contents(bytes), _| {
+            let behind = bytes.iter().skip(from as usize);
+            behind.take(to.left()).copied().collect::<Vec<_>>()
+        });
+        to.takes(at, me, &bytes).map_err(ReadEnd::Memory)?;
+        Ok(bytes.len())
     }
     fn object(
         &self,
@@ -250,33 +296,24 @@ impl Tree<Fake> for Shelf {
         };
         // Memory first, and then the hold.
         let time = new.stamps.node.made.unwrap_or(WallTime(0));
-        let kept = Kept {
-            attr: Attr {
-                kind: Kind::File,
-                links: 1,
-                times: Times::all(time),
-                runnable: new.runnable,
-                owner: new.owner,
-                ..self.attr_of_the_root()
-            },
-            notes: Notes::new(),
+        let attr = Attr {
+            kind: Kind::File,
+            links: 1,
+            times: Times::all(time).with(new.stamps.node),
+            runnable: new.runnable,
+            owner: new.owner,
+            ..self.attr_of_the_root()
         };
-        let kept = Mutex::new(kept);
-        let file = Ref::new(at, &RECORDS, Record { kept })?;
+        let file = Ref::new(at, &RECORDS, Record::new(attr))?;
         self.names.with(at, |names, at| {
             let its_folder = self.attr_of_the_root();
             let folder_seen = Some(&its_folder);
             if let Some(place) = place_of(names, What::Name(folder, new.name)) {
                 let entry = &names.entries[place];
-                seen(entry, |node| {
+                seen(at, entry, |at, node| {
                     let node = Some(node);
-                    look(
-                        at,
-                        Seen {
-                            folder: folder_seen,
-                            node,
-                        },
-                    )
+                    let folder = folder_seen;
+                    look(at, Seen { folder, node })
                 })?;
                 return Ok(Made::There(which(entry)));
             }
@@ -291,8 +328,9 @@ impl Tree<Fake> for Shelf {
                 name: new.name.bytes().to_vec(),
                 file,
             };
-            entry.file.kept.lock().expect("nobody else is here").attr.id = self.id(&which(&entry));
             let made = which(&entry);
+            entry.file.nr.store(entry.nr.0, Relaxed);
+            entry.file.kept.lock().expect("nobody else is here").attr.id = self.id(&made);
             names.entries.push(entry);
             Ok(Made::New(made))
         })
@@ -310,23 +348,24 @@ impl Tree<Fake> for Shelf {
     fn remove(
         &self,
         at: &mut At<'_, PositionL>,
-        _: &Asker<'_, Fake>,
+        by: &Asker<'_, Fake>,
         what: What<'_>,
         stamps: Stamps,
         _: Until,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
-        self.remove_now(&mut at.lend(), what, stamps, look)
+        self.remove_now(&mut at.lend(), by.whose, what, stamps, look)
     }
     fn remove_now(
         &self,
         at: &mut At<'_, Drain>,
+        _: Whose,
         what: What<'_>,
         _: Stamps,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         // The entry ends after the hold.
-        let gone = self.looks_at(at, what, look, |names, place| names.entries.remove(place));
+        let gone = self.looks_at(at, what, look, |names, place| names.goes(place));
         gone.map(drop)
     }
     fn rename(
@@ -340,32 +379,193 @@ impl Tree<Fake> for Shelf {
         let gone = self.names.with(at, |names, at| {
             let from = place_of(names, what.from).ok_or(ChangeEnd::Missing)?;
             let there = place_of(names, What::Name(what.folder, what.name));
-            if there.is_some() && what.there == IfThere::Refuse {
-                return Err(ChangeEnd::Taken);
+            match what.there {
+                IfThere::Refuse if there.is_some() => return Err(ChangeEnd::Taken),
+                IfThere::Swap if there.is_none() => return Err(ChangeEnd::Missing),
+                IfThere::Replace | IfThere::Refuse | IfThere::Swap => {}
             }
-            let root = self.attr_of_the_root();
-            fn sees<'a>(
-                root: &'a Attr,
-                node: SeenNode<'a>,
-                there: Option<SeenNode<'a>>,
-            ) -> SeenMove<'a> {
-                SeenMove {
-                    from: Some(root),
-                    to: root,
-                    node,
-                    there,
+            let root = &self.attr_of_the_root();
+            let (one, other) = (&names.entries[from], there.map(|at| &names.entries[at]));
+            seen(at, one, |at, node| match other {
+                Some(other) if which(other).same(&which(one)) => {
+                    let there = Some(SeenThere::ItIsTheSame(other.nr));
+                    look(at, moves(root, node, there))
                 }
-            }
-            seen(&names.entries[from], |node| match there {
-                Some(there) => seen(&names.entries[there], |there| {
-                    look(at, sees(&root, node, Some(there)))
+                Some(other) => seen(at, other, |at, there| {
+                    look(at, moves(root, node, Some(SeenThere::Another(there))))
                 }),
-                None => look(at, sees(&root, node, None)),
+                None => look(at, moves(root, node, None)),
             })?;
-            names.entries[from].name = what.name.bytes().to_vec();
-            Ok(there.map(|place| names.entries.remove(place)))
+            if there == Some(from) {
+                return Ok(None);
+            }
+            one.stamps(what.stamps.node);
+            let was = core::mem::replace(&mut names.entries[from].name, what.name.bytes().to_vec());
+            if let (IfThere::Swap, Some(there)) = (what.there, there) {
+                names.entries[there].name = was;
+                return Ok(None);
+            }
+            Ok(there.map(|place| names.goes(place)))
         });
         gone.map(drop)
+    }
+    fn link(
+        &self,
+        at: &mut At<'_, PositionL>,
+        _: &Asker<'_, Fake>,
+        what: Link<'_>,
+        _: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        self.names.with(at, |names, at| {
+            let from = place_of(names, What::Opened(what.file)).ok_or(ChangeEnd::Missing)?;
+            if place_of(names, What::Name(what.folder, what.name)).is_some() {
+                return Err(ChangeEnd::Taken);
+            }
+            if !matches!(what.folder, Which::Key(ROOT)) {
+                return Err(ChangeEnd::NoFolder);
+            }
+            let root = &self.attr_of_the_root();
+            let one = &names.entries[from];
+            seen(at, one, |at, node| look(at, moves(root, node, None)))?;
+            one.stamps(what.stamps.node);
+            one.file
+                .kept
+                .lock()
+                .expect("nobody else is here")
+                .attr
+                .links += 1;
+            names.last += 1;
+            let entry = Entry {
+                nr: EntryNr(names.last),
+                name: what.name.bytes().to_vec(),
+                file: one.file.clone(),
+            };
+            names.entries.push(entry);
+            Ok(())
+        })
+    }
+    fn change(
+        &self,
+        at: &mut At<'_, PositionL>,
+        _: &Asker<'_, Fake>,
+        of: &Which,
+        change: Change,
+        _: Until,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        self.looks_at(at, What::Opened(of), look, |names, place| {
+            let entry = &names.entries[place];
+            entry.stamps(change.times);
+            let mut kept = entry.file.kept.lock().expect("nobody else is here");
+            kept.attr.runnable = change.runnable.unwrap_or(kept.attr.runnable);
+            kept.attr.owner = change.owner.unwrap_or(kept.attr.owner);
+        })
+    }
+    fn write(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, Fake>,
+        of: &Which,
+        to: WriteTo,
+        from: &mut dyn Gives<Fake>,
+        until: Until,
+    ) -> Result<Written, WriteEnd> {
+        let it = record(of);
+        let end = it.turn.with(at, by.me, until, |(), at| {
+            let first = match to.at {
+                WriteAt::Place(place) => place,
+                WriteAt::End => it.len(at),
+            };
+            let (first, mut done) = (first as usize, 0);
+            while from.left() > 0 {
+                let before = from.left();
+                let room = to.most.saturating_sub((first + done) as u64) as usize;
+                let mut some = [0; 64];
+                let some = &mut some[..before.min(64).min(room)];
+                if some.is_empty() && done == 0 {
+                    return Err(ChangeEnd::TooLarge.into());
+                }
+                if some.is_empty() {
+                    break;
+                }
+                let end = from.gives(at, by.me, &Racy::of(some));
+                let came = before - from.left();
+                it.bytes.with(at, |Contents(bytes), _| {
+                    let place = first + done;
+                    bytes.resize(bytes.len().max(place + came), 0);
+                    bytes[place..][..came].copy_from_slice(&some[..came]);
+                });
+                done += came;
+                match end {
+                    Err(why) if done == 0 => return Err(WriteEnd::Memory(why)),
+                    Err(_) => break,
+                    Ok(()) => {}
+                }
+            }
+            self.names.with(at, |_, _| it.stamps(to.times));
+            Ok(Written {
+                end: (first + done) as u64,
+                count: done,
+            })
+        });
+        end.map_err(|why| ChangeEnd::File(FileEnd::Ended(why)))?
+    }
+    fn cut(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, Fake>,
+        of: &Which,
+        (to, times): (u64, NewTimes),
+        until: Until,
+        look: &mut LookAtCut<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let it = record(of);
+        let end = it.turn.with(at, by.me, until, |(), at| {
+            it.bytes.with(at, |Contents(bytes), at| {
+                let from = bytes.len() as u64;
+                let mapped = Mapped::No;
+                look(at, SeenCut { from, to, mapped })?;
+                bytes.resize(to as usize, 0);
+                Ok::<_, Refused>(())
+            })?;
+            self.names.with(at, |_, _| it.stamps(times));
+            Ok(())
+        });
+        end.map_err(FileEnd::Ended)?
+    }
+}
+fn moves<'a>(root: &'a Attr, node: SeenNode<'a>, there: Option<SeenThere<'a>>) -> SeenMove<'a> {
+    SeenMove {
+        from: Some(root),
+        to: root,
+        node,
+        there,
+    }
+}
+impl Record {
+    fn stamps(&self, new: NewTimes) {
+        let mut kept = self.kept.lock().expect("nobody else is here");
+        kept.attr.times = kept.attr.times.with(new)
+    }
+}
+impl Entry {
+    fn stamps(&self, new: NewTimes) {
+        self.file.stamps(new)
+    }
+}
+impl Names {
+    /// One name less. Whoever asks for that drops it after the hold.
+    fn goes(&mut self, place: usize) -> Entry {
+        let entry = self.entries.remove(place);
+        entry
+            .file
+            .kept
+            .lock()
+            .expect("nobody else is here")
+            .attr
+            .links -= 1;
+        entry
     }
 }
 impl Shelf {
@@ -379,7 +579,7 @@ impl Shelf {
         self.names.with(at, |names, at| {
             let place = place_of(names, what).ok_or(ChangeEnd::Missing)?;
             let root = self.attr_of_the_root();
-            seen(&names.entries[place], |node| {
+            seen(at, &names.entries[place], |at, node| {
                 let sees = Seen {
                     folder: Some(&root),
                     node: Some(node),
@@ -511,7 +711,7 @@ fn an_entry_keeps_its_number_through_a_rename() {
 
         // Whoever has it open removes just that entry, at a drain point too. The file lives on for them.
         let at = &mut cx.at.lend::<Drain>();
-        one.remove_now(at, None, Stamps::default(), &mut may)
+        one.remove_now(at, Whose::First, (None, Stamps::default()), &mut may)
             .expect("it's still there, by its new name");
         let found = root.lookup(cx.at, by, name(b"two"), until);
         assert!(found.expect("a folder").is_none(), "the name has gone");
@@ -579,16 +779,212 @@ fn two_records_are_two_files() {
         };
         let shelf = Ref::new(cx.at, &SHELVES, shelf).expect("room for a tree");
         let mut node = |shelf: &Ref<Shelf>| {
-            let kept = Mutex::new(Kept {
-                attr: shelf.attr_of_the_root(),
-                notes: Notes::new(),
-            });
-            let file = Ref::new(cx.at, &RECORDS, Record { kept }).expect("room for a file");
+            let record = Record::new(shelf.attr_of_the_root());
+            let file = Ref::new(cx.at, &RECORDS, record).expect("room for a file");
             let which = Which::Held(EntryNr(7), as_dyn!(file, dyn Held));
             Node::of(as_dyn!(shelf.clone(), dyn Tree<Fake>), which)
         };
         let (old, new) = (node(&shelf), node(&shelf));
         assert!(old.same(&old.clone()), "it's itself");
         assert!(!old.same(&new), "another file with the same number");
+    })
+}
+
+/// The entry with this name.
+fn entry(cx: &mut super::Cx<'_, '_, '_>, root: &Node<Fake>, called: &[u8]) -> Option<EntryNr> {
+    let mut entry = None;
+    let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+        entry = seen.node.expect("it's there").entry;
+        Ok(())
+    };
+    let (by, until) = (&Asker::nobody(cx.me), Until::default());
+    root.ask(cx.at, by, Some(name(called)), until, look)
+        .expect("it's there");
+    entry
+}
+fn new_file(cx: &mut super::Cx<'_, '_, '_>, root: &Node<Fake>, called: &[u8]) -> Node<Fake> {
+    let by = &Asker::nobody(cx.me);
+    match root.make(cx.at, by, file(called), Until::default(), &mut may) {
+        Ok(Made::New(node)) => node,
+        _ => panic!("the name was free"),
+    }
+}
+
+#[test]
+fn two_names_of_a_file_are_two_entries() {
+    in_the_kernel("shelf::two_names_of_a_file_are_two_entries", |cx| {
+        let root = new_shelf(cx.at, 9106);
+        let one = new_file(cx, &root, b"one");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let links = |at: &mut At<'_, Top>| one.attr(at, by, until).expect("it's open").links;
+        let two = || to(&root, b"two", IfThere::Refuse);
+        let refuses = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
+            assert_eq!(seen.node.attr.links, 1);
+            Err(Refused)
+        };
+        let end = one.link(cx.at, by, two(), until, refuses);
+        assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
+        assert_eq!(links(cx.at), 1);
+        one.link(cx.at, by, two(), until, &mut may_move)
+            .expect("the name is free");
+        assert_eq!(links(cx.at), 2);
+        let end = one.link(cx.at, by, two(), until, &mut may_move);
+        assert!(matches!(end, Err(ChangeEnd::Taken)));
+
+        let found = root.lookup(cx.at, by, name(b"two"), until);
+        let other = found.expect("a folder").expect("it's there");
+        assert!(other.same(&one) && other.id() == one.id(), "it's one file");
+        let (first, second) = (entry(cx, &root, b"one"), entry(cx, &root, b"two"));
+        assert!(first.is_some() && first != second, "with two entries");
+
+        // One of its names on the other: only the personality knows what that means, so the look hears it.
+        let mut theirs = None;
+        let refuses = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
+            let Some(SeenThere::ItIsTheSame(entry)) = seen.there else {
+                panic!("it's the same file")
+            };
+            theirs = Some(entry);
+            Err(Refused)
+        };
+        let replace = || to(&root, b"two", IfThere::Replace);
+        let from = Some(name(b"one"));
+        let end = root.rename(cx.at, by, from, replace(), until, refuses);
+        assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
+        assert_eq!(theirs, second, "by its other entry");
+        assert_eq!(links(cx.at), 2, "nothing has changed");
+        root.rename(cx.at, by, from, replace(), until, &mut may_move)
+            .expect("both are there");
+        assert_eq!(links(cx.at), 1, "one name has replaced the other");
+        // The name that it has already.
+        root.rename(
+            cx.at,
+            by,
+            Some(name(b"two")),
+            replace(),
+            until,
+            &mut may_move,
+        )
+        .expect("it's there");
+        assert_eq!(links(cx.at), 1, "nothing has changed");
+        // `other` was opened by the entry that has gone, and `one` by the one that has the name now.
+        let named = (None, Stamps::default());
+        let end = other.remove(cx.at, by, named, until, &mut may);
+        assert!(matches!(end, Err(ChangeEnd::Missing)), "{end:?}");
+        one.remove(cx.at, by, named, until, &mut may)
+            .expect("it's there");
+        assert_eq!(links(cx.at), 0);
+    })
+}
+
+#[test]
+fn attributes_change_as_the_look_allows() {
+    in_the_kernel("shelf::attributes_change_as_the_look_allows", |cx| {
+        let root = new_shelf(cx.at, 9107);
+        let one = new_file(cx, &root, b"one");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let before = one.attr(cx.at, by, until).expect("it's open");
+        let change = Change {
+            runnable: Some(true),
+            owner: None,
+            times: NewTimes {
+                changed: Some(WallTime(7)),
+                ..NewTimes::default()
+            },
+        };
+        let refuses = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            assert_eq!(*seen.node.expect("it's open").attr, before);
+            Err(Refused)
+        };
+        let end = one.change(cx.at, by, change, until, refuses);
+        assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
+        assert_eq!(one.attr(cx.at, by, until).expect("it's open"), before);
+        one.change(cx.at, by, change, until, &mut may)
+            .expect("it's there");
+        let after = Attr {
+            runnable: true,
+            times: Times {
+                changed: WallTime(7),
+                ..before.times
+            },
+            ..before
+        };
+        let now = one.attr(cx.at, by, until).expect("it's open");
+        assert_eq!(now, after, "that, and nothing else");
+    })
+}
+
+#[test]
+fn a_write_has_a_turn_and_a_cut_has_a_look() {
+    const START: u64 = 1 << 21;
+    in_the_kernel("shelf::a_write_has_a_turn_and_a_cut_has_a_look", |cx| {
+        let root = new_shelf(cx.at, 9108);
+        let one = new_file(cx, &root, b"one");
+        let space = Space::<Fake>::new(cx.at).expect("room");
+        let pages = VaRange {
+            start: UserVa::new(START).expect("an address of a program"),
+            pages: Pages(1),
+        };
+        map_pages(&space, cx.at, cx.me, pages, WRITE).expect("room");
+        let mut text: Vec<u8> = (0..PAGE).map(|n| (n % 251) as u8 + 1).collect();
+        Transfer::new(&space, range(START, PAGE))
+            .put(cx.at, cx.me, &Racy::of(&mut text))
+            .expect("it may be written");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let time = NewTimes {
+            written: Some(WallTime(5)),
+            ..NewTimes::default()
+        };
+        // More than one round of the turn, at the end and behind it, and then from memory that ends too early.
+        let write = |at: &mut At<'_, Top>, to, from, len| {
+            let mut from = Transfer::new(&space, range(START + from, len));
+            let to = WriteTo {
+                at: to,
+                most: 240,
+                times: time,
+            };
+            one.write(at, by, to, &mut from, until)
+        };
+        let is = |wrote: Result<Written, WriteEnd>, end, count| {
+            let is = matches!(&wrote, Ok(it) if *it == Written { end, count });
+            assert!(is, "{count} bytes up to {end}: {wrote:?}")
+        };
+        is(write(cx.at, WriteAt::End, 0, 100), 100, 100);
+        is(write(cx.at, WriteAt::End, 100, 50), 150, 50);
+        is(write(cx.at, WriteAt::Place(160), 0, 10), 170, 10);
+        is(write(cx.at, WriteAt::End, PAGE as u64 - 40, 200), 210, 40);
+        is(write(cx.at, WriteAt::End, 10, 200), 240, 30);
+        let end = write(cx.at, WriteAt::End, 0, 1);
+        let is_full = matches!(end, Err(WriteEnd::Change(ChangeEnd::TooLarge)));
+        assert!(is_full, "nothing may go there: {end:?}");
+        let end = write(cx.at, WriteAt::Place(0), PAGE as u64, 1);
+        let fault = matches!(end, Err(WriteEnd::Memory(AccessError::Fault { done: 0 })));
+        assert!(fault, "nothing is in: {end:?}");
+        let (first, last) = (&text[..150], &text[PAGE - 40..]);
+        let should = [first, &[0; 10], &text[..10], last, &text[10..40]].concat();
+        let holds = |at: &mut At<'_, Top>, should: &[u8]| {
+            let mut there = [0; 300];
+            let len = one.look_at(at, cx.me, 0, &mut there, until);
+            assert_eq!(&there[..len.expect("it's a file")], should);
+        };
+        holds(cx.at, &should);
+        let attr = one.attr(cx.at, by, until).expect("it's open");
+        assert_eq!(attr.size, 240);
+        assert_eq!(attr.times.written, WallTime(5));
+
+        let none = NewTimes::default();
+        let refuses = &mut |_: &mut At<'_, PagesL>, seen: SeenCut| {
+            assert_eq!((seen.from, seen.to), (240, 3));
+            Err(Refused)
+        };
+        let end = one.cut(cx.at, by, (3, none), until, refuses);
+        assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
+        holds(cx.at, &should);
+        let may = &mut |_: &mut At<'_, PagesL>, _: SeenCut| Ok(());
+        for (to, should) in [(3, &text[..3]), (5, &[1, 2, 3, 0, 0])] {
+            one.cut(cx.at, by, (to, none), until, may).expect("it may");
+            holds(cx.at, should);
+        }
+        one.sync(cx.at, by, SyncLevel::Data, until)
+            .expect("it's all here");
     })
 }
