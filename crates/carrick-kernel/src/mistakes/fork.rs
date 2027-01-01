@@ -74,11 +74,11 @@ carrick_wire::mistakes! {
     /// There is no memory for a thread's record, and the place that it already had among the threads of its process never goes back.
     AThreadsPlaceStays => [
         "carrick-ladder threads::a_clone_without_memory_is_refused" says "are out after a fork has failed",
-        "carrick-ladder memory_may_run_out_anywhere" says "first_thread at Clone: 3 pieces of the heap are out",
+        "carrick-ladder memory_may_run_out_anywhere_in_slice_4" says "first_thread at Clone: 3 pieces of the heap are out",
         "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 3 pieces of the heap are out",
         "carrick-ladder a_hidden_thread_without_memory_never_was" says "pieces of the heap never came back"];
     /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
-    ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere"
+    ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere_in_slice_4"
         says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];
     /// A process that begins empty counts as loaded from the start, so its maker doesn't wait.
     AnInsideLaunchCountsAsLoaded => ["carrick-kernel model::inside::ships::nobody_is_killed" says "it counts as loaded, and so many have loaded"];

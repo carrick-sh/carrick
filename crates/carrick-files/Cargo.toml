@@ -16,3 +16,9 @@ workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
+
+[dev-dependencies]
+# For its machine that takes all orders.
+carrick-kernel = { workspace = true, features = ["model"] }
+carrick-model.workspace = true
+loom.workspace = true

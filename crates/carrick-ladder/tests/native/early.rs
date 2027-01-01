@@ -28,8 +28,9 @@ fn all_cases(arch: TargetArch) -> Vec<(&'static Case, Taken)> {
 /// Slices whose early programs all come from the manual pages or from an official image. The old carrick's that the page gives slice 3 have
 /// to pass by now, and `the_list_is_the_query` has those.
 const ONLY_OURS: [u8; 1] = [3];
-/// Slices that have only some of the page's programs so far. The rest of slice 5's come when somebody has looked through them.
-const ONLY_SOME: [u8; 1] = [5];
+/// Slices that have only some of the page's programs so far. The rest of slice 5's come when somebody has looked through them. Slice
+/// 6 hasn't begun, and has two cases of ours and none of the page's.
+const ONLY_SOME: [u8; 2] = [5, 6];
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
@@ -141,6 +142,34 @@ fn every_early_case_has_its_record() {
             ours.insert(early_record_path(case.name, arch));
             if let Err(why) = early_record_of(case, arch, &now) {
                 wrong.push(format!("{} on {}: {why:?}", case.name, arch.name()))
+            }
+            for older in carrick_ladder::facts::otherwise_on_linux(case.name) {
+                if !older.archs.contains(&arch) {
+                    continue;
+                }
+                ours.insert(carrick_ladder::native::early_older_record_path(
+                    case.name,
+                    older.version,
+                    arch,
+                ));
+                match carrick_ladder::native::early_older_record_of(case, older.version, arch, &now)
+                {
+                    Ok(record) if !older.version.matches(&record.kernel) => wrong.push(format!(
+                        "{}-linux-{} on {}: kernel {:?} is not Linux {}",
+                        case.name,
+                        older.version,
+                        arch.name(),
+                        record.kernel,
+                        older.version
+                    )),
+                    Ok(_) => {}
+                    Err(why) => wrong.push(format!(
+                        "{}-linux-{} on {}: {why:?}",
+                        case.name,
+                        older.version,
+                        arch.name()
+                    )),
+                }
             }
         }
         let any = early_record_path("any", arch);
@@ -617,7 +646,12 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
         };
         let time = NewRecords::begin();
         let ask = |linux: &Linux, now: &Taken, case: &Case| -> Result<Answer, RecordError> {
-            let (old, why) = match early_record_of(case, arch, now) {
+            let older = native::older_linux_for(case, arch, &kernel);
+            let existing = match older {
+                Some(version) => native::early_older_record_of(case, version, arch, now),
+                None => early_record_of(case, arch, now),
+            };
+            let (old, why) = match existing {
                 Ok(record) if again || !is_asked(case, &record)? => {
                     (Some(record), RecordError::NothingRefused)
                 }
@@ -647,8 +681,12 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
                     Some(linux.refuse_each(case, arch, &record)?)
                 };
                 let record = NativeRecord { refused, ..record };
+                let record_name = match older {
+                    Some(version) => format!("{}-linux-{version}", case.name),
+                    None => case.name.to_owned(),
+                };
                 // One line, because other tests write to the same log.
-                native::say_now(&take::early_line(case.name, &record))
+                native::say_now(&take::early_line(&record_name, &record))
             }
             Ok(Answer::New { is_here, why })
         };
