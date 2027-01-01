@@ -102,17 +102,45 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`creat`, only on x86-64:** `open` to write, with `O_CREAT` and `O_TRUNC`.
 
-- **`mkdir` and `rmdir`, only on x86-64, and `mkdirat`:** All of it, in a tree in memory. The image is only for reading: EROFS, and EEXIST for `mkdir` of what is there *(record: `makes_names`)*. A folder on which something is mounted keeps its name: EBUSY.
+- **`mkdir`, only on x86-64:** The same as `mkdirat`, from the current folder.
 
-- **`unlink`, only on x86-64, and `unlinkat`:** The same for the name of a file, and with `AT_REMOVEDIR` for a folder. A file that somebody has open stays until they close it.
+- **`mkdirat`:** All of it, in a tree in memory. The image is only for reading: EROFS, and EEXIST for what is there *(record: `makes_names`)*.
 
-- **`chmod`, only on x86-64, `fchmod`, `fchmodat` and `fchmodat2`:** All of it, in a tree in memory. Of a pipe, an input or an output it's ENOSYS, and that is counted. On Linux it works.
+- **`rmdir`, only on x86-64:** The same as `unlinkat` with `AT_REMOVEDIR`. A folder on which something is mounted keeps its name: EBUSY.
 
-- **`chown` and `lchown`, only on x86-64, `fchown` and `fchownat`:** The same. Every program is root, so it may give a file to anybody. A file no longer runs as its owner then, also if nothing else changes *(record: `changes_files`)*.
+- **`unlink`, only on x86-64:** The same as `unlinkat` without a flag.
 
-- **`utime`, `utimes` and `futimesat`, only on x86-64, and `utimensat`:** The same for the times. Years that are far away are under "Different for now".
+- **`unlinkat`:** All of it, in a tree in memory, for the name of a file and with `AT_REMOVEDIR` for a folder. In the image it's EROFS *(record: `makes_names`)*. A file that somebody has open stays until they close it.
 
-- **`listxattr`, `llistxattr` and `flistxattr`:** There are none, so the list is empty. The other calls for extended attributes are ENOSYS.
+- **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
+
+- **`fchmod`:** The same. Of a pipe, an input or an output it's ENOSYS, and that is counted. On Linux it works.
+
+- **`fchmodat`:** The same as `chmod`.
+
+- **`fchmodat2`:** The same, and of a pipe as `fchmod`.
+
+- **`chown`, only on x86-64:** All of it, in a tree in memory. Every program is root, so it may give a file to anybody. A file no longer runs as its owner then, also if nothing else changes *(record: `changes_files`)*.
+
+- **`lchown`, only on x86-64:** The same, for a link itself.
+
+- **`fchown`:** The same. Of a pipe as `fchmod`.
+
+- **`fchownat`:** The same, and of a pipe as `fchmod`.
+
+- **`utime`, only on x86-64:** The same as `utimensat`, in whole seconds.
+
+- **`utimes`, only on x86-64:** The same, in microseconds.
+
+- **`futimesat`, only on x86-64:** The same, in microseconds, and from a folder.
+
+- **`utimensat`:** All of it, in a tree in memory. In the image it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
+
+- **`listxattr`:** There are no extended attributes, so the list is empty. The other calls for them are ENOSYS.
+
+- **`llistxattr`:** The same.
+
+- **`flistxattr`:** The same.
 
 - **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
