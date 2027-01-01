@@ -1,0 +1,51 @@
+{
+  "program": "tcp_forgets",
+  "arch": "x86_64",
+  "program_sha256": "791dd1986f057e193aae86b63db6ca70a1c67b62494025b58ef4e913c2e021b6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4787,
+  "stdout_sha256": "97885295f25e59a9e630d9ac826447fe2ec81331ae55f36ff5793021932f04f2",
+  "stdout": "it has connected, and 4 bytes have come that it hasn't read:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n  the other end:\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\n  and then:\n    it forgets once more 0\n    it connects anew 0\n    the older one closes, and poll here 4\n    it gets 5\nit has bound a port itself:\n    it connects anew 0\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\nthe one that was accepted:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\nthe other end has closed, and all is read:\n  it forgets 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n    it connects anew 0\nthe other end has broken off:\n  it forgets 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n    it connects anew 0\na new socket:\n  it forgets 0\nit has bound a port itself:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\nnobody has listened, and it hasn't heard of it yet:\n  it forgets 0\n    poll 28\n    read -111\n    write -32\n    SO_ERROR 0\nit stands at a full queue:\n  it forgets 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n    it connects anew -115\nit listens, and somebody is in its queue:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\n    poll 20\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\n  the next client -111\na thread sleeps in recv, and another one lets the socket forget:\n  it forgets 0\n  it sleeps on 0\n  recv -32\n    SO_ERROR 104\na thread sleeps in send:\n  it forgets 0\n  it sleeps on 0\n  send has sent some of it 1\n    SO_ERROR 104\na thread sleeps in accept:\n  it forgets 0\n  it sleeps on 0\n  accept -22\na thread sleeps in connect, at a full queue:\n  it forgets 0\n  it sleeps on 0\n  connect -32\n    SO_ERROR 104\na thread sleeps in recv, and another one closes the socket, which then breaks off:\n  it sleeps on 1\n  poll at the other end 4\n  recv 5\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\nthe other one has ended its sending, and closes with something unread:\n  poll 8221\n    read 0\n      poll 8221\n    read 0\n      poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    read 0\n      poll 8221\n    SO_ERROR 32\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    SO_ERROR 32\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\nit has ended its sending, 2 bytes come, and the other one breaks off:\n  poll 8221\n    read 2\n      poll 8221\n    read -104\n      poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    read 2\n      poll 8221\n    SO_ERROR 104\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    write -104\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 2\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    SO_ERROR 104\n      poll 8213\n    write -32\n      poll 8213\n    read 2\n      poll 8213\n    read 0\n      poll 8213\nboth have ended their sending, and then the other one breaks off:\n  poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8213\n    read 0\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n  poll 8213\n    SO_ERROR 0\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\nthe other one has closed, and a byte has been written since:\n  poll 8221\n    read 0\n      poll 8221\n    read 0\n      poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    read 0\n      poll 8221\n    SO_ERROR 32\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    SO_ERROR 32\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\nSO_REUSEADDR at both, and after the bind of the first one:\n  before -98\n  after 0\n  the first one has taken it back, and a third one binds -98\n127.0.0.0:\n  bind 0\n  listen 0\n  connect 0\n127.255.255.255:\n  bind 0\n  listen 0\n  connect -101\n127.255.255.254:\n  bind 0\n  listen 0\n  connect 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3567c032365b8c50f93c276ac8d476983048ee24922d52d4c31596ec642df408",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      16,
+      24,
+      39,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      54,
+      55,
+      56,
+      202,
+      203,
+      204,
+      257,
+      271,
+      288,
+      309
+    ],
+    "unnoticed": []
+  }
+}
