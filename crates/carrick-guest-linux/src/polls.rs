@@ -384,8 +384,7 @@ fn look<S: Sys>(
         Ok(match me.process.files.open.get(&mut cx.at, fd) {
             Ok(file) => {
                 let found = if let What::Signals(watches) = file.what() {
-                    let set = watches.set(&mut cx.at);
-                    signalfd::found(&mut cx.at, me, set)
+                    signalfd::found(&mut cx.at, me, watches)
                 } else if let What::Timer(bell) = file.what() {
                     let kernel = cx.kernel();
                     match bell.has_come(&mut cx.at, kernel) {
@@ -434,8 +433,8 @@ fn sleeps<S: Sys>(
             && let What::Signals(watches) = file.what()
         {
             let news = signalfd::news(cx, me)?;
-            let (found, before) = news.looks(&mut cx.at, watches, |at, set| {
-                signalfd::found(at, me, set).only(counts)
+            let (found, before) = news.looks(&mut cx.at, |at| {
+                signalfd::found(at, me, watches).only(counts)
             });
             has_changed |= found != PollEvents::NONE;
             // The first count is the lowest one, so it's right for all of them.

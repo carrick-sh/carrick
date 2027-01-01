@@ -5,7 +5,7 @@
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{
     Member, ProcSyscall, Remains, fewer_in_the_model,
-    news::News,
+    news::{News, Watches},
     tests_beside,
     told::{self, Ear},
     wrong,
@@ -735,17 +735,17 @@ impl<'a, S: Sys> ForThread<'a, S> {
     pub(crate) fn counts_a_new_set(self, at: &mut At<'_, Top>) {
         self.process().counts_a_new_set(at)
     }
-    pub(crate) fn has_one_of(self, at: &mut At<'_, Top>, set: SignalSet) -> bool {
-        self.process().has_one_of(at, self.nth, set)
+    pub(crate) fn has_one_of(self, at: &mut At<'_, Top>, watches: &Watches<S>) -> bool {
+        self.process().has_one_of(at, self.nth, watches)
     }
     pub(crate) fn takes_one_of(
         self,
         at: &mut At<'_, Top>,
-        set: SignalSet,
+        watches: &Watches<S>,
         kernel: &'static Kernel<S>,
     ) -> Option<(Signal, TakenInfo)> {
         self.process()
-            .takes_one_of(at, self.nth, set, &self.timer(kernel))
+            .takes_one_of(at, self.nth, watches, &self.timer(kernel))
     }
     pub(crate) fn frame_mask(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process().frame_mask(at, self.nth)
@@ -3819,25 +3819,32 @@ impl<S: Sys> OfProcess<S> {
             }
         })
     }
-    /// Whether one of these waits for this thread or for its process. Nobody loses it.
-    pub(crate) fn has_one_of(&self, at: &mut At<'_, Top>, nth: Nth, set: SignalSet) -> bool {
-        self.all.with(at, |all, _| {
+    /// Whether one that this signalfd watches for waits for this thread or for its process. Nobody loses it. As in
+    /// [`takes_one_of`](Self::takes_one_of), one hold sees both.
+    pub(crate) fn has_one_of(&self, at: &mut At<'_, Top>, nth: Nth, watches: &Watches<S>) -> bool {
+        self.all.with(at, |all, at| {
+            let set = watches.set(at);
             let key = all.key_of(nth);
             all.forgets_void_stops(key);
             let all_that_wait = all.one(key).for_thread.with(all.for_process);
             !all_that_wait.and(set).is_empty()
         })
     }
-    /// Takes the next one of these, for a `read` of a signalfd. No handler hears of it. If it's the process's SIGALRM, the timer goes on *(record:
+    /// Takes the next one that this signalfd watches for, for a `read`. The set is the one of this very hold. Otherwise somebody could set another one
+    /// and then send a signal that isn't in it, and the read would take that.
+    ///
+    /// No handler hears of it. If it's the process's SIGALRM, the timer goes on *(record:
     /// `signalfd_alarm`)*.
     pub(crate) fn takes_one_of(
         &self,
         at: &mut At<'_, Top>,
         nth: Nth,
-        set: SignalSet,
+        watches: &Watches<S>,
         its_timer: &ItsTimer<'_, S>,
     ) -> Option<(Signal, TakenInfo)> {
+        let before = wrong!(TheSetIsReadBeforeTheHold).then(|| watches.set(at));
         let (its, some_are_gone) = self.all.with(at, |all, at| {
+            let set = before.unwrap_or_else(|| watches.set(at));
             let its = all.takes_one_of(nth, set).map(|(signal, info, gone)| {
                 if !wrong!(AnAlarmForAReadIsTheLast) {
                     all.is_heard(at, gone, its_timer)
