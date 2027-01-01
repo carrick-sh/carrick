@@ -178,8 +178,8 @@ struct Parsed {
     hex: [u64; 8],
 }
 
-/// Waits until `/proc/.../syscall` no longer reports `"running\n"` (so the thread has actually
-/// entered its kernel wait rather than only setting `'S'` in `stat`).
+/// Waits until `/proc/.../syscall` no longer says "running". Somebody who sleeps, has stopped or has ended is still on their CPU for a moment
+/// after `stat` or wait4(2) says so.
 fn wait_not_running(path: &CStr) {
     let mut buf = [0u8; 64];
     loop {
@@ -193,9 +193,7 @@ fn wait_not_running(path: &CStr) {
     }
 }
 
-/// After `/proc/<pid>/stat` says `'Z'`, Linux 7.0 on SMP can still briefly report `exit_group`
-/// in `/proc/<pid>/syscall` until the exiting task finishes scheduling off its CPU. Wait only
-/// while it still reports `exit_group` (any other answer exits immediately so bugs are not hidden).
+/// The same for a zombie, which in that moment may also still be in `exit_group`. Any other answer ends the wait, so that no mistake is hidden.
 fn wait_zombie_settled(path: &CStr) {
     let exit_prefix: &[u8] = if cfg!(target_arch = "x86_64") {
         b"231 "
@@ -207,7 +205,7 @@ fn wait_zombie_settled(path: &CStr) {
         let fd = must(open(path));
         let n = must(call(READ, [fd, buf.as_mut_ptr() as u64, buf.len() as u64])) as usize;
         must(call(CLOSE, [fd]));
-        if !buf[..n].starts_with(exit_prefix) {
+        if !buf[..n].starts_with(exit_prefix) && &buf[..n] != b"running\n" {
             return;
         }
         must(call(SCHED_YIELD, []));
@@ -722,6 +720,7 @@ fn check_stopped() {
     must(call(KILL, [child, SIGSTOP]));
     let mut status = 0u32;
     must(call(WAIT4, [child, &raw mut status as u64, WUNTRACED, 0]));
+    wait_not_running(child_sys.as_cstr());
     let fd = must(open(child_sys.as_cstr()));
     read_fd_and_say(b"  stopped in read ", fd);
     must(call(CLOSE, [fd]));
@@ -748,6 +747,7 @@ fn check_stopped() {
     let mut status2 = 0u32;
     must(call(WAIT4, [runner, &raw mut status2 as u64, WUNTRACED, 0]));
     let runner_sys = path_pid_syscall(runner);
+    wait_not_running(runner_sys.as_cstr());
     let rfd = must(open(runner_sys.as_cstr()));
     read_fd_and_say(b"  stopped spinning ", rfd);
     must(call(CLOSE, [rfd]));
