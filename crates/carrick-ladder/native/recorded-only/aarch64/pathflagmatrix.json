@@ -1,0 +1,52 @@
+{
+  "program": "pathflagmatrix",
+  "arch": "aarch64",
+  "program_sha256": "7808bd08b4bad7bb068d0ea9d2f032a95da23caafe9c02c9d3c7102d35d76193",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2043,
+  "stdout_sha256": "21f8973426c0e99ab021288115ab25e21c5663d7217ad8566939d0b0ac8a1939",
+  "stdout": "fstatat_symlink_follow_einval=true\nfstatat_removedir_einval=true\nfstatat_bogus_flag_einval=true\nfstatat_empty_path_valid_fd_ok=true\nfstatat_empty_path_without_flag_enoent=true\nfstatat_empty_path_at_fdcwd_enoent=true\nfstatat_no_automount_ok=true\nfstatat_symlink_dir_nofollow_is_lnk=true\nfstatat_symlink_dir_follow_is_dir=true\nstatx_unknown_flag_bits_einval=true\nstatx_symlink_follow_einval=true\nstatx_sync_conflict_einval=true\nstatx_empty_path_valid_fd_ok=true\nstatx_empty_path_without_flag_enoent=true\nstatx_reserved_mask_einval=true\nstatx_unsupported_mask_ignored_ok=true\nrenameat2_unknown_flag_einval=true\nrenameat2_exchange_whiteout_einval=true\nrenameat2_noreplace_existing_dest_eexist=true\nrenameat2_noreplace_new_dest_ok=true\nrenameat2_dir_to_file_enotdir=true\nrenameat2_file_to_dir_eisdir=true\nrenameat2_dir_to_nonempty_dir_enotempty=true\nunlinkat_invalid_flag_nofollow_einval=true\nunlinkat_invalid_flag_emptypath_einval=true\nunlinkat_invalid_flag_bogus_einval=true\nunlinkat_file_with_removedir_enotdir=true\nunlinkat_dir_without_removedir_eisdir=true\nunlinkat_symlink_to_dir_with_removedir_enotdir=true\nunlinkat_symlink_to_dir_without_removedir_ok=true\nunlinkat_nonempty_dir_enotempty=true\nunlinkat_empty_path_enoent=true\nfaccessat2_invalid_flag_follow_einval=true\nfaccessat2_invalid_flag_automount_einval=true\nfaccessat2_invalid_flag_bogus_einval=true\nfaccessat2_invalid_mode_einval=true\nfaccessat2_invalid_mode_high_bit_einval=true\nfaccessat2_dangling_symlink_follow_enoent=true\nfaccessat2_dangling_symlink_nofollow_ok=true\nfaccessat2_empty_path_valid_fd_ok=true\nfaccessat2_empty_path_without_flag_enoent=true\nfchownat_invalid_flag_removedir_einval=true\nfchownat_invalid_flag_follow_einval=true\nfchownat_invalid_flag_bogus_einval=true\nfchownat_empty_path_valid_fd_ok=true\nfchownat_empty_path_without_flag_enoent=true\nutimensat_invalid_flag_removedir_einval=true\nutimensat_invalid_flag_follow_einval=true\nutimensat_invalid_flag_bogus_einval=true\nutimensat_dangling_symlink_nofollow_ok=true\nutimensat_dangling_symlink_follow_enoent=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bed974a9323c96d1debfaadd818a0430b37f44c62c99875f3dceff3d57b3258e",
+    "noticed": [
+      25,
+      34,
+      35,
+      36,
+      54,
+      56,
+      57,
+      61,
+      64,
+      73,
+      79,
+      80,
+      88,
+      134,
+      172,
+      222,
+      226,
+      276,
+      291,
+      439
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
