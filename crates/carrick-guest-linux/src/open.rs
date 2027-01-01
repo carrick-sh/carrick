@@ -4,21 +4,21 @@
 use crate::{
     CpuOf, LinuxRegs, RoomForALink, RoomForAPath, Text,
     args::not_copied,
-    arguments, change,
+    arguments,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     files,
     linux::{Early, LinuxThread},
     load::Steps,
     names,
-    node::{NodeEnd, Place},
+    node::{NodeEnd, NodeStays, Place},
     paths::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{Data, FileEnd, Kind, Made, Writable};
+use carrick_files::{ChangeEnd, Data, FileEnd, Kind, Made, NewTimes, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
@@ -128,7 +128,10 @@ where
         numbers,
         |cx, [fd]| {
             number = Some(fd);
-            let file = finds_or_makes(cx, me, (folder, &path), how, (flags, rights))?;
+            let (file, made) = finds_or_makes(cx, me, (folder, &path), how, (flags, rights))?;
+            if wrong!(TheRecordComesLast) {
+                may_write(cx, me, (&file, made), how)?
+            }
             if wrong!(ATextIsMadeAtOpen)
                 && let What::File(place, Reads::Text(state)) = file.what()
             {
@@ -140,6 +143,9 @@ where
                 })??;
             }
             let file = Ref::new(&mut cx.at, &linux.files, file)?;
+            if !wrong!(TheRecordComesLast) {
+                may_write(cx, me, (&file, made), how)?
+            }
             Ok::<_, Early>([Descriptor { file, closes }])
         },
     );
@@ -157,14 +163,42 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     (folder, path): (RelativeTo, &Path<S>),
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
-) -> Result<OpenFile<S>, Early> {
+) -> Result<(OpenFile<S>, Came), Early> {
     let mut found = find(cx, me, folder, path, last(how))?;
     if makes(cx, me, &mut found, how, rights)? {
-        return Ok(new_file(found.there()?, how, flags));
+        return Ok((new_file(found.there()?, how, flags), Came::New));
     }
-    let file = opened(found, how, flags)?;
-    empties(cx, me, &file, how)?;
-    Ok(file)
+    let changes = found.makes_files;
+    let mut file = opened(found, how, flags)?;
+    if changes {
+        keeps(cx, me, &mut file)?
+    }
+    Ok((file, Came::WasThere))
+}
+/// From here on the file can't end before its descriptor does. That comes after all checks, and only once for each open: whoever has to ask the tree something else
+/// about a file that it opens asks it here.
+#[inline(never)]
+fn keeps<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &mut OpenFile<S>,
+) -> Result<(), Early> {
+    if let Some(place) = file.place_mut() {
+        *place = place.keeps(cx, me).map_err(|why| {
+            if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
+                // Its last name has gone since the walk.
+                return Errno::ENOENT.into();
+            }
+            why.into_early(None)
+        })?
+    }
+    Ok(())
+}
+/// Whether open(2) has made the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Came {
+    New,
+    WasThere,
 }
 /// What becomes of the last name.
 fn last(how: How) -> Last {
@@ -225,20 +259,41 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
     let open = open.with_kept_attr(kept_attr);
     open
 }
-/// `O_TRUNC`, once nothing else can go wrong. A file of `/proc` takes it, and nothing happens *(asked)*.
-fn empties<S: Sys>(
+/// **Every descriptor by which a program may write to a file of a tree comes through here,** and so does `O_TRUNC`. A file of an image is copied, and that may find
+/// no room, or a kill. So it comes once nothing else can go wrong, also not for want of memory: a refused open changes nothing. What has just been made has
+/// nothing that anybody could copy or cut. A file of `/proc` takes `O_TRUNC`, and nothing happens *(asked)*.
+#[inline(never)]
+fn may_write<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    file: &OpenFile<S>,
+    (file, came): (&OpenFile<S>, Came),
     how: How,
 ) -> Result<(), Early> {
-    if let (What::File(place, _), How::File { truncate: true, .. }) = (file.what(), how)
-        && place.can().makes.files
-        && !wrong!(AnEmptyFileStaysAsOld)
-    {
-        change::is_emptied(cx, me, place)?
+    let (
+        What::File(place, _),
+        How::File {
+            access, truncate, ..
+        },
+    ) = (file.what(), how)
+    else {
+        return Ok(());
+    };
+    if came == Came::New || !place.can().makes.files {
+        return Ok(());
     }
-    Ok(())
+    let kernel = cx.kernel();
+    let done = if truncate && !wrong!(AnEmptyFileStaysAsOld) {
+        place.is_emptied(cx, me, &|| names::written_at(kernel.now().wall))
+    } else if access.writes() {
+        let changed = || NewTimes {
+            changed: Some(kernel.now().wall),
+            ..NewTimes::default()
+        };
+        place.for_writing(cx, me, &changed)
+    } else {
+        return Ok(());
+    };
+    done.map_err(|why| why.into_early(None))
 }
 /// The file that open(2) opens, once the walk has come to its end.
 #[inline(never)]

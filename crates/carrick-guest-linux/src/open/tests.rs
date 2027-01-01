@@ -3,7 +3,10 @@ extern crate std;
 
 use super::*;
 use crate::{
+    Linux,
     calls::{DATA, F_SETFL, Texts, boot_on, call, file, forks, no, program, runs_in},
+    mounting::tests::{STAT, at, image, mounted, says},
+    names::tests::times_of,
     node::Mounts,
     paths::{
         Location,
@@ -12,14 +15,23 @@ use crate::{
     },
     read::tests::numbers,
 };
+use carrick_kernel::{
+    AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, Trouble,
+    run,
+};
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::Fake,
-    hosted::{File, linux_files, stop},
+    fake_cpu::{Fake, FakeCpu, Host},
+    hoard::{Free, Hoard, SIZES},
+    hosted::{File, boot_with, linux_files, stop},
 };
-use carrick_linux_abi::{Aarch64, Features, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
-use carrick_mem::Bytes;
-use carrick_wire::bytes_of;
+use carrick_linux::{About, Contents, TreePath};
+use carrick_linux_abi::{
+    Aarch64, Features, FromAnyArg, Gid, LINUX, Limit, Mode, Rlimit, Uid, X86_64, x86_64::*,
+};
+use carrick_mem::{Bytes, Pool};
+use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_wire::{PersonalityName, StartError, WallTime, bytes_of};
 use std::{string::ToString, vec::Vec};
 
 /// What Linux 7.0.14 (x86-64) said to each of the 1,024 ways to open each of these, on a root that can only be read.
@@ -571,91 +583,82 @@ fn an_open_file_knows_its_flags() {
         stop(host)
     })
 }
+
+const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
+
+/// The next open finds no frame, and of pieces of the heap of this size only so many. Of all others there are enough.
+static SHORT: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// A personality whose opens run short of memory.
+struct ShortOpen {
+    linux: Linux<Real<FakeCpu>>,
+    threads: Pool<ShortThread>,
+}
+struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
+impl carrick_mem::Pooled for ShortThread {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Named for ShortOpen {
+    const NAME: PersonalityName = LINUX;
+}
+impl Personality<Real<FakeCpu>> for ShortOpen {
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Real<FakeCpu>>,
+    ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+        let Roles { process, thread } = self.linux.admit(at, what)?;
+        let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
+        let thread = carrick_mem::as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
+        Ok(Roles { process, thread })
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+        self.linux.audit(idle)
+    }
+}
+impl ThreadRole<Real<FakeCpu>> for ShortThread {
+    fn load(
+        &self,
+        cx: &mut Cx<'_, Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
+    ) -> Result<(), StartError> {
+        self.0.load(cx, payload)
+    }
+    fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let is_open = cx.regs().number() == SYS_OPEN;
+        let short = is_open.then(|| SHORT.lock().unwrap().take()).flatten();
+        let Some(pieces) = short else {
+            return self.0.syscall(cx, imm);
+        };
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        all.stocks_up(&mut cx.at);
+        all.leave(&mut cx.at, Free::Apart(0), None, Some(pieces));
+        self.0.syscall(cx, imm);
+        all.give_back(&mut cx.at);
+    }
+    fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
+        self.0.trouble(cx, trouble)
+    }
+    fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
+        self.0.attention(cx, alerts)
+    }
+    fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
+        self.0.ending(cx)
+    }
+}
+fn boots_short() -> Host {
+    boot_with(1, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Real<FakeCpu>>());
+            kinds.add(at, ShortOpen { linux, threads })
+        })
+    })
+}
 /// A failed `open` — whether for a path/flag error or for want of memory after reserving its
 /// descriptor number — always returns the number to the table.
 #[test]
 fn a_failed_open_leaves_no_number_behind() {
-    use crate::Linux;
-    use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
-        Trouble, run,
-    };
-    use carrick_ladder::{
-        fake_cpu::FakeCpu,
-        hoard::{Free, Hoard},
-        hosted::boot_with,
-    };
-    use carrick_linux::{About, Contents, TreePath};
-    use carrick_linux_abi::{Gid, LINUX, Mode, Uid};
-    use carrick_mem::Pool;
-    use carrick_sync::{Alerts, At, Drain, Top};
-    use carrick_wire::{PersonalityName, StartError, WallTime};
-    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
     const O_WRONLY: u32 = 1;
     const O_NOFOLLOW: u32 = 0o400_000;
-    const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
-
-    static DRAIN_NEXT_OPEN: AtomicBool = AtomicBool::new(false);
-    struct ShortOpen {
-        linux: Linux<Real<FakeCpu>>,
-        threads: Pool<ShortThread>,
-    }
-    struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-    impl carrick_mem::Pooled for ShortThread {
-        fn last(&mut self, _: &mut At<'_, Drain>) {}
-    }
-    impl Named for ShortOpen {
-        const NAME: PersonalityName = LINUX;
-    }
-    impl Personality<Real<FakeCpu>> for ShortOpen {
-        fn admit(
-            &'static self,
-            at: &mut At<'_, Top>,
-            what: &Launch<Real<FakeCpu>>,
-        ) -> Result<Roles<Real<FakeCpu>>, StartError> {
-            let Roles { process, thread } = self.linux.admit(at, what)?;
-            let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
-            let thread = carrick_mem::as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
-            Ok(Roles { process, thread })
-        }
-        fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
-            self.linux.audit(idle)
-        }
-    }
-    impl ThreadRole<Real<FakeCpu>> for ShortThread {
-        fn load(
-            &self,
-            cx: &mut Cx<'_, Real<FakeCpu>>,
-            payload: &Bytes<Real<FakeCpu>>,
-        ) -> Result<(), StartError> {
-            self.0.load(cx, payload)
-        }
-        fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
-            let is_open = cx.regs().number() == SYS_OPEN;
-            let hoard = if is_open && DRAIN_NEXT_OPEN.swap(false, Relaxed) {
-                let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
-                all.leave(&mut cx.at, Free::Apart(0), None, Some((6, 0)));
-                Some(all)
-            } else {
-                None
-            };
-            self.0.syscall(cx, imm);
-            if let Some(all) = hoard {
-                all.give_back(&mut cx.at);
-            }
-        }
-        fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
-            self.0.trouble(cx, trouble)
-        }
-        fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
-            self.0.attention(cx, alerts)
-        }
-        fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
-            self.0.ending(cx)
-        }
-    }
-
     // Part 1: path and open-flag errors with only Fd(3) free under RLIMIT_NOFILE = 4.
     alone("open::tests::a_failed_open_leaves_no_number_behind", || {
         let mut texts = Texts::default();
@@ -699,12 +702,7 @@ fn a_failed_open_leaves_no_number_behind() {
             ("close it", call(SYS_CLOSE, [FILE]), Ok(0)),
         ];
         let steps = rows.map(|(_, step, _)| step);
-        let mut host = boot_with(1, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Real<FakeCpu>>());
-                kinds.add(at, ShortOpen { linux, threads })
-            })
-        });
+        let mut host = boots_short();
         let (_, answers) = runs_in(&mut host, numbers(64), 1, &program(&steps, &texts.0));
         assert_eq!(answers.len(), rows.len());
         for ((what, _, want), answer) in rows.into_iter().zip(answers) {
@@ -754,7 +752,8 @@ fn a_failed_open_leaves_no_number_behind() {
             ),
         ];
         let steps2 = rows2.map(|(_, step, _)| step);
-        DRAIN_NEXT_OPEN.store(true, Relaxed);
+        // The record of an open file has this size: 512 bytes.
+        *SHORT.lock().unwrap() = Some((3, 0));
         let (_, answers2) = runs_in(&mut host, packer, 2, &program(&steps2, &texts.0));
         assert_eq!(answers2.len(), rows2.len());
         for ((what, _, want), answer) in rows2.into_iter().zip(answers2) {
@@ -798,6 +797,51 @@ fn a_descriptor_knows_whether_it_closes() {
         for ((what, _, want), answer) in all.into_iter().zip(answers) {
             assert_eq!(answer, i64::from(want), "{what}")
         }
+        stop(host)
+    })
+}
+/// `O_TRUNC` without memory for one thing or another that the open needs. Whoever hears ENOMEM finds the file as it was.
+#[test]
+fn a_refused_open_empties_nothing() {
+    const O_TRUNC: u32 = 0o1000;
+    const FOLDER: u32 = (-100i32).cast_unsigned();
+    alone("open::tests::a_refused_open_empties_nothing", || {
+        let mut host = boots_short();
+        host.let_the_clock_run();
+        let mut texts = Texts::default();
+        let file = texts.at("file");
+        texts.0.resize(texts.0.len().next_multiple_of(8), 0);
+        let old = DATA + texts.0.len() as u32;
+        texts.0.extend(bytes_of(&[11_i64, 12, 13, 14]));
+        let [stat, tells] = says(SYS_STAT, file, STAT);
+        let steps = [
+            call(SYS_CREAT, [file, 0o644]),
+            call(SYS_UTIMENSAT, [FOLDER, file, old, 0]),
+            call(SYS_OPEN, [file, O_TRUNC, 0]),
+            stat,
+            tells,
+        ];
+        let what = mounted(&[at(c"/folder")], c"/folder", &steps, &texts);
+        let (mut refused, mut opened) = (0, 0);
+        for (job, pieces) in
+            (1..).zip((0..SIZES).flat_map(|size| (0..4).map(move |left| (size, left))))
+        {
+            *SHORT.lock().unwrap() = Some(pieces);
+            let (said, answers) = runs_in(&mut host, image(), job, &what);
+            assert_eq!(answers[..2], [i64::from(FILE), 0], "the file is there");
+            let [_, written, _] = times_of(&said);
+            let was = written == [13, 14];
+            if answers[2] == no(Errno::ENOMEM) {
+                refused += 1;
+                assert!(was, "a refused open changes nothing: {pieces:?}")
+            } else {
+                opened += 1;
+                assert_eq!(answers[2], i64::from(FILE) + 1);
+                assert!(!was, "it's emptied: {pieces:?}")
+            }
+        }
+        assert!(refused > 0, "there was memory each time");
+        assert!(opened > 0, "there was never enough");
         stop(host)
     })
 }

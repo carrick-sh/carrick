@@ -205,12 +205,23 @@ So the order of an open is: its flags and the path's text, the descriptor's numb
 - **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
 - **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and stops it. So every way to a descriptor that may write goes through one place in the code. A test takes each line of the table above, and writes then or hears EBADF.
 
+*Open until programs can write:* `write` to a file of a tree isn't built yet, nor are `truncate`, `ftruncate` and a mapping for writing, and no program's root is a layer before commit 8. So the test of the table comes with the change that builds `write`, or with commit 8 if that is later. **Until then no program has gone through any of these:**
+- `O_WRONLY` and `O_RDWR` of a file of the image, the same with `O_CREAT` that finds it, and through `/proc/self/fd/N`
+- `O_TRUNC` of a file of the image, with `O_RDONLY` too, and `truncate` by a path
+- what copies nothing: `O_RDONLY`, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, and `access` with `W_OK`
+- the refusals: EMFILE, EACCES, EEXIST, ENOTDIR, ETXTBSY, EROFS, and EINVAL for a length
+- a device, a pipe with a name, a folder and a link in the image
+- `chmod`, `chown`, `utimes`, `link` and `rename` of a file of the image
+
+What the tree does for them has its tests and its model in `carrick-files`. Of the calls, only one thing is tested, on a tree in memory: an open with `O_TRUNC` that hears ENOMEM leaves the file as it was.
+
 *Planted:* an open for writing that doesn't copy; a refused open that copies; the open file's record comes last, and there is no memory for it; step 5 sets the time though a `chmod` has come during the copy; a mapping that takes the image's pages though the file has its own bytes; the turn goes before the bytes come; step 5 writes back what was read before; whoever has waited copies again; a half copy stays with its room; the last user takes the bytes along; and those of the sketch from before.
 
-*Three mistakes of the sketch can't happen in the code,* so nobody plants them:
+*Four mistakes of the sketch can't happen in the code,* so nobody plants them:
 - A failed copy keeps the turn. The turn is a lock that only a closure has, and it's back when that ends, however it ends.
 - The copy is put in too early. Whoever copies gives the finished object back, and only then does step 5 have something to put in.
 - The bytes come before the length. The file's length is asked of its bytes, and the record has none of its own beside them.
+- A refused open keeps the file. What keeps it belongs to the open, and goes with it, however it ends.
 
 ### 6.7 Files that are more than bytes
 

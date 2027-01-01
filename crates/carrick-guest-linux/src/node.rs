@@ -12,9 +12,9 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Keeps, Listed, ListedEnd, Look,
-    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, PlaceCalled, ReadEnd, Seen,
-    Stamps, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Look,
+    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, NewTimes, PlaceCalled,
+    ReadEnd, SeenCut, Stamps, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -142,13 +142,43 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
         look: &mut LookAtChange<'_>,
     ) -> Result<(), NodeStays> {
-        // What a walk gives out may be only a number, and only what is kept can be changed.
-        let kept = wait_to_change(at, me, |tok, asker, until| {
-            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
-            (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing)
-        })?;
+        let kept = self.keeps(at, me)?;
         wait_to_change(at, me, |tok, asker, until| {
-            kept.change(tok, asker, until, look)
+            kept.0.node().change(tok, asker, until, look)
+        })
+    }
+    /// What a walk gives out may be only a number. This is the file itself, and it can't end as long as somebody has it, whatever becomes of its names. Only what is
+    /// kept can be changed.
+    pub(crate) fn keeps<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Place<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps(tok, asker, until).map(Place)
+        })
+    }
+    /// For somebody who keeps it and opens it for writing. The file has bytes then that may change. `times` are only for the first time.
+    pub(crate) fn for_writing<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        times: &dyn Fn() -> NewTimes,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.node().for_writing(tok, asker, times, until)
+        })
+    }
+    /// For somebody who keeps it. Nothing is in it any more, and it has these times also if nothing was.
+    pub(crate) fn is_emptied<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        times: &dyn Fn() -> NewTimes,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let look = &mut |_: &mut At<'_, _>, _: SeenCut| Ok(());
+            (self.0.node()).cut(tok, asker, (0, times), until, look)
         })
     }
     /// How its bytes are read.
