@@ -868,6 +868,12 @@ carrick_wire::mistakes! {
     /// On a machine that runs programs without a container, a case with trees in memory has none either.
     TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
         says "has no container, First"];
+    /// Docker never hears of a container's limit on threads and processes, so a program finds none.
+    ALimitIsNotPassedOn => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
+        says "the limit of task_limit, First"];
+    /// On a machine that runs programs without a container, a case with such a limit has none either, and nothing stops it.
+    ALimitIsLeftToTheMachine => ["carrick-ladder native::every_case::nobody_asks_for_a_limit_without_a_container"
+        says "task_limit has no container, First"];
     /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
     EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
         says "gets [\"--tmpfs=/tmp\"]"];
