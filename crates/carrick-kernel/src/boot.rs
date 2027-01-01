@@ -202,6 +202,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) leaves: fn(&S::Seat, Moved, &mut At<'_, Top>),
     pub(crate) restrict_me: fn(CpuSet, &mut At<'_, Top>) -> bool,
     pub(crate) usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    /// The same for whoever holds a spinlock. No token stands for both.
+    pub(crate) usage_in_a_hold: fn(&Account, &mut At<'_, TimerL>) -> Usage,
     pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
     pub(crate) usage_here: fn() -> Usage,
     pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
@@ -250,7 +252,8 @@ impl<A: Arch> Real<A> {
         restrict: restrict::<A, MembersL>,
         restrict_me: restrict_me::<A>,
         leaves: leaves::<A>,
-        usage: usage::<A>,
+        usage: usage::<A, Drain>,
+        usage_in_a_hold: usage::<A, TimerL>,
         usage_of: usage_of::<A>,
         usage_here: usage_here::<A>,
         last_usage: last_usage::<A>,
