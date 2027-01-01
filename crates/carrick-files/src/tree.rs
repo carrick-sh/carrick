@@ -261,7 +261,7 @@ pub enum SeenThere<'a> {
     ItIsTheSame(EntryNr),
 }
 /// The same for [`Tree::cut`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeenCut {
     /// Bare: a file's length in bytes.
     pub from: u64,
@@ -509,14 +509,14 @@ pub trait Takes<S: Sys> {
     /// Bare: a file's bytes. What they mean, only programs know.
     fn takes(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError>;
     /// The same for bytes that a program may change meanwhile, because it has that page of the file mapped.
     fn takes_racy(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         bytes: &Racy<'_>,
     ) -> Result<(), AccessError>;
@@ -527,7 +527,7 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
     }
     fn takes(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError> {
@@ -535,7 +535,7 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
     }
     fn takes_racy(
         &mut self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         bytes: &Racy<'_>,
     ) -> Result<(), AccessError> {
@@ -546,7 +546,8 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
 pub trait Gives<S: Sys> {
     /// Bare: a count of bytes.
     fn left(&self) -> usize;
-    /// Fills all of `to`. If that fails, [`left`](Self::left) has gone down by as much as did come, and those bytes are at the front of `to`. A tree
+    /// Fills all of `to`. If there is less after all, because another file has become shorter, it fills the front, and the write ends there. If that
+    /// fails, [`left`](Self::left) has gone down by as much as did come, and those bytes are at the front of `to`. A tree
     /// asks for them in its turn at [`SizeL`], so nobody else changes the file meanwhile.
     fn gives(
         &mut self,
@@ -712,12 +713,18 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         of: &Which,
         until: Until,
     ) -> Result<Bytes<S>, FileEnd>;
+    /// Somebody will read so many bytes from there on. A tree whose bytes the host has to bring says so to it.
+    ///
+    /// That may take long, and it happens on this CPU. So nobody has a lock here, not even a file's position, and [`read`](Self::read) doesn't do it.
+    ///
+    /// Bare: a place in the file, and a count of bytes.
+    fn wanted_soon(&self, _at: &mut At<'_, Top>, _of: &Which, _from: u64, _len: usize) {}
     /// As many bytes from there on as `to` has left. Fewer only at the end of the file.
     ///
     /// Bare: a place in the file, and a count of bytes.
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -884,7 +891,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     /// between. Between two pages a tree stops for a kill by itself.
     fn write(
         &self,
-        _at: &mut At<'_, Top>,
+        _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
         _to: WriteTo,
@@ -901,7 +908,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     /// Bare: a file's length in bytes.
     fn cut(
         &self,
-        _at: &mut At<'_, Top>,
+        _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
         (_len, _times): (u64, NewTimes),

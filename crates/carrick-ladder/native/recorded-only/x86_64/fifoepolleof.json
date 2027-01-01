@@ -1,0 +1,46 @@
+{
+  "program": "fifoepolleof",
+  "arch": "x86_64",
+  "program_sha256": "4e3c8bca2778e6e60cd3f05e4fb495fd7d8714e8092c371a1a49d3a3693a86c7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 152,
+  "stdout_sha256": "94c502365060645ae9d05761f6bc539cfa7f98ab48a514a0e9693598db71f861",
+  "stdout": "with_a_writer=0x0\nwith_bytes=0x1\nbytes=2\nempty=0x0\nwithout_a_writer=0x10\nread_at_the_end=0\nwith_another_writer=0x0\nread_eagain=true\nand_without_it=0x10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "99ad00dd77f870e0ac1ee661a848097ef43fd824ced68e6b24b0d06d1028c771",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      87,
+      133,
+      158,
+      233
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218,
+      281,
+      291
+    ]
+  }
+}

@@ -15,7 +15,7 @@ use crate::{
     wrong,
 };
 use carrick_mem::{Bytes, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally, as_dyn};
-use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, Top, TreeL, Until};
+use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, SizeL, Top, TreeL, Until};
 use carrick_wire::must;
 use core::any::Any;
 
@@ -266,9 +266,14 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<Bytes<S>, FileEnd> {
         self.tree().target(at, by, &below::<S>(of), until)
     }
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
+        if !wrong!(ALayerTellsTheHostNothing) {
+            (self.tree()).wanted_soon(at, &below::<S>(of), from, len)
+        }
+    }
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,

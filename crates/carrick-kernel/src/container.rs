@@ -3,7 +3,9 @@ use crate::{
     AllIdle, Finding, Kill, Process, Thread, ThreadId,
     process::{PlaceOfOne, ProcessId},
 };
-use carrick_mem::{Map, Nr, Owners, Pooled, Ref, Sys, TakeError, Tally, Vacant};
+use carrick_mem::{
+    Map, MostThreads, Nr, OneThread, Owners, Pooled, Ref, Sys, TakeError, Tally, Vacant,
+};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, Owed, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
@@ -22,6 +24,8 @@ pub struct Container<S: Sys> {
     owed: Owed<S>,
     /// How much memory it uses.
     tally: Ref<Tally<S>>,
+    /// `None` is no limit. Whoever launched it has said so, and nobody changes it.
+    most_threads: Option<MostThreads>,
 }
 /// So many threads are killed in one hold of the lock, or a few more: the last process may bring as many as an end
 /// [tells at once](Sys::TOLD_AT_ONCE). Every other CPU may be waiting for that: for 16 µs if they
@@ -32,19 +36,22 @@ const AT_ONCE: usize = 16;
 pub(crate) struct Places<S: Sys> {
     process: Vacant<ProcessId, Ref<Process<S>>, S>,
     thread: PlaceOfOne<S>,
+    /// The process counts from before it's there.
+    counts: OneThread<S>,
 }
 impl<S: Sys> Places<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+    pub(crate) fn new(at: &mut At<'_, Top>, counts: OneThread<S>) -> Result<Self, TakeError> {
         Ok(Places {
             process: Vacant::new(at)?,
             thread: Vacant::new(at)?,
+            counts,
         })
     }
 }
 
 impl<S: Sys> Container<S> {
     /// Nobody is in it yet.
-    pub(crate) fn new(tally: Ref<Tally<S>>) -> Self {
+    pub(crate) fn new(tally: Ref<Tally<S>>, most_threads: Option<MostThreads>) -> Self {
         Container {
             census: Gate::new(Census {
                 all: Map::new(),
@@ -54,11 +61,16 @@ impl<S: Sys> Container<S> {
             nr: ContainerNr(Nr::new::<S>()),
             owed: Owed::new(),
             tally,
+            most_threads,
         }
     }
     /// For whoever holds frames for a program in here, and for whoever asks how many that are.
     pub fn tally(&self) -> &Ref<Tally<S>> {
         &self.tally
+    }
+    /// A place for one more thread or process of it. `None` if it has as many as it [may](crate::Launch::most_threads).
+    pub(crate) fn one_more_thread(&self) -> Option<OneThread<S>> {
+        Tally::one_more_thread(&self.tally, self.most_threads)
     }
     /// Tells this container from all others, as long as the machine lives.
     pub fn number(&self) -> ContainerNr {
@@ -302,10 +314,11 @@ impl<S: Sys> Census<S> {
         let Places {
             process: place,
             thread: its_place,
+            counts,
         } = places;
         let twice = self.all.insert(place, number, program.process.clone());
         check(twice.is_none(), "two processes have the same number");
-        program.process.gets(at, its_place, thread);
+        program.process.gets(at, its_place, thread, counts);
         if !(is_a_child && wrong!(ChildNeverStarts)) {
             Thread::start(thread, at)
         }

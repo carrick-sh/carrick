@@ -1,29 +1,17 @@
-//! MAP_PRIVATE file-mapping contract: the observable semantics carrick's
-//! private-file mmap must provide regardless of HOW it materializes the
-//! mapping (eager snapshot today, host file-backed `MAP_PRIVATE|MAP_FIXED`
-//! under the E1 lowering). Pinned before the lowering lands so it can catch
-//! the lowering breaking the contract (Move-3 Task 5,
-//! docs/superpowers/plans/2026-08-06-move3-amplification-ledger.md §2/E1).
+//! What a private mapping of a file shows.
 //!
 //! Clauses, each printed as its own line so a DIFF pinpoints the failing op:
 //!   * map-time content: mapped bytes equal file bytes, at offset 0 and at a
 //!     non-zero page-aligned offset, under PROT_READ|WRITE and read-only fd;
 //!   * EOF zero tail: the last partially-backed page reads zero beyond EOF;
 //!   * beyond-EOF fault: a page wholly beyond map-time EOF delivers SIGBUS
-//!     (Linux BUS_ADRERR). At HEAD carrick's mmap-arena path zero-fills the
-//!     whole range instead — that clause is the E1 red-first receipt;
+//!     (Linux BUS_ADRERR);
 //!   * COW privacy: a store through the mapping never reaches the file;
 //!   * detachment for written pages: a later ftruncate through a second fd
 //!     does not disturb a page the guest already COW'd by writing;
 //!   * fd independence: the mapping outlives close(fd).
 //!
-//! Deliberately NOT pinned (divergent between Linux and carrick's documented
-//! map-time-frozen contract, in one direction or the other, so no DIFF-free
-//! line exists): reads of UNTOUCHED pages after an external truncate (Linux
-//! SIGBUS, carrick keeps data), and file growth re-exposing formerly
-//! beyond-EOF pages (Linux fault-time check, carrick map-time freeze).
-//! Everything is page-size-relative: the native lane runs 16 KiB guest pages
-//! against the oracle's 4 KiB, so no absolute offset may appear in output.
+//! And what becomes of its pages if the file is cut and grows again: the one that the new end is in, those behind it, written before or not.
 
 #[path = "../slice6/mod.rs"]
 mod slice6;
@@ -72,8 +60,17 @@ fn main() {
     put(0, 0x77);
     let other = open(&path, libc::O_RDWR);
     cut(other, 1);
-    close(other);
+    println!("bytes_left={}", read_at(file, page, 0).len());
     println!("own_page_with_the_end_in_it={:#x}", byte(0));
+    let sees = |at: usize| how(in_a_child(|| byte(at).into()));
+    println!("own_page_behind_it={}", sees(page + 16));
+    println!("another_page_behind_it={}", sees(2 * page));
+    // It grows again. Behind the old end there are only zeros now, also where a page of our own was.
+    cut(other, len);
+    println!("grown_own_page_with_the_end_in_it={:#x}", byte(0));
+    println!("grown_own_page_behind_it={}", sees(page + 16));
+    println!("grown_another_page_behind_it={}", sees(2 * page));
+    close(other);
     unmap(there, 4 * page);
     close(file);
     remove(&path);

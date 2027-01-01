@@ -151,6 +151,14 @@ fn two_at_the_end_lose_nothing() {
     passes("two_at_the_end_lose_nothing", 1000);
 }
 #[test]
+fn two_write_with_one_position() {
+    passes("two_write_with_one_position", 1000);
+}
+#[test]
+fn a_file_is_written_from_a_file() {
+    passes("a_file_is_written_from_a_file", 5);
+}
+#[test]
 fn a_longer_file_shows_zeros() {
     passes("a_longer_file_shows_zeros", 200);
 }

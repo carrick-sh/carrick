@@ -92,4 +92,6 @@ pub(super) const ROWS: &[TestSpec] = &[
     each_cpu("a_cut_keeps_the_turn"),
     each_cpu("a_wait_for_the_turn_ends"),
     each_cpu("two_at_the_end_lose_nothing"),
+    each_cpu("two_write_with_one_position"),
+    each_cpu("a_file_is_written_from_a_file"),
 ];

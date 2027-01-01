@@ -96,8 +96,8 @@ impl<S: Sys> Thread<S> {
             process.goes(&mut at, None)
         }
         space.leave(this, &mut at);
-        if let Goes::Last(end) = process.retires(&mut at, this.id(), Retires::Hidden) {
-            process.last_out(at, this, end)
+        if let Goes::Last(end, counts) = process.retires(&mut at, this.id(), Retires::Hidden) {
+            process.last_out(at, this, (end, counts))
         }
     }
 }

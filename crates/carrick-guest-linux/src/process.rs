@@ -21,7 +21,7 @@ use crate::{
     usage::as_rusage,
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::{Cx, ForkReady, Maker, SiblingReady, Spent};
+use carrick_kernel::{Cx, ForkReady, Maker, NoThread, SiblingReady, Spent};
 use carrick_linux_abi::{
     Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Fd, FdWord, Feature,
     Group, Makes, NotAsked, ParentTid, Pid, Rusage, Session, SigInfo, Signal, Status, Tid, ToGroup,
@@ -103,7 +103,19 @@ impl From<NoFork> for Early {
     fn from(why: NoFork) -> Self {
         match why {
             NoFork::NoMemory => NoMemory.into(),
+            NoFork::TooMany if wrong!(AFullContainerLacksMemoryForAChild) => NoMemory.into(),
+            NoFork::TooMany => Errno::EAGAIN.into(),
             NoFork::Killed(why) => why.into(),
+        }
+    }
+}
+impl From<NoThread> for Early {
+    fn from(why: NoThread) -> Self {
+        match why {
+            NoThread::NoMemory => NoMemory.into(),
+            NoThread::TooMany if wrong!(AFullContainerLacksMemoryForAThread) => NoMemory.into(),
+            NoThread::TooMany => Errno::EAGAIN.into(),
+            NoThread::Killed(why) => why.into(),
         }
     }
 }
@@ -321,18 +333,19 @@ where
     let (new, called) = new.map_err(|why| no_child(cx, me, why))?;
     let its = OfThread::new(called, to_itself, as_it_ends);
     let mut has_a_pointer = Ok(());
-    let ready = me.beside(&mut cx.at, its).and_then(|role| {
-        cx.sibling(role, |copy, extra| {
+    let role = me.beside(&mut cx.at, its).map_err(Early::from);
+    let ready = role.and_then(|role| {
+        let ready = cx.sibling(role, |copy, extra| {
             *copy = regs;
             if let Some(to) = pointer
                 && !wrong!(ASiblingHasItsMakersThreadPointer)
             {
                 has_a_pointer = <S::A as Arch>::Regs::thread_pointer(extra, to)
             }
-        })
+        })?;
+        has_a_pointer?;
+        Ok(ready)
     });
-    let ready = ready.map_err(Early::from);
-    let ready = ready.and_then(|ready| has_a_pointer.map(|()| ready).map_err(Early::from));
     let ready = match ready {
         Ok(ready) => ready,
         Err(why) => {
