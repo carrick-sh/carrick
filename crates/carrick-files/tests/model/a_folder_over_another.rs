@@ -305,16 +305,24 @@ const A_FULL_FOLDER: Image<char> = Image(&[
     (D, 'a', FileNr(3), Kind::File),
     (D, 'b', FileNr(4), Kind::File),
 ]);
-/// It goes only when the last of them has gone. A folder that somebody has made, and keeps, is the same then.
+/// It goes only when the last of them has gone, and until then no other folder gets its name. A folder that somebody has made, and keeps, is the same then.
 fn a_folder_that_only_the_image_fills<const SHIPS: bool>() {
     Root::<SHIPS>::with(A_FULL_FOLDER, |root| {
         let goes = || root.layer.removes(&mut top(), at_the_top('d'));
+        let made = root.layer.makes(&mut top(), at_the_top('e'), Kind::Folder);
+        assert!(matches!(made, Ok(Made::New(_))), "{made:?}");
         for name in ['a', 'b'] {
             let full = goes();
             assert_eq!(
                 full,
                 Err(No::HasNames),
                 "a folder goes with what the image has in it"
+            );
+            let moved = root.renames(0, at_the_top('e'), at_the_top('d'));
+            assert_eq!(
+                moved,
+                Err(No::HasNames),
+                "a folder is replaced with what the image has in it"
             );
             assert_eq!(root.layer.removes(&mut top(), (D, name)), Ok(()))
         }
@@ -361,6 +369,12 @@ fn nobody_looks_into_it<const SHIPS: bool>() {
                 "somebody lists a folder that has gone"
             )
         }
+        let above = root.layer.above(&mut top(), D);
+        assert_eq!(
+            above,
+            Err(No::FolderHasGone),
+            "somebody goes up out of a folder that has gone"
+        );
         let gone = root.layer.removes(&mut top(), (D, 'a'));
         assert_eq!(gone, Err(No::FolderHasGone));
         let moved = root.renames(0, (D, 'a'), at_the_top('a'));
