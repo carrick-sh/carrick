@@ -258,6 +258,16 @@ fn whoever_reads_nothing_sets_no_position() {
     })
 }
 
+/// The same with one that reads to where there is no memory. It took its bytes, and gives all of them back.
+#[test]
+fn whoever_gets_efault_sets_no_position() {
+    let name = "read::tests::whoever_gets_efault_sets_no_position";
+    alone(name, || {
+        let answers = beside_a_hole(SYS_READ, [1, 10]);
+        assert_eq!(answers, [-14, 96, 96], "nobody has moved it")
+    })
+}
+
 /// The same, but there is a whole stretch before the hole, and 96 bytes of the next one.
 #[test]
 fn a_hole_behind_the_first_stretch() {

@@ -202,7 +202,16 @@ fn read_in_place<S: Sys>(
                 mine.is_some_and(|mine| next.is_as_of(mine))
             };
             if is_mine || wrong!(ThePositionGoesBackAnyway) {
-                next.set(stretch.after(done));
+                let was = stretch.after(done);
+                match mine {
+                    // Somebody else may stand before a hole too, and has set it before.
+                    Some(mine) if done == 0 && !wrong!(WhoeverGotNothingHasSetIt) => {
+                        next.undo(mine, was)
+                    }
+                    _ => {
+                        next.set(was);
+                    }
+                }
             }
         })
     }

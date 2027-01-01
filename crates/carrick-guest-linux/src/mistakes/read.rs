@@ -22,6 +22,8 @@ carrick_wire::mistakes! {
     WhoeverAsksHasSetIt => [
         "carrick-guest-linux read::tests::whoever_only_asks_sets_no_position" says "nobody has moved it",
         "carrick-guest-linux read::tests::whoever_reads_nothing_sets_no_position" says "nobody has moved it"];
+    /// A reader that couldn't copy a byte puts the position back, and that counts like a seek. Somebody who stands before a hole meanwhile leaves the rest to nobody.
+    WhoeverGotNothingHasSetIt => ["carrick-guest-linux read::tests::whoever_gets_efault_sets_no_position" says "nobody has moved it"];
     /// However long a read is, all of it is copied before anybody else gets a turn or a kill is heard.
     ALongReadNeverBreathes => ["carrick-guest-linux read::tests::a_long_read_is_killed" says "it goes on and on"];
     /// It breathes, and hears that its process has ended, but not a signal that its thread has to take first, such as SIGQUIT.

@@ -115,6 +115,12 @@ impl Next {
         self.sets.0 = self.sets.0.wrapping_add(1);
         self.sets
     }
+    /// One that came to nothing goes back to where it was, and doesn't count: as if nobody had been there. Only for the last one, [`Next::is_as_of`].
+    /// Its number is given again, and by then nobody asks for it any more.
+    pub(crate) fn undo(&mut self, set: Sets, was: Position) {
+        self.at = was;
+        self.sets.0 = set.0.wrapping_sub(1);
+    }
     /// Nobody has set it since then.
     pub(crate) fn is_as_of(&self, sets: Sets) -> bool {
         self.sets == sets
