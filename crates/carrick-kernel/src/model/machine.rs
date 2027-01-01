@@ -28,11 +28,11 @@ use std::{
     mem::{ManuallyDrop, MaybeUninit},
     num::NonZeroU64,
     ptr::{self, NonNull, null},
+    sync::Arc,
     sync::atomic::{
         AtomicBool, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
-    sync::Arc,
     thread::LocalKey,
 };
 
@@ -103,7 +103,9 @@ std::thread_local! {
 struct Time(LoomU64);
 impl Time {
     fn of(which: &'static LocalKey<RefCell<Option<Arc<Time>>>>) -> Arc<Time> {
-        which.with_borrow(|time| time.clone()).expect("`start` made it")
+        which
+            .with_borrow(|time| time.clone())
+            .expect("`start` made it")
     }
     fn is_at_least(&self, Ticks(now): Ticks) {
         self.0.fetch_max(now, SeqCst);
