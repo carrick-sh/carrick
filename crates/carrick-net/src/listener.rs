@@ -257,7 +257,12 @@ pub type ItsClaim<S> = Claim<Its<S>, S>;
 impl<S: Sys> Ends<S> for Listener<S> {
     /// It ends once: see [`Listening::ends`].
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
-        for _ in 0..A_FEW {
+        let few = if wrong!(AListenerEndsInOneGo) {
+            usize::MAX
+        } else {
+            A_FEW
+        };
+        for _ in 0..few {
             let out = self.queue.with(at, |it, _| {
                 let first = it.first_of_the_queue().map(|out| (Was::InTheQueue, out));
                 first.or_else(|| it.first_of_the_door().map(|out| (Was::AtTheDoor, out)))

@@ -18,6 +18,9 @@ use std::{
     thread::yield_now,
 };
 
+#[path = "fake_ways/listeners.rs"]
+mod listeners;
+
 /// So many of its own has a program.
 const PAGES: usize = 32;
 const FOREVER: Until = Until {

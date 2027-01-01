@@ -1,0 +1,304 @@
+//! Listeners on the fake CPU: toy programs that connect and accept, a listener that ends with many clients, and memory that runs out.
+use super::*;
+use carrick_net::{
+    Accepted, Direction, End as Place, Face, Faces, Host, IfFull, ItsClaim, Lets, Listeners,
+    Listening, Most, Net, Network, No, Ours, Pass, Phase, Port, Ready, Room, Stands, Wants, Which,
+    connects,
+};
+
+static FACES: LazyLock<Faces<Fake>> = LazyLock::new(Faces::default);
+static LISTENERS: LazyLock<Listeners<Fake>> = LazyLock::new(Listeners::default);
+static NETWORKS: Pool<Net<Fake>> = Pool::new::<Fake>();
+type Its = Ref<Net<Fake>>;
+type Server = Ref<Listening<Fake>>;
+
+fn to() -> (Ours, Port) {
+    let ours = Ours::new([127, 0, 0, 1].into());
+    (ours.expect("it's ours"), Port::new(80).expect("a port"))
+}
+/// Whoever comes says its number with the port that it comes from.
+fn from(nr: u16) -> Place {
+    Place {
+        ip: to().0.ip(),
+        port: Port::new(nr).expect("a port"),
+    }
+}
+fn most(most: u32) -> Most {
+    Most::new(most).expect("at least one")
+}
+/// Its first container has the clients, and the second one the servers.
+impl Program<'_, '_> {
+    fn network(&mut self) -> Its {
+        Ref::new(self.at, &NETWORKS, Network::default()).expect("there is memory")
+    }
+    fn face(&mut self) -> Face<Fake> {
+        FACES.new_one(self.at).expect("there is memory")
+    }
+    fn claims(&mut self, net: &Its) -> Option<ItsClaim<Fake>> {
+        let room = Room::new(self.at, &self.purses[1]).ok()?;
+        let wants = Wants {
+            host: Host::One(to().0),
+            which: Which::This(to().1),
+            lets: Lets {
+                same_address: Pass::Refused,
+                ..Lets::EVERYTHING
+            },
+        };
+        Some(Network::claims(net, self.at, wants, room).unwrap_or_else(|_| panic!("it's free")))
+    }
+    fn tries_to_listen(&mut self, net: &Its, face: &Face<Fake>, many: u32) -> Option<Server> {
+        let claim = self.claims(net)?;
+        let by = By {
+            bytes: &self.tallies[1],
+            itself: &self.purses[1],
+        };
+        let new = LISTENERS.new_one(self.at, face, most(many), by);
+        let Ok(new) = new else {
+            drop(claim.closes(self.at));
+            self.goes_back();
+            return None;
+        };
+        let listens = new.listens(self.at, (claim, Lets::EVERYTHING));
+        assert!(listens.is_ok(), "nobody else listens there");
+        Some(new)
+    }
+    fn listens(&mut self, net: &Its, many: u32) -> Server {
+        let face = self.face();
+        let new = self.tries_to_listen(net, &face, many);
+        new.expect("there is memory")
+    }
+    fn tries_to_reach(
+        &mut self,
+        net: &Its,
+        face: &Face<Fake>,
+        nr: u16,
+        if_full: IfFull,
+    ) -> Result<Stands<Fake>, No> {
+        let (tally, purse) = (self.tallies[0].clone(), self.purses[0].clone());
+        let way = (from(nr), to());
+        let stands = connects(net, self.at, face, way, if_full, |at, its| {
+            let by = By {
+                bytes: &tally,
+                itself: &purse,
+            };
+            let ends = WAYS.connects(at, face, Pages(4), [by, its])?;
+            Ready::new(at, ends, &purse)
+        });
+        self.goes_back();
+        stands
+    }
+    /// It sleeps until it's in.
+    fn reaches(&mut self, net: &Its, nr: u16) -> End {
+        let face = self.face();
+        let stands = self.tries_to_reach(net, &face, nr, IfFull::ToTheDoor);
+        let stands = stands.expect("somebody listens");
+        let shows = stands.waits(self.at, self.me, FOREVER);
+        assert_eq!(shows.expect("nobody is killed").phase, Phase::Connected);
+        stands.end()
+    }
+    fn accepts(&mut self, server: &Server) -> Accepted<Fake> {
+        let it = server.accepts(self.at, self.me, FOREVER);
+        self.goes_back();
+        it.expect("somebody comes")
+    }
+    fn lets_all_go(&mut self, all: impl Sized) {
+        drop(all);
+        self.goes_back()
+    }
+}
+
+/// Three programs connect to a server so often. There is room for one, so they wait at its door. Each says its number, and hears the answer to just that.
+#[test]
+fn each_client_gets_its_own_answer() {
+    const ROUNDS: u16 = 200;
+    static BEGINS: Barrier = Barrier::new();
+    static HERE: Mutex<Option<(Its, Server)>> = Mutex::new(None);
+    on("listeners::each_client_gets_its_own_answer", 4, |program| {
+        if program.cpu == 0 {
+            let net = program.network();
+            let server = program.listens(&net, 1);
+            *HERE.lock().unwrap() = Some((net, server))
+        }
+        meet(&BEGINS, 4);
+        let (net, server) = HERE.lock().unwrap().clone().expect("a server");
+        meet(&BEGINS, 4);
+        if program.cpu == 0 {
+            drop(HERE.lock().unwrap().take());
+            let mut came = vec![];
+            for _ in 0..3 * ROUNDS {
+                let Accepted { end, who } = program.accepts(&server);
+                assert_eq!((who.to.ip, who.to.port), (to().0.ip(), to().1));
+                let its = program.reads(&end, 2, Waits::Forever);
+                let its = its.expect("its number");
+                let nr = u16::from_be_bytes([its[0], its[1]]);
+                assert_eq!(who.from, from(nr), "who has come");
+                program.writes(&end, &[its[0], its[1], b'!']);
+                came.push(nr);
+                program.lets_go(end)
+            }
+            came.sort_unstable();
+            let all: Vec<u16> = (1..=3 * ROUNDS).collect();
+            assert_eq!(came, all, "each of them once");
+            let next = server.accepts_at_once(program.at).expect("it listens");
+            assert!(next.is_none(), "nobody else came")
+        } else {
+            for round in 0..ROUNDS {
+                let nr = round * 3 + program.cpu as u16;
+                let end = program.reaches(&net, nr);
+                let [high, low] = nr.to_be_bytes();
+                program.writes(&end, &[high, low]);
+                let answer = program.reads(&end, 3, Waits::Forever);
+                assert_eq!(answer.expect("an answer"), [high, low, b'!']);
+                program.lets_go(end)
+            }
+        }
+        program.lets_all_go((net, server))
+    })
+}
+/// So many clients, some in the queue and the others at the door, as the last handle goes. That does as much at once as with a few of them, and the others
+/// hear of it before the call is over.
+#[test]
+fn a_listener_with_many_clients_ends_in_portions() {
+    let name = "listeners::a_listener_with_many_clients_ends_in_portions";
+    on(name, 1, |program| {
+        let mut ends = |many: u16| {
+            let net = program.network();
+            let server = program.listens(&net, 100);
+            let all: Vec<_> = (1..=many)
+                .map(|nr| {
+                    let face = program.face();
+                    let stands = program.tries_to_reach(&net, &face, nr, IfFull::ToTheDoor);
+                    (face, stands.expect("it listens"))
+                })
+                .collect();
+            let ((), at_once) = Fake::holds_of(|| {
+                drop(server);
+                own_errands(&mut program.at.lend())
+            });
+            let heard = |program: &mut Program| {
+                all.iter()
+                    .filter(|(face, _)| {
+                        let shows = face.looks(program.at);
+                        shows.phase == Phase::Refused || shows.comes != Direction::Open
+                    })
+                    .count()
+            };
+            let first = heard(program);
+            program.goes_back();
+            assert_eq!(heard(program), usize::from(many), "each of them hears");
+            let refused =
+                |(face, _): &&(Face<Fake>, _)| face.looks(program.at).phase == Phase::Refused;
+            assert_eq!(
+                all.iter().filter(refused).count(),
+                usize::from(many) - 100,
+                "those at the door"
+            );
+            program.lets_all_go((all, net));
+            assert_eq!(program.counts(), [0, 0], "after all of them");
+            (at_once, first)
+        };
+        let few = ends(200);
+        let many = ends(4_096);
+        println!("holds at once, and clients who hear then: {few:?} and {many:?}");
+        assert_eq!(few, many, "what it does at once, with few and with many");
+        assert!(many.1 < 100, "many hear at once: {}", many.1)
+    })
+}
+/// Memory may be missing at each place. Then a socket is as good as new, nobody has come, and nothing counts.
+#[test]
+fn a_listen_and_a_connect_may_find_no_memory() {
+    let name = "listeners::a_listen_and_a_connect_may_find_no_memory";
+    on(name, 1, |program| {
+        let mut refusals = [0, 0];
+        // So many that each piece has to come from a new frame now and then.
+        let mut all = vec![];
+        for nr in 1..=100 {
+            let (net, face) = (program.network(), program.face());
+            let server = loop_until(program, &mut refusals[0], |program| {
+                let server = program.tries_to_listen(&net, &face, 1);
+                if server.is_none() {
+                    assert_eq!(face.looks(program.at).phase, Phase::New, "a listen")
+                }
+                server
+            });
+            let face = program.face();
+            let is_new = face.looks(program.at);
+            let stands = loop_until(program, &mut refusals[1], |program| {
+                match program.tries_to_reach(&net, &face, nr, IfFull::SaysSo) {
+                    Ok(stands) => Some(stands),
+                    Err(No::NoMemory(_)) => {
+                        let shows = face.looks(program.at);
+                        let now = (shows.phase, shows.room, shows.comes, shows.goes);
+                        let new = (is_new.phase, is_new.room, is_new.comes, is_new.goes);
+                        assert_eq!(now, new, "a connect that found no memory");
+                        None
+                    }
+                    Err(why) => panic!("{why:?}"),
+                }
+            });
+            assert_eq!(face.looks(program.at).phase, Phase::Connected);
+            all.push((net, server, stands))
+        }
+        println!("no memory for a listen and for a connect: {refusals:?} times");
+        assert!(refusals.iter().all(|it| *it > 1), "{refusals:?}");
+        let ((), refused) = Refuse::From(0).during(|| program.lets_all_go(all));
+        assert!(!refused, "a close asks for memory")
+    })
+}
+/// With no memory at the first place, then at the second, and so on.
+fn loop_until<T>(
+    program: &mut Program,
+    refusals: &mut u32,
+    mut does: impl FnMut(&mut Program) -> Option<T>,
+) -> T {
+    for n in 0.. {
+        let before = (out()[1], program.counts());
+        let (it, refused) = Refuse::From(n).during(|| does(program));
+        if let Some(it) = it {
+            return it;
+        }
+        assert!(refused, "why else?");
+        program.goes_back();
+        let after = (out()[1], program.counts());
+        assert_eq!(after, before, "place {n}: what stayed behind");
+        *refusals += 1
+    }
+    unreachable!("there is memory in the end")
+}
+#[test]
+fn nothing_is_left_behind_after_many_listeners() {
+    let name = "listeners::nothing_is_left_behind_after_many_listeners";
+    on(name, 1, |program| {
+        let net = program.network();
+        let rounds = |program: &mut Program| {
+            for nr in 0..1_000 {
+                let server = program.listens(&net, 2);
+                // One is accepted, one is in the queue, and one at the door. Now and then that one gives up.
+                let [one, other, last] = [1, 2, 3].map(|nr| {
+                    let face = program.face();
+                    let stands = program.tries_to_reach(&net, &face, nr, IfFull::ToTheDoor);
+                    stands.expect("it listens")
+                });
+                if nr % 2 == 0 {
+                    last.gives_up(&mut program.at.lend());
+                } else {
+                    drop(last)
+                }
+                let Accepted { end, .. } = program.accepts(&server);
+                let one = one.end();
+                program.writes(&one, b"x");
+                program.lets_go(end);
+                if nr % 3 == 0 {
+                    let claim = server.stops(program.at).expect("nobody else ends it");
+                    drop(claim.closes(program.at))
+                }
+                program.lets_all_go((server, one, other))
+            }
+            (out(), program.counts())
+        };
+        let after_1000 = rounds(program);
+        let after_2000 = rounds(program);
+        assert_eq!(after_1000, after_2000, "what is in use, and what counts");
+        program.lets_all_go(net)
+    })
+}

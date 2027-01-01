@@ -217,4 +217,7 @@ carrick_wire::mistakes! {
     TheServersEndSpeaksAtTheDoor => [
         "carrick-net a_listener_goes::many::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect",
         "carrick-net a_listener_goes::ships::an_old_end_beside_the_next_connect" says "an old end speaks at the face of the next connect"];
+    /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
+    AListenerEndsInOneGo => [
+        "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];
 }
