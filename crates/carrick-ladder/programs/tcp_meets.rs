@@ -61,7 +61,7 @@ fn names() {
     let client = Tcp::new(0);
     has_a_port(b"  a new one has a port ", client);
     say(b"  its peer ", peer(client).err().unwrap_or(0));
-    say(b"  connect ", client.connect(listener.address()));
+    must(client.connect(listener.address()));
     let (mut from, mut len) = (Address::new(SOMEWHERE, 0), Address::LEN as u32);
     let args = [listener.0, &raw mut from as u64, &raw mut len as u64];
     let server = Tcp(must(call(ACCEPT, args)));

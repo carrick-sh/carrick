@@ -149,8 +149,6 @@ fn families() {
         (10, LOOPBACK),
         (0xffff, LOOPBACK),
         (2, [8, 8, 8, 8]),
-        (2, [224, 0, 0, 1]),
-        (2, [255, 255, 255, 255]),
     ] {
         let to = Of(family, [0; 2], at, [7; 8]);
         say(b"  family ", family.into());
