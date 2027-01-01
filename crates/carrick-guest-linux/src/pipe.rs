@@ -25,7 +25,10 @@ use carrick_arch::{Arch, Pages};
 use carrick_kernel::{
     AllIdle, Cx, Finding, StreamEnd,
     lookout::{self, Saw},
-    pipe::{self, Awaits, Begins, Counts, End, Moved, NoRoom, Reader, Seen, Sees, There, Writer},
+    pipe::{
+        self, Awaits, Begins, Counts, End, Moved, NoRoom, Others, Reader, Seen, Sees, There, View,
+        Writer,
+    },
 };
 use carrick_linux_abi::{
     Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
@@ -79,17 +82,17 @@ impl<S: Sys> Pipes<S> {
 struct Polled {
     /// There are bytes, or there is room.
     there: PollEvents,
-    /// The other side's last end is closed.
+    /// The other side's last end is closed. A pipe with a name that nobody has opened there yet says nothing of it.
     gone: PollEvent,
 }
 impl Polled {
-    fn of(&self, seen: Seen) -> PollEvents {
+    fn of(&self, seen: View) -> PollEvents {
         let Polled { there, gone } = *self;
         let found = match seen.there {
             There::Something => there,
             There::Nothing => PollEvents::NONE,
         };
-        if seen.others_gone {
+        if seen.others == Others::Gone {
             if wrong!(PollHidesBytesAfterHangUp) {
                 PollEvents::NONE.with(gone)
             } else {

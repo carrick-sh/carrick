@@ -23,7 +23,7 @@ use crate::{
         self, A_FEW, After, Asked, Entry, InParts, Kind, Lookout, Lookouts, NotAdded, NotThere,
         Nth, Onlookers, Saw, Sight, There, Thing, Times, Turn, ends_in_parts, goes_on,
     },
-    pipe::{Awaits, Begins, Counts, End, Moved, Reader, Seen, Sees, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Others, Reader, Seen, Sees, View, Writer},
     shown::Rests,
 };
 use carrick_mem::{
@@ -955,13 +955,11 @@ impl<S: Sys> Side<S> {
 /// The try of a read of 0 bytes. It takes none, and is over once some are there. Somebody else may have them by the time that the program hears
 /// of it.
 fn looks_for_bytes<S: Sys>(from: &Reader<S>, at: &mut At<'_, Top>) -> Moved {
-    let Seen {
-        there, others_gone, ..
-    } = from.look(at);
+    let View { there, others, .. } = from.look(at);
     let end = match there {
         // Before the end: the last bytes may still be there when nobody writes any more.
         There::Something => End::Done,
-        There::Nothing if others_gone => End::NobodyWrites,
+        There::Nothing if others != Others::There => End::NobodyWrites,
         There::Nothing => End::WouldWait,
     };
     Moved { bytes: 0, end }

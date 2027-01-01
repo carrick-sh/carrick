@@ -12,7 +12,7 @@ use carrick_files::{
     Asker, ChangeEnd, CopyEnd, FileEnd, Gives, Limits, NewTimes, Part, Piped, PipedEnd, WallTime,
     WriteAt, WriteEnd, WriteTo,
 };
-use carrick_kernel::pipe::{End, Pipes, Reader, Untold, Writer};
+use carrick_kernel::pipe::{End, Pipe, Pipes, Reader, Untold, Writer};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Setup},
@@ -73,9 +73,9 @@ fn times_of(time: WallTime) -> NewTimes {
         ..NewTimes::default()
     }
 }
+static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
 impl Cx<'_, '_, '_> {
     fn pipe(&mut self, pages: usize) -> Ends {
-        static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
         let by = Tally::new(self.at).expect("there is memory");
         let ends = PIPES.open(self.at, Pages(pages), &by);
         let (reader, writer) = ends.expect("there is memory");
@@ -260,6 +260,34 @@ fn a_pipe_goes_into_a_file() {
         pipe.writer.close(&mut cx.at.lend::<Drain>());
         went(&cx.out_of_it((&pipe, 9), &to, WriteAt::End, WAITS), 0);
         pipe.reader.close(&mut cx.at.lend::<Drain>())
+    })
+}
+
+/// A pipe with a name that nobody has opened to write yet. A `read` there is over at once, and so is this.
+#[test]
+fn nobody_writes_yet() {
+    in_the_kernel("piped::nobody_writes_yet", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        let by = Tally::new(cx.at).expect("there is memory");
+        let pipe = PIPES.with_a_name(cx.at, Pages(1), &by);
+        let pipe = pipe.expect("there is memory");
+        let reader = Pipe::reads(&pipe, cx.at);
+        let writer = Pipe::writes(&pipe, cx.at);
+        writer.close(&mut cx.at.lend::<Drain>());
+        let late = Pipe::reads(&pipe, cx.at);
+        for (who, reader) in [("somebody has written", reader), ("nobody has yet", late)] {
+            let to = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let by = &Asker::nobody(cx.me);
+            let done = file.takes_from(cx.at, by, to, (&reader, 9), WAITS);
+            let is_over = matches!(done.end, PipedEnd::Done);
+            assert!(done.bytes == 0 && is_over, "{who}: {done:?}");
+            reader.close(&mut cx.at.lend::<Drain>())
+        }
     })
 }
 

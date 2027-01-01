@@ -49,6 +49,8 @@ fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
 struct Ends {
     reader: Arc<Reader<Fake>>,
     writer: Arc<Writer<Fake>>,
+    /// Those that a test has closed already. An end closes once.
+    closed: Vec<Side>,
 }
 /// A CPU with a program on it.
 struct Program<'a, 'b> {
@@ -104,12 +106,23 @@ impl<'a> Program<'a, '_> {
         let ends = Ends {
             reader: Arc::new(reader),
             writer: Arc::new(writer),
+            closed: Vec::new(),
         };
         *self.ends.lock().unwrap() = Some(ends)
     }
     fn ends(&self) -> Ends {
         let ends = self.ends.lock().unwrap();
         ends.clone().expect("a pipe")
+    }
+    fn closes(&mut self, end: Side) {
+        let Ends { reader, writer, .. } = self.ends();
+        let mut ends = self.ends.lock().unwrap();
+        ends.as_mut().expect("a pipe").closed.push(end);
+        drop(ends);
+        match end {
+            Side::Readers => reader.close(&mut self.at.lend()),
+            Side::Writers => writer.close(&mut self.at.lend()),
+        }
     }
     /// It falls asleep in `body`, and there it does `comes`.
     fn falls_asleep<R>(&mut self, mut comes: impl FnMut(), body: impl FnOnce(&mut Self) -> R) -> R {
@@ -123,7 +136,7 @@ impl<'a> Program<'a, '_> {
         done
     }
     fn news(&mut self) -> [Times; 2] {
-        let Ends { reader, writer } = self.ends();
+        let Ends { reader, writer, .. } = self.ends();
         [reader.look(self.at).news, writer.look(self.at).news]
     }
     fn has_room_for(&mut self, pages: usize) {
@@ -199,9 +212,11 @@ fn on(name: &str, cpus: u32, test: impl Fn(&mut Program) + Sync) {
                 // The last one. Nobody waits for the others here, or a sleep that never ends would look like work.
                 if over.fetch_add(1, SeqCst) + 1 == cpus {
                     assert_eq!(program.pages(), 0, "the pipe should be empty");
-                    let Ends { reader, writer } = program.ends();
-                    reader.close(&mut program.at.lend());
-                    writer.close(&mut program.at.lend());
+                    for end in [Side::Readers, Side::Writers] {
+                        if !program.ends().closed.contains(&end) {
+                            program.closes(end)
+                        }
+                    }
                     *ends.lock().unwrap() = None
                 }
             })
@@ -383,10 +398,9 @@ fn a_pipe_says_how_often_there_was_news() {
         news.since(program, "it was full, and is larger", writers);
         program.reads(Begins::New, PAGE);
         news.since(program, "it's empty again", None);
-        let Ends { reader, writer } = program.ends();
-        writer.close(&mut program.at.lend());
+        program.closes(Side::Writers);
         news.since(program, "nobody writes any more", readers);
-        reader.close(&mut program.at.lend());
+        program.closes(Side::Readers);
         news.since(program, "nobody reads any more", writers)
     })
 }
@@ -452,8 +466,7 @@ fn a_byte_with_a_long_list_takes_short_holds() {
                 let looks = u64::from(STEPS_OF_A_LOOK) * lines.min(A_PORTION) as u64;
                 assert_eq!(longest, looks, "steps in one hold with {lines} lines");
                 if counts == Counts::TheEnd {
-                    let writer = program.ends().writer;
-                    writer.close(&mut program.at.lend());
+                    program.closes(Side::Writers);
                     finishes::<Fake>(&mut program.at.lend())
                 }
                 meet(&asleep)

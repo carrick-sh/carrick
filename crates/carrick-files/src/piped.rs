@@ -13,7 +13,7 @@ use crate::{
 };
 use carrick_arch::PAGE;
 use carrick_kernel::half::Stops;
-use carrick_kernel::pipe::{End, Lent, Reader, There, Untold, Writer};
+use carrick_kernel::pipe::{End, Lent, Others, Reader, There, Untold, Writer};
 use carrick_mem::{AccessError, Sys, TakeError};
 use carrick_sync::{At, Current, Ended, SizeL, StreamL, Top, Until};
 use carrick_wire::{Racy, wrong};
@@ -79,7 +79,8 @@ impl<S: Sys> Node<S> {
         loop {
             let seen = pipe.look(at);
             if seen.there == There::Nothing && !wrong!(ASpliceAsksTheFileFirst) {
-                if seen.others_gone {
+                // A `read` is over too where nobody writes *yet*.
+                if seen.others != Others::There {
                     return nothing(PipedEnd::Done);
                 }
                 let Some(until) = until else {
