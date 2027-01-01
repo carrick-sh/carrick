@@ -29,6 +29,8 @@
 //!
 //! Deterministic only: each step prints a single boolean.
 
+#[path = "../slice6/asleep.rs"]
+mod asleep;
 #[path = "../slice6/children.rs"]
 mod children;
 #[path = "../slice6/futex.rs"]
@@ -38,9 +40,9 @@ mod sleeps;
 #[path = "../slice6/mod.rs"]
 mod slice6;
 
+use asleep::{until_it_waits, waits};
 use children::beside;
-use futex::{wait_while, wake};
-use sleeps::until_it_sleeps;
+use futex::wake;
 use slice6::*;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
@@ -56,35 +58,32 @@ fn main() {
     let there = map(file, 0, page(), both, libc::MAP_SHARED);
     // It is mapped longer than it is open.
     close(file);
-    let word = unsafe { &*there.cast::<AtomicU32>() };
+    let [word, says] = unsafe { &*there.cast::<[AtomicU32; 2]>() };
     word.store(0xABCD_1234, SeqCst);
     println!("word_after_close={:#x}", word.load(SeqCst));
 
     // The child sleeps, and its parent wakes it.
     word.store(1, SeqCst);
     let (number, child) = beside(|| {
-        while word.load(SeqCst) == 1 {
-            wait_while(word, 1);
-        }
+        waits(word, 1, says);
         if word.load(SeqCst) == SAID { 0 } else { 1 }
     });
-    until_it_sleeps(number, number);
+    until_it_waits(number, says);
     word.store(SAID, SeqCst);
     println!("parent_wakes={}", wake(word, i32::MAX));
     println!("child={}", how(unsafe { child.ended() }));
 
     // And the other way.
     word.store(0, SeqCst);
+    says.store(0, SeqCst);
     let parent = unsafe { libc::getpid() };
     assert!(parent > 0, "getpid");
     let (_, child) = beside(|| {
-        until_it_sleeps(parent, parent);
+        until_it_waits(parent, says);
         word.store(SAID, SeqCst);
         wake(word, i32::MAX) as i32
     });
-    while word.load(SeqCst) == 0 {
-        wait_while(word, 0);
-    }
+    waits(word, 0, says);
     println!("child_wakes={}", how(unsafe { child.ended() }));
     unmap(there, page());
     remove(&path);

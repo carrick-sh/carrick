@@ -1,0 +1,39 @@
+{
+  "program": "mincoreedge",
+  "arch": "x86_64",
+  "program_sha256": "648d64b7d79f4c4b54abf60c97afe50d96e2369ffea42cdac6c57589a8cdbfac",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 77,
+  "stdout_sha256": "e173fcb80ff890a5b41d92562b1ade4c7dba5bcc83eb57c0c1f9288c96cfcc9c",
+  "stdout": "mapped=0\nunaligned_einval=true\nhole_enomem=true\nnowhere_to_write_efault=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0a7d651eeff23676f8d27c9cdc6c4137280d35ad9af59909e66e972be1390228",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      13,
+      27,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

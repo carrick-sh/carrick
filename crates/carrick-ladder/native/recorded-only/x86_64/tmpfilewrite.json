@@ -1,0 +1,45 @@
+{
+  "program": "tmpfilewrite",
+  "arch": "x86_64",
+  "program_sha256": "3ddbf9c672d3aa1bb4f978e0ff5ac58b8cc4ae09735bc9c2744443f4460cd2c6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 54,
+  "stdout_sha256": "c4d082cc08503ea8b3cd205656c3aa0fe3b4e04f8b713126ab6abee81005c40e",
+  "stdout": "o_tmpfile_readback=true\nwronly_ebadf=true\nthread=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c84ec99471880b4fdf0d418f3454f12829315f639c98d9b01416c8a3cedff349",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      56,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}
