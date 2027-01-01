@@ -346,16 +346,21 @@ fn the_last_one_frees_it(cx: &mut Cx) {
 }
 
 /// Two programs have shared memory mapped, and one of them has touched it. It unmaps that, and just before its CPUs flush the other
-/// program ends. So nobody has the memory any more, but a CPU may still remember where its pages were. They stay until it has flushed.
+/// program ends. So nobody has the memory any more, but a CPU may still remember where its pages were. They stay until every CPU has answered: the
+/// test looks before any is asked, and again when all have been and the first one hasn't heard an answer yet.
 fn the_last_mapping_keeps_its_pages_until_the_flush(cx: &mut Cx) {
     static FLUSH: Meeting = Meeting::new("the other program ends just before the flush");
-    /// One flush does for all of them, with a private page beside them or as a whole block.
-    const SHAPES: [(usize, bool); 2] = [(64, true), (512, false)];
+    static ASKED: Meeting = Meeting::new("every CPU has been asked to flush");
+    /// One flush does for all of them, with a private page beside them or as a whole block. The last number is what else there is: the private
+    /// page, tables, lists, and the memory's own.
+    const SHAPES: [(usize, bool, u64); 2] = [(64, true, 6), (512, false, 5)];
     let rounds = cx.rounds();
     let mut stays = (cx.cpu.0 == 0).then(|| FLUSH.stays(rounds));
     let mut comes = (cx.cpu.0 == 1).then(|| FLUSH.comes(rounds));
+    let mut asked = (cx.cpu.0 == 0).then(|| ASKED.stays(rounds));
+    let mut looks = (cx.cpu.0 == 1).then(|| ASKED.comes(rounds));
     for round in 0..rounds {
-        let (pages, private) = SHAPES[round as usize % SHAPES.len()];
+        let (pages, private, others) = SHAPES[round as usize % SHAPES.len()];
         let shared = range(place(0), pages);
         cx.drain();
         cx.meet();
@@ -383,25 +388,36 @@ fn the_last_mapping_keeps_its_pages_until_the_flush(cx: &mut Cx) {
             drop(child);
             cx.drain();
             cx.meet();
-            if let Some(flush) = &mut stays {
+            if let (Some(flush), Some(asked)) = (&mut stays, &mut asked) {
                 Active::with(cx, &space, |cx, space| {
-                    let there = Place::Counts(Count::Flush);
-                    OneEach::during(there, &mut || flush.stay(), || unmap(cx, space, shared))
-                        .expect("nobody kills it")
+                    let [before, then] = [Count::Flush, Count::FlushAsked].map(Place::Counts);
+                    OneEach::during(before, &mut || flush.stay(), || {
+                        OneEach::during(then, &mut || asked.stay(), || unmap(cx, space, shared))
+                    })
+                    .expect("nobody kills it")
                 })
             }
         } else {
             cx.meet();
-            if let Some(flush) = &mut comes {
+            if let (Some(flush), Some(asked)) = (&mut comes, &mut looks) {
                 flush.wait();
                 drop(child);
                 cx.drain();
-                let left = out(Count::FrameOut, Count::FrameBack) - before;
-                assert!(
-                    left >= pages as u64,
-                    "{left} frames are out before the flush, and {pages} pages may be in use"
+                let has = || out(Count::FrameOut, Count::FrameBack) - before;
+                let want = pages as u64 + others;
+                assert_eq!(
+                    has(),
+                    want,
+                    "frames before the flush, and {pages} pages may be in use"
                 );
-                flush.come()
+                flush.come();
+                asked.wait();
+                assert_eq!(
+                    has(),
+                    want,
+                    "frames when every CPU has been asked, and {pages} pages may be in use"
+                );
+                asked.come()
             }
         }
         cx.meet();

@@ -6,12 +6,13 @@
 //!
 //! 1. A file's length and its pages have one owner and one short lock. Whoever makes the file longer or shorter, or writes to it, has its
 //!    turn until all is over.
-//! 2. A touch asks the file in the same hold of its memory's list in which the entry goes in.
+//! 2. A touch asks the file in the same hold of its memory's list in which the entry goes in. It may bring the page beside it too, and asks for the
+//!    end there as well.
 //! 3. A page of the file stands in no memory's list, only in page tables. So nobody but the file keeps it, and whoever takes a mapping
 //!    away flushes before he lets go of the file.
-//! 4. A cut first sets the length, in one hold with the look that may refuse it. Then it takes the pages out. If somebody has the file mapped,
-//!    it goes over all memories, from the newest to the oldest, and has the `change` of each while it clears what is behind the end and flushes.
-//!    Only then the pages go, and only then the turn.
+//! 4. A cut first sets the length, in one hold with the look that may refuse it. From then on nobody finds a page behind it. If somebody has the
+//!    file mapped, it goes over all memories, from the newest to the oldest, and has the `change` of each while it clears what is behind the end
+//!    and flushes. Only then it takes the pages out of the file and lets them go, and only then the turn.
 //! 5. A page that a program has changed in a private mapping is a copy in its memory's list. A cut takes those away too.
 //! 6. A fork hands on mappings and copies, and no entry. The child is in the list of all memories before the fork asks each file for its length, and
 //!    the fork asks before it lets go of its parent's `change`. What is behind the end goes.
@@ -41,6 +42,7 @@ use std::{
 
 scenarios! {
     a_touch_beside_a_cut = a_touch::<SHIPS>, Some(3), Some(3);
+    a_neighbour_beside_a_cut = a_neighbour::<SHIPS>, Some(3), Some(3);
     a_private_write_beside_a_cut = a_private_write::<SHIPS>, Some(3), Some(3);
     a_private_write_beside_another_thread = a_private_write_for_two::<SHIPS>, Some(3), Some(3);
     somebody_makes_it_longer_after_a_cut = longer_beside_a_cut::<SHIPS>, Some(3), Some(3);
@@ -538,7 +540,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
                     may_write: false,
                 },
                 (Kind::Private, Does::Stores) => {
-                    // The file may have let go of it by now. But a cut comes to this memory before the page goes.
+                    // It may be behind the end by now. But a cut comes to this memory before the page goes.
                     let copy = self.ram.new_page(self.ram.halves(its));
                     let page = copy.nr;
                     layout.copies[place] = Some(copy);
@@ -556,7 +558,32 @@ impl<const SHIPS: bool> Machine<SHIPS> {
             (memory.layout).write(&mut top(), &me, |_, _| goes_in(entry));
             return Ok(());
         }
-        (memory.layout).write(&mut top(), &me, |layout, _| finds(layout).map(goes_in))
+        (memory.layout).write(&mut top(), &me, |layout, _| {
+            finds(layout).map(goes_in)?;
+            self.brings_the_next(memory, layout, place);
+            Ok(())
+        })
+    }
+    /// The file's next page, if that is there and has the place behind this one. While a cut goes on, a page behind the end is still in the file. The cut
+    /// may have been at this memory already, so nobody would take its entry out again.
+    fn brings_the_next(&self, memory: &Memory<SHIPS>, layout: &Layout<SHIPS>, place: usize) {
+        let at = |place: usize| layout.mappings.get(place).and_then(Option::as_ref);
+        let (Some(this), Some(next)) = (at(place), at(place + 1)) else {
+            return;
+        };
+        let goes_on = Arc::ptr_eq(&this.file, &next.file) && this.n + 1 == next.n;
+        if !goes_on || [this.kind, next.kind] != [Kind::Shared; 2] {
+            return;
+        }
+        let its = next.file.data.with(&mut top(), |data, _| {
+            let is_there = next.n * 2 < data.len || wrong!(ANeighbourDoesntAsk);
+            let page = data.pages[next.n].as_ref().filter(|_| is_there);
+            page.map(|page| page.nr)
+        });
+        if let Some(page) = its {
+            let may_write = true;
+            memory.entries()[place + 1] = Some(Entry { page, may_write })
+        }
     }
 
     // ---- what a file does -----------------------------------------------------------------------
@@ -567,12 +594,21 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     }
     fn cuts(&self, cpu: Cpu, file: &File<SHIPS>, len: Halves, look: Look) -> Result<(), Refused> {
         let refuses = |is_mapped: bool| is_mapped && look == Look::RefusesAMappedOne;
-        let goes = |gone: Vec<Arc<Page>>, is_mapped: bool| {
-            let kept = Some(gone).filter(|_| !wrong!(ThePagesGoBeforeTheFlush));
+        let takes_them_out = || {
+            let gone = file.data.with(&mut top(), |data, _| {
+                let behind = data.pages.iter_mut().skip(len.div_ceil(2));
+                behind.filter_map(Option::take).collect::<Vec<_>>()
+            });
+            drop(gone)
+        };
+        let goes = |is_mapped: bool| {
+            if wrong!(ThePagesGoBeforeTheFlush) {
+                takes_them_out()
+            }
             if is_mapped && !wrong!(ACutStaysInTheFile) {
                 self.goes_over_all(cpu, file, len)
             }
-            drop(kept)
+            takes_them_out()
         };
         let rest = self.has_the_turn(cpu, file, || {
             if wrong!(TheLookComesBefore) && refuses(file.is_mapped()) {
@@ -591,19 +627,15 @@ impl<const SHIPS: bool> Machine<SHIPS> {
                 }
                 Ok(is_mapped)
             })?;
-            let gone = file.data.with(&mut top(), |data, _| {
-                let behind = data.pages.iter_mut().skip(len.div_ceil(2));
-                behind.filter_map(Option::take).collect::<Vec<_>>()
-            });
             if wrong!(TheTurnGoesBeforeTheFlush) {
-                return Ok(Some((gone, is_mapped)));
+                return Ok(Some(is_mapped));
             }
-            goes(gone, is_mapped);
+            goes(is_mapped);
             self.ram.cut_is_over(len);
             Ok(None)
         })?;
-        if let Some((gone, is_mapped)) = rest {
-            goes(gone, is_mapped);
+        if let Some(is_mapped) = rest {
+            goes(is_mapped);
             self.ram.cut_is_over(len)
         }
         Ok(())
@@ -735,6 +767,20 @@ fn a_touch<const SHIPS: bool>() {
     assert_eq!(it.cuts(Cpu::B, &file, ONE_PAGE, Look::LetsAll), Ok(()));
     join(a);
     let has = it.uses(Cpu::A, &memory, HERE, Does::Reads);
+    assert_eq!(has, Err(Fault::BehindTheEnd))
+}
+/// A program touches the page in front of the new end, and that brings the one behind it too, if it comes before the cut.
+fn a_neighbour<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new();
+    let file = it.file(WHOLE);
+    let memory = it.memory(&[Cpu::A]);
+    for (place, n) in [(HERE, 0), (THERE, SECOND)] {
+        it.maps(Cpu::A, &memory, place, &file, (n, Kind::Shared))
+    }
+    let a = go!([it, memory] it.uses(Cpu::A, &memory, HERE, Does::Reads));
+    assert_eq!(it.cuts(Cpu::B, &file, ONE_PAGE, Look::LetsAll), Ok(()));
+    assert_eq!(join(a), Ok([Has::First; 2]));
+    let has = it.uses(Cpu::A, &memory, THERE, Does::Reads);
     assert_eq!(has, Err(Fault::BehindTheEnd))
 }
 /// The program writes to a private mapping, so it makes a copy of the page just as that goes.
