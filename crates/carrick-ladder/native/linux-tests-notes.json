@@ -286,9 +286,15 @@
   "futexforkwakegroups": {
     "note": "Brought in by #5716 (`futexforkwakegroups`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
   },
+  "futexghost": {
+    "note": "Brought in by #5855 (`futexghost`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "futexpilock": {
     "slice": "later",
     "note": "Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for."
+  },
+  "futexpingpong": {
+    "note": "Brought in by #5855 (`futexpingpong`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "futexprivatewakeexact": {
     "action": "leave",
@@ -297,6 +303,9 @@
   "futexrequeue": {
     "action": "leave",
     "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
+  },
+  "futexsharedto": {
+    "note": "Brought in by #5855 (`futexsharedto`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "futexwaiterstates": {
     "note": "Brought in by #5716 (`futexwaiterstates`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
@@ -395,6 +404,9 @@
     "slice": "3",
     "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
   },
+  "memfdcreate": {
+    "note": "Brought in by #5855 (`memfdcreate`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "memfdsealmatrix": {
     "slice": "later",
     "note": "Left slice 6 (owner, 31 December 2026): memfd sealing (F_ADD_SEALS/F_GET_SEALS) is deferred (#5825)."
@@ -402,14 +414,32 @@
   "memmap": {
     "note": "Brought in by #5843 (`memmap`, `std-slice6-files`, `Due::With(Slice(6))`)."
   },
+  "mincoreedge": {
+    "note": "Brought in by #5855 (`mincoreedge`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mkdirsetgid": {
+    "note": "Brought in by #5855 (`mkdirsetgid`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "mmapcluster": {
     "slice": "7",
     "lowers": "Slice 7 is right once the line about /proc/self/pagemap is gone.",
     "action": "change",
     "note": "One line asks whether /proc/self/pagemap opens, and no slice brings that file. The rest needs /proc/self/maps (slice 7)."
   },
+  "mmapdevzero": {
+    "note": "Brought in by #5855 (`mmapdevzero`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapexecshared": {
+    "note": "Brought in by #5855 (`mmapexecshared`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "mmapfile": {
     "note": "Brought in by #5843 (`mmapfile`, `std-slice6-files`, `Due::With(Slice(6))`)."
+  },
+  "mmapfileforkwriteback": {
+    "note": "Brought in by #5855 (`mmapfileforkwriteback`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mmapmunmap": {
+    "note": "Brought in by #5855 (`mmapmunmap`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "mmapprivfile": {
     "note": "Brought in by #5843 (`mmapprivfile`, `std-slice6-files`, `Due::With(Slice(6))`)."
@@ -420,6 +450,18 @@
       "aarch64"
     ],
     "note": "Arm64 code read: raw svc #0 probe for mmap alignment and MADV_DONTFORK (madvise enters in slice 3); build fails on x86-64. The one in crates/carrick-ladder calls through libc, and runs on both."
+  },
+  "mremapfixedshared": {
+    "note": "Brought in by #5855 (`mremapfixedshared`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mremapmove": {
+    "note": "Brought in by #5855 (`mremapmove`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "mremapsharedshrink": {
+    "note": "Brought in by #5855 (`mremapsharedshrink`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "msyncalign": {
+    "note": "Brought in by #5855 (`msyncalign`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "mtidlesleep": {
     "slice": "4",
@@ -496,13 +538,22 @@
   "oappendroundtrip": {
     "note": "Brought in by #5843 (`oappendroundtrip`, `std-slice6-files`, `Due::With(Slice(6))`)."
   },
+  "odirectory": {
+    "note": "Brought in by #5855 (`odirectory`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "openat2valid": {
     "slice": "later",
     "note": "Left slice 6 (owner, 31 December 2026): openat2 is deferred (#5824)."
   },
+  "openexcldir": {
+    "note": "Brought in by #5855 (`openexcldir`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "packetv3state": {
     "slice": "later",
     "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query."
+  },
+  "patherrno": {
+    "note": "Brought in by #5855 (`patherrno`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "pathflagmatrix": {
     "slice": "6",
@@ -571,6 +622,9 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "preadspecial": {
+    "note": "Brought in by #5855 (`preadspecial`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
   "preadv2flags": {
     "slice": "later",
     "note": "Left slice 6 (owner, 31 December 2026): preadv2/pwritev2 flags are deferred (#5823)."
@@ -606,6 +660,12 @@
       "aarch64"
     ],
     "note": "Uses ptrace (later) and fails to link on x86-64 because carrick_ptrace_text_target is only defined under #[cfg(target_arch = \"aarch64\")]."
+  },
+  "readpasteof": {
+    "note": "Brought in by #5855 (`readpasteof`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
+  },
+  "readwronly": {
+    "note": "Brought in by #5855 (`readwronly`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "renameexchange": {
     "slice": "later",
@@ -645,6 +705,9 @@
   "seccompexec": {
     "slice": "later",
     "note": "Tests prctl(PR_SET_SECCOMP) and PR_SET_NO_NEW_PRIVS, which are already later."
+  },
+  "seekholedata": {
+    "note": "Brought in by #5855 (`seekholedata`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   },
   "selectnfds": {
     "note": "Covered on main by `select` and `select-old` (`select.rs`)."
@@ -802,5 +865,8 @@
   },
   "xsignal": {
     "note": "Covered on main by `who_sent` (`who_sent.rs`, child sends `SIGUSR1` to parent) and `cuts-masks` (`cuts.rs`)."
+  },
+  "zerolenio": {
+    "note": "Brought in by #5855 (`zerolenio`, `std-slice6-files-2`, `Due::With(Slice(6))`)."
   }
 }
