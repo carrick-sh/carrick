@@ -14,6 +14,14 @@ carrick_wire::mistakes! {
     ASharedFolderCountsOnce => [
         "carrick-guest-linux paths::tests::stands::a_child_that_ends_takes_nobody_with_it" says "a process is somewhere until it ends",
     ];
+    /// Nobody counts a child. So it never leaves its folder, and nobody else does it for it.
+    AChildIsNotCounted => [
+        "carrick-guest-linux paths::tests::stands::a_child_stays_where_its_parent_was" says "REST: something ends in parts, and no thread is behind it",
+    ];
+    /// A child with a folder of its own begins with as many as are in its parent's. It's the only one there, and nobody notices that it is the last one.
+    ACopyIsCountedTwice => [
+        "carrick-guest-linux paths::tests::stands::a_child_stays_where_its_parent_was" says "REST: something ends in parts, and no thread is behind it",
+    ];
     /// Two processes are in one folder, and the first one that ends lets go of it.
     TheFirstToEndTakesTheFolder => [
         "carrick-guest-linux paths::tests::stands::a_child_that_ends_takes_nobody_with_it" says "a process is somewhere until it ends",
