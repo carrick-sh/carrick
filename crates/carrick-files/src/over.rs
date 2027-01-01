@@ -1034,25 +1034,39 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         whose: Whose,
     ) -> Result<Sees, ChangeEnd> {
         match what {
-            Wants::Name(place) => {
-                all.is_a_folder(place.folder)?;
-                let here = match all.at(place) {
-                    Err(ChangeEnd::Missing) if wrong!(AMissingNameIsReadOnly) => {
-                        return Err(ChangeEnd::ReadOnly);
-                    }
-                    here => here?,
-                };
-                Ok(self.sees_here(all, &here, Some(place), whose)?)
-            }
-            Wants::Looked(file, below) => {
-                let has_a_name = all.is_there(*file)
-                    || wrong!(ANamelessFileIsFound) && all.own.get(file).is_some();
-                if !has_a_name {
-                    return Err(FileEnd::Gone.into());
-                }
-                Ok(self.sees(all, (*file, None), *below, None, whose)?)
-            }
+            Wants::Name(place) => self.finds_by_name(all, place, whose),
+            Wants::Looked(file, below) => Ok(self.finds_by_number(all, (*file, *below), whose)?),
         }
+    }
+    #[inline(never)]
+    fn finds_by_name(
+        &self,
+        all: &All<N, B, S>,
+        place: &Place<'_, N>,
+        whose: Whose,
+    ) -> Result<Sees, ChangeEnd> {
+        all.is_a_folder(place.folder)?;
+        let here = match all.at(place) {
+            Err(ChangeEnd::Missing) if wrong!(AMissingNameIsReadOnly) => {
+                return Err(ChangeEnd::ReadOnly);
+            }
+            here => here?,
+        };
+        Ok(self.sees_here(all, &here, Some(place), whose)?)
+    }
+    #[inline(never)]
+    fn finds_by_number(
+        &self,
+        all: &All<N, B, S>,
+        (file, below): (FileNr, Option<&Attr>),
+        whose: Whose,
+    ) -> Result<Sees, FileEnd> {
+        let has_a_name =
+            all.is_there(file) || wrong!(ANamelessFileIsFound) && all.own.get(&file).is_some();
+        if !has_a_name {
+            return Err(FileEnd::Gone);
+        }
+        self.sees(all, (file, None), below, None, whose)
     }
     /// From now on somebody keeps the file. **The record, its user and the note come in one hold.** If the look says no, whoever asked lets go again.
     pub fn ask<H: MayAllocate>(

@@ -271,7 +271,18 @@ impl<S: Sys> Layer<S> {
             below,
         })
     }
-    /// The same for the entry by which something was opened. `None` if it's one of the layer's own, which needs nothing from below.
+    /// The same for whoever wants to change something, in the words for that.
+    #[inline(never)]
+    fn asks_to_change<'a>(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        place: (FileNr, Name<'a>),
+        until: Until,
+    ) -> Result<Asked<'a>, ChangeEnd> {
+        self.asks(at, by, place, until).map_err(as_a_change)
+    }
+    /// What the tree below says of the entry by which something was opened. `None` if it's one of the layer's own, which needs nothing from below.
     fn asks_entry(
         &self,
         at: &mut At<'_, PositionL>,
@@ -306,6 +317,73 @@ impl<S: Sys> Layer<S> {
                 Over::removal(&self.names, at, &asked.place(), name)
             }
         }
+    }
+    #[inline(never)]
+    fn asks_by_name(
+        &self,
+        at: &mut At<'_, PositionL>,
+        whose: Whose,
+        (asked, keeps): (&Asked<'_>, Keeps),
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        let needs = self.removal(at, asked, keeps)?;
+        let wants = Wants::Name(asked.place());
+        let (entry, keeper) = Over::ask(&self.names, at, &wants, whose, look)?;
+        keeper.removes_later(at, entry, needs);
+        Ok(which(entry, keeper))
+    }
+    #[inline(never)]
+    fn makes(
+        &self,
+        at: &mut At<'_, PositionL>,
+        asked: &Asked<'_>,
+        (begins, whose): (&Begins, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<Made<Which>, ChangeEnd> {
+        let new = (self.name(at, asked.name)?, begins, whose);
+        let (was, entry, keeper) = Over::make(&self.names, at, &asked.place(), new, look)?;
+        let is = which(entry, keeper);
+        Ok(match was {
+            Was::Made => Made::New(is),
+            Was::There => Made::There(is),
+        })
+    }
+    #[inline(never)]
+    fn removes_open(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        (stamps, until): (Stamps, Until),
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let asked = self.asks_entry(at, by, of, until)?;
+        let what = (What::Opened(of), asked.as_ref());
+        self.removes(at, what, (stamps, by.whose), look)
+    }
+    #[inline(never)]
+    fn removes(
+        &self,
+        at: &mut At<'_, PositionL>,
+        (what, asked): (What<'_>, Option<&Asked<'_>>),
+        stamps: (Stamps, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let mut needs = match asked {
+            Some(asked) => self.removal(at, asked, Keeps::FileAndName)?,
+            None => Array::new(),
+        };
+        let place = asked.map(Asked::place::<S>);
+        let aim = match (what, place) {
+            (What::Name(..), Some(place)) => Aim::Name(place),
+            (What::Name(..), None) => return Err(ChangeEnd::Missing),
+            (What::Opened(of), place) => {
+                let entry = keeper::<S>(of).map_or(NO_ENTRY, |(entry, _)| entry);
+                Aim::Entry(entry, place)
+            }
+        };
+        let rooms = needs.first_mut().map(|it| &mut it.rooms);
+        (self.names).remove(at, &aim, rooms, stamps, look)
     }
     /// Somebody has looked it up, and keeps it from now on.
     #[inline(never)]
@@ -645,12 +723,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
                 return Ok(of.clone());
             }
         };
-        let asked = (self.asks(at, by, (folder, name), until)).map_err(as_a_change)?;
-        let needs = self.removal(at, &asked, keeps)?;
-        let wants = Wants::Name(asked.place());
-        let (entry, keeper) = Over::ask(&self.names, at, &wants, by.whose, look)?;
-        keeper.removes_later(at, entry, needs);
-        Ok(which(entry, keeper))
+        let asked = self.asks_to_change(at, by, (folder, name), until)?;
+        self.asks_by_name(at, by.whose, (&asked, keeps), look)
     }
     fn make(
         &self,
@@ -666,22 +740,14 @@ impl<S: Sys> Tree<S> for Layer<S> {
             NewKind::Folder => Kind::Folder,
             NewKind::Link(_) | NewKind::Special => return Err(ChangeEnd::NotThisKind),
         };
-        let asked = self.asks(at, by, (nr::<S>(folder), new.name), until);
-        let asked = asked.map_err(as_a_change)?;
+        let asked = self.asks_to_change(at, by, (nr::<S>(folder), new.name), until)?;
         let begins = Begins {
             kind,
             runnable: new.runnable,
             owner: new.owner,
             stamps: new.stamps,
         };
-        let name = self.name(at, asked.name)?;
-        let new = (name, &begins, by.whose);
-        let (was, entry, keeper) = Over::make(&self.names, at, &asked.place(), new, look)?;
-        let is = which(entry, keeper);
-        Ok(match was {
-            Was::Made => Made::New(is),
-            Was::There => Made::There(is),
-        })
+        self.makes(at, &asked, (&begins, by.whose), look)
     }
     fn remove(
         &self,
@@ -692,28 +758,13 @@ impl<S: Sys> Tree<S> for Layer<S> {
         until: Until,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
-        let asked = match what {
+        match what {
             What::Name(folder, name) => {
-                let asked = self.asks(at, by, (nr::<S>(folder), name), until);
-                Some(asked.map_err(as_a_change)?)
+                let asked = self.asks_to_change(at, by, (nr::<S>(folder), name), until)?;
+                self.removes(at, (what, Some(&asked)), (stamps, by.whose), look)
             }
-            What::Opened(of) => self.asks_entry(at, by, of, until)?,
-        };
-        let mut needs = match &asked {
-            Some(asked) => self.removal(at, asked, Keeps::FileAndName)?,
-            None => Array::new(),
-        };
-        let place = asked.as_ref().map(Asked::place::<S>);
-        let aim = match (what, place) {
-            (What::Name(..), Some(place)) => Aim::Name(place),
-            (What::Name(..), None) => return Err(ChangeEnd::Missing),
-            (What::Opened(of), place) => {
-                let entry = keeper::<S>(of).map_or(NO_ENTRY, |(entry, _)| entry);
-                Aim::Entry(entry, place)
-            }
-        };
-        let rooms = needs.first_mut().map(|it| &mut it.rooms);
-        (self.names).remove(at, &aim, rooms, (stamps, by.whose), look)
+            What::Opened(of) => self.removes_open(at, by, of, (stamps, until), look),
+        }
     }
     fn remove_now(
         &self,
