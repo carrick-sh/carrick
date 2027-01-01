@@ -13,6 +13,7 @@ linted = ["host", "personality"]
 workspace = true
 
 [dependencies]
+carrick-kernel.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
