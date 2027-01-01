@@ -36,6 +36,8 @@ macro_rules! wrong {
     };
 }
 
+#[path = "files/bytes.rs"]
+mod bytes;
 #[path = "files/layer.rs"]
 mod layer;
 #[path = "files/memory.rs"]

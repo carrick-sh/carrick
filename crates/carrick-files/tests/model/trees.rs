@@ -149,7 +149,7 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         }
     }
     fn makes(&self, place: Place, kind: Kind) -> Result<(Was, Node<SHIPS>), No> {
-        let new = (Begins { kind, ..NEW }, WE);
+        let new = (Begins { kind, ..NEW }, WE, None);
         let made = self
             .names
             .make(&mut top(), place, new, &|| Ok(None), &mut may);

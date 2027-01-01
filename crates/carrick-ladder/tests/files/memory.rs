@@ -18,7 +18,7 @@ use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
-const NO_LIMIT: Limits = Limits {
+pub const NO_LIMIT: Limits = Limits {
     files: None,
     bytes: None,
 };
@@ -52,7 +52,7 @@ fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
     grows_for(cx, by, limits)
 }
-fn grows_for(
+pub fn grows_for(
     cx: &mut Cx<'_, '_, '_>,
     by: Ref<Tally<Fake>>,
     limits: Limits,
@@ -76,7 +76,7 @@ fn grows_with(
     Ok(TREES.grow(cx.at, new)?)
 }
 impl Cx<'_, '_, '_> {
-    fn tree(&mut self) -> Node {
+    pub fn tree(&mut self) -> Node {
         grows(self, NO_LIMIT).expect("there is memory")
     }
     fn makes(
@@ -96,20 +96,20 @@ impl Cx<'_, '_, '_> {
             Err(why) => panic!("{called}: {why:?}"),
         }
     }
-    fn file(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn file(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::File)
     }
-    fn folder(&mut self, folder: &Node, called: &str) -> Node {
+    pub fn folder(&mut self, folder: &Node, called: &str) -> Node {
         self.has(folder, called, NewKind::Folder)
     }
     /// A name in a folder, or the entry by which something was opened.
-    fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
+    pub fn removes(&mut self, of: &Node, called: Option<&str>) -> Result<(), ChangeEnd> {
         let by = &Asker::nobody(self.me);
         let called = called.map(|called| name(called.as_bytes()));
         let what = (called, Stamps::default());
         of.remove(self.at, by, what, Until::default(), &mut may)
     }
-    fn renames(
+    pub fn renames(
         &mut self,
         (of, called): (&Node, &str),
         (folder, new): (&Node, &str),
@@ -126,7 +126,7 @@ impl Cx<'_, '_, '_> {
         all.into_iter().map(text).collect()
     }
     /// What has been let go ends now, all of it.
-    fn settles(&mut self) {
+    pub fn settles(&mut self) {
         own_errands(&mut self.at.lend());
         finishes::<Fake>(&mut self.at.lend());
         own_errands(&mut self.at.lend())
