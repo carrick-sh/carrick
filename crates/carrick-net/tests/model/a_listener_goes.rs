@@ -2,14 +2,18 @@
 //!
 //! Whoever is in a call there keeps the listener. So where somebody else should meet its end, a shutdown ends it, or a close that ends the waits.
 use super::{
-    Face, Phase,
+    Direction, Face, Phase, Shows,
     listener::{IfFull, No, Stands, Stood},
-    server::{Close, Fate, Here, Server, all, closes, fate, is, looks, most, this},
+    server::{Close, Fate, Here, Server, all, closes, fate, goes_back, is, looks, most, this},
 };
-use carrick_kernel::model::{
-    machine::join_all,
-    platform::{Loom, top, whole},
+use carrick_kernel::{
+    lookout::There,
+    model::{
+        machine::join_all,
+        platform::{Loom, drain, top, whole},
+    },
 };
+use carrick_sync::Until;
 use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 
@@ -24,12 +28,18 @@ carrick_kernel::scenarios! {
     a_close_ends_an_accept = a_close_ends_it::<SHIPS>, Some(3), Some(3);
     a_close_ends_two_accepts = a_close_ends_two::<SHIPS>, Some(2), Some(2);
     a_shutdown_ends_an_accept = a_shutdown_ends_it::<SHIPS>, None, None;
+    who_ends_it_stands_at_its_door = who_ends_it::<SHIPS>, None, None;
+    two_wait_at_one_face = two_wait_at_one_face::<SHIPS>, Some(2), Some(2);
+    two_watch_the_listener = two_watch_the_listener::<SHIPS>, Some(2), Some(2);
+    a_watcher_at_the_door = a_watcher_at_the_door::<SHIPS>, None, None;
+    a_client_sleeps_at_the_door = a_client_sleeps_at_the_door::<SHIPS>, Some(3), Some(3);
+    an_old_end_beside_the_next_connect = an_old_end::<SHIPS>, Some(3), Some(3);
     one_address_beside_all = one_address_beside_all::<SHIPS>, Some(3), Some(3);
 }
 
-type Its<const SHIPS: bool> = Face<Loom<SHIPS>>;
+pub type Its<const SHIPS: bool> = Face<Loom<SHIPS>>;
 /// As many clients, and they stand where they came to.
-fn come<const SHIPS: bool, const N: usize>(
+pub fn come<const SHIPS: bool, const N: usize>(
     here: &Here<SHIPS>,
 ) -> ([Its<SHIPS>; N], [Stands<Loom<SHIPS>>; N]) {
     let clients = [(); N].map(|()| here.client());
@@ -272,4 +282,119 @@ fn one_address_beside_all<const SHIPS: bool>() {
         }
         here.stops(others)
     })
+}
+/// A program stands at the door of its own listener, closes that, and sleeps until its connect is through. What the close has left to do comes before that
+/// sleep, or nobody would ever do it.
+fn who_ends_it<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, [first, second, last]) = come::<SHIPS, 3>(here);
+        // In the middle of a call: this doesn't finish what it has left.
+        drop(server);
+        drain();
+        let shows = here.waits(0, &last, Until::default());
+        assert_eq!(shows.expect("nobody ends it").phase, Phase::Refused);
+        here.is_free(this());
+        let fates = ways.each_ref().map(fate);
+        assert_eq!(fates, [Fate::Breaks, Fate::Refused, Fate::Refused]);
+        goes_back::<SHIPS>((ways, first, second, last))
+    })
+}
+/// Two watch a client in the queue, as the listener goes. Both hear of it. One hold at its face looks at one who waits.
+fn two_wait_at_one_face<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let ([way], [stands]) = come::<SHIPS, 1>(here);
+        for _ in 0..2 {
+            here.watches(&way, |it| it.comes == Direction::Broken)
+        }
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        assert_eq!(fate(&way), Fate::Breaks);
+        goes_back::<SHIPS>((way, stands))
+    })
+}
+/// The same with two who watch the listener itself, as `epoll` does. Nobody is there any more once it has stopped, whoever was in its queue.
+fn two_watch_the_listener<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let face = server.face.clone();
+        for _ in 0..2 {
+            here.watches(&face, |it| it.phase == Phase::Stopped)
+        }
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        goes_back::<SHIPS>(face)
+    })
+}
+/// As `epoll` does that has a socket whose connect mustn't wait, and the queue was full.
+fn a_watcher_at_the_door<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, stand) = come::<SHIPS, 2>(here);
+        let before = looks(&ways[1]);
+        here.watches(&ways[1], |it| it.phase == Phase::Refused);
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        let after = looks(&ways[1]);
+        assert!(
+            after.came > before.came,
+            "a refusal is no news for whoever reads"
+        );
+        assert!(
+            after.room_came > before.room_came,
+            "a refusal is no news for whoever sends"
+        );
+        goes_back::<SHIPS>((ways, stand))
+    })
+}
+/// A client sleeps in its connect as the listener ends, and hears that nobody listens.
+fn a_client_sleeps_at_the_door<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, [first, second]) = come::<SHIPS, 2>(here);
+        here.beside(move |here| {
+            let shows = here.waits(1, &second, Until::default());
+            assert_eq!(shows.expect("nobody ends it").phase, Phase::Refused)
+        });
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        goes_back::<SHIPS>((ways, first))
+    })
+}
+/// A client stands at the door, and is refused as the listener ends. As soon as it hears that, its socket connects once more, to another listener, and only
+/// then the end of its first try goes. The server's old end may go even later. Neither says anything there.
+fn an_old_end<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let very = here.listens_at(this(), most(1));
+        let others = here.listens_at(all(), most(1));
+        let first = here.connects(here.client(), IfFull::SaysSo);
+        let face = here.face();
+        let old = here.connects(here.client_with(&face), IfFull::ToTheDoor);
+        let old = old.expect("it stands at the door");
+        let again = here.client_with(&face);
+        here.beside(move |here| here.goes(very, Close::LetsThemWait));
+        let heard = here.waits(0, &old, Until::default());
+        assert_eq!(heard.expect("nobody ends it").phase, Phase::Refused);
+        let new = here.connects(again, IfFull::SaysSo);
+        goes_back::<SHIPS>(old);
+        join_all::<SHIPS>();
+        is_whole(looks(&face));
+        goes_back::<SHIPS>((first, new, face));
+        here.stops(others)
+    })
+}
+/// A new connection, and nobody has written yet.
+pub fn is_whole(shows: Shows) {
+    let now = (shows.phase, shows.bytes);
+    assert_eq!(now, (Phase::Connected, There::Nothing), "it is as new");
+    let both = (shows.comes, shows.goes);
+    assert!(
+        both == (Direction::Open, Direction::Open) && !shows.has_gone,
+        "an old end speaks at the face of the next connect"
+    )
 }

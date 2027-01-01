@@ -1,0 +1,192 @@
+//! A socket stops listening, and begins again or connects: `shutdown`, and then `listen` or `connect`. Each listener is a new one, with the same face.
+use super::{
+    Phase,
+    a_listener_goes::{come, is_whole},
+    listener::{CantListen, IfFull, No},
+    server::{Close, Fate, Here, Server, all, closes, fate, goes_back, looks, most, this},
+};
+use carrick_kernel::{
+    lookout::There,
+    model::{
+        machine::join_all,
+        platform::{top, whole},
+    },
+};
+
+carrick_kernel::scenarios! {
+    a_client_beside_a_stop_and_a_listen = a_client_beside_both::<SHIPS>, Some(2), Some(2);
+    an_accept_beside_a_stop_and_a_listen = an_accept_beside_both::<SHIPS>, None, None;
+    a_stop_beside_the_last_close = a_stop_beside_the_last_close::<SHIPS>, Some(3), Some(3);
+    a_late_word_beside_the_next_listener = a_late_word::<SHIPS>, None, None;
+    a_listener_after_a_refused_connect = after_a_refused_connect::<SHIPS>, None, None;
+    a_connect_after_a_stop = a_connect_after_a_stop::<SHIPS>, None, None;
+    a_port_stays_with_its_socket = a_port_stays::<SHIPS>, None, None;
+    somebody_else_listens_there = somebody_else_listens_there::<SHIPS>, None, None;
+}
+
+/// It stops. Nobody is there any more, whoever was in its queue.
+fn stops<const SHIPS: bool>(server: &Server<SHIPS>) -> super::server::Claim<SHIPS> {
+    let claim = server.stops().expect("nobody else has ended it");
+    let shows = looks(&server.face);
+    assert_eq!(shows.phase, Phase::Stopped);
+    assert_eq!(
+        shows.bytes,
+        There::Nothing,
+        "it has stopped, and says that somebody is there"
+    );
+    claim
+}
+/// Accepts all that are there, and says how many that were.
+fn accepts_all<const SHIPS: bool>(server: &Server<SHIPS>) -> usize {
+    let next = || server.accepts_at_once().expect("it listens");
+    core::iter::from_fn(next).map(closes).count()
+}
+/// One is in the queue, and one stands at the door. The socket stops and begins again, as another client comes. That one is with the old listener, or with
+/// the new one, or nobody listens just then. Of the first two nobody is in the new queue.
+fn a_client_beside_both<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (client, again) = (
+            here.client(),
+            here.next(server.face.clone(), this(), most(1)),
+        );
+        let late = client.face.clone();
+        let (ways, stand) = come::<SHIPS, 2>(here);
+        here.beside(move |here| drop(here.connects(client, IfFull::ToTheDoor)));
+        let claim = stops(&server);
+        let fates = ways.each_ref().map(fate);
+        let want = [Fate::Breaks, Fate::Refused];
+        assert_eq!(fates, want, "what those hear who came before the stop");
+        let heard = looks(&again.face).came;
+        let again = here.begins(again.with(claim)).expect("it has the port");
+        join_all::<SHIPS>();
+        again.says_what_is_there();
+        let shows = looks(&again.face);
+        let is_news = shows.bytes == There::Nothing || shows.came > heard;
+        assert!(is_news, "a client came, and that was no news");
+        let is_in = accepts_all(&again) == 1;
+        assert_eq!(
+            is_in,
+            fate(&late) == Fate::Accepted,
+            "who is in the new queue"
+        );
+        goes_back::<SHIPS>((ways, stand, late, server));
+        here.stops(again)
+    })
+}
+/// Somebody is in an accept as the socket stops and begins again, and no client ever comes. That call is over, also if it goes to sleep only now.
+fn an_accept_beside_both<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let again = here.next(server.face.clone(), this(), most(1));
+        let its = server.clone();
+        here.beside(move |here| {
+            let it = here.accepts(1, &its).map(|_| ());
+            assert!(matches!(it, Err(No::Stopped)), "nobody comes: {it:?}");
+            goes_back::<SHIPS>(its)
+        });
+        let claim = stops(&server);
+        let again = here.begins(again.with(claim)).expect("it has the port");
+        join_all::<SHIPS>();
+        again.is_empty();
+        goes_back::<SHIPS>(server);
+        here.stops(again)
+    })
+}
+/// One thread stops a socket, and another one closes its handle. Whichever is the last one, the port is free, and each client hears of one end.
+fn a_stop_beside_the_last_close<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, stand) = come::<SHIPS, 2>(here);
+        let its = server.clone();
+        here.beside(move |here| here.goes(its, Close::Shutdown));
+        here.goes(server, Close::EndsTheWaits);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        assert_eq!(ways.each_ref().map(fate), [Fate::Breaks, Fate::Refused]);
+        goes_back::<SHIPS>((ways, stand))
+    })
+}
+/// Somebody makes the queue longer as the socket stops and begins again. What that says of the old queue never reaches the face of the new one.
+fn a_late_word<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let again = here.next(server.face.clone(), this(), most(1));
+        let old = server.clone();
+        here.beside(move |_| {
+            old.listening.has_room_for(&mut top(), most(3));
+            goes_back::<SHIPS>(old)
+        });
+        let claim = stops(&server);
+        let again = here.begins(again.with(claim)).expect("it has the port");
+        join_all::<SHIPS>();
+        again.is_empty();
+        goes_back::<SHIPS>(server);
+        here.stops(again)
+    })
+}
+/// A socket's connect was refused, which was news. Then it listens. Whoever has heard of the first hears of a client too.
+fn after_a_refused_connect<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (first, client) = (here.client(), here.client());
+        let face = first.face.clone();
+        let refused = here.connects(first, IfFull::SaysSo);
+        assert!(matches!(refused, Err(No::NobodyListens)), "nobody listens");
+        let bound = here.binds_with(face.clone(), this(), most(1));
+        here.watches(&face, |it| it.bytes == There::Something);
+        let server = here.begins(bound).expect("a refused one may listen");
+        let stands = here.connects(client, IfFull::SaysSo);
+        goes_back::<SHIPS>(stands.expect("it listens now"));
+        join_all::<SHIPS>();
+        server.says_what_is_there();
+        goes_back::<SHIPS>(face);
+        here.stops(server)
+    })
+}
+/// As on Linux. Nothing of the old queue shows at the connection.
+fn a_connect_after_a_stop<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, stand) = come::<SHIPS, 2>(here);
+        let claim = stops(&server);
+        here.gives_back(Ok(claim));
+        let client = here.client_with(&server.face);
+        let other = here.listens(most(1));
+        let stands = here.connects(client, IfFull::SaysSo);
+        is_whole(looks(&server.face));
+        goes_back::<SHIPS>((stands, ways, stand, server));
+        here.stops(other)
+    })
+}
+/// Between a stop and the next `listen` nobody else gets the port.
+fn a_port_stays<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let claim = stops(&server);
+        let other = here.claims(this(), here.room());
+        assert!(
+            other.is_err(),
+            "somebody else gets the port of a socket that has stopped"
+        );
+        let again = here.next(server.face.clone(), this(), most(1));
+        let again = here.begins(again.with(claim)).expect("it has the port");
+        goes_back::<SHIPS>(server);
+        here.stops(again)
+    })
+}
+/// Another one listens there. The `listen` says so, and the socket can still connect.
+fn somebody_else_listens_there<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let face = here.face();
+        let [one, other] =
+            [here.face(), face.clone()].map(|face| here.shares(face, all(), most(1)));
+        let server = here.begins(one).expect("nobody else listens");
+        let why = here.begins(other).map(|_| ());
+        assert!(matches!(why, Err(CantListen::Taken)), "{why:?}");
+        let phase = looks(&face).phase;
+        assert_eq!(phase, Phase::New, "its port is taken, and it is as new");
+        let stands = here.connects(here.client_with(&face), IfFull::SaysSo);
+        goes_back::<SHIPS>((stands.expect("there is room"), face));
+        here.stops(server)
+    })
+}

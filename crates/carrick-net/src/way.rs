@@ -279,8 +279,8 @@ impl<S: Sys> Pooled for Connected<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
         let was_never = self.way.faces.of(Nth::Second).looks(at).phase == Phase::Refused;
         let speaks_all_the_same = match self.nth {
-            Nth::First => wrong!(AnOldEndOfAClientSaysThatItGoes),
-            Nth::Second => wrong!(ARefusedOneSaysThatItGoes),
+            Nth::First => wrong!(ARefusedEndSaysItHasGone),
+            Nth::Second => wrong!(TheServersEndSpeaksAtTheDoor),
         };
         if was_never && !speaks_all_the_same {
             return;
@@ -293,7 +293,9 @@ impl<S: Sys> Pooled for Connected<S> {
         });
         Board::changes_at_a_drain(&self.way.faces.of(self.nth.other()).0, at, |face| {
             // Perhaps nobody has told the client yet that it was in.
-            face.is_in();
+            if !wrong!(ABreakDoesntSayItWasIn) {
+                face.is_in()
+            }
             if breaks {
                 face.breaks()
             } else {

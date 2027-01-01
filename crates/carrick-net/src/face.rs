@@ -17,6 +17,7 @@ use carrick_sync::{
     At, Current, Drain, Ended, InRounds, Level, MayAllocate, MayWaitForever, ObjectL, OnlyLooks,
     Rounds, State, Until, Watch,
 };
+use carrick_wire::check;
 use core::ops::Deref;
 
 /// What one end has heard of a direction. The first thing stays: a break that comes after an end changes nothing.
@@ -84,6 +85,8 @@ pub struct Shows {
     pub room_came: Times,
     /// Of a listener: this is from that change of its queue.
     pub(crate) as_of: Change,
+    /// What it is now it has been since that change.
+    began: Change,
     /// Whoever waits here goes.
     pub(crate) ends_waits: bool,
     /// Nobody is at this end any more.
@@ -102,6 +105,7 @@ impl Shows {
         came: Times::NEVER,
         room_came: Times::NEVER,
         as_of: Change(0),
+        began: Change(0),
         ends_waits: false,
         has_gone: false,
         breaks_off: false,
@@ -126,15 +130,23 @@ impl Shows {
             Waits::AnAnswer => self.phase != Phase::Connecting,
             Waits::SomebodySince(change) => {
                 let has_an_answer = self.bytes == There::Something || self.phase != Phase::Listens;
-                has_an_answer && self.as_of > change
+                // It may be another listener by now. Nobody would tell a call of the first one otherwise.
+                let is_another = self.began > change && !wrong!(AnAcceptWaitsAtTheNextListener);
+                is_another || has_an_answer && self.as_of > change
             }
             Waits::News { came, room_came } => self.came > came || self.room_came > room_came,
         }
     }
     pub(crate) fn hears_of_what_comes(&mut self, what: Direction) {
         if self.comes == Direction::Open || wrong!(ABreakTakesThePlaceOfAnEnd) {
+            check(
+                self.phase != Phase::Connecting,
+                "a connection is over, and its socket still connects",
+            );
             self.comes = what;
-            self.is_news()
+            if what != Direction::Broken || !wrong!(ABreakIsNoNews) {
+                self.is_news()
+            }
         }
     }
     pub(crate) fn hears_of_what_goes(&mut self, what: Direction) {
@@ -165,9 +177,7 @@ impl Shows {
         }
     }
     fn is_news(&mut self) {
-        if !wrong!(AnEndIsNoNews) {
-            self.came.once_more()
-        }
+        self.came.once_more()
     }
     fn is_news_of_room(&mut self) {
         self.room_came.once_more()
@@ -196,8 +206,12 @@ impl Shows {
     /// It doesn't connect any more, and may try again.
     pub(crate) fn isnt_in(&mut self, phase: Phase) {
         self.phase = phase;
-        self.is_news();
-        self.is_news_of_room()
+        if !wrong!(ARefusalIsNoNews) {
+            self.is_news()
+        }
+        if !wrong!(WhoeverWantsToSendHearsOfNoRefusal) {
+            self.is_news_of_room()
+        }
     }
 }
 /// What somebody waits for.
@@ -329,24 +343,31 @@ impl<S: Sys> Face<S> {
     ) -> Result<CountsFrom, Already> {
         let mut began = Ok(CountsFrom::default());
         self.0.changes(at, |face| {
-            if !face.phase.is_free() && !wrong!(ASocketConnectsTwice) {
+            if !face.phase.is_free() && !wrong!(ASocketBeginsTwice) {
                 began = Err(Already(face.phase));
                 return;
             }
             // All else is as in a new one. Nothing of an older connect or listener stays but the counts.
+            let now = face.as_of.next();
             *face = Shows {
                 phase,
                 came: face.came,
                 room_came: face.room_came,
-                as_of: face.as_of,
+                as_of: now,
+                began: now,
                 ..Shows::AT_FIRST
             };
-            if !wrong!(ANewQueueCountsFromNothing) {
-                began = Ok(CountsFrom {
-                    came: face.came,
-                    change: face.as_of,
-                })
+            let mut counts = CountsFrom {
+                came: face.came,
+                change: now,
+            };
+            if wrong!(ANewQueueCountsFromTheBeginning) {
+                counts.change = Change::default()
             }
+            if wrong!(ANewQueueForgetsOlderNews) {
+                counts.came = Times::NEVER
+            }
+            began = Ok(counts)
         });
         began
     }
@@ -364,7 +385,9 @@ impl<S: Sys> Face<S> {
     pub(crate) fn hears_of_a_stop(&self, at: &mut At<'_, Drain>, says: QueueSays) {
         Board::changes_at_a_drain(&self.0, at, |face| {
             face.hears_of_a_queue(says);
-            face.bytes = There::Nothing;
+            if !wrong!(AStoppedOneStillHasClients) {
+                face.bytes = There::Nothing
+            }
             face.phase = Phase::Stopped
         })
     }

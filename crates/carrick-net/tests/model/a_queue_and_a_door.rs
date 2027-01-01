@@ -1,18 +1,19 @@
 //! Clients that come to a listener, and who accepts them.
 use super::{
-    Direction, Face, Phase, Shows,
-    listener::{IfFull, No, Stood},
-    server::{Here, closes, is, looks, most, news, sends, this},
+    Direction, Phase,
+    listener::{CantListen, IfFull, No, Stood},
+    server::{Close, Here, Server, all, closes, goes_back, is, looks, most, sends, this},
 };
 use carrick_kernel::{
     lookout::There,
     model::{
         machine::{join_all, reach, wait_for},
-        platform::{Loom, top, whole},
+        platform::{top, whole},
     },
 };
-use carrick_sync::{Alert, Alerts, Ended, Until, Watched, wait_any};
-use std::pin::{Pin, pin};
+use carrick_sync::{Alert, Alerts, Ended, Until};
+use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::Arc;
 
 carrick_kernel::scenarios! {
     two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(1), Some(1);
@@ -29,6 +30,8 @@ carrick_kernel::scenarios! {
     a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(3), Some(3);
     a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(1), Some(2);
     a_watcher_from_before_the_listen = a_watcher_from_before_the_listen::<SHIPS>, None, None;
+    two_connect_one_socket = two_connect_one_socket::<SHIPS>, Some(3), Some(3);
+    a_connect_beside_a_listen = a_connect_beside_a_listen::<SHIPS>, Some(3), Some(3);
 }
 
 const SIGNAL: Alert = Alert::new(1);
@@ -328,30 +331,6 @@ fn a_signal_at_the_door<const SHIPS: bool>() {
         here.stops(server)
     })
 }
-impl<const SHIPS: bool> Here<SHIPS> {
-    /// As `epoll` does for an edge: it sleeps until there is news, and looks. True when it has seen what it wants.
-    fn hears(
-        &self,
-        who: usize,
-        face: &Face<Loom<SHIPS>>,
-        wants: impl Fn(Shows) -> bool,
-        heard: &mut Shows,
-    ) {
-        loop {
-            let shows = looks(face);
-            let is_news = shows.came > heard.came || shows.room_came > heard.room_came;
-            *heard = shows;
-            if is_news && wants(shows) {
-                return;
-            }
-            let me = self.world.me(who);
-            let watch = pin!(face.watched(&me, news(shows)));
-            let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
-            let came = wait_any(&mut top(), &me, &set, Until::default());
-            assert_eq!(came.expect("nobody ends it"), 0)
-        }
-    }
-}
 /// Somebody watches a socket from before its connect. It stands at the door and is let in, and then bytes come. The watcher hears of both.
 fn a_watcher_from_before<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
@@ -395,6 +374,63 @@ fn a_watcher_from_before_the_listen<const SHIPS: bool>() {
         let stands = here.connects(client, IfFull::SaysSo);
         drop(stands.expect("it listens now"));
         join_all::<SHIPS>();
+        here.stops(server)
+    })
+}
+/// Two threads connect one socket. One of them gets in, and the other one hears that it's too late.
+fn two_connect_one_socket<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let (server, face) = (here.listens(most(2)), here.face());
+        let [one, other] = [(); 2].map(|()| here.client_with(&face));
+        let is_in = Arc::new(AtomicU32::new(0));
+        let connects = |client, is_in: Arc<AtomicU32>| {
+            move |here: &Here<SHIPS>| match here.connects(client, IfFull::SaysSo) {
+                Ok(stands) => {
+                    is_in.fetch_add(1, SeqCst);
+                    goes_back::<SHIPS>(stands)
+                }
+                Err(No::Already(Phase::Connecting | Phase::Connected)) => {}
+                Err(why) => panic!("{why:?}"),
+            }
+        };
+        here.beside(connects(one, is_in.clone()));
+        connects(other, is_in.clone())(here);
+        join_all::<SHIPS>();
+        assert_eq!(is_in.load(SeqCst), 1, "connects of one socket that got in");
+        let it = server.accepts_at_once().expect("it listens");
+        closes(it.expect("one is there"));
+        server.is_empty();
+        goes_back::<SHIPS>(face);
+        here.stops(server)
+    })
+}
+/// One thread connects a socket, and another one makes it listen. It becomes one of the two, and nobody keeps a port that it doesn't need.
+fn a_connect_beside_a_listen<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server: Server<SHIPS> = here.listens(most(1));
+        let client = here.client();
+        let bound = here.binds_with(client.face.clone(), all(), most(1));
+        let listens = Arc::new(AtomicU32::new(0));
+        let does = listens.clone();
+        here.beside(move |here| match here.begins(bound) {
+            Ok(server) => {
+                does.store(1, SeqCst);
+                here.goes(server, Close::LetsThemWait)
+            }
+            Err(CantListen::Already(Phase::Connecting | Phase::Connected)) => {}
+            Err(why) => panic!("{why:?}"),
+        });
+        // Whoever listened there and has stopped since may connect as well.
+        let connects = here
+            .connects(client, IfFull::SaysSo)
+            .map(goes_back::<SHIPS>);
+        join_all::<SHIPS>();
+        match connects {
+            Ok(()) => {}
+            Err(No::Already(Phase::Listens)) => assert_eq!(listens.load(SeqCst), 1),
+            Err(why) => panic!("{why:?}"),
+        }
+        here.is_free(all());
         here.stops(server)
     })
 }

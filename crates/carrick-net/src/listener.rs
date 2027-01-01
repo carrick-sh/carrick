@@ -384,18 +384,17 @@ pub struct Listening<S: Sys> {
 impl<S: Sys> Pooled for Listening<S> {
     /// Nobody has it any more.
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        if !wrong!(TheLastCallEndsNothing) {
+        if !wrong!(OnlyACloseEndsIt) {
             self.ends(at)
         }
     }
 }
 /// Why somebody can't listen.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CantListen {
     Already(Phase),
     /// Another one listens there.
     Taken,
-    NoMemory(TakeError),
 }
 /// Where all listeners come from.
 pub struct Listeners<S: Sys> {
@@ -411,32 +410,8 @@ impl<S: Sys> Default for Listeners<S> {
     }
 }
 impl<S: Sys> Listeners<S> {
-    /// The socket with this face and this claim listens from now on, and its claim lets so much pass. If it can't, it gets its claim back.
-    pub fn listens<H: MayAllocate>(
-        &'static self,
-        at: &mut At<'_, H>,
-        face: &Face<S>,
-        (mut claim, lets): (ItsClaim<S>, Lets),
-        (most, by): (Most, By<'_, S>),
-    ) -> Result<Ref<Listening<S>>, (CantListen, ItsClaim<S>)> {
-        let new = match self.new_one(at, face, most, by) {
-            Ok(new) => new,
-            Err(why) => return Err((CantListen::NoMemory(why), claim)),
-        };
-        let counts = match face.begins(at, Phase::Listens) {
-            Ok(counts) => counts,
-            Err(Already(phase)) => return Err((CantListen::Already(phase), claim)),
-        };
-        // Nobody else knows it yet.
-        new.its.queue.with(at, |it, _| it.counts = counts);
-        if claim.listens(at, new.its.clone(), lets).is_err() {
-            face.isnt_connected(at, Phase::New);
-            return Err((CantListen::Taken, claim));
-        }
-        new.claim.with(at, |its, _| its.0 = Some(claim));
-        Ok(new)
-    }
-    fn new_one<H: MayAllocate>(
+    /// For the socket with this face. It doesn't [listen](Listening::listens) yet, and has all the memory for that.
+    pub fn new_one<H: MayAllocate>(
         &'static self,
         at: &mut At<'_, H>,
         face: &Face<S>,
@@ -452,6 +427,7 @@ impl<S: Sys> Listeners<S> {
             door: Map::new(),
             most,
             next: Nr::default(),
+            // Nobody finds it before it listens.
             is_over: false,
             counts: CountsFrom::default(),
         };
@@ -469,6 +445,29 @@ impl<S: Sys> Listeners<S> {
     }
 }
 impl<S: Sys> Listening<S> {
+    /// Its socket listens from now on, and its claim lets so much pass. If it can't, it gets its claim back. Each listens once: whoever wants to
+    /// [listen again](Self::stops) takes a new one, and that has nobody from before.
+    pub fn listens<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        (mut claim, lets): (ItsClaim<S>, Lets),
+    ) -> Result<(), (CantListen, ItsClaim<S>)> {
+        let face = &self.its.face;
+        let counts = match face.begins(at, Phase::Listens) {
+            Ok(counts) => counts,
+            Err(Already(phase)) => return Err((CantListen::Already(phase), claim)),
+        };
+        // Nobody finds it yet.
+        self.its.queue.with(at, |it, _| it.counts = counts);
+        if claim.listens(at, self.its.clone(), lets).is_err() {
+            if !wrong!(ATakenPortLeavesItListening) {
+                face.isnt_connected(at, Phase::New)
+            }
+            return Err((CantListen::Taken, claim));
+        }
+        self.claim.with(at, |its, _| its.0 = Some(claim));
+        Ok(())
+    }
     /// Sleeps until there is somebody. First come, first served, but whoever comes new looks before it lines up.
     pub fn accepts<H: MayWaitForever>(
         &self,
@@ -560,7 +559,9 @@ impl<S: Sys> Listening<S> {
     pub fn stops<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Option<ItsClaim<S>> {
         let mut claim = self.claim.with(at, |its, _| its.0.take())?;
         drop(claim.stops(at));
-        self.is_over(&mut at.lend());
+        if !wrong!(AStopForgetsItsQueue) {
+            self.is_over(&mut at.lend())
+        }
         Some(claim)
     }
     /// Nobody finds it any more. Those who have come hear of it: a few now, and the others as the running thread
@@ -568,7 +569,7 @@ impl<S: Sys> Listening<S> {
     fn is_over(&self, at: &mut At<'_, Drain>) {
         let says = self.its.queue.with(at, |it, _| {
             it.is_over = true;
-            if !wrong!(AStopIsNoNews) {
+            if !wrong!(TheEndIsNoNews) {
                 it.counts.came.once_more()
             }
             it.says()
@@ -581,9 +582,11 @@ impl<S: Sys> Listening<S> {
     /// For a test: does its face say what the queue has? The kernel that ships hasn't got this.
     #[cfg(not(target_os = "none"))]
     pub fn says_what_is_there<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        let queue = &self.its.queue;
-        let there = queue.with(at, |it, _| There::from(it.queue.first().is_some()));
-        self.its.face.looks(at).bytes == there
+        let (there, came) = self.its.queue.with(at, |it, _| {
+            (There::from(it.queue.first().is_some()), it.counts.came)
+        });
+        let shows = self.its.face.looks(at);
+        (shows.phase, shows.bytes, shows.came) == (Phase::Listens, there, came)
     }
 }
 
