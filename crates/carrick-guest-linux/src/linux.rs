@@ -317,17 +317,14 @@ where
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
         Ok(Mounts::only_root(root))
     }
-    fn admit_inner(
+    /// It has a place of its own on the stack only until it is in its object.
+    #[inline(never)]
+    fn first_process(
         &'static self,
         at: &mut At<'_, Top>,
         what: &Launch<S>,
-    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
-        let features = if wrong!(TheSetGetsLost) {
-            Features::EVERYTHING
-        } else {
-            payload.first().features
-        };
+        features: Features,
+    ) -> Result<(Ref<LinuxProcess<S>>, Ref<Member<S>>), StartError> {
         let root = Self::root_of(what)?;
         let member = self.families.first(at)?;
         let process = LinuxProcess {
@@ -341,6 +338,22 @@ where
             paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
         };
+        let process = Ref::new(at, &self.processes, process)?;
+        process.paths.comes(at);
+        Ok((process, member))
+    }
+    fn admit_inner(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let features = if wrong!(TheSetGetsLost) {
+            Features::EVERYTHING
+        } else {
+            payload.first().features
+        };
+        let (process, member) = self.first_process(at, what, features)?;
         let family = process::OfThread::of_the_first(&process.family.member);
         let thread = |process| LinuxThread {
             process,
@@ -352,8 +365,6 @@ where
             about: about::OfThread::first(),
             rseq: rseq::OfThread::none(),
         };
-        let process = Ref::new(at, &self.processes, process)?;
-        process.paths.comes(at);
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
         Family::leak_for_planted(&member.family(), at);
