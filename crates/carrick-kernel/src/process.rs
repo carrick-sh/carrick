@@ -294,6 +294,11 @@ impl<S: Sys> Process<S> {
         }
         goes
     }
+    /// What this thread has in the container, for whoever gives it back before the thread retires.
+    pub(crate) fn place_of(&self, at: &mut At<'_, Drain>, its: ThreadId) -> Option<OneThread<S>> {
+        self.members
+            .with(at, |members, _| members.all.get_mut(&its)?.counts.take())
+    }
     /// Whether it has another thread than this one. The hidden one counts too.
     pub(crate) fn has_another(&self, at: &mut At<'_, Drain>, me: ThreadId) -> bool {
         self.members.with(at, |members, _| !members.has_only(me))

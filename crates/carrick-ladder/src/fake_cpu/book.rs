@@ -214,7 +214,7 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_wire::{Gpa, PersonalityName, Span};
+    use carrick_wire::{Gpa, PersonalityName, Span, ThreadsWord};
 
     const DONE: Reply = Reply {
         count: 0,
@@ -239,6 +239,8 @@ mod tests {
             payload: 0,
             image: 0,
             image_len: 0,
+            most_threads: ThreadsWord::NO_LIMIT,
+            _spare: 0,
         });
         let open = Request::Open {
             stream: STREAM,
