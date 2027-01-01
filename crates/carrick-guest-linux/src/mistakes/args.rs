@@ -1,7 +1,7 @@
 //! What can go wrong in `args.rs`, and who notices.
 carrick_wire::mistakes! {
     /// A program has room for half of an address, and hears that the whole one is no longer than that.
-    AnAddressSaysOnlyWhatCame => ["carrick-ladder cases_that_run_already_s_z" says "tcp_arguments: not as on Linux"];
+    AnAddressSaysOnlyWhatCame => ["carrick-ladder cases_that_run_already_t_z" says "tcp_arguments: not as on Linux"];
     /// A futex can be at any address, also at one that no CPU changes in one step.
     AFutexIsAnywhere => ["carrick-ladder programs_from_the_manuals" says "futex_wake: not as on Linux"];
     /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
