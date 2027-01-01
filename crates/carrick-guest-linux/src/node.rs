@@ -83,6 +83,10 @@ impl<S: Sys> Clone for Place<S> {
     }
 }
 impl<S: Sys> Place<S> {
+    /// Which mount it is in.
+    pub(crate) fn mount(&self) -> carrick_files::MountNr {
+        self.0.mount()
+    }
     pub(crate) fn id(&self) -> FileId {
         self.0.id()
     }
@@ -353,6 +357,12 @@ impl<S: Sys> Mounts<S> {
         };
         self.0
             .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, how)
+    }
+    /// The root of each mount, and in which one it is: the first of all in none.
+    pub(crate) fn all(&self) -> impl Iterator<Item = (Place<S>, Option<carrick_files::MountNr>)> {
+        self.0
+            .all()
+            .map(|carrick_files::Mounted { root, on }| (Place(root), on))
     }
     /// Whoever has mounted it has said so.
     pub(crate) fn kind_of(&self, place: &Place<S>) -> MountKind {

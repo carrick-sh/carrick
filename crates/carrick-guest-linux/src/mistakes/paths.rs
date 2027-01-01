@@ -70,4 +70,6 @@ carrick_wire::mistakes! {
     GetcwdAsksStands => [
         "carrick-guest-linux paths::tests::a_gone_made_up_folder_refuses_every_walk" says "way_to must ask Asks::Named",
         "carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
+    /// A program makes `/dev/null` anew in a tree where no device opens, and it opens.
+    ADeviceOpensAnywhere => ["carrick-guest-linux names::tests::mknod_makes_each_kind" says "a device opens"];
 }

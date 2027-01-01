@@ -491,8 +491,7 @@ fn a_device_of_no_kind_is_damage() {
             (of_a(FileKind::Folder), damaged),
             (of_a(FileKind::File), damaged),
             (of_a(FileKind::Link), damaged),
-            // A socket.
-            (Mode(0o140_600), damaged),
+            (of_a(FileKind::Socket), fine),
             (Mode(0o170_600), damaged),
             (Mode(1 << 16 | of_a(FileKind::Characters).0), damaged),
             (Mode(1 << 31 | of_a(FileKind::Pipe).0), damaged),

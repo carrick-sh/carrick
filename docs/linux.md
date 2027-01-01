@@ -106,6 +106,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`mkdirat`:** All of it, in a tree in memory. The image is only for reading: EROFS, and EEXIST for what is there *(record: `makes_names`)*.
 
+- **`mknod`, only on x86-64:** The same as `mknodat`, from the current folder.
+
+- **`mknodat`:** Pipes with a name, devices, sockets' names and files, in a tree in memory *(record: `makes_special`)*. Nobody can open such a pipe yet: ENXIO, and it's counted like a call without code. As in Docker, no device opens in a tree in memory but in `/dev`: EACCES. In `/dev` and in an image those open that are one of the five in `/dev`, and any other is ENXIO.
+
 - **`rmdir`, only on x86-64:** The same as `unlinkat` with `AT_REMOVEDIR`. A folder on which something is mounted keeps its name: EBUSY.
 
 - **`unlink`, only on x86-64:** The same as `unlinkat` without a flag.
@@ -1157,6 +1161,16 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/exe` and `/proc/self/exe`.**
   Reports a symlink (`0o120777`, size `0`) to the resolved canonical path of the running ELF executable (inherited across `fork`, shared under `CLONE_VM`, updated on `execve`, and cleared when a process ends so `lstat` succeeds while `readlink`/`stat`/`open` return `ENOENT`). Following the link (`stat`, `open`, `execve`) resolves that stored path name rather than keeping a handle to the original file, so it opens whatever currently has that name; this is accurate while container images are read-only, and will need to keep the file itself once files can be renamed, removed, or mounted over (slice 6). If the canonical path exceeds 4,096 bytes, `execve` still succeeds and reading the link returns `ENAMETOOLONG`. Once a process's first thread has ended while sibling threads still live, reading `/proc/<pid>/exe` returns `ENOENT` (or `EACCES` for an undumpable process from another process). Who may read another process's link goes by the same rule as `get_robust_list` and `/proc/<pid>/syscall`, returning `EACCES` on `readlink`/`stat`/`open` (including for an undumpable zombie). `/proc/<pid>/task/<tid>/exe` is not exposed yet. Nobody has recorded a renamed or removed executable yet because our test containers run with a read-only root until writable filesystems arrive in slice 6.
 
+- **`mounts` and `mountinfo` below `/proc/<pid>` and `/proc/<pid>/task/<tid>`, and the link `/proc/mounts`.**
+  They list all that is mounted in the container, in the order in which it was mounted, as on Linux *(record: `shows_mounts`)*. These things differ:
+  - The image's kind and source are both `carrick`, for the reason that `statfs` has. In Docker they are `overlay`.
+  - The source of a tree in memory is `tmpfs`. Docker writes `shm` for `/dev/shm`.
+  - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
+  - `/proc` is `rw` and nothing else, as `statfs` has it. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
+  - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
+
+  `poll` says nothing of a change, because none can happen yet: there is no `mount`.
+
 - **`/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.**
   Reports mode `0o100444` and size `0`, emitting only the lines currently read by tests and probes: `Name` (escaping `\n` as `\n` and `\` as `\\`, leaving all other bytes verbatim as on Linux), `State` (`R (running)`, `S (sleeping)`, `D (disk sleep)`, `T (stopped)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Threads`, `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`. Every other line of `proc_pid_status(5)` (`Uid`/`Gid`, `Vm*`, `Cap*`, `Cpus_allowed`, `Seccomp`, etc.) is omitted until its subsystem exists. A zombie process or exited leader keeps `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`, while `SigPnd` is `0` (matching Linux 7.0; Linux 6.12 keeps `SigPnd`, recorded in `proc_status-linux-6.12.json`). While a thread sleeps in `rt_sigtimedwait(2)`, `SigBlk` leaves out the signals that it waits for, as on Linux *(record: `proc_status-sigtimedwait`)*.
 
@@ -1167,7 +1181,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
   make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
-  Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
+  Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
+  `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
   `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`
   exist
