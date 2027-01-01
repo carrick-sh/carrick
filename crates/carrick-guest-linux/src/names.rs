@@ -10,7 +10,9 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     node::{NodeStays, Place},
-    paths::{Free, LastName, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end},
+    paths::{
+        Free, LastName, Path, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end,
+    },
 };
 use carrick_files::{
     Attr, Kind, Made, Name, New, NewKind, NewTimes, OwnerBytes, Refused, Seen, SeenMove, Stamps,
@@ -220,11 +222,26 @@ fn make_any<S: Sys>(
 ) -> Result<(), Early> {
     let kind = mode.kind()?;
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
+    let (folder, name) = name_of_any(cx, me, (to, &path), kind)?;
+    let new = new_one(cx, me, (kind, mode.rights()), device);
+    match make(cx, me, (&folder, name), new)? {
+        Made::New(_) => Ok(()),
+        Made::There(_) => Err(Errno::EEXIST.into()),
+    }
+}
+/// Where it goes, if anything of this kind can be made there.
+#[inline(never)]
+fn name_of_any<'p, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (to, path): (RelativeTo, &'p Path<S>),
+    kind: FileKind,
+) -> Result<(Place<S>, Name<'p>), Early> {
     let ToAName {
         folder,
         name,
         wants,
-    } = find_name(cx, me, to, &path)?;
+    } = find_name(cx, me, to, path)?;
     let name = match name {
         LastName::Name(name) => Name::new(name).map_err(no_name)?,
         LastName::Itself | LastName::Above | LastName::Root => return Err(Errno::EEXIST.into()),
@@ -238,11 +255,7 @@ fn make_any<S: Sys>(
     if wants == Wants::AFolder {
         return Err(only_a_folder(cx, me, (&folder, name)));
     }
-    let new = new_one(cx, me, (kind, mode.rights()), device);
-    match make(cx, me, (&folder, name), new)? {
-        Made::New(_) => Ok(()),
-        Made::There(_) => Err(Errno::EEXIST.into()),
-    }
+    Ok((folder, name))
 }
 /// Only a folder may have a name with a slash behind it. What anything else hears depends on whether the name is free.
 #[inline(never)]
