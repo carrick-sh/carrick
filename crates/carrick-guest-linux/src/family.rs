@@ -2407,13 +2407,13 @@ impl<S: Sys> Member<S> {
         check(before.is_none(), "a process has two first threads")
     }
     /// The process's object goes. If its thread has left, the family has forgotten it by now, and somebody else may have
-    /// its number. If it never had one, that is still to do, or the two would keep each other for ever. True then.
-    pub(crate) fn never_ran(member: &Ref<Member<S>>, at: &mut At<'_, Drain>) -> bool {
+    /// its number. If it never had one, that is still to do, or the two would keep each other for ever.
+    pub(crate) fn never_ran(member: &Ref<Member<S>>, at: &mut At<'_, Drain>) {
         let gone = member.family.known.with(at, |known, at| {
             let still = known.living(member.pid)?;
             ptr::eq(&raw const **still, &raw const **member).then(|| known.forgets(at, member.pid))
         });
-        gone.is_some()
+        drop(gone)
     }
     /// All that a child needs of its family. Nothing can run out after this. When it ends, it sends its parent `at_its_end`.
     pub(crate) fn expects(

@@ -838,7 +838,7 @@ impl<S: Sys> Clone for Location<S> {
 /// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
 pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
 struct Now<S: Sys> {
-    /// So many processes have it: [`OfProcess::leaves`].
+    /// So many processes stand in it: [`OfProcess::comes`] and [`OfProcess::leaves`].
     ///
     /// Bare: a count of processes.
     processes: usize,
@@ -868,8 +868,23 @@ const GONE: &str = "a process is somewhere until it ends";
 /// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
     stand: Ref<Stand<S>>,
+    counts: Locked<Counts, ObjectL, S>,
+}
+/// Whether this process is one of those that [stand there](Now::processes). Only the process itself knows, and not its family: a child may never have
+/// begun, and then nobody else can say for it that it goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counts {
+    No,
+    Yes,
+}
+impl Law for Counts {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
+    fn at(stand: Ref<Stand<S>>) -> Self {
+        let counts = Locked::new(Counts::No);
+        OfProcess { stand, counts }
+    }
     /// In the root, with the usual umask. Nothing is mounted yet, and until [`sees`](OfProcess::sees) nobody may ask for a mount.
     pub(crate) fn new(
         at: &mut At<'_, Top>,
@@ -878,13 +893,13 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<OfProcess<S>, TakeError> {
         let folder = root.clone();
         let now = Now {
-            processes: 1,
+            processes: 0,
             mounts: None,
             location: Some(Location { root, folder }),
             mask: Umask::USUAL,
         };
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
-        Ok(OfProcess { stand })
+        Ok(Self::at(stand))
     }
     /// From now on these are its mounts. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
     /// finished.
@@ -904,13 +919,10 @@ impl<S: Sys> OfProcess<S> {
             Stands::ByItself => wrong!(EveryChildStandsWithItsParent),
         };
         let stand = match shares {
-            true => {
-                (self.stand.0).with(at, |now, _| now.processes = now.processes.saturating_add(1));
-                self.stand.clone()
-            }
+            true => self.stand.clone(),
             false => {
                 let mut now = self.stand.0.with(at, |now, _| Now {
-                    processes: 1,
+                    processes: 0,
                     mounts: now.mounts.clone(),
                     location: now.location.clone(),
                     mask: now.mask,
@@ -921,7 +933,16 @@ impl<S: Sys> OfProcess<S> {
                 Ref::new(at, pool, Stand(Locked::new(now)))?
             }
         };
-        Ok(OfProcess { stand })
+        Ok(Self::at(stand))
+    }
+    /// The process stands here from now on. Only its object can take that back, so it has to be there: if there's no memory for that, nobody would.
+    pub(crate) fn comes(&self, at: &mut At<'_, Top>) {
+        self.counts.with(at, |counts, _| *counts = Counts::Yes);
+        (self.stand.0).with(at, |now, _| {
+            if now.processes == 0 || !wrong!(ASharedFolderCountsOnce) {
+                now.processes = now.processes.saturating_add(1)
+            }
+        })
     }
     pub(crate) fn mounts<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Mounts<S>> {
         let mounts = (self.stand.0).with(at, |now, _| now.mounts.clone());
@@ -946,10 +967,17 @@ impl<S: Sys> OfProcess<S> {
     /// The process has come to its end, and the last one lets go of the folder and of the mounts. A removed folder keeps the one that it was in, and a tree in
     /// memory may have a great many names. Both [end in parts](carrick_kernel::finishes), and only a thread can finish that. So it has to happen while the last
     /// one is there, and not when this object goes.
+    ///
+    /// Whoever never was a process leaves when its object goes, and beside it stands the one that wanted it. For all others that comes a second time, and is
+    /// nothing any more.
     pub(crate) fn leaves<H: Level>(&self, at: &mut At<'_, H>) {
+        if (self.counts).with(at, |counts, _| replace(counts, Counts::No)) == Counts::No {
+            return;
+        }
         let _all = (self.stand.0).with(at, |now, _| {
             now.processes = now.processes.saturating_sub(1);
-            (now.processes == 0).then(|| (now.location.take(), now.mounts.take()))
+            let is_last = now.processes == 0 || wrong!(TheFirstToEndTakesTheFolder);
+            is_last.then(|| (now.location.take(), now.mounts.take()))
         });
     }
 }
