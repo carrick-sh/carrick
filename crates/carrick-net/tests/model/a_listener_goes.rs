@@ -170,7 +170,7 @@ fn a_longer_queue<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let (ways, stand) = come::<SHIPS, 3>(here);
-        // Found before the end. Looked up beside it, the two parts that this needs would never pass meanwhile: after each part loom lets another one go first.
+        // Found before the end, so this asks only for the room.
         let its = server.listener().expect("it listens");
         here.beside(move |_| {
             its.has_room_for(&mut top(), most(3));

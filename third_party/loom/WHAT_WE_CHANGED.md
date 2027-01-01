@@ -32,6 +32,11 @@ is the fair scheduler of Musuvathi and Qadeer, *Fair stateless model checking*, 
 A thread's stack is used again in the next order (`rt/scheduler.rs`). That changes no order, and a model
 takes about a quarter of the time.
 
+`thread::give_way` is new. It's for a thread that lets go of its CPU and waits for nobody: others may go on there, and
+nobody has to. With a limit on forced switches, a switch there doesn't count. If nobody else can go on, that holds for
+the first step before which somebody can. So a model that gives way instead of yielding loses no order, as long as all
+that its threads share is loom's. `yield_now` is only for whoever waits.
+
 `Builder::every_order` is new. It switches the search for short cuts off, so that a test can compare.
 
 ## What it still doesn't try
@@ -65,7 +70,7 @@ Some answers are false alarms. They cost time, and never hide a mistake:
 
 `cargo test -p loom` runs loom's own tests, and two of ours:
 
-- `known_answers`: 30 tests with small programs whose outcomes we know by hand. 0.7.3 fails 23 of them.
+- `known_answers`: 32 tests with small programs whose outcomes we know by hand. 0.7.3 fails 23 of them.
 - `random_programs`: always the same few hundred. Their outcomes are compared with what the C++ standard
   allows, which `standard.rs` works out without loom, and with really trying every order.
   `RANDOM_PROGRAMS=5000` tries more.

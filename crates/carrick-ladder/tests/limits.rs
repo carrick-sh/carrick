@@ -633,6 +633,7 @@ fn a_split_word_that_no_test_has_is_red() {
             "pages",
             "turns",
             "operations",
+            "long-operations",
             "models",
             "long-models",
         ] {

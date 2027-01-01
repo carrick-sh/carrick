@@ -193,6 +193,17 @@ impl Execution {
             }
         }
 
+        let active = self.threads.active_id();
+        if self.threads.active().gives_way {
+            let mut all = self.threads.iter();
+            let is_taken = all.any(|(id, th)| id != active && can_go(id, th));
+            drop(all);
+            if is_taken || wrong!(AnOfferIsForgotten) {
+                self.threads.active_mut().gives_way = false;
+            }
+            self.path.is_free = is_taken && !wrong!(GivingWayCounts);
+        }
+
         let path_id = self.path.pos();
 
         let next = self.path.branch_thread(self.id, {
