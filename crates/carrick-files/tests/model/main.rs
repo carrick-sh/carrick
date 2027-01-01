@@ -3,25 +3,35 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | names of a tree in memory: a rename beside another one, a look, a list and a remove, before their code (#5439, plan 2) | `trees.rs`, and the sketch in `names.rs` |
-//! | a container's root, a tree in memory over an image, before its code (#5819, plan of 6.6): who keeps a file | `a_file_is_kept.rs`, and the sketch in `layers.rs` |
-//! | folders of the image that go, come again and move | `a_folder_over_another.rs`, and the same sketch |
-//! | the first write to a file of the image | `a_first_write.rs` |
+//! | names of a tree in memory: a rename beside another one, a look, a list and a remove (#5439, plan 2) | `trees.rs` |
+//! | a container's root, a tree in memory over an image, before its code (#5819, plan of 6.6): who keeps a file, and who may not | `a_file_is_kept.rs`, and the sketch in `layers.rs` |
+//! | folders of the image that go, come again and move, whoever works in one that goes, and lists | `a_folder_over_another.rs`, and the same sketch |
+//! | the first write to a file of the image, and cuts | `a_first_write.rs` |
+//!
+//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 
-/// As in `carrick_wire`, but the mistakes are in the library's own list.
-macro_rules! wrong {
-    ($name:ident) => {
-        carrick_wire::planted()
-            == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
-    };
+mod instead {
+    /// As in `carrick_wire`, but the mistakes are in the library's own list.
+    macro_rules! wrong {
+        ($name:ident) => {
+            carrick_wire::planted()
+                == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
+        };
+    }
+    pub(crate) use wrong;
 }
+use instead::wrong;
 
 mod a_file_is_kept;
 mod a_first_write;
 mod a_folder_over_another;
 mod layers;
 mod machine;
+#[path = "../../src/names.rs"]
+#[expect(dead_code, reason = "the tree around it uses the rest")]
 mod names;
 mod trees;
+// What that file takes from its crate.
+use carrick_files::*;
