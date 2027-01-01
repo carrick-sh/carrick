@@ -184,7 +184,9 @@ carrick_wire::mistakes! {
     /// Two threads connect one socket, and both get in. A server accepts the same client twice.
     ASocketBeginsTwice => [
         "carrick-net a_queue_and_a_door::many::two_connect_one_socket" says "connects of one socket that got in",
-        "carrick-net a_queue_and_a_door::ships::two_connect_one_socket" says "connects of one socket that got in"];
+        "carrick-net a_queue_and_a_door::ships::two_connect_one_socket" says "connects of one socket that got in",
+        "carrick-net a_queue_and_a_door::many::a_connect_beside_a_listen" says "a socket listens and connects",
+        "carrick-net a_queue_and_a_door::ships::a_connect_beside_a_listen" says "a socket listens and connects"];
     /// A listener ends, and `epoll` doesn't say so.
     TheEndIsNoNews => [
         "carrick-net a_listener_goes::many::two_watch_the_listener" says "a thread sleeps for ever",

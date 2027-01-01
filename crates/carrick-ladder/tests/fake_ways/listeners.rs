@@ -226,7 +226,7 @@ fn a_listen_and_a_connect_may_find_no_memory() {
             let stands = loop_until(program, &mut refusals[1], |program| {
                 match program.tries_to_reach(&net, &face, nr, IfFull::SaysSo) {
                     Ok(stands) => Some(stands),
-                    Err(No::NoMemory(_)) => {
+                    Err(No::OutOfMemory(_)) => {
                         let shows = face.looks(program.at);
                         let now = (shows.phase, shows.room, shows.comes, shows.goes);
                         let new = (is_new.phase, is_new.room, is_new.comes, is_new.goes);

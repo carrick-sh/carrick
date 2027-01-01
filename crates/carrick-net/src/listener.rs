@@ -150,6 +150,12 @@ impl<S: Sys> Law for Queue<S> {
         )
     }
 }
+/// A client has come, and has this end.
+struct Came<S: Sys> {
+    nr: Nr,
+    end: Ref<Connected<S>>,
+    to: CameTo,
+}
 /// Where a client came to.
 enum CameTo {
     TheQueue(QueueSays),
@@ -215,7 +221,7 @@ pub enum No {
     /// Said to an accept: this socket doesn't listen any more.
     Stopped,
     Ended(Ended),
-    NoMemory(TakeError),
+    OutOfMemory(TakeError),
 }
 impl From<Ended> for No {
     fn from(why: Ended) -> Self {
@@ -303,7 +309,7 @@ impl<S: Sys> Listener<S> {
         ready: Ready<S>,
         who: Who,
         if_full: IfFull,
-    ) -> Result<(Nr, Ref<Connected<S>>, CameTo), (NoWay, Ready<S>)> {
+    ) -> Result<Came<S>, (NoWay, Ready<S>)> {
         self.queue.with(at, |it, _| {
             if it.is_over && !wrong!(AListenerTakesOneMore) {
                 return Err((NoWay::Over, ready));
@@ -326,14 +332,15 @@ impl<S: Sys> Listener<S> {
             };
             let nr = it.next;
             it.next = Nr(nr.0.wrapping_add(1));
-            let came_to = if has_room {
+            let to = if has_room {
                 it.lines_up(nr, (place, caller));
                 CameTo::TheQueue(it.says())
             } else {
                 it.door.insert(place, nr, caller);
                 CameTo::TheDoor
             };
-            Ok((nr, client, came_to))
+            let end = client;
+            Ok(Came { nr, end, to })
         })
     }
 
@@ -634,12 +641,12 @@ pub fn connects<S: Sys, H: MayAllocate>(
             Ok(ready) => ready,
             Err(why) => {
                 face.isnt_connected(at, Phase::New);
-                return Err(No::NoMemory(why));
+                return Err(No::OutOfMemory(why));
             }
         };
         match its.comes(at, ready, who, if_full) {
-            Ok((nr, end, came_to)) => {
-                if let CameTo::TheQueue(says) = came_to {
+            Ok(Came { nr, end, to }) => {
+                if let CameTo::TheQueue(says) = to {
                     face.is_connected(at);
                     its.shows(at, says)
                 }

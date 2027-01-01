@@ -2,7 +2,7 @@
 use super::{
     Direction, Phase,
     listener::{CantListen, IfFull, No, Stood},
-    server::{Close, Here, Server, all, closes, goes_back, is, looks, most, sends, this},
+    server::{Here, Server, all, closes, goes_back, is, looks, most, sends, this},
 };
 use carrick_kernel::{
     lookout::There,
@@ -13,7 +13,7 @@ use carrick_kernel::{
 };
 use carrick_sync::{Alert, Alerts, Ended, Until};
 use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 carrick_kernel::scenarios! {
     two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(1), Some(1);
@@ -410,26 +410,24 @@ fn a_connect_beside_a_listen<const SHIPS: bool>() {
         let server: Server<SHIPS> = here.listens(most(1));
         let client = here.client();
         let bound = here.binds_with(client.face.clone(), all(), most(1));
-        let listens = Arc::new(AtomicU32::new(0));
-        let does = listens.clone();
+        let listens = Arc::new(Mutex::new(None));
+        let its = listens.clone();
         here.beside(move |here| match here.begins(bound) {
-            Ok(server) => {
-                does.store(1, SeqCst);
-                here.goes(server, Close::LetsThemWait)
-            }
+            Ok(server) => *its.lock().unwrap() = Some(server),
             Err(CantListen::Already(Phase::Connecting | Phase::Connected)) => {}
             Err(why) => panic!("{why:?}"),
         });
-        // Whoever listened there and has stopped since may connect as well.
         let connects = here
             .connects(client, IfFull::SaysSo)
             .map(goes_back::<SHIPS>);
         join_all::<SHIPS>();
-        match connects {
-            Ok(()) => {}
-            Err(No::Already(Phase::Listens)) => assert_eq!(listens.load(SeqCst), 1),
-            Err(why) => panic!("{why:?}"),
-        }
+        let other = listens.lock().unwrap().take();
+        assert_ne!(
+            other.is_some(),
+            connects.is_ok(),
+            "a socket listens and connects"
+        );
+        goes_back::<SHIPS>(other);
         here.is_free(all());
         here.stops(server)
     })
