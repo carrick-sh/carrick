@@ -21,8 +21,8 @@ use carrick_files::{
 };
 use carrick_kernel::Secret;
 use carrick_linux_abi::{
-    Device, Errno, FileKind, FileSystemKind, First, Gid, MOST_MOUNTS, Mode, MountAt, Owner,
-    Programs, RootIs, TreeLimit, Uid,
+    Device, Errno, FileKind, FileSystemKind, First, Gid, MOST_MOUNTS, Mode, MountAt, MountList,
+    Owner, Programs, RootIs, TreeLimit, Uid,
 };
 use carrick_mem::{Ref, Sys, TakeError};
 use carrick_wire::{StartError, WallTime, builds_if, must, stop, wrong};
@@ -31,14 +31,14 @@ use core::{ffi::CStr, num::NonZeroU64};
 /// Trees in memory, and a secret of this machine for all of them.
 pub(crate) struct Trees<S: Sys> {
     its: MemoryTrees<S>,
-    layers: Layers<S>,
+    layers: &'static Layers<S>,
     secret: Secret,
 }
 impl<S: Sys> Trees<S> {
-    pub(crate) const fn new(secret: Secret) -> Trees<S> {
+    pub(crate) const fn new(layers: &'static Layers<S>, secret: Secret) -> Trees<S> {
         Trees {
             its: MemoryTrees::new(),
-            layers: Layers::new(),
+            layers,
             secret,
         }
     }
@@ -65,19 +65,30 @@ where
     let mut mounts = root_for(by, me, &root.node(), asked.root)?;
     let proc = mount_proc(by, me, &mut mounts)?;
     mount_devices(by, me, &mut mounts)?;
-    if !wrong!(NothingIsSharedInMemory) {
-        mount_memory(by, me, &mut mounts, SHARED)?
-    }
-    for one in asked.mounts.iter() {
-        if wrong!(NoMountIsMade) {
-            break;
-        }
-        mount_memory(by, me, &mut mounts, one)?
-    }
+    mount_all(by, me, &mut mounts, asked.mounts)?;
     let listed = Listed::of(by, &mounts)?;
     proc.lists(&mut by.cx.at, listed);
     let mounts = Ref::new(&mut by.cx.at, &me.process.linux.mounts, mounts)?;
     me.process.paths.sees(&mut by.cx.at, mounts);
+    Ok(())
+}
+/// What every container has in memory, and what this launch asks for.
+#[inline(never)]
+fn mount_all<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    mounts: &mut Mounts<S>,
+    asked: MountList<'_>,
+) -> Result<(), StartError> {
+    if !wrong!(NothingIsSharedInMemory) {
+        mount_memory(by, me, mounts, SHARED)?
+    }
+    for one in asked.iter() {
+        if wrong!(NoMountIsMade) {
+            break;
+        }
+        mount_memory(by, me, mounts, one)?
+    }
     Ok(())
 }
 /// A table with nothing but the root. If programs may write there, that's a layer of this container's own over its image. It counts for the container, and has
