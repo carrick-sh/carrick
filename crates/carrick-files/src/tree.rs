@@ -8,12 +8,14 @@
 //!
 //! **A tree that can't be written has nothing to say about that:** each function of that half answers [`ChangeEnd::ReadOnly`] by itself.
 use crate::{
-    Asker, Asks, Attr, FileEnd, FileId, Key, Listed, ListedEnd, Mark, Name, OwnerBytes, ReadEnd,
-    TreeSize, WallTime,
+    Asker, Asks, Attr, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name, OwnerBytes,
+    ReadEnd, TreeSize, WallTime,
 };
 use carrick_mem::{AccessError, Array, Bytes, MemObject, Ref, Sys, TakeError, Transfer, UserRange};
-use carrick_sync::{At, Current, Drain, PagesL, PositionL, SizeL, Top, TreeL, Until};
-use carrick_wire::{Racy, stop, wrong};
+use carrick_sync::{
+    At, Current, Drain, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
+};
+use carrick_wire::{Racy, stop};
 use core::{any::Any, ops::ControlFlow};
 
 /// What a tree has of one file for as long as somebody uses it, also when its last name has gone. A tree in memory has its record of the file
@@ -43,17 +45,6 @@ impl Which {
             Which::Key(_) => stop("a file of another tree"),
         }
     }
-    /// Whether it's the same file. It may have been opened by another of its names.
-    pub fn same(&self, other: &Which) -> bool {
-        match (self, other) {
-            (Which::Key(one), Which::Key(other)) => one == other,
-            (Which::Held(one, _), Which::Held(other, _)) if wrong!(EachNameIsAFile) => one == other,
-            (Which::Held(_, one), Which::Held(_, other)) => {
-                core::ptr::addr_eq(&raw const **one, &raw const **other)
-            }
-            (Which::Key(_), Which::Held(..)) | (Which::Held(..), Which::Key(_)) => false,
-        }
-    }
 }
 impl From<Key> for Which {
     fn from(key: Key) -> Which {
@@ -67,6 +58,8 @@ impl From<Key> for Which {
 pub struct Can {
     pub data: Data,
     pub nodes: Lasts,
+    /// Whether a look gets [`SeenNode::notes`].
+    pub notes: TakesNotes,
     pub makes: Makes,
     /// Whether [`Tree::remove_now`] works.
     pub removes_now: Removes,
@@ -76,6 +69,7 @@ impl Can {
     pub const READ: Can = Can {
         data: Data::InPlace,
         nodes: Lasts::AsLongAsItsTree,
+        notes: TakesNotes::No,
         makes: Makes::NOTHING,
         removes_now: Removes::No,
     };
@@ -87,6 +81,13 @@ pub enum Data {
     InPlace,
     /// As one text, which the tree makes when somebody asks: [`Tree::text`]. It belongs to whoever has the file open.
     AsAText,
+}
+/// Whether a personality can leave [`Notes`] at a file. A tree that nobody can change has no record of a file, and so no place for them. A layer over it
+/// has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakesNotes {
+    No,
+    Yes,
 }
 /// Whether something is there as long as its tree is, unless somebody removes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,8 @@ pub struct Makes {
     pub folders: bool,
     pub links: bool,
     pub special: bool,
+    /// Files without a name: [`Tree::make_nameless`].
+    pub nameless: bool,
 }
 impl Makes {
     pub const NOTHING: Makes = Makes {
@@ -114,6 +117,7 @@ impl Makes {
         folders: false,
         links: false,
         special: false,
+        nameless: false,
     };
 }
 /// Who may change a tree. So whoever wants to remember a name, a size or a page asks this first.
@@ -179,17 +183,24 @@ pub enum HasNames {
 }
 /// A file, folder, link or device, as a look sees it.
 pub struct SeenNode<'a> {
+    /// All of it is as it is in this hold, but for the size. **The tree reads that without a lock,** as it does [`Self::mapped`]. It's a length that the
+    /// file has had: never older than the last write or cut that was over before this hold. One that goes on just now may show or not. Whoever has to
+    /// be sure of a length looks in [`Tree::cut`].
     pub attr: &'a Attr,
-    /// By which entry it's meant: the one with the name, or the one by which it was opened. `None` for a root.
+    /// By which entry it's meant: the one with the name, or the one by which it was opened. `None` for a root, for a file that has no name or only now
+    /// gets one, and in a tree that nobody can change.
     pub entry: Option<EntryNr>,
+    /// In a tree that nobody can change it's `Yes` for each folder. Nobody can remove one there, so it doesn't count them.
     pub names: HasNames,
-    /// At this moment. A mapping that is made right after it counts as made after the change. For [`Tree::cut`] it's sure.
+    /// A number that the tree reads without a lock. **It never misses a mapping that was there before this hold.** It may still see one that has just
+    /// gone, and one that is made right after it counts as made after the change. In a tree that nobody can change it's `No`, because nobody counts.
     pub mapped: Mapped,
-    pub notes: &'a mut Notes,
+    /// `None` only if the tree [says so](Can::notes).
+    pub notes: Option<&'a mut Notes>,
 }
 /// What is there now. Nobody comes between the look and the change.
 pub struct Seen<'a> {
-    /// The folder. `None` for a root.
+    /// The folder. `None` for a root, and where a tree doesn't know it for what is open: a file may have names in several.
     pub folder: Option<&'a Attr>,
     /// What has the name, or what was asked for. `None` if the name is free.
     pub node: Option<SeenNode<'a>>,
@@ -223,14 +234,17 @@ pub struct SeenCut {
 /// A personality doesn't allow it. It has kept its reason for itself, and the tree has changed nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refused;
-/// **A personality looks, in the very hold that makes the change.** It may refuse. It takes no memory and waits for nobody. It may take short locks
-/// behind [`TreeL`], and look something up, but it walks along nothing. A tree asks it once at most, and only when nothing else is in the way.
+/// **A personality looks, in the very hold that makes the change.** It may refuse. It takes no memory and waits for nobody. Of locks it may
+/// take only some at `ObjectL`, because a tree's lock is apart from the kernel's one. It may look something up, but it walks along nothing. A tree asks it once at most, and only when nothing else is in the way.
 ///
 /// **But a look comes before [`ChangeEnd::NotEmpty`].** It sees whether there are names in the folder, and can say no with a word of its own: Linux
 /// tells an `unlink` of a full folder from an `rmdir`. If it allows it, the tree still says no.
 pub type Look<'a> = dyn FnMut(&mut At<'_, TreeL>, Seen<'_>) -> Result<(), Refused> + 'a;
 /// As [`Look`].
 pub type LookAtMove<'a> = dyn FnMut(&mut At<'_, TreeL>, SeenMove<'_>) -> Result<(), Refused> + 'a;
+/// The look of [`Tree::change`], which also says what becomes of the attributes. **It makes the new ones from those that it sees.** So of two who change
+/// different parts of the owner's bytes at once, neither loses what the other one did.
+pub type LookAtChange<'a> = dyn FnMut(&mut At<'_, TreeL>, Seen<'_>) -> Result<Change, Refused> + 'a;
 /// As [`Look`], but it takes no lock at all.
 pub type LookAtCut<'a> = dyn FnMut(&mut At<'_, PagesL>, SeenCut) -> Result<(), Refused> + 'a;
 
@@ -238,8 +252,10 @@ pub type LookAtCut<'a> = dyn FnMut(&mut At<'_, PagesL>, SeenCut) -> Result<(), R
 #[derive(Clone, Copy)]
 pub enum What<'a> {
     Name(&'a Which, Name<'a>),
-    /// **The entry by which it was opened,** wherever it has gone since. If that has been removed, it's [`ChangeEnd::Missing`], also if the file
-    /// has other names. A root has no entry. So nobody can remove it or give it a name, and that's `Missing` too, but [`Tree::ask`] works.
+    /// **For [`Tree::remove`] and [`Tree::rename`] the entry by which it was opened,** wherever it has gone since. If that has been removed, it's
+    /// [`ChangeEnd::Missing`], also if the file has other names. A root has no entry, and so it's `Missing` too.
+    ///
+    /// For [`Tree::ask`] the file itself, also if it has no name any more. Then the look gets no entry.
     Opened(&'a Which),
 }
 /// Which times change with something, and to what. Only whoever asks for the change knows.
@@ -258,6 +274,35 @@ pub struct NewTimes {
 pub struct Stamps {
     pub folder: NewTimes,
     pub node: NewTimes,
+}
+/// What somebody wants to have in the hand after [`Tree::ask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeps {
+    File,
+    /// Also the entry, for whoever [removes it later](Tree::remove_now) at a drain point, where there is no memory to ask for. A tree that needs some to
+    /// write down that a name has gone takes it now.
+    FileAndName,
+}
+/// Whether whoever maps a file may write to it by that, now or later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MayWrite {
+    No,
+    Yes,
+}
+/// A file without a name.
+#[derive(Clone, Copy)]
+pub struct NewNameless {
+    pub runnable: bool,
+    /// For whoever [asks](Asker::whose).
+    pub owner: OwnerBytes,
+    pub times: NewTimes,
+    pub later: MayGetAName,
+}
+/// Whether [`Tree::link`] may give a file its first name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MayGetAName {
+    No,
+    Yes,
 }
 /// What to make.
 #[derive(Clone, Copy)]
@@ -313,16 +358,18 @@ pub struct Move<'a> {
 /// One more name for a file.
 #[derive(Clone, Copy)]
 pub struct Link<'a> {
+    /// **The file itself, and not the entry by which it was opened.** It may have lost that one and still have others. A file that has no name any more
+    /// gets none, and is [`ChangeEnd::Missing`]. One that never had any may get its first: [`MayGetAName`].
     pub file: &'a Which,
     pub folder: &'a Which,
     pub name: Name<'a>,
     pub stamps: Stamps,
 }
-/// What becomes of the attributes.
+/// What becomes of the attributes: what a [`LookAtChange`] gives back. What is `None` stays as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Change {
     pub runnable: Option<bool>,
-    /// Of whoever [asks](Asker::whose).
+    /// Of whoever [asks](Asker::whose), all of them. What should stay is taken from what the look sees.
     pub owner: Option<OwnerBytes>,
     pub times: NewTimes,
 }
@@ -485,6 +532,60 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Gives<S> for Transfer<'_, S, L> {
 /// Gets one name after the other, and breaks off when it has enough.
 pub type Each<'a> = dyn FnMut(&mut At<'_, PositionL>, Listed<'_>) -> ControlFlow<()> + 'a;
 
+struct Alone;
+impl Law for Alone {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// [`Tree::ask`] of a tree that nobody can change, or that has no record of a file. Nothing has to be kept there, and nobody is in the way.
+pub(crate) fn ask_where_nobody_writes<S: Sys>(
+    tree: &impl Tree<S>,
+    at: &mut At<'_, PositionL>,
+    by: &Asker<'_, S>,
+    what: What<'_>,
+    until: Until,
+    look: &mut Look<'_>,
+) -> Result<Which, ChangeEnd> {
+    let (folder, which) = match what {
+        What::Name(folder, name) => {
+            let found = tree.find(at, by, folder, name, until)?;
+            (Some(folder), found.ok_or(ChangeEnd::Missing)?)
+        }
+        What::Opened(which) => (None, which.clone()),
+    };
+    let folder = match folder {
+        Some(folder) => Some(tree.attr(at, by, folder, until)?),
+        None => None,
+    };
+    sees_what_stays(tree, at, by, (folder.as_ref(), &which), until, look)?;
+    Ok(which)
+}
+// In a function of its own, or there would be room for the attributes of both at each step.
+#[inline(never)]
+fn sees_what_stays<S: Sys>(
+    tree: &impl Tree<S>,
+    at: &mut At<'_, PositionL>,
+    by: &Asker<'_, S>,
+    (folder, which): (Option<&Attr>, &Which),
+    until: Until,
+    look: &mut Look<'_>,
+) -> Result<(), ChangeEnd> {
+    let attr = tree.attr(at, by, which, until)?;
+    let node = SeenNode {
+        attr: &attr,
+        entry: None,
+        names: match attr.kind {
+            Kind::Folder => HasNames::Yes,
+            Kind::File | Kind::Link | Kind::Special => HasNames::No,
+        },
+        mapped: Mapped::No,
+        notes: None,
+    };
+    let node = Some(node);
+    // A look runs in a hold, so that it takes no lock there that it couldn't take elsewhere. Nobody else has this one.
+    let hold = Locked::<Alone, TreeL, S>::new(Alone);
+    hold.with(at, |_, at| look(at, Seen { folder, node }))?;
+    Ok(())
+}
 /// A tree of files.
 ///
 /// Whoever calls has a file's [position](PositionL) at most, so a tree may take a turn of its own at a name or a size.
@@ -492,6 +593,8 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     // About itself. None of these waits.
     fn can(&self) -> Can;
     fn custody(&self) -> Custody;
+    /// **No two files that somebody still has share a number,** whatever has been removed meanwhile. So two [`Which`] of one tree are the same file if
+    /// this is the same.
     fn id(&self, of: &Which) -> FileId;
     /// Whether this one stays: [`Can::nodes`] for a single one.
     fn lasts(&self, of: &Which) -> Lasts;
@@ -574,8 +677,32 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         to: &mut dyn Takes<S>,
         until: Until,
     ) -> Result<usize, ReadEnd>;
-    /// For a mapping. Whoever maps a file twice gets pages that agree.
-    fn object(&self, at: &mut At<'_, PositionL>, of: &Which) -> Result<Ref<MemObject<S>>, FileEnd>;
+    /// For a mapping, of something [kept](Self::ask). Whoever maps a file twice gets pages that agree.
+    ///
+    /// For one that may write, the file's bytes have to be the tree's own. So a layer copies them up first, and that may find no room. A mapping that
+    /// only reads hears nothing but a [`FileEnd`].
+    fn object(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        writes: MayWrite,
+        until: Until,
+    ) -> Result<Ref<MemObject<S>>, ChangeEnd>;
+    /// A look and no change, so a question and a mark that follows from the answer are one step. It gives back what it has looked at, **kept:** from
+    /// that hold on the file can't end, whatever becomes of its names. What [`find`](Self::find) gives back may be only a number. So whoever opens
+    /// something asks here, and only what is kept goes to [`object`](Self::object), [`link`](Self::link), [`change`](Self::change),
+    /// [`write`](Self::write), [`cut`](Self::cut) and [`remove_now`](Self::remove_now).
+    ///
+    /// Every tree has it. One in which everything stays gives back its key.
+    fn ask(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: (What<'_>, Keeps),
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd>;
 
     // Texts, for a tree with `Data::AsAText`.
     /// All of it, as it is now.
@@ -610,8 +737,9 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     // Writing. Whoever asks hears the first of these that is so, in this order:
     //
     // 1. This tree can't be written, or the two are in different trees.
-    // 2. A wait has ended, there is no memory, or the tree has no room. All that a change needs is there before its hold.
-    // 3. In the hold: the folder is none or has gone, the tree can't have this kind, the name is missing or taken, a folder would go into itself.
+    // 2. A wait has ended, or there is no memory. All that a change needs of that is there before its hold.
+    // 3. In the hold: the folder is none or has gone, the tree can't have this kind, the name is missing or taken, a folder would go into itself. Then
+    //    the tree has no room. So a file that is there is opened in a full tree too.
     // 4. What the look says.
     // 5. There are names in the folder that should go.
     //
@@ -628,15 +756,19 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<Made<Which>, ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
-    /// Only a look. So a question and a mark that follows from the answer are one step.
-    fn ask(
+    /// Makes a file that is in no folder. It goes with its last user. [`remove`](Self::remove) and [`rename`](Self::rename) say `Missing`, and
+    /// [`link`](Self::link) gives it its first name if it [may get one](MayGetAName). From then on it's a file like any other.
+    ///
+    /// `folder` is only for the look. Nothing in it changes, not even its times, and it may have been removed already.
+    fn make_nameless(
         &self,
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
-        _what: What<'_>,
+        _folder: &Which,
+        _new: NewNameless,
         _until: Until,
         _look: &mut Look<'_>,
-    ) -> Result<(), ChangeEnd> {
+    ) -> Result<Which, ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
     /// Takes a name away. The file lives until its last user has gone. A folder has to be empty.
@@ -652,12 +784,13 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         Err(ChangeEnd::ReadOnly)
     }
     /// The same at a drain point, for whoever takes away a name as a program ends. It never waits. [`Can::removes_now`] says whether it works. Nobody
-    /// runs there, so it says itself [whose](Asker::whose) bytes the look sees.
+    /// runs there, so it says itself [whose](Asker::whose) bytes the look sees. It takes the entry by which this was opened, and never a name: to find one
+    /// may have to wait, and there is no memory to ask for. So whoever wants this later has [kept the name too](Keeps::FileAndName).
     fn remove_now(
         &self,
         _at: &mut At<'_, Drain>,
         _whose: Whose,
-        _what: What<'_>,
+        _of: &Which,
         _stamps: Stamps,
         _look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
@@ -684,14 +817,14 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
+    /// Changes the attributes of the file itself, also if it has no name any more. The look decides to what, in the hold in which they change.
     fn change(
         &self,
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        _change: Change,
         _until: Until,
-        _look: &mut Look<'_>,
+        _look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }

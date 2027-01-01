@@ -61,4 +61,82 @@ carrick_wire::mistakes! {
     AClosedNumberLeavesItsSleepers => [
         "carrick-net ways::many::a_close_that_ends_the_waits" says "a thread sleeps for ever",
         "carrick-net ways::ships::a_close_that_ends_the_waits" says "a thread sleeps for ever"];
+    // From here on they are in the sketch of a listener: `tests/model/listeners.rs`.
+    /// A server accepts, and a client that waited for room goes on waiting.
+    AnAcceptLetsNobodyIn => [
+        "carrick-net a_queue_and_a_door::many::two_connects_and_an_accept" says "somebody stands at the door, and there is room",
+        "carrick-net a_queue_and_a_door::ships::two_connects_and_an_accept" says "somebody stands at the door, and there is room"];
+    /// A server accepts a client before that one has gone on, and sends. The client has bytes, and isn't connected.
+    AnAcceptDoesntTellItsClient => [
+        "carrick-net a_queue_and_a_door::many::an_accept_is_faster_than_the_connect" says "a client gets bytes before it is connected",
+        "carrick-net a_queue_and_a_door::ships::an_accept_is_faster_than_the_connect" says "a client gets bytes before it is connected"];
+    /// A client gets to a listener that has just ended. Nobody ever accepts it, and nobody tells it.
+    AListenerTakesOneMore => [
+        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "a client is neither accepted nor told of the end",
+        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "a client is neither accepted nor told of the end"];
+    /// A client has given up, and its server still gets it later, as if it waited.
+    WhoGaveUpStaysAtTheDoor => [
+        "carrick-net a_queue_and_a_door::many::a_client_gives_up_beside_an_accept" says "somebody is let in who has given up",
+        "carrick-net a_queue_and_a_door::ships::a_client_gives_up_beside_an_accept" says "somebody is let in who has given up"];
+    /// A listener with many clients ends, and only the first ones hear of it.
+    TheRestIsForgotten => [
+        "carrick-net a_listener_goes::many::an_accept_beside_the_end" says "nobody has told a client of the end",
+        "carrick-net a_listener_goes::ships::an_accept_beside_the_end" says "nobody has told a client of the end"];
+    /// A queue is full, and a program that wanted to wait is refused.
+    NobodyMayWaitAtTheDoor => [
+        "carrick-net a_queue_and_a_door::many::a_full_queue" says "whoever wanted to wait hears that the queue is full",
+        "carrick-net a_queue_and_a_door::ships::a_full_queue" says "whoever wanted to wait hears that the queue is full"];
+    /// A server makes its queue much longer. Until it has let in all who wait, others go past them.
+    AllTheRoomComesAtOnce => [
+        "carrick-net a_queue_and_a_door::many::a_longer_queue" says "somebody stands at the door, and there is room",
+        "carrick-net a_queue_and_a_door::ships::a_longer_queue" says "somebody stands at the door, and there is room"];
+    /// Two change a queue, and the older one tells the face last. A server sleeps, and somebody is there.
+    AnOlderQueueIsShown => [
+        "carrick-net a_queue_and_a_door::many::two_tell_of_one_queue" says "a listener's face says something else than its queue",
+        "carrick-net a_queue_and_a_door::ships::two_tell_of_one_queue" says "a listener's face says something else than its queue"];
+    /// An accept says what it has left in the queue, and not that somebody came meanwhile. The word of that one is late, and dropped. So whoever waits for
+    /// news never hears of it.
+    AnAcceptDoesntSayWhoCame => [
+        "carrick-net a_queue_and_a_door::many::two_tell_of_one_queue" says "a client came, and that was no news",
+        "carrick-net a_queue_and_a_door::ships::two_tell_of_one_queue" says "a client came, and that was no news"];
+    /// An accept has found nobody, and waits for whoever comes after its next look at the face. One came in between.
+    AnAcceptWaitsFromNowOn => [
+        "carrick-net a_queue_and_a_door::many::an_accept_sleeps" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::an_accept_sleeps" says "a thread sleeps for ever"];
+    /// A connection breaks before its client has gone on, and then it looks whole.
+    ALateWordMakesItWhole => [
+        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "nobody has told a client of the end",
+        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "nobody has told a client of the end"];
+    /// A client waited at a full queue as the server went. It hears of a connection that broke, and there was none.
+    TheDoorHearsABreak => [
+        "carrick-net a_listener_goes::many::an_accept_beside_the_end" says "what each client hears",
+        "carrick-net a_listener_goes::ships::an_accept_beside_the_end" says "what each client hears"];
+    /// A listener at one address ends, and one for all addresses is there. A client is refused all the same.
+    AConnectLooksOnlyOnce => [
+        "carrick-net a_listener_goes::many::one_address_beside_all" says "somebody listens all the time, and a client hears that nobody does",
+        "carrick-net a_listener_goes::ships::one_address_beside_all" says "somebody listens all the time, and a client hears that nobody does"];
+    /// On Windows a socket is closed while a thread sleeps in an accept. Nobody tells the thread.
+    ACloseLeavesThemAsleep => [
+        "carrick-net a_listener_goes::many::a_close_ends_two_accepts" says "a thread sleeps for ever",
+        "carrick-net a_listener_goes::ships::a_close_ends_two_accepts" says "a thread sleeps for ever"];
+    /// On Linux a server closes its socket, and a thread is still in an accept. Once that has gone, nobody gets the port again.
+    OnlyACloseEndsIt => [
+        "carrick-net a_listener_goes::many::a_close_lets_an_accept_wait" says "the port isn't free after its listener",
+        "carrick-net a_listener_goes::ships::a_close_lets_an_accept_wait" says "the port isn't free after its listener"];
+    /// A signal comes while a client waits at a full queue, and its connect ends with the call.
+    ASignalTakesItAway => [
+        "carrick-net a_queue_and_a_door::many::a_signal_at_the_door" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::a_signal_at_the_door" says "a thread sleeps for ever"];
+    /// A program waits for a socket with `epoll`, and its connect is through. It never hears that.
+    ToBeConnectedIsNoNews => [
+        "carrick-net a_queue_and_a_door::many::a_watcher_from_before" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::a_watcher_from_before" says "a thread sleeps for ever"];
+    /// A program has given a socket to `epoll` before its `listen`. It never hears of a client.
+    AListenerHasAFaceOfItsOwn => [
+        "carrick-net a_queue_and_a_door::many::a_watcher_from_before_the_listen" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::a_watcher_from_before_the_listen" says "a thread sleeps for ever"];
+    /// A server makes its queue longer as another thread closes the listener. Somebody from the door is let in although it's over, past others.
+    ALongerQueueOutlivesItsListener => [
+        "carrick-net a_listener_goes::many::a_longer_queue_beside_the_end" says "somebody is let in after the end",
+        "carrick-net a_listener_goes::ships::a_longer_queue_beside_the_end" says "somebody is let in after the end"];
 }

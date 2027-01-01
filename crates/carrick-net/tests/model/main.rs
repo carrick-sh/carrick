@@ -5,6 +5,8 @@
 //! |---|---|
 //! | ports: two binds, a search, a listen, a close, and a connect that still looks (`NETWORK.md`, section 10) | `who_has_the_port.rs` |
 //! | a connection: closes, ends, breaks, kills, and calls that sleep (`NETWORK.md`, sections 3, 4 and 6) | `way_sketch.rs`, and with the code itself `ways.rs` |
+//! | clients, the queue and the door, accepts, and whoever watches from before (sections 6 and 10, piece N4), before their code | `a_queue_and_a_door.rs`, and the sketch in `listeners.rs` |
+//! | a listener's end beside all of them, and the port after it | `a_listener_goes.rs`, and the same sketch |
 //!
 //! **It runs the library's own code:** `ports.rs` and `way.rs` are compiled in here by their paths. A file called `_sketch` comes before its code, and has
 //! only the protocol.
@@ -23,9 +25,13 @@ mod instead {
 }
 use instead::wrong;
 
+mod a_listener_goes;
+mod a_queue_and_a_door;
+mod listeners;
 #[path = "../../src/ports.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod ports;
+mod server;
 #[path = "../../src/way.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
 mod way;

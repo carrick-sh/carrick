@@ -32,9 +32,11 @@ pub enum Op {
     Write = 16,
     Cut = 17,
     Sync = 18,
+    Object = 19,
+    MakeNameless = 20,
 }
 /// The gate has room for all of them.
-const _: WaitKind = WaitKind::new(Op::Sync as u8);
+const _: WaitKind = WaitKind::new(Op::MakeNameless as u8);
 impl Op {
     fn kind(self) -> WaitKind {
         WaitKind::new(self as u8)

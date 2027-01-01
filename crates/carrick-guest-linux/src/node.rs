@@ -10,15 +10,15 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MountAs, MountWord,
-    Name, PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MayWrite,
+    MountAs, MountWord, Name, PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, Drain, PositionL, Top, Until};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -171,8 +171,12 @@ impl<S: Sys> Place<S> {
     ) -> Result<Bytes<S>, NodeEnd> {
         self.node().target(at, me)
     }
-    pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        self.0.node().object(at)
+    pub(crate) fn object<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Ref<MemObject<S>>, NodeEnd> {
+        self.node().object(at, me)
     }
     pub(crate) fn parent_in_tree<W: AtWait<S>>(
         &self,
@@ -371,8 +375,42 @@ impl<S: Sys> Node<S> {
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {
         Node(inner)
     }
-    pub(crate) fn object(&self, at: &mut At<'_, Top>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        self.0.object(at)
+    /// For a mapping that only reads. No program can write to a file yet.
+    pub(crate) fn object<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Ref<MemObject<S>>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.object_once(tok, asker, until)
+        })
+    }
+    /// The same for a program that is being loaded.
+    pub(crate) fn object_by(&self, by: &mut impl Loader<S>) -> Result<Ref<MemObject<S>>, FileEnd> {
+        by.file_wait(|at, me, until| self.object_once(at, me, until_for_file(until)))
+    }
+    fn object_once<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<Ref<MemObject<S>>, FileEnd> {
+        let object = self.0.object(at, by, MayWrite::No, until);
+        object.map_err(|why| match why {
+            ChangeEnd::File(why) => why,
+            ChangeEnd::ReadOnly
+            | ChangeEnd::Missing
+            | ChangeEnd::Taken
+            | ChangeEnd::FolderGone
+            | ChangeEnd::NoFolder
+            | ChangeEnd::NotEmpty
+            | ChangeEnd::IntoItself
+            | ChangeEnd::OtherTree
+            | ChangeEnd::NotThisKind
+            | ChangeEnd::NoRoom
+            | ChangeEnd::TooLarge
+            | ChangeEnd::Refused(_) => stop("a mapping that only reads changes nothing"),
+        })
     }
 
     pub(crate) fn attr<W: AtWait<S>>(

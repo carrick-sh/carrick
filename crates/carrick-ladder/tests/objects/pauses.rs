@@ -242,7 +242,12 @@ fn an_object_page_waits_without_the_layout() {
                         .lookup(&mut cx.at, &asker, name, Until::default())
                         .expect("ok")
                         .expect("found")
-                        .object(&mut cx.at)
+                        .object(
+                            &mut cx.at,
+                            &carrick_files::Asker::nobody(&cx.me),
+                            carrick_files::MayWrite::No,
+                            carrick_sync::Until::default(),
+                        )
                         .expect("file");
                     let map_damaged = |cx: &mut Cx, to: VaRange| {
                         let source = Source {
