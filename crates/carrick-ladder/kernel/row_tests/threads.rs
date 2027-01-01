@@ -235,6 +235,7 @@ impl Row<'_, '_, '_> {
             payload,
             stdio: [None, None, None],
             image: None,
+            most_threads: None,
         };
         match self.kernel.launch(self.at, ROW, what) {
             Ok(process) => {

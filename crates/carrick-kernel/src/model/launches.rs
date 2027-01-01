@@ -183,6 +183,7 @@ fn a_stop_comes_before_its_number<const SHIPS: bool>() {
         payload: payload::<SHIPS>(DONT_LOAD),
         stdio: [None, None, None],
         image: None,
+        most_threads: None,
     };
     beside::<SHIPS>(move || {
         let started = kernel.launch(&mut top(), PROBE, what);
@@ -222,6 +223,7 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const SHIPS: bool>() {
         payload: payload::<SHIPS>(LOAD_FAILS),
         stdio: stdio.clone(),
         image: None,
+        most_threads: None,
     };
     let process = kernel
         .launch(&mut top(), PROBE, what)
@@ -348,6 +350,7 @@ fn load_fails_two<const SHIPS: bool>() {
         payload: payload::<SHIPS>(LOAD_FAILS),
         stdio: stdio.clone(),
         image: None,
+        most_threads: None,
     };
     let process = kernel
         .launch(&mut top(), PROBE, what)
@@ -435,6 +438,7 @@ fn kill_in_load<const SHIPS: bool>() {
         payload: payload::<SHIPS>(WAIT_IN_LOAD),
         stdio: stdio.clone(),
         image: None,
+        most_threads: None,
     };
     let process = kernel
         .launch(&mut top(), PROBE, what)
@@ -514,6 +518,7 @@ fn refused_open_immediate_check<const SHIPS: bool>() {
         payload: payload::<SHIPS>(ADMIT_FAILS),
         stdio: stdio.clone(),
         image: None,
+        most_threads: None,
     };
     let started = kernel.launch(&mut top(), PROBE, what);
     assert_eq!(started.as_ref().err(), Some(&StartError::BadProgram));
@@ -608,6 +613,7 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const SHIPS: bool>()
         payload: payload::<SHIPS>(if AFTER_ADMIT { LOAD_FAILS } else { ADMIT_FAILS }),
         stdio: stdio.clone(),
         image: None,
+        most_threads: None,
     };
     let expected = if AFTER_ADMIT {
         StartError::Killed

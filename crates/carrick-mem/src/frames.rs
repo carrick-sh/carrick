@@ -151,6 +151,9 @@ pub struct Memory<S: Sys> {
     pub(crate) rooms: Pool<crate::TreeRoom<S>>,
     /// So many pages and lists of pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
     pub(crate) in_files: S::U64,
+    /// Only for a mistake: so many threads and processes have all containers together.
+    #[cfg(carrick_planted)]
+    pub(crate) threads: S::U64,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
     /// How many [`Walk`](crate::Walk)s there are now: one or none.
@@ -189,6 +192,8 @@ impl<S: Sys> Memory<S> {
             tallies: Pool::new::<S>(),
             rooms: Pool::new::<S>(),
             in_files: S::U64::new(0),
+            #[cfg(carrick_planted)]
+            threads: S::U64::new(0),
             numbers: AtomicU64::new(0),
             walks: AtomicU64::new(0),
             images,

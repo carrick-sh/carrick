@@ -1,9 +1,14 @@
 #!/bin/sh
 # Stand-in for `git` used by `tests/before_push.rs`.
 set -eu
+echo "git $*" >> "$ROOM/calls"
 case "${1-}" in
 rev-parse)
     [ "${FAKE_BAD_BASE-}" != "1" ]
+    ;;
+merge-base)
+    [ "${FAKE_BAD_BASE-}" != "1" ]
+    echo "${FAKE_MERGE_BASE:-fake-merge-base}"
     ;;
 symbolic-ref)
     echo "${FAKE_BRANCH:-work/fake}"

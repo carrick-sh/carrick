@@ -366,6 +366,7 @@ impl<S: Sys> Nest<S> {
         let fails = |cx: &mut Cx<'_, S>| match self.tries(cx) {
             Ok(()) => false,
             Err(NoFork::NoMemory) => true,
+            Err(NoFork::TooMany) => unreachable!("there is no limit"),
             Err(NoFork::Killed(_)) => panic!("nobody ends the maker"),
         };
         let mut frames = 0;
