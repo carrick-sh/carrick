@@ -64,6 +64,7 @@ impl From<ChangeEnd> for No {
             | ChangeEnd::NoFolder
             | ChangeEnd::OtherTree
             | ChangeEnd::NotThisKind
+            | ChangeEnd::TooLarge
             | ChangeEnd::NoRoom => panic!("nobody expects this: {why:?}"),
         }
     }

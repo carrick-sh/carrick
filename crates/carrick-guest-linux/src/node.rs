@@ -250,7 +250,7 @@ impl<S: Sys> Mounts<S> {
             return FileSystemKind::Image;
         }
         let kind = MOUNTED.into_iter().find(|kind| word_of(*kind) == word);
-        kind.unwrap_or(FileSystemKind::Image)
+        must(kind, "each word is one that we gave out")
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())

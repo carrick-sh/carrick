@@ -92,4 +92,8 @@ carrick_wire::mistakes! {
     AFolderIsStillWhereItWas => ["carrick-ladder memory::a_rename_takes_all_along" says "where it is now"];
     /// Two personalities have one place for the owner's bytes of a file.
     BothHaveTheSameBytes => ["carrick-ladder memory::a_file_keeps_what_each_personality_says" says "that is the other one's"];
+    /// Two names of one file are two files, so nobody knows that they are the same.
+    EachNameIsAFile => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "it's one file"];
+    /// A new name goes into the file that gets it, and not into the folder that was asked for.
+    AFileIsItsOwnFolder => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "NoFolder"];
 }

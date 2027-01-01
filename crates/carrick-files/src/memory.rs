@@ -3,7 +3,7 @@ use crate::{
     Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Held, Kind,
     Lasts, Listed, ListedEnd, Look, LookAtCut, LookAtMove, Made, Makes, Mark, Move, Name, New,
     NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes, Stamps, Takes, Tree, TreeId, TreeSize,
-    What, Which, Whose, WriteAt, WriteEnd,
+    What, Which, Whose, WriteEnd, WriteTo, Written,
     names::{
         Aim, Begins, Called, Few, File, FileNr, Full, Lists, Moves, NO_ENTRY, Names, Opened, Was,
     },
@@ -442,11 +442,12 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     fn remove_now(
         &self,
         at: &mut At<'_, Drain>,
+        whose: Whose,
         what: What<'_>,
         stamps: Stamps,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
-        self.removes(at, what, (stamps, Whose::First), look)
+        self.removes(at, what, (stamps, whose), look)
     }
     fn rename(
         &self,
@@ -494,10 +495,10 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: &mut At<'_, Top>,
         _: &Asker<'_, S>,
         _: &Which,
-        _: (WriteAt, NewTimes),
+        _: WriteTo,
         _: &mut dyn crate::Gives<S>,
         _: Until,
-    ) -> Result<usize, WriteEnd> {
+    ) -> Result<Written, WriteEnd> {
         Err(ChangeEnd::NotThisKind.into())
     }
     fn cut(

@@ -33,9 +33,11 @@ pub enum Op {
     Cut = 17,
     Sync = 18,
 }
+/// The gate has room for all of them.
+const _: WaitKind = WaitKind::new(Op::Sync as u8);
 impl Op {
     fn kind(self) -> WaitKind {
-        WaitKind(self as u8)
+        WaitKind::new(self as u8)
     }
 }
 

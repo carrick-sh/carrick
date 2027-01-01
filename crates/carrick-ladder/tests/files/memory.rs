@@ -3,8 +3,8 @@
 use super::{Cx, Node, in_the_kernel};
 use carrick_files::{
     Asker, ChangeEnd, FileEnd, HasNames, IfThere, Kind, Limits, Made, Mark, MemoryTrees, Name, New,
-    NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, Seen, SeenMove, Stamps, Target, TreeId,
-    WallTime, Whose,
+    NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, Seen, SeenMove, SeenThere, Stamps,
+    Target, TreeId, WallTime, Whose,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -210,9 +210,22 @@ fn a_rename_takes_all_along() {
             matches!(full, Err(ChangeEnd::NotEmpty)),
             "a full folder: {full:?}"
         );
-        // To its own name: nothing happens.
+        // To its own name: a look hears that, and then nothing happens.
         cx.renames((&root, "b"), (&root, "b"), IfThere::Replace)
             .expect("nothing to do");
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
+            saw = match seen.there {
+                Some(SeenThere::ItIsTheSame(entry)) => Some(seen.node.entry == Some(entry)),
+                Some(SeenThere::Another(_)) | None => None,
+            };
+            Ok(())
+        };
+        let by = &Asker::nobody(cx.me);
+        let target = to(&root, b"b", IfThere::Replace);
+        let done = root.rename(cx.at, by, Some(name(b"b")), target, Until::default(), looks);
+        done.expect("nothing to do");
+        assert_eq!(saw, Some(true), "it's the same entry");
         assert_eq!(cx.names(&root), ["a", "b"]);
 
         // The open node goes with it, and so can take it away wherever it is.
@@ -255,7 +268,10 @@ fn a_look_comes_before_the_folder_is_full() {
         assert!(matches!(end, Err(ChangeEnd::Refused(Refused))), "{end:?}");
         let mut saw = None;
         let refuses = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
-            saw = seen.there.map(|node| (seen.node.names, node.names));
+            saw = match seen.there {
+                Some(SeenThere::Another(there)) => Some((seen.node.names, there.names)),
+                Some(SeenThere::ItIsTheSame(_)) | None => None,
+            };
             Err(Refused)
         };
         let to = to(&root, b"full", IfThere::Replace);

@@ -15,8 +15,8 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, HasNames, IfThere, Kind, Look, LookAtMove, Mapped,
-    Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNode, Stamps, Times, TreeId, WallTime,
-    Whose, wrong,
+    Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNode, SeenThere, Stamps, Times, TreeId,
+    WallTime, Whose, wrong,
 };
 use carrick_kernel::parts::Ends;
 use carrick_mem::{Map, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
@@ -89,15 +89,7 @@ impl Kept {
         }
     }
     fn stamp(&mut self, new: NewTimes) {
-        let its = &mut self.times;
-        for (time, new) in [
-            (&mut its.made, new.made),
-            (&mut its.read, new.read),
-            (&mut its.written, new.written),
-            (&mut its.changed, new.changed),
-        ] {
-            *time = new.unwrap_or(*time)
-        }
+        self.times = self.times.with(new)
     }
 }
 impl<S: Sys> Pooled for File<S> {
@@ -705,8 +697,8 @@ impl<N: Called, S: Sys> Names<N, S> {
         Ok(())
     }
 
-    /// The file gets another name, and what has that one goes. In one hold, so nobody finds neither name, or a folder below itself. If both are
-    /// one name already, nothing happens, and nobody looks.
+    /// The file gets another name, and what has that one goes. In one hold, so nobody finds neither name, or a folder below itself. If it's
+    /// its own name already, nothing happens after the look.
     pub fn rename<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
@@ -829,12 +821,12 @@ impl<N: Called, S: Sys> Names<N, S> {
             IfThere::Refuse => {}
             IfThere::Swap => return Err(ChangeEnd::NotThisKind.into()),
         }
-        if over.is_some_and(|over| over.is.entry == entry.is.entry) {
-            return Ok(None);
-        }
         let over = over.map(|over| (&over.is, all.has_names(&over.is.file)));
         let its = (&entry.is, all.has_names(&entry.is.file));
         self.shows_both(at, (from, to), (its, over), what.whose, look)?;
+        if over.is_some_and(|(over, _)| over.entry == entry.is.entry) {
+            return Ok(None);
+        }
         if over.is_some_and(|(_, names)| names == HasNames::Yes) {
             return Err(ChangeEnd::NotEmpty.into());
         }
@@ -854,8 +846,14 @@ impl<N: Called, S: Sys> Names<N, S> {
         let to = to.itself.file.attr(at, self.id, whose);
         let (from, to) = (Some(&from), &to);
         self.sees(at, (it.entry, &it.file, names), whose, |at, node| {
-            let Some((over, names)) = over else {
-                let there = None;
+            let there = match over {
+                Some((over, _)) if core::ptr::eq(&raw const *over.file, &raw const *it.file) => {
+                    Some(SeenThere::ItIsTheSame(over.entry))
+                }
+                Some(_) | None => None,
+            };
+            let another = over.filter(|_| there.is_none());
+            let Some((over, names)) = another else {
                 return look(
                     at,
                     SeenMove {
@@ -867,7 +865,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 );
             };
             self.sees(at, (over.entry, &over.file, names), whose, |at, there| {
-                let there = Some(there);
+                let there = Some(SeenThere::Another(there));
                 look(
                     at,
                     SeenMove {
