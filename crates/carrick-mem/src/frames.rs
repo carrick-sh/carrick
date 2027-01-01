@@ -129,6 +129,10 @@ impl Nr {
         // Nobody finds anything by it that another CPU has written.
         Nr(S::memory().numbers.fetch_add(1, Relaxed))
     }
+    /// Bare: it only tells one from all others.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// The machine's memory. There is one, at [`Sys::memory`].
@@ -145,7 +149,7 @@ pub struct Memory<S: Sys> {
     all_owners: Live<S>,
     pub(crate) tallies: Pool<Tally<S>>,
     pub(crate) rooms: Pool<crate::TreeRoom<S>>,
-    /// So many pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
+    /// So many pages and lists of pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
     pub(crate) in_files: S::U64,
     /// Only for a mistake: so many threads and processes have all containers together.
     #[cfg(carrick_planted)]

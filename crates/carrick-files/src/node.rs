@@ -60,6 +60,14 @@ impl TreeId {
     pub const fn new(nr: u64) -> TreeId {
         TreeId(nr)
     }
+    /// For a tree in memory: nobody else has it, nor ever had.
+    pub fn next<S: Sys>() -> TreeId {
+        TreeId(Self::IN_MEMORY.saturating_add(carrick_mem::Nr::new::<S>().get()))
+    }
+    /// From here on are those of trees in memory.
+    ///
+    /// Bare: as in [`Self::new`].
+    pub const IN_MEMORY: u64 = 0x2_0000;
     /// Bare: a number that programs see.
     pub fn get(self) -> u64 {
         self.0
@@ -133,7 +141,7 @@ pub struct TreeSize {
 /// and which one, says nothing.
 ///
 /// **It's always below 2^62.** Programs get it as a signed number, and a tree over another one needs a bit to say in which of the two it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Mark(
     /// Bare: a number that programs keep, and give back.
     u64,
@@ -446,6 +454,18 @@ impl<S: Sys> Node<S> {
                 ListedEnd::Break(must(why, "a list breaks off only if it is told to"))
             }
         })
+    }
+
+    /// The mark at which a list that begins now ends, whatever names come while it goes on. See [`Tree::last_mark`](crate::Tree::last_mark).
+    pub fn last_mark<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<Mark, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::LastMark, until)?;
+        self.ask_its_tree(|tree, which| tree.last_mark(&mut at.lend(), by, which, until))
     }
 
     /// Bytes of a file, from `from` on, to a program: as many as `to` has left.

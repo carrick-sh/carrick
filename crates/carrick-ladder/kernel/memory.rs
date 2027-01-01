@@ -11,6 +11,8 @@ mod file_tests;
 #[cfg(target_os = "none")]
 mod load_tests;
 #[cfg(target_os = "none")]
+mod mapped_file_tests;
+#[cfg(target_os = "none")]
 mod memory_tests;
 #[cfg(target_os = "none")]
 mod move_tests;

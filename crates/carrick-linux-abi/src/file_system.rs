@@ -1,17 +1,21 @@
 //! What a program hears of the file system that a file is on: statfs(2).
-use crate::Device;
+use crate::{Device, Programs};
 use carrick_arch::PAGE;
 use carrick_wire::{laid_out, low_half, record, wrong};
 use core::mem::offset_of;
 
-/// One of them. Nothing in it is ever free, because nobody can write there.
+/// One of them.
 #[derive(Clone, Copy, Debug)]
 pub struct FileSystem {
     pub kind: FileSystemKind,
     /// `st_dev` of all that is on it: stat(3type).
     pub device: Device,
-    /// Bare: how many bytes there are.
+    /// Whether any can run from there.
+    pub programs: Programs,
+    /// Bare: how many bytes are in use.
     pub bytes: u64,
+    /// Bare: how many more there can be.
+    pub free: u64,
     /// Bare: a count of files, folders and links.
     pub files: u64,
 }
@@ -25,6 +29,8 @@ pub enum FileSystemKind {
     Devices,
     /// `/proc` (statfs(2): `PROC_SUPER_MAGIC`).
     Proc,
+    /// A tree in the machine's memory: tmpfs(5).
+    Memory,
 }
 impl FileSystemKind {
     /// `f_type`. There is a name for each in statfs(2), but not for the first. That is no file system of Linux's, so it says a number that is
@@ -37,7 +43,7 @@ impl FileSystemKind {
         match self {
             FileSystemKind::Image => 0x6361_7272,
             FileSystemKind::Pipes => 0x5049_5045,
-            FileSystemKind::Devices => 0x0102_1994,
+            FileSystemKind::Devices | FileSystemKind::Memory => 0x0102_1994,
             FileSystemKind::Proc => 0x9fa0,
         }
     }
@@ -73,6 +79,14 @@ impl Statfs {
     const READ_ONLY: u64 = 1;
     /// The kernel has said its flags. Without this one, a C library looks for them elsewhere. The page doesn't have it, and `strace` shows it.
     const VALID: u64 = 0x20;
+    /// Nobody gets another owner's rights by running a file.
+    const NO_SUID: u64 = 0x2;
+    /// Nobody can open a device there.
+    const NO_DEVICES: u64 = 0x4;
+    /// Nobody can run a file there.
+    const NO_PROGRAMS: u64 = 0x8;
+    /// Only the first time after a write.
+    const ACCESS_TIMES_SOMETIMES: u64 = 0x1000;
     /// No time changes when somebody reads.
     const NO_ACCESS_TIMES: u64 = 0x400;
 }
@@ -82,11 +96,21 @@ impl From<FileSystem> for Statfs {
         let of_an_image = Statfs::READ_ONLY | Statfs::NO_ACCESS_TIMES;
         let flags = match its.kind {
             FileSystemKind::Image if !wrong!(AnImageCanBeWritten) => of_an_image,
+            // As Docker mounts one.
+            FileSystemKind::Memory => {
+                let all = Statfs::NO_SUID | Statfs::NO_DEVICES | Statfs::ACCESS_TIMES_SOMETIMES;
+                match its.programs {
+                    Programs::NeverRun if !wrong!(StatfsForgetsNoexec) => all | Statfs::NO_PROGRAMS,
+                    Programs::NeverRun | Programs::MayRun => all,
+                }
+            }
             FileSystemKind::Image
             | FileSystemKind::Pipes
             | FileSystemKind::Devices
             | FileSystemKind::Proc => 0,
         };
+        // No more than whole ones, or a program would be told of room that it can't have.
+        let free = its.free / BLOCK;
         let Device(id) = its.device;
         Statfs {
             kind: its.kind.number(),
@@ -94,10 +118,10 @@ impl From<FileSystem> for Statfs {
             blocks: if wrong!(BlocksAreBytes) {
                 its.bytes
             } else {
-                its.bytes.div_ceil(BLOCK)
+                its.bytes.div_ceil(BLOCK).saturating_add(free)
             },
-            free: 0,
-            for_others: 0,
+            free,
+            for_others: free,
             files: its.files,
             free_files: 0,
             id: [low_half(id), low_half(id >> 32)],

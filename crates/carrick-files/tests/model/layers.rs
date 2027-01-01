@@ -10,10 +10,15 @@
 //!
 //! **Memory and all questions to the image come before a hold.** What a hold takes out goes after it: [`Trash`].
 //!
-//! **A list has two halves:** first the names that the image has in this folder, and then the others.
+//! **Folders have users as files do.** One that is removed keeps its record until its last user goes, and that says what was above it.
 //!
-//! What this leaves out: a file has one name, a folder is never kept, nobody looks at rights, and memory never runs out. A file's bytes are one number
+//! **A list has two halves:** first the names that the image has in this folder, and then the others. It ends at the [last mark](Layer::last_mark) that the
+//! folder had as the list began.
+//!
+//! What this leaves out: a file has one name, a file never gets the name of a folder or the other way round, rights are only a yes or a no
+//! ([`Use::Refused`]), and memory never runs out. A file's bytes are one number
 //! here, and a write is one hold: `a_first_write.rs` has the copy. The end of a tree in parts is in `trees.rs`.
+use super::wrong;
 use carrick_mem::{Map, Pool, Pooled, Ref, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL,
@@ -101,6 +106,8 @@ pub enum Use {
     Reads,
     Writes,
     Runs,
+    /// Nothing: the look says that they may not.
+    Refused,
 }
 #[derive(Default)]
 struct Note {
@@ -114,19 +121,21 @@ impl Note {
             Use::Reads => true,
             Use::Writes => self.run == 0,
             Use::Runs => self.write == 0,
+            Use::Refused => false,
         };
         if is_free { Ok(()) } else { Err(No::Refused) }
     }
     fn begins(&mut self, what: Use) {
         match what {
-            Use::Reads => {}
+            Use::Reads | Use::Refused => {}
             Use::Writes => self.write += 1,
             Use::Runs => self.run += 1,
         }
     }
     fn ends(&mut self, what: Use) {
         match what {
-            Use::Reads => {}
+            Use::Reads | Use::Refused => {}
+            Use::Writes if wrong!(AWritersNoteStays) => {}
             Use::Writes => self.write -= 1,
             Use::Runs => self.run -= 1,
         }
@@ -139,6 +148,8 @@ struct Known<S: Sys> {
     changed: bool,
     /// Without one it goes with its last user.
     has_a_name: bool,
+    /// For a folder without one: where it was.
+    was_in: Option<FileNr>,
     note: Note,
 }
 /// A file that the layer says nothing of is as in the image.
@@ -331,16 +342,22 @@ impl<N: Called, S: Sys> All<N, S> {
         }
     }
     fn is_there(&self, image: &Image<N>, folder: FileNr) -> Result<(), No> {
-        let gone = matches!(self.files.get(&folder), Some(State::Gone));
-        if gone && !wrong!(AGoneFolderTakesAName)
-            || !image.has(folder) && self.folders.get(&folder).is_none()
-        {
+        let gone = match self.files.get(&folder) {
+            Some(State::Gone) => !wrong!(AGoneFolderTakesAName),
+            Some(State::Has(known)) => !known.has_a_name && !wrong!(AKeptFolderTakesAName),
+            None => false,
+        };
+        if gone || !image.has(folder) && self.folders.get(&folder).is_none() {
             return Err(No::FolderHasGone);
         }
         Ok(())
     }
     fn has_names(&self, image: &Image<N>, folder: FileNr) -> bool {
-        let below = image.names(folder);
+        let below = if wrong!(NobodyCountsWhatTheImageHas) {
+            0
+        } else {
+            image.names(folder)
+        };
         match self.folders.get(&folder) {
             Some(its) => its.own > 0 || its.covered < below,
             None => below > 0,
@@ -444,10 +461,12 @@ impl<N: Called, S: Sys> All<N, S> {
         trash: &mut Trash,
         file: FileNr,
     ) {
+        let above = self.above(image, file);
         trash.takes(self.folders.take(&file));
         match self.files.get_mut(&file) {
             Some(State::Has(known)) => {
                 known.has_a_name = false;
+                known.was_in = above;
                 if known.users == 0 {
                     self.ends(image, trash, file)
                 }
@@ -499,6 +518,7 @@ impl<S: Sys> Known<S> {
             users: 0,
             changed,
             has_a_name: true,
+            was_in: None,
             note: Note::default(),
         }
     }
@@ -561,7 +581,9 @@ impl<N: Called, S: Sys> Layer<N, S> {
     pub fn finds<H: Level>(&self, at: &mut At<'_, H>, place: Place<N>) -> Result<FileNr, No> {
         let below = self.image.find(place);
         self.all.with(at, |all, _| {
-            all.is_there(&self.image, place.0)?;
+            if !wrong!(AGoneFolderIsLookedInto) {
+                all.is_there(&self.image, place.0)?
+            }
             let it = all.named(place, below).ok_or(No::NotThere)?;
             Ok(it.0)
         })
@@ -581,6 +603,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
         };
         let keeper = Ref::new(at, self.keepers, keeper)?;
         let (mut room, mut new) = (Some(Vacant::new(at)?), Some(self.record(at)?));
+        let mut trash = Trash::default();
         let below = match file {
             What::Name(place) => self.image.find(place),
             What::Looked(_) => None,
@@ -595,7 +618,8 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 What::Looked(nr) => nr,
             };
             if all.files.get(&nr).is_none() {
-                if !self.image.has(nr) {
+                // A folder of the layer's own has no state until somebody keeps it.
+                if !self.image.has(nr) && all.folders.get(&nr).is_none() {
                     return Err(No::NotThere);
                 }
                 let room = room.take().expect("it's here");
@@ -603,9 +627,17 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 all.files.insert(room, nr, State::Has(known));
             }
             match all.files.get(&nr) {
-                Some(State::Has(known)) if known.has_a_name => {
-                    known.note.lets(what)?;
-                    Ok((nr, known.record.clone()))
+                Some(State::Has(known)) if known.has_a_name || wrong!(ANamelessFileIsFound) => {
+                    let is_new = new.is_none() || wrong!(ARefusedOneTakesTheRecordAlong);
+                    let record = known.record.clone();
+                    if let Err(why) = known.note.lets(what) {
+                        // Nobody else knows a record that came just now.
+                        if is_new && !wrong!(ARefusedOneLeavesItsRecord) {
+                            trash.takes((all.files.take(&nr), record))
+                        }
+                        return Err(why);
+                    }
+                    Ok((nr, record))
                 }
                 Some(State::Has(_) | State::Gone) | None => Err(No::NotThere),
             }
@@ -644,8 +676,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let mut trash = Trash::default();
         let goes = |all: &mut All<N, S>| {
             let Some(State::Has(known)) = all.files.get_mut(&nr) else {
-                // Only with a mistake.
-                return false;
+                unreachable!("somebody keeps it, and nobody finds its record")
             };
             known.note.ends(what);
             known.users -= 1;
@@ -729,7 +760,9 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let (mut rooms, mut trash) = (self.rooms(at, Need::REMOVE)?, Trash::default());
         let below = self.image.find(place);
         let looks = |all: &All<N, S>| {
-            all.is_there(&self.image, place.0)?;
+            if !wrong!(ARemoveDoesntAskTheFolder) {
+                all.is_there(&self.image, place.0)?
+            }
             let (file, kind, _) = all.named(place, below).ok_or(No::NotThere)?;
             if kind == Kind::Folder && all.has_names(&self.image, file) {
                 return Err(No::HasNames);
@@ -795,8 +828,12 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let [from_below, to_below] = [from, to].map(|place| self.image.find(place));
         let is_theirs = turn == Turn::IsTheirs || wrong!(ImageFoldersMoveWithoutATurn);
         let mut done = |all: &mut All<N, S>| {
-            all.is_there(&self.image, from.0)?;
-            all.is_there(&self.image, to.0)?;
+            if !wrong!(ARenameDoesntAskTheSource) {
+                all.is_there(&self.image, from.0)?
+            }
+            if !wrong!(ARenameDoesntAskTheTarget) {
+                all.is_there(&self.image, to.0)?
+            }
             let (file, kind, _) = all.named(from, from_below).ok_or(No::NotThere)?;
             if kind == Kind::Folder && !is_theirs {
                 return Ok(Err(NeedsTheTurn));
@@ -805,10 +842,13 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 if there == file {
                     return Ok(Ok(()));
                 }
-                if its_kind == Kind::Folder && all.has_names(&self.image, there) {
+                let is_full = its_kind == Kind::Folder && all.has_names(&self.image, there);
+                if is_full && !wrong!(AFullFolderIsReplaced) {
                     return Err(No::HasNames);
                 }
-                all.forgets(&self.image, &mut rooms, &mut trash, there)
+                if !(its_kind == Kind::File && wrong!(AReplacedFileStays)) {
+                    all.forgets(&self.image, &mut rooms, &mut trash, there)
+                }
             }
             let (from, to) = ((from, from_below.is_some()), (to, to_below.is_some()));
             all.takes(&mut rooms, &mut trash, from);
@@ -824,9 +864,40 @@ impl<N: Called, S: Sys> Layer<N, S> {
             Err(why) => Ok(Err(why)),
         }
     }
-    /// The folder that a folder is in.
-    pub fn above<H: Level>(&self, at: &mut At<'_, H>, folder: FileNr) -> Option<FileNr> {
-        self.all.with(at, |all, _| all.above(&self.image, folder))
+    /// The folder that a folder is in, and `None` for the root. One that has been removed says where it was, as long as somebody keeps it. That folder may have
+    /// gone too by now.
+    pub fn above<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        folder: FileNr,
+    ) -> Result<Option<FileNr>, No> {
+        self.all.with(at, |all, _| match all.files.get(&folder) {
+            Some(State::Has(known)) if !known.has_a_name => {
+                Ok(if wrong!(AKeptFolderForgetsItsPlace) {
+                    self.image.above(folder)
+                } else {
+                    known.was_in
+                })
+            }
+            Some(State::Has(_) | State::Gone) | None => {
+                all.is_there(&self.image, folder)?;
+                Ok(all.above(&self.image, folder))
+            }
+        })
+    }
+    /// The mark of the folder's newest name. Whoever lists it asks that as they begin, and goes no further. Otherwise somebody who gives each name that comes
+    /// another one would never be done.
+    pub fn last_mark<H: Level>(&self, at: &mut At<'_, H>, folder: FileNr) -> Result<Mark, No> {
+        self.all.with(at, |all, _| {
+            all.is_there(&self.image, folder)?;
+            let next = all.folders.get(&folder).map(|its| its.next);
+            let next = next.unwrap_or(Mark::SECOND_HALF);
+            Ok(if wrong!(AListOverAnImageHasNoEnd) {
+                Mark(u64::MAX)
+            } else {
+                Mark(next.0 - 1)
+            })
+        })
     }
     /// The next name behind a mark, in one hold. `None` at the end.
     ///
@@ -837,6 +908,12 @@ impl<N: Called, S: Sys> Layer<N, S> {
         folder: FileNr,
         mut behind: Mark,
     ) -> Result<Option<(Mark, N, FileNr)>, No> {
+        let is_there = |all: &All<N, S>| {
+            if wrong!(AListDoesntAskTheFolder) {
+                return Ok(());
+            }
+            all.is_there(&self.image, folder)
+        };
         while behind < Mark::SECOND_HALF {
             let Some((mark, name, file)) = self.image.behind(folder, behind) else {
                 behind = Mark(Mark::SECOND_HALF.0 - 1);
@@ -844,7 +921,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
             };
             let below = Some((file, Kind::File));
             let it = self.all.with(at, |all, _| {
-                all.is_there(&self.image, folder)?;
+                is_there(all)?;
                 Ok::<_, No>(all.named((folder, name), below))
             })?;
             if let Some((file, _, InTheList::AsInTheImage)) = it {
@@ -853,7 +930,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
             behind = mark
         }
         self.all.with(at, |all, _| {
-            all.is_there(&self.image, folder)?;
+            is_there(all)?;
             let Some(its) = all.folders.get(&folder) else {
                 return Ok(None);
             };

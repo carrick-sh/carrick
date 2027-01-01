@@ -26,21 +26,28 @@ library="$door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy
 # Everything twice: as it is, and with the planted mistakes, which nobody compiles otherwise. A hook
 # without a line in its crate's list doesn't build then. `scripts/mistakes.sh` uses the same directory.
 # `RUSTFLAGS` replaces what `.cargo/config.toml` says for the kernels, so that is here too.
-# CI runs `scripts/lint.sh normal` and `scripts/lint.sh planted` side by side; without an argument both run.
-mode="${1:-both}"
-case "$mode" in
-both | normal | planted) ;;
+# CI runs each part in a job of its own, because all of them together would take too long there. Without an argument all run.
+parts="normal planted-x86-mac planted-arm-bare kernels"
+part="${1:-all}"
+case " all $parts " in
+*" $part "*) ;;
 *)
-    echo "usage: $0 [normal|planted|both]" >&2
+    echo "usage: $0 [all|$(echo "$parts" | tr ' ' '|')]" >&2
     exit 2
     ;;
 esac
+# Is this part asked for?
+runs() { [ "$part" = all ] || [ "$part" = "$1" ]; }
 
 lint() {
-    if [ "$mode" = "both" ] || [ "$mode" = "normal" ]; then
+    if runs normal; then
         cargo clippy --locked "$@"
     fi
-    if [ "$mode" = "both" ] || [ "$mode" = "planted" ]; then
+    case " $* " in
+    *" x86_64-unknown-linux-gnu "* | *" aarch64-apple-darwin "*) its=planted-x86-mac ;;
+    *) its=planted-arm-bare ;;
+    esac
+    if runs $its; then
         planted="--cfg carrick_planted"
         case " $* " in
         *" aarch64-unknown-none-softfloat "*) planted="$planted -C target-feature=+lse" ;;
@@ -80,15 +87,15 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     lint --no-deps --target $target $(as personality) -- $guest $door -W clippy::disallowed_types
     lint --no-deps --target $target $(as kernel) -- $guest -W clippy::disallowed_types
 done
-# The documentation too. A link that leads nowhere, or to something private, is an error only here.
 # Clippy counts large frames before the optimizer runs. This looks at the kernels themselves: the tests' own one with the planted
 # mistakes, whose frames are larger, and the one that ships, for both CPUs.
-if [ "$mode" = "both" ] || [ "$mode" = "planted" ]; then
+if runs kernels; then
     cargo run --locked -p carrick-frames --bin large-frames -- with-mistakes
     cargo run --locked -p carrick-frames --bin object-sizes -- with-mistakes
-fi
-if [ "$mode" = "both" ] || [ "$mode" = "normal" ]; then
     cargo run --locked -p carrick-frames --bin large-frames
     cargo run --locked -p carrick-frames --bin object-sizes
+fi
+# The documentation too. A link that leads nowhere, or to something private, is an error only here.
+if runs normal; then
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 fi

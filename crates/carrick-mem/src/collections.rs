@@ -571,6 +571,19 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         None
     }
+    /// As [`get`](Self::get), for who has no key in its own form. `is` says how what they look for stands to a key, in the map's own order.
+    pub fn find(&self, mut is: impl FnMut(&K) -> Ordering) -> Option<(&K, &V)> {
+        let mut place = &self.top;
+        while let Some(entry) = place {
+            S::step();
+            place = match is(&entry.key) {
+                Ordering::Less => &entry.left,
+                Ordering::Greater => &entry.right,
+                Ordering::Equal => return Some((&entry.key, &entry.value)),
+            }
+        }
+        None
+    }
     /// Whoever changes it leaves alone what an `A` is made of. A checked build looks at that on the next way
     /// down.
     pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {

@@ -828,6 +828,9 @@ carrick_wire::mistakes! {
     /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
     StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
         says "stopped early must not count as equal"];
+    /// Carrick's kernel stops, and a public log says with which seed and which steps.
+    EverybodyReadsOfAStop => ["carrick-ladder nobody_reads_how_the_kernel_stopped"
+        says "a public log has"];
     /// A public machine plays any list of random calls, and says which one stopped the kernel.
     AnySeedIsPlayedInPublic => ["carrick-ladder a_public_machine_plays_only_what_is_known"
         says "a public machine plays"];
@@ -836,6 +839,15 @@ carrick_wire::mistakes! {
     /// Random calls that were never made count as calls that the kernel has stood.
     ARunThatTriesNothingIsGreen => ["carrick-ladder lists_that_try_nothing_are_red"
         says "a run without answers is green"];
+    /// A night's first number stands in the public log as it is.
+    EverybodyReadsTheFirstNumber => ["carrick-ladder night::the_first_number_is_for_whoever_has_the_key"
+        says "the log has the number"] only_on "x86_64";
+    /// The first number can't be encrypted, and the night goes on without the line.
+    NobodyMissesTheLine => ["carrick-ladder night::no_number_without_its_line" says "it goes on without the line"] only_on "x86_64";
+    /// Whoever sleeps in a read of their input is taken for one who waits forever. But its other end is still open somewhere, and goes soon.
+    TheInputNeverEnds => ["carrick-ladder whoever_reads_their_input_doesnt_wait_forever" says "its input can still end"] only_on "x86_64";
+    /// A public log has a difference with its number, and later the kernel stops at one that follows.
+    ADifferenceIsSaidBeforeAStop => ["carrick-ladder night::a_stop_leaves_no_number_behind" says "the log has the number"] only_on "x86_64";
     /// An older Linux record is used even when running on Linux 7.0.
     OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must use the main record"];
@@ -864,7 +876,7 @@ carrick_wire::mistakes! {
         says "what Docker gets for mount_edges"];
     /// On a machine that runs programs without a container, a case with trees in memory has none either.
     TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
-        says "mount_edges has no container"];
+        says "has no container, First"];
     /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
     EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
         says "gets [\"--tmpfs=/tmp\"]"];

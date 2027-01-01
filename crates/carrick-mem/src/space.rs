@@ -3,6 +3,7 @@ use crate::{
     About, Counted, Map, Mapped, MemObject, NoMemory, Owners, PageNr, PageRef, Pooled, Ref,
     Singles, StillHas, Sys, TakeError, Tally, Vacant, Whose,
     counts::{self, InAList, Named, Names},
+    file::{Came, Data, NoFilePage},
     frames::{Marked, Need, NotAtOnce, Nr},
     gives_soon,
     list::{List, PageSlot, SLOTS, Turn},
@@ -12,7 +13,7 @@ use crate::{
 use carrick_arch::{Access, Arch, Frame, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Hears, Killed, LayoutL, Level, MayAllocate, MaySleep,
-    MayWaitForever, Mutex, RwMutex, Top, Until, Upgrade,
+    MayWaitForever, Mutex, RwMutex, SizeL, Top, Until, Upgrade,
 };
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
@@ -275,7 +276,7 @@ pub type Notes = Option<[UserVa; 3]>;
 pub struct Mark(pub u8);
 type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
 /// Which pages of its own it has is in the [`Front`], by their addresses. So any part of a mapping is one like it.
-struct Mapping<S: Sys> {
+pub(crate) struct Mapping<S: Sys> {
     pages: Pages,
     /// `None` if nothing may be done there. So it is if there are no pages.
     rights: Option<Rights>,
@@ -290,6 +291,14 @@ impl<S: Sys> Clone for Mapping<S> {
         self.cut(Pages(0), self.pages)
     }
 }
+impl<S: Sys> Drop for Mapping<S> {
+    /// No CPU uses any of its entries: see [`Space::take_out`].
+    fn drop(&mut self) {
+        if let Some((file, _)) = self.what.file() {
+            file.isnt_mapped()
+        }
+    }
+}
 impl<S: Sys> Mapping<S> {
     /// So many `pages` of it, behind the first `skipped` ones.
     fn cut(&self, skipped: Pages, pages: Pages) -> Mapping<S> {
@@ -298,6 +307,14 @@ impl<S: Sys> Mapping<S> {
             what: self.what.behind(skipped),
             ..*self
         }
+        .counted()
+    }
+    /// It shows a part of what another one shows, and that one is still there.
+    fn counted(self) -> Mapping<S> {
+        if let Some((file, _)) = self.what.file() {
+            file.is_mapped_again()
+        }
+        self
     }
     /// Whether `next`, which begins where this one ends, is more of the same.
     fn goes_on_in(&self, next: &Mapping<S>) -> bool {
@@ -337,7 +354,7 @@ impl<S: Sys> Mapping<S> {
         has.from = match &below {
             Below::Image(its) => Some(*its),
             Below::Damaged(its) => Some(its.from),
-            Below::Zeros | Below::Everybodys(_) | Below::Nothing => None,
+            Below::Zeros | Below::Everybodys(_) | Below::Files(..) | Below::Nothing => None,
         };
         Ok(match below {
             Below::Zeros => Does::Fill(None),
@@ -352,8 +369,23 @@ impl<S: Sys> Mapping<S> {
             Below::Nothing => return Err(NotYet::Never(TouchError::PastTheEnd)),
             // Everything else has to be there before. A page that comes to the object stays, also if whoever brought it finds no memory
             // for its place then.
-            Below::Everybodys(_) if !has.enough(needs) && !wrong!(ItComesWithoutAPlace) => {
+            Below::Everybodys(_) | Below::Files(..)
+                if !has.enough(needs) && !wrong!(ItComesWithoutAPlace) =>
+            {
                 return Err(NotYet::Lacks(*needs));
+            }
+            Below::Files(file, nr) => {
+                let page = file.touch(at, nr, has.for_everybody());
+                let (frame, came) = page.map_err(|why| match why {
+                    NoFilePage::PastTheEnd => NotYet::Never(TouchError::PastTheEnd),
+                    NoFilePage::NoRoom => NotYet::Never(TouchError::NoRoom),
+                    NoFilePage::Lacks { page, block } => NotYet::Lacks(Needs {
+                        pages: Pages(usize::from(page)),
+                        their_block: block,
+                        ..*needs
+                    }),
+                })?;
+                Does::Enter(frame, came)
             }
             Below::Everybodys(its) => {
                 let page = its.get(at, has.for_everybody()).map_err(|why| match why {
@@ -663,6 +695,55 @@ impl<S: Sys> Layout<S> {
         let rights = mapping.rights.filter(|rights| may(*rights, access))?;
         Some((start, mapping, rights))
     }
+    /// What it takes to put a page there, but for how many pages.
+    #[inline(never)]
+    fn needs(
+        &self,
+        page: UserVa,
+        what: &Mapped<S>,
+        found: &Found,
+        access: Access,
+        tables: Missing,
+    ) -> Needs {
+        let nr = BlockNr::of(page);
+        // Whoever puts a page there changes the list, also if it's an image's or everybody's and takes no memory.
+        let changes = match found {
+            Found::NoBlock | Found::Nothing => what.file().is_none(),
+            Found::Shared(_) => matches!(access, Access::Write),
+            Found::Own => false,
+        };
+        let is_new = matches!(found, Found::NoBlock);
+        Needs {
+            pages: Pages(0),
+            room: is_new,
+            list: is_new || changes && self.front.is_shared(nr),
+            their_block: false,
+            tables,
+            #[cfg(carrick_planted)]
+            object_page: !wrong!(AnObjectPageNeverWaits)
+                && matches!(found, Found::NoBlock | Found::Nothing)
+                && what.has_object(),
+        }
+    }
+    /// The page's entry allows it by now.
+    #[inline(never)]
+    fn was_right(
+        &self,
+        (va, access): (UserVa, Access),
+        page: UserVa,
+        what: &Mapped<S>,
+        has: &mut Supplies<S>,
+    ) -> Result<Frame, NotYet> {
+        if wrong!(StaleRefusalIsAFault) {
+            return Err(self.refuses(va, access));
+        }
+        let waits = matches!(what, Mapped::Private(_)) || !wrong!(OnlyPrivateMemoryWaits);
+        if self.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
+            return Err(NotYet::AChangeIsOver);
+        }
+        has.was_right = true;
+        Ok(self.frame(page, what))
+    }
     /// Why nobody may do that there.
     // In a function of its own, for the same reason.
     #[inline(never)]
@@ -730,6 +811,62 @@ impl<S: Sys> Layout<S> {
             range,
             ..mapping.part(start)
         })
+    }
+    /// The first mapping from `from` on that shows pages of `file` from `first` on, and where those are. Or none among so many mappings, and
+    /// where to go on, if there is more.
+    fn shows_behind(
+        &self,
+        from: UserVa,
+        file: &Data<S>,
+        first: PageNr,
+    ) -> (Option<VaRange>, Option<UserVa>) {
+        let start = self.at(from).map_or(from, |(start, _)| start);
+        for (looked, (start, mapping)) in self.each_from(start).enumerate() {
+            if looked == IN_ONE_LOOK {
+                let next = if wrong!(ACutLeavesOneOut) {
+                    UserVa::new(end_of(start, mapping.pages))
+                } else {
+                    Some(start)
+                };
+                return (None, next.filter(|_| !wrong!(ACutLooksOnce)));
+            }
+            S::step();
+            let its = mapping.what.file().filter(|(its, _)| ptr::eq(*its, file));
+            let Some((_, shows)) = its else { continue };
+            let end = end_of(start, mapping.pages);
+            let before = Pages(index(first.0.saturating_sub(shows.0)));
+            let pages = VaRange {
+                start,
+                pages: mapping.pages,
+            };
+            let shown = behind(pages, before).filter(|_| before < mapping.pages);
+            let shown = shown.map(|shown| VaRange::up_to(shown.start.max(from), end));
+            if let Some(shown) = shown.filter(|shown| shown.pages > Pages(0)) {
+                return (Some(shown), None);
+            }
+        }
+        (None, None)
+    }
+    /// The page that has an entry here, in a mapping of `what`. A file's page is in no list. Any other one comes into the list before its entry.
+    fn frame(&self, page: UserVa, what: &Mapped<S>) -> Frame {
+        let its = self.front.frame_at(page);
+        if its.is_none() && what.file().is_some() {
+            return must(self.tables.frame(page), "it has an entry");
+        }
+        self.front.frame(page)
+    }
+    /// A file's page is there, and gets its entry. Its block is there, and `has` has the tables.
+    fn enters_a_files(
+        &mut self,
+        page: UserVa,
+        frame: Frame,
+        rights: Rights,
+        has: &mut Supplies<S>,
+    ) {
+        let block = must(self.front.blocks.get_mut(&BlockNr::of(page)), NO_SLOT);
+        let names = &mut block.names;
+        (self.tables).fill_a_files(page, frame, rights, names, &mut has.tables);
+        self.tables.publish()
     }
     /// Nobody has touched the mapping that begins there, until now.
     fn first_touch(&mut self, start: UserVa, access: Access) {
@@ -1299,9 +1436,10 @@ impl<S: Sys> Front<S> {
         let old = self.blocks.insert(room, nr, block);
         check(old.is_none(), "PAGE: a block takes the place of another")
     }
-    /// It's there, and no place in it has a page.
+    /// It's there, and no place in it has a page, or an entry of a file's.
     fn is_empty(&self, nr: BlockNr) -> bool {
-        must(self.blocks.get(&nr), NO_SLOT).list.is_empty()
+        let block = must(self.blocks.get(&nr), NO_SLOT);
+        block.names.files() == Pages(0) && block.list.is_empty()
     }
     /// So many of the lists go, the lowest first. Says whether that was all.
     ///
@@ -1407,8 +1545,9 @@ impl<S: Sys> Front<S> {
                 must(there, NO_SLOT).notes_unused(step.to)
             }
         }
-        let goes =
-            block.list.is_empty() && (!comes_to(old) || wrong!(ABlockGoesBeforeItsPagesCome));
+        let goes = block.names.files() == Pages(0)
+            && block.list.is_empty()
+            && (!comes_to(old) || wrong!(ABlockGoesBeforeItsPagesCome));
         if goes {
             // Only its list is left.
             self.named.fewer(Names::own(Pages(1)))
@@ -1467,12 +1606,18 @@ impl<S: Sys> Front<S> {
     /// For whoever writes entries for these pages.
     fn turn(&mut self, range: VaRange) -> Turn<'_, S> {
         let block = must(self.blocks.get_mut(&BlockNr::of(range.start)), NO_SLOT);
-        let Block { list, is_open, .. } = block;
+        let Block {
+            list,
+            is_open,
+            names,
+            ..
+        } = block;
         Turn {
             range,
             slots: slots_of(list, range),
             others: list.others(),
             is_open,
+            names,
         }
     }
     /// The block has another list from now on (copying only mapped ranges), so no left-behind pages remain.
@@ -1480,7 +1625,7 @@ impl<S: Sys> Front<S> {
     fn gets(&mut self, nr: BlockNr, list: List<S>, names: Names) -> List<S> {
         let block = must(self.blocks.get_mut(&nr), NO_SLOT);
         self.named.fewer(block.holds());
-        block.names = InAList::has(names);
+        block.names.now_has(names);
         self.named.more(block.holds());
         block.left_behind = 0;
         mem::replace(&mut block.list, list)
@@ -1717,6 +1862,9 @@ impl<S: Sys> Layout<S> {
     fn audit(&mut self, turn: VaRange) {
         let turn = self.front.turn(turn);
         for (now, page) in self.tables.look_at(turn.range).zip(turn.slots) {
+            if page.frame().is_none() {
+                continue;
+            }
             let writes = now.is_some_and(|now| now.write);
             check(
                 !(writes && turn.others.have(page)),
@@ -2277,8 +2425,19 @@ impl<S: Sys> Space<S> {
         if wrong!(WhatStayedIsSeenAgain) && layout.first_in(piece.range).is_none() {
             return;
         }
-        while layout.take_from(piece.range, rooms).is_some() {}
-        self.pages_go(at, layout, piece, rooms, old)
+        let goes_first = wrong!(AFileGoesBeforeTheFlush);
+        if !goes_first {
+            self.pages_go(at, layout, piece, rooms, old)
+        }
+        while let Some((_, mapping)) = layout.take_from(piece.range, rooms) {
+            // Only the file keeps its pages, and only the mapping keeps the file.
+            if mapping.what.file().is_some() && !goes_first {
+                old.keep_mapping(at, mapping)
+            }
+        }
+        if goes_first {
+            self.pages_go(at, layout, piece, rooms, old)
+        }
     }
     /// The blocks that lose pages in all of `range`, and stay, get lists of their own, as far as there are some. All that is mapped is
     /// still there, so [each page that is about to go](Layout::own) is counted once more.
@@ -2600,6 +2759,15 @@ impl<S: Sys> Space<S> {
         let Some(step) = moves.step(left, &layout.front) else {
             return Ok(None);
         };
+        // A file's pages have only entries. Those don't move: they go, and the next touch at the new place brings them there.
+        let from = BlockNr::of(step.from.start);
+        if must(layout.front.blocks.get(&from), NO_SLOT).names.files() > Pages(0) {
+            let mut turns = Turns(Some(step.from), AT_ONCE);
+            while let Some(turn) = turns.next(&layout.front) {
+                layout.change_turn(turn, To::Gone, old)
+            }
+            old.release(at)
+        }
         if !wrong!(AMoveTablesAnEmptySlice)
             && layout
                 .front
@@ -3006,7 +3174,9 @@ impl<S: Sys> Space<S> {
             };
             if let Ok(Some(shared)) = shared {
                 // Nothing comes into the list or leaves it while both have it.
-                must(ours.front.blocks.get_mut(&nr), NO_SLOT).names = InAList::has(names);
+                must(ours.front.blocks.get_mut(&nr), NO_SLOT)
+                    .names
+                    .now_has(names);
                 theirs.front.add(nr, place, shared);
                 return Ok((steps, nr.next()));
             }
@@ -3393,7 +3563,7 @@ impl<S: Sys> Space<S> {
                 return Err(Shared::AChangeIsOver);
             }
             has.was_right = true;
-            return Ok(layout.front.frame(page));
+            return Ok(layout.frame(page, &mapping.what));
         }
         if layout.is_forking {
             if wrong!(ATouchGoesOnBesideAFork) {
@@ -3571,7 +3741,7 @@ impl<S: Sys> Space<S> {
                 let pages = match mapping.what.below(before) {
                     Below::Image(_) if !writes => Pages(0),
                     Below::Image(_) | Below::Damaged(_) | Below::Zeros => Pages(1),
-                    Below::Nothing | Below::Everybodys(_) => return None,
+                    Below::Nothing | Below::Everybodys(_) | Below::Files(..) => return None,
                 };
                 Some(Needs {
                     pages,
@@ -3616,16 +3786,7 @@ impl<S: Sys> Space<S> {
         if !trusts && there.is_ok_and(|now| now.is_some_and(|now| may(now, access))) {
             // Somebody else has repaired it, or this CPU refused by what it still knew. It looks again if the program comes back
             // to it: every CPU has flushed since, or the refusal alone does it (`Arch::may_write_now`, DESIGN.md D7).
-            if wrong!(StaleRefusalIsAFault) {
-                return Err(layout.refuses(va, access));
-            }
-            let waits =
-                matches!(mapping.what, Mapped::Private(_)) || !wrong!(OnlyPrivateMemoryWaits);
-            if layout.is_ahead && waits && !wrong!(NobodyWaitsForANewRight) {
-                return Err(NotYet::AChangeIsOver);
-            }
-            has.was_right = true;
-            return Ok(layout.front.frame(page));
+            return layout.was_right((va, access), page, &mapping.what, has);
         }
         if layout.is_forking && !wrong!(ATouchGoesOnBesideAFork) {
             return Err(NotYet::AChangeIsOver);
@@ -3636,25 +3797,8 @@ impl<S: Sys> Space<S> {
             found = Found::Nothing
         }
         let writes = matches!(access, Access::Write);
-        let nr = BlockNr::of(page);
-        // Whoever puts a page there changes the list, also if it's an image's or everybody's and takes no memory.
-        let changes = match found {
-            Found::NoBlock | Found::Nothing => true,
-            Found::Shared(_) => writes,
-            Found::Own => false,
-        };
-        let is_new = matches!(found, Found::NoBlock);
-        let mut needs = Needs {
-            pages: Pages(0),
-            room: is_new,
-            list: is_new || changes && layout.front.is_shared(nr),
-            their_block: false,
-            tables: there.err().unwrap_or(Missing(0)),
-            #[cfg(carrick_planted)]
-            object_page: !wrong!(AnObjectPageNeverWaits)
-                && matches!(found, Found::NoBlock | Found::Nothing)
-                && mapping.what.has_object(),
-        };
+        let tables = there.err().unwrap_or(Missing(0));
+        let mut needs = layout.needs(page, &mapping.what, &found, access, tables);
         let does = match &found {
             Found::Own => Does::Keep,
             Found::Shared(old) if writes => Does::Fill(Some(Copied::all_of(*old))),
@@ -3666,7 +3810,7 @@ impl<S: Sys> Space<S> {
         needs.pages = match does {
             Does::Fill(None) => layout.new_pages(mapping, nearby, page),
             Does::Fill(Some(_)) => Pages(1),
-            Does::Keep | Does::Show(_) => Pages(0),
+            Does::Keep | Does::Show(_) | Does::Enter(..) => Pages(0),
         };
         if wrong!(OnlyAPageOfItsOwnChangesTheList) && matches!(does, Does::Show(_)) {
             needs.list = needs.room
@@ -3684,6 +3828,10 @@ impl<S: Sys> Space<S> {
         if is_first {
             layout.first_touch(start, access)
         }
+        if let Does::Enter(frame, came) = does {
+            Self::enters(at, me, layout, (page, nearby, rights), (frame, came), has);
+            return Ok(frame);
+        }
         let plan = Plan {
             page,
             rights,
@@ -3694,6 +3842,114 @@ impl<S: Sys> Space<S> {
         };
         self.install_page(at, me, layout, plan, has);
         Ok(layout.front.frame(page))
+    }
+    /// A page of a file gets its entry. If it was there before the touch, others `nearby` may be too.
+    #[inline(never)]
+    fn enters(
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        layout: &mut Layout<S>,
+        (page, nearby, rights): (UserVa, Nearby, Rights),
+        (frame, came): (Frame, Came),
+        has: &mut Supplies<S>,
+    ) {
+        layout.enters_a_files(page, frame, rights, has);
+        if came == Came::Before {
+            Self::brings_a_files(at, me, layout, page, nearby, rights)
+        }
+    }
+    /// The pages of a file that are there and `nearby` get an entry too, if they have none. It takes no memory.
+    #[inline(never)]
+    fn brings_a_files(
+        at: &mut At<'_, LayoutL>,
+        me: &Current<'_, S>,
+        layout: &mut Layout<S>,
+        page: UserVa,
+        nearby: Nearby,
+        rights: Rights,
+    ) {
+        let mut turns = Turns(Some(nearby.range()), AT_ONCE);
+        while let Some(turn) = turns.next(&layout.front) {
+            if me.word().alive().is_err() {
+                return;
+            }
+            let Some((start, mapping)) = layout.at(page) else {
+                return;
+            };
+            let Some((file, first)) = mapping.what.file() else {
+                return;
+            };
+            let mut frames = [None; AT_ONCE];
+            let frames = must(frames.get_mut(..turn.pages.0), NO_SLOT);
+            let before = Pages(index((turn.start.get() - start.get()) / PAGE as u64));
+            file.those_there(at, first.behind(before), frames);
+            let Layout { front, tables, .. } = layout;
+            let block = must(front.blocks.get_mut(&BlockNr::of(turn.start)), NO_SLOT);
+            tables.fill_files(turn, frames, rights, &mut block.names);
+            tables.publish()
+        }
+    }
+    /// A cut: all entries go that name a page of `file` from `first` on. Nobody finds such a page any more, so none comes back. It goes to its
+    /// end, also after a kill.
+    ///
+    /// Whoever moves a mapping has the `change`, so none gets past this. A touch may bring other pages in between.
+    pub(crate) fn loses(
+        &self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        file: &Data<S>,
+        first: PageNr,
+    ) {
+        let done = self.alone_on_kill(at, me, OnKill::Stay, |_, at| {
+            let mut next = UserVa::new(0);
+            while let Some(from) = next {
+                next = self.layout.write(at, me, |layout, at| {
+                    self.loses_some(at, layout, from, file, first)
+                });
+                if next.is_some() {
+                    S::pauses(at)
+                }
+            }
+            Ok::<_, Killed>(())
+        });
+        must(done.ok(), "no kill ends this")
+    }
+    /// The same for what lies in one block, or for so many mappings of other things. Says where it goes on.
+    fn loses_some(
+        &self,
+        at: &mut At<'_, LayoutL>,
+        layout: &mut Layout<S>,
+        from: UserVa,
+        file: &Data<S>,
+        first: PageNr,
+    ) -> Option<UserVa> {
+        let (shown, next) = layout.shows_behind(from, file, first);
+        let Some(shown) = shown else { return next };
+        let mut turns = Turns(Some(shown), AT_ONCE);
+        let Some(turn) = turns.next(&layout.front) else {
+            return UserVa::new(shown.end());
+        };
+        let block = BlockNr::of(turn.start);
+        let mut old = Shootdown::new(self);
+        let mut next = Some(turn);
+        while let Some(turn) = next {
+            layout.change_turn(turn, To::Gone, &mut old);
+            next = turns
+                .next(&layout.front)
+                .filter(|next| BlockNr::of(next.start) == block)
+        }
+        let _ = self.give_back_if_empty(at, layout, block, &mut old);
+        if wrong!(ACutDoesntFlush) {
+            old.pretend()
+        }
+        old.release(at);
+        // Another mapping may begin in the same block, behind this one.
+        let ends = if wrong!(ACutSeesOneMappingInABlock) {
+            block.range().end()
+        } else {
+            shown.end().min(block.range().end())
+        };
+        UserVa::new(ends)
     }
     /// Commits a prepared repair once `has` holds everything in `plan.needs`, and the page has a list of the space's own if it needs one.
     fn install_page(
@@ -3742,7 +3998,7 @@ impl<S: Sys> Space<S> {
     ) {
         // Before any entry says that it may run.
         let forgets = match &does {
-            Does::Keep => false,
+            Does::Keep | Does::Enter(..) => false,
             Does::Show(_) => wrong!(ImageCodeNotPublished),
             Does::Fill(Some(_)) => wrong!(CopiedCodeNotPublished),
             Does::Fill(None) if wrong!(ANewPageRunsOldCode) => true,
@@ -3823,9 +4079,11 @@ impl<S: Sys> Space<S> {
             let its = match mapping.what.below(before) {
                 Below::Image(its) => its,
                 Below::Damaged(its) if wrong!(ANeighbourIsShownWhole) => its.from,
-                Below::Damaged(_) | Below::Nothing | Below::Zeros | Below::Everybodys(_) => {
-                    continue;
-                }
+                Below::Damaged(_)
+                | Below::Nothing
+                | Below::Zeros
+                | Below::Everybodys(_)
+                | Below::Files(..) => continue,
             };
             if rights.execute && !wrong!(ANeighboursCodeNotPublished) {
                 S::A::publish_code(its)
@@ -3952,12 +4210,14 @@ enum Does<S: Sys> {
     Show(PageRef<S>),
     /// A page of the space's own goes there: a copy of this, or zeros.
     Fill(Option<Copied>),
+    /// A file's page gets an entry, and no place in the set.
+    Enter(Frame, Came),
 }
 impl<S: Sys> Does<S> {
     /// The page that goes there, with its bytes. If it's one of the space's own, that is the next one of `own`.
     fn page(self, own: &mut Singles<S>) -> Option<PageRef<S>> {
         match self {
-            Does::Keep => None,
+            Does::Keep | Does::Enter(..) => None,
             Does::Show(its) => Some(its),
             Does::Fill(old) => {
                 let new = must(own.next(), "it has all that it needs");
@@ -4266,6 +4526,9 @@ pub enum TouchError {
     Fault(NoAccess),
     /// The mapping allows it, and what is mapped there has no such page: a file ends before it.
     PastTheEnd,
+    /// The same, but the file is so long. It has no page there yet, and there is no room for one: its tree is full, or the files have all of the
+    /// machine's memory that they may have.
+    NoRoom,
 }
 /// Why a program may not do that there. The list of mappings says it, and never what a CPU still remembers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4632,6 +4895,9 @@ impl<S: Sys> Mappings<'_, S> {
         if cant_be || !within(rights, most) {
             return Err(MapError::Refused);
         }
+        if let Some((file, _)) = new.what.file() {
+            file.is_mapped(at)
+        }
         let new = Mapping {
             pages: range.pages,
             rights,
@@ -4662,10 +4928,8 @@ impl<S: Sys> Mappings<'_, S> {
             let is_free = layout.first_in(behind).is_none();
             (ends_here && is_free).then(|| mapping.cut(mapping.pages, behind.pages))
         });
-        let new = Mapping {
-            is_touched: false,
-            ..like.ok_or(MapError::Refused)?
-        };
+        let mut new = like.ok_or(MapError::Refused)?;
+        new.is_touched = false;
         #[cfg(carrick_planted)]
         if wrong!(AGrownPartIsOld) {
             let mut rooms = Rooms::of_places(at, 1)?;
@@ -4694,10 +4958,8 @@ impl<S: Sys> Mappings<'_, S> {
             let is_in = to.start <= start && start.get() < to.end();
             (its.what.shows() == Shows::Shared && !is_in).then_some(its)
         });
-        let new = Mapping {
-            is_touched: false,
-            ..its.ok_or(MapError::Refused)?
-        };
+        let mut new = its.ok_or(MapError::Refused)?;
+        new.is_touched = false;
         self.space.go_over(at, me, to, Becomes::New(new))
     }
     /// What is mapped in `from` is in `to` when it returns, with its pages, and with none behind them if `to` is longer. No page

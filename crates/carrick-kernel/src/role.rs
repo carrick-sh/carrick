@@ -339,6 +339,13 @@ pub enum Trouble {
         access: Access,
         cause: Cause,
     },
+    /// It may do that there, and the file is so long. But nobody has written there yet, and there is no room for one more page:
+    /// [`TouchError::NoRoom`](carrick_mem::TouchError).
+    NoRoom {
+        va: UserVa,
+        access: Access,
+        cause: Cause,
+    },
     Cpu(UserFault, Cause),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
