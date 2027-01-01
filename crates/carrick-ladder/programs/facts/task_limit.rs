@@ -8,6 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             until: Until::AProgramNeedsIt,
             why: "a container of ours has no such limit yet",
         },
+        // Docker gives it no init of its own (`docker run --init`), or that would count too, and the first line would say no.
         container: Some(Container::WithAtMost(
             Tasks::new(20),
             "it makes threads and processes until there is no room",
