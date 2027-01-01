@@ -16,13 +16,11 @@ use crate::{
     regs::StoppedInACall,
 };
 use carrick_files::{
-    Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf, Named, Node,
-    OwnerBytes, Portion, RowNr, TreeId, WallTime,
+    AsTree, Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf,
+    Named, Node, OwnerBytes, Portion, RowNr, Times, Tree, TreeId, WallTime,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{
-    Device, FileSystem, FileSystemKind, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid,
-};
+use carrick_linux_abi::{Device, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid};
 use carrick_mem::{Array, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{At, ChangeL, Drain};
 use carrick_wire::{must, wrong};
@@ -244,20 +242,8 @@ impl<S: Sys> Proc<S> {
         }
     }
     /// Root node of this `/proc` mount.
-    pub(crate) fn root_node(this: Ref<Proc<S>>) -> Node<S> {
-        Node::made(as_dyn!(this, dyn MadeUp<S>), Key::row(ROW_ROOT))
-    }
-    /// `statfs` / `fstatfs` answer for `/proc` (same device number as `stat`).
-    pub(crate) fn file_system() -> FileSystem {
-        FileSystem {
-            kind: FileSystemKind::Proc,
-            device: crate::attributes::device_of(FileId {
-                tree: PROC_TREE,
-                nr: 0,
-            }),
-            bytes: 0,
-            files: 0,
-        }
+    pub(crate) fn root_node(this: Ref<AsTree<Proc<S>>>) -> Node<S> {
+        Node::of(as_dyn!(this, dyn Tree<S>), Key::row(ROW_ROOT))
     }
     /// Single access check for every `/proc` operation.
     fn may_look(&self, _by: &Asker<'_, S>, key: Key) -> Result<&'static Row<S>, FileEnd> {
@@ -507,7 +493,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             kind,
             size: 0,
             links,
-            modified: PROC_TIME,
+            times: Times::all(PROC_TIME),
             runnable: kind == Kind::Folder,
             owner: owner_bytes(row.rights),
         })

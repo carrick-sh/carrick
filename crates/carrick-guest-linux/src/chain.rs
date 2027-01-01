@@ -11,7 +11,7 @@ use crate::{
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
     node::{Mounts, Node},
-    paths::{self, Last, Location, Path, There, WalkEnd, walk, walk_way},
+    paths::{self, Found, Last, Location, Path, There, WalkEnd, walk, walk_way},
     signal,
 };
 use carrick_arch::Arch;
@@ -53,14 +53,13 @@ pub(crate) fn look_up<S: Sys>(
     path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
     let mut exe = None;
-    let found = walk_way(by, mounts, from, path, Last::Follow, &mut exe)?;
-    Ok(Ran {
-        file: may_run(found.there()?)?,
-        exe,
-    })
+    let file = may_run(walk_way(by, mounts, from, path, Last::Follow, &mut exe)?)?;
+    Ok(Ran { file, exe })
 }
 /// Whatever isn't a file is EACCES: execve(2).
-fn may_run<S: Sys>(There { place, attr }: There<S>) -> Result<Node<S>, Errno> {
+#[inline(never)]
+fn may_run<S: Sys>(found: Found<S>) -> Result<Node<S>, Errno> {
+    let There { place, attr } = found.there()?;
     if attr.kind != Kind::File && !wrong!(AFolderIsRun) {
         return Err(Errno::EACCES);
     }

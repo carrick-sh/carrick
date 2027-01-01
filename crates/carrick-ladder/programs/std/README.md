@@ -116,6 +116,10 @@ The next ones (`futexghost`, `futexpingpong`, `futexsharedto`, `memfdcreate`, `m
 - **Nothing is printed between a page's end and the look at where it was.** To print may take memory, and it can come to just that place.
 - **More is asked:** `mmapexecshared` also takes a file that never had a name, because Docker's `/dev/shm` lets nobody run what is in it. `mmapmunmap` and the three `mremap…` look at whether the old place is really nobody's. `patherrno` asks for the longest name and the longest path that are fine, and for a stroke behind a file's name. `odirectory` asks about links. `seekholedata` says where the hole is. `mkdirsetgid` also makes a file. `msyncalign` and `mincoreedge` ask about more wrong arguments.
 
+Slice 6's `dentrycache` program (from `old`) lives in `../std-slice6-dentrycache.x86_64.tar.xz` and `../std-slice6-dentrycache.aarch64.tar.xz`. What we changed:
+
+- **`dentrycache` targets `/etc` (with `passwd` as the lower image file) and `/var` (for a surviving lower `DT_DIR`)** instead of `/usr/lib` and `os-release`, matching `Image::Small`'s layout, runs with `Container::WithARootToWrite`, calls `SYS_utimensat` directly (so musl's `futimens` does not mask an `ENOSYS` by falling back to `utimes` on x86-64), and checks its cleanup calls.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
