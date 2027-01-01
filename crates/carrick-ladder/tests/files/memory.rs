@@ -154,6 +154,10 @@ fn names_come_and_go() {
         assert!(matches!(in_a_file, Err(ChangeEnd::NoFolder)));
         let link = cx.makes(&dir, "link", NewKind::Link(b"file"));
         assert!(matches!(link, Err(ChangeEnd::NotThisKind)));
+        let device = cx.has(&root, "device", NewKind::Special);
+        let attr = cx.attr(&device).expect("it's there");
+        assert_eq!((attr.kind, attr.links), (Kind::Special, 1), "a device");
+        cx.removes(&root, Some("device")).expect("it's there");
 
         // Each folder in it is one more, as on Linux.
         assert_eq!(cx.attr(&root).expect("it's there").links, 3);
