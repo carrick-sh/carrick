@@ -824,6 +824,9 @@ fn who_needs_a_container_and_why() {
         ("finds trees in memory beside its root", |why| {
             matches!(why, Container::WithMounts(..))
         }),
+        ("may have only so many threads and processes", |why| {
+            matches!(why, Container::WithAtMost(..))
+        }),
         ("somebody else's program, in an image of theirs", |why| {
             matches!(why, Container::Official)
         }),
@@ -841,7 +844,7 @@ fn who_needs_a_container_and_why() {
     assert_eq!(names.len(), list.len(), "one of them is there twice");
     assert_eq!(
         words.lines().count(),
-        list.len() + 5,
+        list.len() + 6,
         "one of them is in no part:\n{words}"
     );
 }
