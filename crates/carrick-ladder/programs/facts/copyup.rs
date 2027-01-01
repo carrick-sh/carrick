@@ -43,6 +43,36 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
+            due: Due::With(Slice(6)),
+            container: ITS_IMAGE,
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "copyup-changed",
+                args: &["changed"],
+                ..Case::plain("copyup")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(6)),
+            container: ITS_IMAGE,
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "copyup-emptied",
+                args: &["emptied"],
+                ..Case::plain("copyup")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(6)),
+            container: ITS_IMAGE,
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "copyup-maps",
+                args: &["maps"],
+                ..Case::plain("copyup")
+            })
+        },
+        Facts {
             due: Due::Later {
                 slice: Slice(6),
                 until: Until::AProgramNeedsIt,

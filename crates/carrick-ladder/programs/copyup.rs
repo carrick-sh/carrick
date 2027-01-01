@@ -11,9 +11,12 @@
 //! 6.12 on one of ours says EXDEV. The machine's kernel decides whether overlays may rename folders: `docs/linux.md`, "Container images". So both are right here, and no
 //! record can ask for one of them.
 //!
-//! **How a program sees that a file was copied:** the time of its last change is a new one, and nothing else is. `copyup opened` asks by that which calls copy a file:
-//! - each open that may write does, also one through `/proc/self/fd`, and so does `truncate`. One that is refused doesn't.
-//! - what maps the file from then on agrees with whoever writes, also later.
+//! **How a program sees that a file was copied:** the time of its last change is a new one, and nothing else is. Four parts ask by that which calls copy a file.
+//! The image has only three files, and each can be copied once. So each part has a container of its own, and uses each file for one question.
+//! - `opened`: each open that may write copies the file. One that is refused doesn't.
+//! - `changed`: so does one through `/proc/self/fd`. After another change an open brings no new time.
+//! - `emptied`: whoever empties a file, or gives it the length that it has.
+//! - `maps`: what maps the file from then on agrees with whoever writes, also later.
 //!
 //! Two things are for overlays only, and each has a part of its own: `copyup limited` opens a file that is longer than this program may make one, and
 //! `copyup nameless` opens one for writing that has lost its name.
@@ -51,6 +54,9 @@ const SHARED: u64 = 1;
 const PRIVATE: u64 = 2;
 
 const FROM_THE_IMAGE: &CStr = c"/etc/passwd";
+/// The image has no other files. Nobody runs them here.
+const SECOND: &CStr = c"/bin/sh";
+const THIRD: &CStr = c"/bin/true";
 
 fn write_at(file: u64, from: u64, bytes: &[u8]) -> i64 {
     let (at, len) = (bytes.as_ptr() as u64, bytes.len() as u64);
@@ -107,7 +113,10 @@ pub fn main(start: Start) {
             own()
         }
         b"mapped-later" => mapped_later(),
-        b"opened" => opened(),
+        b"opened" => who_copies(),
+        b"changed" => changed(),
+        b"emptied" => emptied(),
+        b"maps" => maps(),
         b"limited" => limited(),
         b"nameless" => nameless(),
         _ => no_such_part(),
@@ -328,14 +337,9 @@ fn open_by_number(file: u64, flags: u64) -> i64 {
     open(path, flags)
 }
 
-fn opened() {
-    who_copies();
-    times();
-    maps()
-}
 fn who_copies() {
     title(b"these don't copy a file of the image. It's opened");
-    let file = &mut Watched::new(c"/etc/profile");
+    let file = &mut Watched::new(FROM_THE_IMAGE);
     looks(file, b"  for reading ", 0);
     looks(file, b"  for reading, or made ", O_CREAT);
     looks(file, b"  as a place, and for writing ", O_PATH | O_RDWR);
@@ -366,52 +370,47 @@ fn who_copies() {
     title(b"these do. It's opened");
     looks(file, b"  for reading and writing ", O_RDWR);
     looks(file, b"  once more ", O_RDWR);
-    let file = &mut Watched::new(c"/etc/shells");
+    let file = &mut Watched::new(SECOND);
     looks(file, b"  only for writing ", O_WRONLY);
-    let file = &mut Watched::new(c"/etc/group");
+    let file = &mut Watched::new(THIRD);
     looks(file, b"  for writing, or made ", O_CREAT | O_RDWR);
-    let file = &mut Watched::new(c"/etc/gai.conf");
+}
+fn changed() {
+    title(b"it's opened for writing by the number of somebody who only reads:");
+    let file = &mut Watched::new(FROM_THE_IMAGE);
     let old = must(open(file.path, 0));
     let new = open_by_number(old, O_RDWR);
-    file.says(
-        b"  by the number of somebody who only reads, for writing ",
-        (new >= 0).into(),
-    );
+    file.says(b"  that goes ", (new >= 0).into());
     is(write_at(must(new), 0, b"N"), 1);
     say(b"      whoever only reads finds ", byte_at(old, 0));
-}
-fn times() {
     title(b"it's opened for writing after another change:");
-    let file = &mut Watched::new(c"/etc/issue");
+    let file = &mut Watched::new(SECOND);
     let path = file.path.as_ptr() as u64;
     let answer = call(FCHMODAT, [AT_FDCWD, path, 0o600]);
     file.says(b"  it gets other rights ", answer);
     looks(file, b"  then it's opened ", O_RDWR);
-    let file = &mut Watched::new(c"/etc/pam.conf");
+    let file = &mut Watched::new(THIRD);
     let (old, new) = (file.path.as_ptr() as u64, c"/linked".as_ptr() as u64);
     let answer = call(LINKAT, [AT_FDCWD, old, AT_FDCWD, new, 0]);
     file.says(b"  it gets one more name ", answer);
     looks(file, b"  then it's opened ", O_RDWR);
-
+}
+fn emptied() {
     title(b"it's emptied, or stays as long as it was:");
     for (words, path, flags) in [
-        (
-            &b"  by an open for reading "[..],
-            c"/etc/issue.net",
-            O_TRUNC,
-        ),
-        (b"  by one for writing ", c"/etc/shadow", O_TRUNC | O_WRONLY),
+        (&b"  by an open for reading "[..], FROM_THE_IMAGE, O_TRUNC),
+        (b"  by one for writing ", SECOND, O_TRUNC | O_WRONLY),
     ] {
         let before = at(path);
         the_clock_goes_on();
         say(words, opens(open(path, flags)));
         says_its_length(&before, path)
     }
-    let before = at(c"/etc/login.defs");
+    let before = at(THIRD);
     the_clock_goes_on();
-    let same = truncate(c"/etc/login.defs", before.size as u64);
+    let same = truncate(THIRD, before.size as u64);
     say(b"  by its path, as long as it was ", same);
-    says_its_length(&before, c"/etc/login.defs")
+    says_its_length(&before, THIRD)
 }
 fn says_its_length(before: &Stat, path: &CStr) {
     let now = at(path);
@@ -426,7 +425,7 @@ fn says_its_length(before: &Stat, path: &CStr) {
 }
 fn maps() {
     title(b"who sees what is written in memory. Whoever writes has mapped it before:");
-    let file = must(open(c"/etc/nsswitch.conf", O_RDWR));
+    let file = must(open(FROM_THE_IMAGE, O_RDWR));
     let [shared, private] = [SHARED, PRIVATE].map(|kind| map(file, ONLY_READ, kind));
     is(write_at(file, 0, b"N"), 1);
     say(b"  it has ", get(shared));
@@ -435,26 +434,27 @@ fn maps() {
         get(private),
     );
     title(b"somebody else opens it for reading, while it's open for writing:");
-    let file = must(open(c"/etc/debconf.conf", O_RDWR));
-    let reader = must(open(c"/etc/debconf.conf", 0));
+    let file = must(open(SECOND, O_RDWR));
+    let reader = must(open(SECOND, 0));
     let mapped = map(reader, ONLY_READ, SHARED);
     is(write_at(file, 0, b"N"), 1);
     say(b"  they have ", get(mapped));
     title(b"it was open for writing, and was closed. Somebody maps it, and then it's written to:");
-    must(call(CLOSE, [must(open(c"/etc/bash.bashrc", O_RDWR))]));
-    let reader = must(open(c"/etc/bash.bashrc", 0));
+    must(call(CLOSE, [must(open(THIRD, O_RDWR))]));
+    let reader = must(open(THIRD, 0));
     let mapped = map(reader, ONLY_READ, SHARED);
-    let file = must(open(c"/etc/bash.bashrc", O_RDWR));
+    let file = must(open(THIRD, O_RDWR));
     is(write_at(file, 0, b"N"), 1);
     say(b"  they have ", get(mapped));
 }
 
 /// On an overlay the copy counts as something that this program writes. Carrick will just open the file: this case's facts have the reason.
 fn limited() {
-    title(b"this program may make no file longer than 100 bytes, and the image has one:");
+    title(b"this program may make no file longer than 50 bytes, and the image has one:");
+    say(b"  it has so many ", at(FROM_THE_IMAGE).size);
     block_only(only(SIGXFSZ));
     Action::heard(0).set(SIGXFSZ);
-    limit(RLIMIT_FSIZE, 100);
+    limit(RLIMIT_FSIZE, 50);
     say(
         b"  it opens that for writing ",
         opens(open(FROM_THE_IMAGE, O_RDWR)),
