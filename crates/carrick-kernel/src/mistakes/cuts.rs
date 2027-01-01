@@ -22,6 +22,10 @@ carrick_wire::mistakes! {
     ThePagesGoBeforeTheFlush => [
         "carrick-kernel model::cuts::many::a_touch_beside_a_cut" says "somebody uses a page that has gone",
         "carrick-kernel model::cuts::ships::a_touch_beside_a_cut" says "somebody uses a page that has gone"];
+    /// A touch brings the page beside it too, also from behind the end.
+    ANeighbourDoesntAsk => [
+        "carrick-kernel model::cuts::many::a_neighbour_beside_a_cut" says "somebody uses a page that has gone",
+        "carrick-kernel model::cuts::ships::a_neighbour_beside_a_cut" says "somebody uses a page that has gone"];
     /// A cut gives back its turn once the pages are out of the file. Somebody makes the file longer, and an old entry still shows an old page.
     TheTurnGoesBeforeTheFlush => [
         "carrick-kernel model::cuts::many::somebody_makes_it_longer_after_a_cut" says "a program finds what was cut",

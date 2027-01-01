@@ -12,6 +12,7 @@ mod control;
 mod description;
 mod drain;
 mod fork;
+mod half;
 mod halt;
 mod hidden;
 mod host;
