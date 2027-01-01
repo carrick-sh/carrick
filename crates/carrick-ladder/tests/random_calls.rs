@@ -651,3 +651,145 @@ fn fixed_seeds_match_linux() {
         });
     }
 }
+
+/// A program sleeps in a read of its input, whose other end somebody has open: here it's this test, and else a program that another thread is just
+/// starting. That isn't forever. A read of any other pipe would be.
+#[cfg(target_os = "linux")]
+#[test]
+fn whoever_reads_their_input_doesnt_wait_forever() {
+    use carrick_ladder::random::{PipeName, linux_pid_is_blocked_forever};
+    use std::process::{Command, Stdio};
+
+    let mut reads = Command::new("sh");
+    let mut reads = (reads.args(["-c", "read line"]).stdin(Stdio::piped()))
+        .spawn()
+        .expect("a shell");
+    let its_end = reads.stdin.take().expect("a pipe");
+    let input = PipeName::of(&its_end).expect("its name");
+    let (another, _) = std::io::pipe().expect("a pipe");
+    let another = PipeName::of(&another).expect("its name");
+    assert_ne!(input, another);
+    // It gets there, as nobody writes.
+    while !linux_pid_is_blocked_forever(reads.id(), &another) {
+        std::thread::yield_now()
+    }
+    let forever = linux_pid_is_blocked_forever(reads.id(), &input);
+    drop(its_end);
+    let end = reads.wait().expect("its end");
+    assert!(!forever, "its input can still end");
+    assert_eq!(end.code(), Some(1), "`read` found the end");
+}
+
+/// What a night's log has. Each test makes its own key.
+#[cfg(target_os = "linux")]
+mod night {
+    use super::*;
+    use carrick_ladder::{
+        folder::Folder,
+        random::night::{FIRST, Log, PADDING, answer, first_number},
+    };
+    use std::{
+        fs,
+        process::{Command, Stdio},
+    };
+
+    fn openssl(args: &[&str], input: &[u8]) -> Vec<u8> {
+        // It writes dots while it looks for a key.
+        let mut openssl = Command::new("openssl");
+        answer(openssl.args(args).stderr(Stdio::null()), input).expect("openssl")
+    }
+    /// With its private and its public half.
+    fn a_key() -> (Folder, String, String) {
+        let room = Folder::new("night").expect("a folder");
+        let [ours, public] = ["ours", "public"].map(|name| room.join(name).display().to_string());
+        openssl(
+            &[
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+                &ours,
+            ],
+            b"",
+        );
+        openssl(&["pkey", "-in", &ours, "-pubout", "-out", &public], b"");
+        (room, ours, public)
+    }
+    /// The number itself, in both ways to write it.
+    fn has(log: &str, number: u64) -> bool {
+        let forms = [
+            number.to_string(),
+            format!("{number:x}"),
+            format!("{number:X}"),
+        ];
+        forms.iter().any(|form| log.contains(form))
+    }
+
+    #[test]
+    fn the_first_number_is_for_whoever_has_the_key() {
+        let (_room, ours, public) = a_key();
+        let (first, line) = first_number(public.as_ref()).expect("it's encrypted");
+        assert!(!has(&line, first), "the log has the number: {line}");
+        assert_eq!(line.lines().count(), 1, "{line}");
+        let base64 = line.strip_prefix(FIRST).expect("it says what it is");
+        let secret = openssl(&["base64", "-d", "-A"], base64.as_bytes());
+        let opens = [&["pkeyutl", "-decrypt", "-inkey", &ours][..], &PADDING].concat();
+        assert_eq!(openssl(&opens, &secret), first.to_string().as_bytes());
+        // Each night has its own, out of all 64 bits. Chance leaves one of them out in less than one of 10^9 such tests.
+        let draws = [(); 40].map(|()| first_number(public.as_ref()).expect("it's encrypted").0);
+        let ever = draws.iter().fold(0, |all, draw| all | draw);
+        let always = draws.iter().fold(u64::MAX, |all, draw| all & draw);
+        assert_eq!((ever, always), (u64::MAX, 0), "bits that never change");
+    }
+    /// The key that the night uses is one.
+    #[test]
+    fn the_nights_key_is_one() {
+        let key = concat!(env!("CARGO_MANIFEST_DIR"), "/night-seed.pub.pem");
+        let (first, line) = first_number(key.as_ref()).expect("it's encrypted");
+        assert!(!has(&line, first), "the log has the number: {line}");
+    }
+    #[test]
+    fn no_number_without_its_line() {
+        let room = Folder::new("night").expect("a folder");
+        let [nothing, no_key] = ["nothing", "no-key"].map(|name| room.join(name));
+        fs::write(&no_key, "this is no key").expect("a file");
+        for key in [&nothing, &no_key] {
+            let answer = first_number(key);
+            assert!(answer.is_err(), "it goes on without the line: {key:?}");
+        }
+    }
+    /// The numbers of a run follow each other. So those before the stop say as much as its own.
+    #[test]
+    fn a_stop_leaves_no_number_behind() {
+        const NUMBER: u64 = 0x8a5c_31f0_77d2_e946;
+        let found = |number, kind, carrick: fn(RunOutcome) -> Result<RunOutcome, String>| {
+            let linux = RunOutcome {
+                status: OutcomeStatus::Exited(0),
+                stdout: String::new(),
+            };
+            let kind = DiffKind { op: None, kind };
+            let steps = generate_pipes(number, TargetArch::X86_64);
+            Mismatch::whole(number, &steps, kind, linux.clone(), carrick(linux))
+        };
+        let differs = found(NUMBER, MismatchKind::Status, Ok);
+        let stops = found(NUMBER + 1, MismatchKind::CarrickError, |_| {
+            Err("a law is broken".into())
+        });
+
+        let mut public = Log::new(Reader::Anybody);
+        let says = public.finds(&differs, None) + &public.finds(&stops, Some("42"));
+        for number in [NUMBER, NUMBER + 1] {
+            assert!(!has(&says, number), "the log has the number: {says}");
+        }
+        let one = "the kernel stopped, look on our own machine (run 42)\n";
+        assert_eq!(says, one, "it doesn't say either that there was more");
+
+        // If nothing stops, everybody may read of the difference. On a machine of our own it's said at once.
+        let mut public = Log::new(Reader::Anybody);
+        assert_eq!(public.finds(&differs, None), "");
+        assert!(has(&public.ends(), NUMBER));
+        assert!(has(&Log::new(Reader::Us).finds(&differs, None), NUMBER));
+    }
+}

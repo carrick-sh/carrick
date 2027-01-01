@@ -4,12 +4,12 @@ use super::{WRITE, at as path, in_the_kernel, packed, range, root_of};
 use carrick_arch::{PAGE, Pages, UserVa, VaRange};
 use carrick_files::{
     Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, EntryNr, FileEnd, FileId,
-    Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look, LookAtChange,
-    LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move, Name, New,
-    NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused, Removes,
-    RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes, TakesNotes,
-    Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt, WriteEnd,
-    WriteTo, Written,
+    Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
+    LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
+    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused,
+    Removes, RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes,
+    TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt,
+    WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -234,6 +234,7 @@ impl Tree<Fake> for Shelf {
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
+            finds: Finds::TheExactName,
         }
     }
     fn custody(&self) -> Custody {
@@ -382,7 +383,14 @@ impl Tree<Fake> for Shelf {
             let it = (self.record(&of), entry.map(|entry| entry.nr));
             seen(at, it, by.whose, |at, node| {
                 let (folder, node) = (folder.as_ref(), Some(node));
-                look(at, Seen { folder, node })
+                look(
+                    at,
+                    Seen {
+                        folder,
+                        node,
+                        new: None,
+                    },
+                )
             })?;
             Ok(of)
         })
@@ -414,7 +422,14 @@ impl Tree<Fake> for Shelf {
                     by.whose,
                     |at, node| {
                         let (folder, node) = (folder_seen, Some(node));
-                        look(at, Seen { folder, node })
+                        look(
+                            at,
+                            Seen {
+                                folder,
+                                node,
+                                new: None,
+                            },
+                        )
                     },
                 )?;
                 return Ok(Made::There(which(entry)));
@@ -422,6 +437,7 @@ impl Tree<Fake> for Shelf {
             let free = Seen {
                 folder: folder_seen,
                 node: None,
+                new: None,
             };
             look(at, free)?;
             file.nr.store(names.nr(), Relaxed);
@@ -450,7 +466,14 @@ impl Tree<Fake> for Shelf {
         self.names.with(at, |names, at| {
             let root = self.attr_of_the_root(by.whose);
             let folder = Some(&root);
-            look(at, Seen { folder, node: None })?;
+            look(
+                at,
+                Seen {
+                    folder,
+                    node: None,
+                    new: None,
+                },
+            )?;
             file.nr.store(names.nr(), Relaxed);
             // An entry that it never had.
             let made = Which::Held(EntryNr(names.nr()), as_dyn!(file.clone(), dyn Held));
@@ -584,7 +607,14 @@ impl Tree<Fake> for Shelf {
             let entry = entry.map(|place| names.entries[place].nr);
             seen(at, (it, entry), by.whose, |at, node| {
                 let (folder, node) = (None, Some(node));
-                look(at, Seen { folder, node })
+                look(
+                    at,
+                    Seen {
+                        folder,
+                        node,
+                        new: None,
+                    },
+                )
             })
         };
         let earlier = if wrong!(AChangeIsMadeFromAnEarlierLook) {
@@ -730,7 +760,14 @@ impl Shelf {
             let entry = &names.entries[place];
             seen(at, (entry.record(), Some(entry.nr)), whose, |at, node| {
                 let (folder, node) = (Some(&root), Some(node));
-                look(at, Seen { folder, node })
+                look(
+                    at,
+                    Seen {
+                        folder,
+                        node,
+                        new: None,
+                    },
+                )
             })?;
             entry.stamps(stamps.node);
             Ok(names.goes(place))

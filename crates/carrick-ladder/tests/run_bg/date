@@ -1,0 +1,6 @@
+#!/bin/sh
+if [ "${RUN_BG_HOLD_DATE:-0}" = "1" ]; then
+    echo held > "$RUN_BG_DATE_ENTERED"
+    while [ ! -f "$RUN_BG_DATE_RELEASE" ]; do /bin/sleep 0.05; done
+fi
+exec /bin/date "$@"

@@ -1,18 +1,24 @@
 //! Runs random sequences of system calls on real Linux and carrick, shrinking any differences (#5193).
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    use carrick_ladder::folder::Folder;
     use carrick_ladder::random::{
         CompareResult, Mismatch, NativeResult, OutcomeStatus, PlayRunner, Reader, RuleCounts,
-        compare_outcomes_for_linux, generate_pipes, host_linux_is_before_7, log_of, shrink,
+        compare_outcomes_for_linux, generate_pipes, host_linux_is_before_7,
+        night::{FIRST, Log, PADDING, answer, first_number},
+        shrink,
     };
     use std::{
         collections::BTreeSet,
         env,
+        ffi::OsStr,
         process::ExitCode,
         time::{Duration, Instant},
     };
 
     let mut start_seed: u64 = 1;
+    // Whose key it is encrypted with, if the first number is random.
+    let mut key = None;
     let mut count: u64 = 1000;
     let mut max_diffs: usize = 20;
     let mut seconds: Option<u64> = None;
@@ -52,6 +58,13 @@ fn main() -> std::process::ExitCode {
             "--seed" => {
                 if let Some(v) = args.next() {
                     start_seed = v.parse().expect("u64 seed");
+                }
+            }
+            "--random-first" => {
+                key = args.next();
+                if key.is_none() {
+                    eprintln!("--random-first needs the file of a public key");
+                    return ExitCode::FAILURE;
                 }
             }
             "--count" => {
@@ -145,20 +158,59 @@ fn main() -> std::process::ExitCode {
             }
             eprintln!("OK: caught {mistake} (diffs={diffs})");
         }
-        // 3. A stop of the kernel is noticed, and the log has that one sentence. Cargo's own lines about the kernel's build may stand beside it.
+        // 3. A stop of the kernel is noticed, and the log has that one sentence, after the line with the first number. Cargo's own lines about the
+        // kernel's build may stand beside it. The key is one of our own, so that the number can be looked for.
+        let room = Folder::new("night").expect("a folder");
+        let [ours, public] = ["ours", "public"].map(|name| room.join(name));
+        let openssl = |args: &[&OsStr], input: &[u8]| {
+            answer(std::process::Command::new("openssl").args(args), input).expect("openssl")
+        };
+        let makes = ["genpkey", "-algorithm", "RSA", "-out"].map(OsStr::new);
+        openssl(&[&makes[..], &[ours.as_os_str()]].concat(), b"");
+        let shows = ["pkey", "-pubout", "-in"].map(OsStr::new);
+        let its = [ours.as_os_str(), OsStr::new("-out"), public.as_os_str()];
+        openssl(&[&shows[..], &its].concat(), b"");
         let out = std::process::Command::new(&exe)
             .env("CARRICK_PLANTED", PLANTED_STOP)
-            .args(&base_args)
+            .args(&base_args[2..])
+            .arg("--random-first")
+            .arg(&public)
             .output()
             .expect("spawn random-calls");
         let [stdout, stderr] = [&out.stdout, &out.stderr].map(|said| String::from_utf8_lossy(said));
-        let is_one = stdout.starts_with("the kernel stopped") && stdout.lines().count() == 1;
-        let tells = ["seed", "total=", "gives up", "MISMATCH", "panicked"]
-            .into_iter()
-            .find(|word| stderr.contains(word));
+        let lines: Vec<_> = stdout.lines().collect();
+        let is_one = matches!(lines[..], [line, stop] if line.starts_with(FIRST) && stop.starts_with("the kernel stopped"));
+        let base64 = lines.first().and_then(|line| line.strip_prefix(FIRST));
+        let secret = openssl(
+            &["base64", "-d", "-A"].map(OsStr::new),
+            base64.unwrap_or_default().as_bytes(),
+        );
+        let opens = ["pkeyutl", "-decrypt"].map(OsStr::new);
+        let with = [OsStr::new("-inkey"), ours.as_os_str()];
+        let first = openssl(
+            &[&opens[..], &with, &PADDING.map(OsStr::new)].concat(),
+            &secret,
+        );
+        let first: u64 = String::from_utf8(first)
+            .ok()
+            .and_then(|first| first.parse().ok())
+            .expect("the first number");
+        let words = ["seed", "total=", "gives up", "MISMATCH", "panicked"];
+        // Any number that it may have come to would say as much.
+        let numbers = (0..PLANTED_BUDGET).flat_map(|nth| {
+            let number = first.wrapping_add(nth);
+            [
+                number.to_string(),
+                format!("{number:x}"),
+                format!("{number:X}"),
+            ]
+        });
+        let tells = (words.into_iter().map(str::to_owned))
+            .chain(numbers)
+            .find(|word| stderr.contains(word) || stdout.contains(word));
         if out.status.success() || !is_one || tells.is_some() {
             eprintln!(
-                "FAIL: {PLANTED_STOP} should end in one line (status={:?}, beside it: {tells:?}):\n{stdout}\n{stderr}",
+                "FAIL: {PLANTED_STOP} should end in two lines (status={:?}, beside it: {tells:?}):\n{stdout}\n{stderr}",
                 out.status
             );
             return ExitCode::FAILURE;
@@ -171,6 +223,19 @@ fn main() -> std::process::ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Before all else, so the line is there whatever happens. Nothing runs without it.
+    if let Some(key) = key {
+        match first_number(key.as_ref()) {
+            Ok((first, line)) => {
+                println!("{line}");
+                start_seed = first;
+            }
+            Err(why) => {
+                eprintln!("the first number can't be encrypted, so nothing runs: {why}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let kernel =
         carrick_bare::build_kernel_as(carrick_bare::GUEST_PROFILE, "carrick-ladder", "kernel-test");
     let mut runner = match PlayRunner::new(kernel) {
@@ -193,13 +258,14 @@ fn main() -> std::process::ExitCode {
     let mut total_diffs = 0usize;
     let mut distinct = BTreeSet::new();
 
+    let mut log = Log::new(reader);
     let mut seed = start_seed;
     loop {
         if let Some(end) = deadline {
             if Instant::now() >= end {
                 break;
             }
-        } else if seed >= start_seed.saturating_add(count) {
+        } else if total >= count {
             break;
         }
         total += 1;
@@ -241,12 +307,12 @@ fn main() -> std::process::ExitCode {
                     if mismatch.is_a_stop() && reader == Reader::Anybody {
                         // Nothing after this line either: how many sequences there were would say which one it was.
                         let run = env::var("GITHUB_RUN_NUMBER").ok();
-                        print!("{}", log_of(&mismatch, reader, run.as_deref()));
+                        print!("{}", log.finds(&mismatch, run.as_deref()));
                         return ExitCode::FAILURE;
                     }
                     let key = (mismatch.diff_kind, mismatch.minimized.format_human());
                     if distinct.insert(key) {
-                        println!("{}", log_of(&mismatch, reader, None));
+                        print!("{}", log.finds(&mismatch, None));
                         if distinct.len() >= max_diffs {
                             break;
                         }
@@ -257,6 +323,7 @@ fn main() -> std::process::ExitCode {
         seed = seed.wrapping_add(1);
     }
 
+    print!("{}", log.ends());
     let linux_nondet = discarded_seeds.len() as u64;
     let stopped_early = rules.total_stopped_early();
     eprintln!(
