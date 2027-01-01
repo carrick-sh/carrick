@@ -1,14 +1,17 @@
 //! Renames on the fake CPU. The ladder's `moves_names` has what Linux says to each kind of name onto each other kind. Here is that nothing gets lost.
 extern crate std;
 
+use super::leads_to;
 use crate::{
     calls::{Texts, boot_on, call, no, runs_in},
     mounting::tests::{at, image, mounted},
     names::tests::{Row, each_says},
+    paths::tests::{Is, Tree, in_the_kernel, root_of},
 };
+use carrick_files::Name;
 use carrick_ladder::{alone::alone, hosted::stop};
 use carrick_linux_abi::{Errno, x86_64::*};
-use std::vec::Vec;
+use std::{string::String, vec::Vec};
 
 const O_CREAT: u32 = 0o100;
 const RDWR: u32 = 2;
@@ -19,8 +22,10 @@ fn only_what_fits_is_replaced() {
     alone("moves::tests::only_what_fits_is_replaced", || {
         let mut host = boot_on(1);
         let mut texts = Texts::default();
-        let [file, other, folder, full, in_it, slash] =
-            ["file", "other", "folder", "full", "full/in", "file/"].map(|path| texts.at(path));
+        let [file, other, folder, full, in_it, slash, full_slash] = [
+            "file", "other", "folder", "full", "full/in", "file/", "full/",
+        ]
+        .map(|path| texts.at(path));
         let makes = |path| call(SYS_OPEN, [path, O_CREAT | RDWR, 0o644]);
         let renames = |old, new| call(SYS_RENAME, [old, new]);
         let is_there = |path| call(SYS_ACCESS, [path, 0]);
@@ -45,6 +50,11 @@ fn only_what_fits_is_replaced() {
                 renames(in_it, full),
                 no(Errno::ENOTEMPTY),
             ),
+            (
+                "the same and a slash",
+                renames(in_it, full_slash),
+                no(Errno::ENOTEMPTY),
+            ),
             ("the file is there", is_there(file), 0),
             ("the folder is there", is_there(folder), 0),
             ("a file onto another", renames(file, other), 0),
@@ -54,6 +64,33 @@ fn only_what_fits_is_replaced() {
         ];
         each_says(&mut host, (image(), 1), &rows, &texts);
         stop(host)
+    })
+}
+/// One step for each folder, up to the one that has the name or to the root. A kill is heard there too.
+#[test]
+fn a_long_way_up_gives_way() {
+    const DEEP: usize = 300;
+    let path = |depth| ["d"; DEEP][..depth].join("/");
+    let tree: Tree = (1..=DEEP)
+        .map(path)
+        .chain([String::from("other")])
+        .map(|path| (path, Is::Folder))
+        .collect();
+    in_the_kernel("moves::tests::a_long_way_up_gives_way", |by| {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let below = by.below(&mounts, &root, &path(DEEP));
+        for (name, leads, steps) in [
+            ("d", true, DEEP - 1),
+            ("other", false, DEEP),
+            ("none", false, 0),
+        ] {
+            by.steps = 0;
+            let name = Name::new(name.as_bytes()).expect("a name");
+            let is = leads_to(by, &mounts, (&root, name), &below);
+            assert_eq!(is.expect("a way"), leads, "{name:?}");
+            assert_eq!(by.steps, steps, "how often it may give way")
+        }
     })
 }
 /// Two names of one file both stay, and that is no mistake.

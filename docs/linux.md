@@ -124,7 +124,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`renameat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `moves_names`)*.
 
-- **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL, as where a file system can't.
+- **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL. Linux's tmpfs can do both, and a tree in memory can't yet (#5826).
 
 - **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
 

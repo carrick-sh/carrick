@@ -6,13 +6,14 @@
 use crate::{
     Text, arguments,
     linux::{Early, LinuxThread},
-    load::Steps,
+    load::{Loader, Steps},
     names::{is_there, may_change, written_at},
-    node::{NodeStays, Place},
-    paths::{LastName, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end},
+    node::{Mounts, NodeStays, Place},
+    paths::{LastName, ToAName, WalkEnd, Wants, Who, find_name, may, no_name, path_of, walk_end},
 };
 use carrick_files::{
-    ChangeEnd, IfThere, Kind, Name, NewTimes, Refused, SeenMove, SeenThere, Stamps, Writable,
+    ChangeEnd, FileEnd, IfThere, Kind, Name, NewTimes, Refused, SeenMove, SeenThere, Stamps,
+    Writable,
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, MayReplace, RelativeTo, Wanted};
@@ -235,7 +236,8 @@ fn may_move(seen: SeenMove<'_>, asked: Asked) -> Result<(), No> {
 /// Nothing has changed, and this is what the program hears. Twice Linux knows better than the tree and the look, and only the answer is another one:
 ///
 /// - A folder into itself, where the name is taken, and nothing may be replaced: that it's taken comes first.
-/// - A file onto a folder that it's in, however far below: that one isn't empty, and that comes before its kind.
+/// - A file onto a folder that it's in, however far below: that one isn't empty, and that comes before its kind and before a slash behind it *(7.0. In
+///   6.12 the slash comes first: `moves_names`)*.
 ///
 /// Both are looked up after the hold. So somebody may have changed something meanwhile, and then it's the other no.
 #[inline(never)]
@@ -259,38 +261,55 @@ fn why_not<S: Sys>(
         (stays, Some(No::Way(why))) => stays.into_early(Some(why)),
         (stays, Some(No::Need) | None) => stays.into_early(None),
     };
-    if matches!(why, Early::Refused(Errno::EISDIR)) && is_above(cx, me, (to, new), from)? {
+    if matches!(why, Early::Refused(Errno::EISDIR | Errno::ENOTDIR))
+        && is_above(cx, me, (to, new), from)?
+    {
         return Err(Errno::ENOTEMPTY.into());
     }
     Err(why)
 }
-/// Whether `below` is in what has this name, or in a folder of that, and so on.
 #[inline(never)]
 fn is_above<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (folder, name): (&Place<S>, Name<'_>),
-    below: &Place<S>,
+    to: (&Place<S>, Name<'_>),
+    from: &Place<S>,
 ) -> Result<bool, Early> {
     let mounts = me.process.paths.mounts(&mut cx.at);
-    let by = &mut Steps::new(cx, me);
-    let found = (|| {
-        let Some(top) = mounts.lookup_by(by, folder, name)? else {
+    let found = leads_to(&mut Steps::new(cx, me), &mounts, to, from);
+    found.map_err(|why| walk_end(cx, me, why))
+}
+/// Whether `below` is in what has this name, or in a folder of that, and so on. It's a way like any other: it gives way now and then, and a kill ends it.
+///
+/// **A folder on the way that somebody has removed meanwhile is in nothing any more.** That's no mistake of its own, so it's a no.
+fn leads_to<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    (folder, name): (&Place<S>, Name<'_>),
+    below: &Place<S>,
+) -> Result<bool, WalkEnd> {
+    let or_gone = |why| {
+        if matches!(why, FileEnd::Gone) {
+            Ok(None)
+        } else {
+            Err(why)
+        }
+    };
+    let Some(top) = mounts.lookup_by(by, folder, name).or_else(or_gone)? else {
+        return Ok(false);
+    };
+    let mut here = below.clone();
+    while !here.same(&top) {
+        let above = mounts.parent_by(by, &here).map(Some).or_else(or_gone)?;
+        let Some(above) = above.filter(|above| !above.same(&here)) else {
             return Ok(false);
         };
-        let mut here = below.clone();
-        loop {
-            if here.same(&top) {
-                return Ok(true);
-            }
-            let above = mounts.parent_by(by, &here)?;
-            if above.same(&here) {
-                return Ok(false);
-            }
-            here = above
+        here = above;
+        if !wrong!(TheWayUpIsOneStretch) {
+            by.step()?
         }
-    })();
-    found.map_err(|why: carrick_files::FileEnd| walk_end(cx, me, why.into()))
+    }
+    Ok(true)
 }
 /// In a tree whose names nobody gives, such as `/proc`: ENOENT for what isn't there on either side, and EPERM if both are.
 #[inline(never)]
