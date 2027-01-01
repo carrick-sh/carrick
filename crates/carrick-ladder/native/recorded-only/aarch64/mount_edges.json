@@ -1,0 +1,36 @@
+{
+  "program": "mount_edges",
+  "arch": "aarch64",
+  "program_sha256": "4d0e01674607f7a2f87cfab8ff4af08c9057c587d74fc547823b6331e1596fff",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1366,
+  "stdout_sha256": "7eb65ea23ea8e36b92b1fea8288933f5da71e64775ab9c2c897a28e2f9058aad",
+  "stdout": "two trees in memory, one in the other:\n  the folder between them is on the first 1\n  the second is another 0\n  its root may do 1023\nthe second tree's own name:\n  rmdir -16\n  unlink -21\n  mkdir -17\n  open to make it -21\n  open to make it, and only if it's free -17\n  another name beside it -16\n  its own name 0\n  a name in the first tree's root -16\n  a name on a third file system -18\n  a folder gets the name -16\n  a file gets it -21\n  what isn't there gets it -2\n  a folder gets it, if it's free -17\n  a second name for a file -17\nfrom one tree into the other:\n  a file -18\n  a folder -18\n  what isn't there -18\n  onto what is there, if it's free -18\n  into a folder that isn't there -2\n  to a dot -18\n  a second name -18\n  for what isn't there -2\n  the folder that has the second tree, into that -18\n  through the second tree and out again 0\n  the file is there 1\nthe folder that it is in:\n  rmdir -39\n  somebody is in /a/in/b\n  it gets another name 0\n  and now in /a/out/b\n  what was inside is there 1\n  and not at the old name -2\n  one up is the folder's file 1\n  rmdir of the second tree by its new name -16\nthe first tree and the root:\n  the tree \n    rmdir -30\n    unlink -30\n    another name on its own file system -30\n    a name in the tree -18\n  the root \n    rmdir -16\n    unlink -21\n    another name on its own file system -16\n    a name in the tree -18\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d2f0c39721a5df1b05d3ec210f0aa311f426e4d8a04d1d2356a1bbe85edeb96a",
+    "noticed": [
+      17,
+      34,
+      35,
+      37,
+      49,
+      56,
+      57,
+      64,
+      79,
+      276
+    ],
+    "unnoticed": []
+  }
+}
