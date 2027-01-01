@@ -1,7 +1,7 @@
 {
   "program": "fifonode",
   "arch": "aarch64",
-  "program_sha256": "b77642b87f2818501ecde65db9cdb44f0b39804ac48d292a2cd947086bee2c22",
+  "program_sha256": "45747db27f207f9e5e3d121dd3bbda7838a1980da452df9719e197a09374580b",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b79b2b285feff67160f340c8284cd5e13d400f9a70a2e8f9951c7ab76e1adc05",
+    "by_sha256": "2b5e84a38531bdede715431616e40a66947123217b3629236eca05ee6cc9a603",
     "noticed": [
       29,
       33,

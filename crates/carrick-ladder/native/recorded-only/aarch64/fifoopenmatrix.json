@@ -1,7 +1,7 @@
 {
   "program": "fifoopenmatrix",
   "arch": "aarch64",
-  "program_sha256": "ae792b82b298626ded25c3104e843d8635e56ed18035e9e4e6aaca307c45c124",
+  "program_sha256": "ddaf9bf1f9bdb9db529f91ed413539e91f4338df320738992cf5f0a63ae07e5b",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "be16aefea26345cc2ce718b5aa44e67351f641e2584f01b354ba7cee3e805d30",
+    "by_sha256": "26deb977575234ba717139d3cc4a66d26b1ec3db30749ae409eac7ad25c1f99d",
     "noticed": [
       25,
       33,
