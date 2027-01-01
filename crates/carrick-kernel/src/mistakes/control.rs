@@ -16,6 +16,9 @@ carrick_wire::mistakes! {
     /// A command names something that its verb has no use for, and the kernel doesn't look at it.
     SaysTooMuchAndPasses => ["carrick-ladder a_command_that_says_too_much_stops_the_kernel"
         says "passes, and should stop"];
+    /// A launch says something in the word that nobody uses yet, and the kernel doesn't look at it. Whoever uses that word one day can't rely on it then.
+    TheSpareWordPasses => ["carrick-ladder a_launch_with_a_spare_word_stops_the_kernel"
+        says "passes, and should stop"];
     /// Standard output and error are the same, and the host is asked to open them twice.
     SameOfferOpensTwice => ["carrick-ladder the_same_offer_twice_is_one_stream" says "which nobody offers"];
     /// A launch fails, and the control thread waits until the host has opened its streams.

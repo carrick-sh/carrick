@@ -1209,6 +1209,21 @@ fn a_command_that_says_too_much_stops_the_kernel() {
     let name = "a_command_that_says_too_much_stops_the_kernel";
     stops(name, SENSELESS, || senseless(&short(Verb::Stop, 1), &[]))
 }
+/// Nobody uses this word yet, so it's 0, also in a launch.
+#[test]
+fn a_launch_with_a_spare_word_stops_the_kernel() {
+    let name = "a_launch_with_a_spare_word_stops_the_kernel";
+    stops(name, SENSELESS, || {
+        let code = code(&[LEAVE]);
+        let command = Command {
+            personality: TOY,
+            payload: code.len() as u32,
+            _spare: 1,
+            ..short(Verb::Launch, 1)
+        };
+        senseless(&command, &code)
+    })
+}
 /// Two programs wait for the host at once, and then both end. There is one slot to say so, and the host doesn't
 /// answer the first report until the kernel has nothing else to do.
 #[test]

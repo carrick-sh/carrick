@@ -136,6 +136,7 @@ fn read<S: Sys>(
         len == (size_of::<Command>() + payload.len()) as u64 || wrong!(AnotherLengthPasses),
         SENSELESS,
     );
+    check(command._spare == 0 || wrong!(TheSpareWordPasses), SENSELESS);
     // Each says only what it needs.
     let job = match verb {
         Verb::Launch => return (verb, command, Bytes::copy(at, &payload)),
