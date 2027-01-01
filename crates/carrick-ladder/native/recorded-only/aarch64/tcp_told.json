@@ -1,0 +1,48 @@
+{
+  "program": "tcp_told",
+  "arch": "aarch64",
+  "program_sha256": "d7ede89741ee537e6fd023e53d82bc2729ab6d1910089e1f10e333ca93025e75",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 6176,
+  "stdout_sha256": "b21be51b046ce0d81f6757c66a9f01fb8f548f3bc8d718245058c50ea79c406b",
+  "stdout": "refused, and it reads first:\n  connect -115\n  poll 8221\n    read -111\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\nrefused, and it writes first:\n  connect -115\n  poll 8221\n    write -111\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    SO_ERROR 0\n      poll 8213\nrefused, and it asks for its peer:\n  connect -115\n  poll 8221\n    its peer -107\n      poll 8221\n    SO_ERROR 111\n      poll 8213\n    its peer -107\n      poll 8213\nrefused, and it ends its sending:\n  connect -115\n  poll 8221\n    shutdown for writing -107\n      poll 8221\n    SO_ERROR 111\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    write -32\n      poll 8213\nrefused, and it ends its reading:\n  connect -115\n  poll 8221\n    shutdown for reading -107\n      poll 8221\n    SO_ERROR 111\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n    read 0\n      poll 8213\nrefused, it asks, and connects:\n  connect -115\n  poll 8221\n    SO_ERROR 111\n      poll 8213\n    connect -103\n      poll 20\n    connect -115\n      poll 4\nrefused, it reads, and connects:\n  connect -115\n  poll 8221\n    read -111\n      poll 8213\n    connect -103\n      poll 20\n    connect -115\n      poll 4\nrefused, it asks, and listens:\n  connect -115\n  poll 8221\n    SO_ERROR 111\n      poll 8213\n    listen -22\n      poll 8213\nrefused, it asks, and binds:\n  connect -115\n  poll 8221\n    SO_ERROR 111\n      poll 8213\n    bind 0\n      poll 8213\n    listen -22\n      poll 8213\nit still connects, and ends its reading:\n  connect -115\n  shutdown 0\n  poll 28\n  its port is the same 1\n  it has one 1\n    SO_ERROR 104\n      poll 20\n    read -107\n      poll 20\n    write -32\n      poll 20\n    connect -115\n      poll 4\n    connect 0\n      poll 4\nit still connects, and ends its sending:\n  connect -115\n  shutdown 0\n  poll 28\n  its port is the same 1\n  it has one 1\n    SO_ERROR 104\n      poll 20\n    read -107\n      poll 20\n    write -32\n      poll 20\n    connect -115\n      poll 4\n    connect 0\n      poll 4\nit still connects, and ends both:\n  connect -115\n  shutdown 0\n  poll 28\n  its port is the same 1\n  it has one 1\n    SO_ERROR 104\n      poll 20\n    read -107\n      poll 20\n    write -32\n      poll 20\n    connect -115\n      poll 4\n    connect 0\n      poll 4\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    connect -115\n      poll 4\n    connect 0\n      poll 4\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    read -104\n      poll 20\n    connect -115\n      poll 4\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    write -104\n      poll 20\n    connect -115\n      poll 4\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    just read -104\n      poll 20\n    SO_ERROR 0\n      poll 20\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    shutdown for reading -107\n      poll 8221\n    SO_ERROR 104\n      poll 8213\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    its peer -107\n      poll 28\n    SO_ERROR 104\n      poll 20\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    listen 0\n      poll 0\n    SO_ERROR 104\n      poll 0\nit has connected no longer since a shutdown:\n  connect -115\n  shutdown 0\n    bind 0\n      poll 28\n    SO_ERROR 104\n      poll 20\nan end asks for its peer:\n    shutdown for writing 0\n      poll 5\n    its peer 0\n      poll 5\n    its peer 0\n      poll 8197\n    shutdown for reading 0\n      poll 8197\n    its peer 0\n      poll 8197\n  and after both have ended their sending:\n    its peer -107\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    connect -106\n      poll 8213\n    it has its address 1\n    its peer -107\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    connect -106\n      poll 8213\n    it has its address 1\n    just read 3\n      poll 8213\n    just read 0\n      poll 8213\nbroken off:\n  poll 8221\n    shutdown for writing -107\n      poll 8221\n    SO_ERROR 104\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    shutdown for reading -107\n      poll 8221\n    read -104\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n  poll 8221\n    SO_ERROR 104\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    its peer -107\n      poll 8213\n  poll 8221\n    its peer -107\n      poll 8221\n    just read -104\n      poll 8213\n    its peer -107\n      poll 8213\n    connect -106\n      poll 8213\nended, and then broken:\n  poll 8221\n    shutdown for writing -107\n      poll 8221\n    SO_ERROR 32\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    shutdown for reading -107\n      poll 8221\n    read 0\n      poll 8221\n    SO_ERROR 32\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n  poll 8221\n    SO_ERROR 32\n      poll 8213\n    shutdown for reading -107\n      poll 8213\n    shutdown for writing -107\n      poll 8213\n    its peer -107\n      poll 8213\n  poll 8221\n    its peer -107\n      poll 8221\n    just read 0\n      poll 8221\n    its peer -107\n      poll 8221\n    connect -106\n      poll 8221\nit has ended its reading, and then the other one breaks off:\n  poll 8221\n    read -104\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    SO_ERROR 104\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    write -104\n      poll 8213\n    read 0\n      poll 8213\na write without MSG_NOSIGNAL, and how its program ends:\n  to one that has broken off 0\n  to one that has broken off 13\n  to one that had ended before 13\n  to one that had ended before 13\n  from a new one 13\n  from a listener 13\n  after its own end 13\n  from one that was refused 0\n  from one that was refused 13\n  no bytes, after its own end 13\n  and what it answers -32\nit wants 8 bytes, and 3 have come:\n  without a wait 3\n  and then the end 3\n  once more 0\n  and then a break 3\n  poll 8221\n  once more -104\n  and again 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1105156a0b6c867efdc01991222b75d4d8a46ea1e7c267d1d8f57d3050678a0c",
+    "noticed": [
+      29,
+      57,
+      63,
+      64,
+      73,
+      122,
+      123,
+      168,
+      198,
+      200,
+      201,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210,
+      220,
+      242,
+      260
+    ],
+    "unnoticed": []
+  }
+}
