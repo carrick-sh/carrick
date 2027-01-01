@@ -76,4 +76,27 @@ carrick_wire::mistakes! {
     AFolderEndsInsideAnother => ["carrick-files trees::many::a_tree_ends_in_parts" says "how many folders go in one part"];
     /// No hash comes before the bytes of a name. So a look-up in a large folder compares twenty long names, or more.
     NamesAreOrderedByTheirBytes => ["carrick-ladder no_change_of_a_name_is_a_long_hold" says "too many steps in one hold: a folder"];
+    // From here on they are in the sketches of a container's root.
+    /// Two want to write to a file of the image. The second one waits until the first has copied it, and then copies it again.
+    WhoeverHasWaitedCopiesAgain => [
+        "carrick-files a_first_write::many::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::ships::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::many::a_cut_beside_a_first_write" says "one of the two is lost",
+        "carrick-files a_first_write::ships::a_cut_beside_a_first_write" says "one of the two is lost"];
+    /// The copy is there for all before its pages are.
+    ACopyIsPutInTooEarly => [
+        "carrick-files a_first_write::many::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet",
+        "carrick-files a_first_write::ships::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet"];
+    /// Whoever copies is killed, and the room for the copy never comes back.
+    AKilledCopyKeepsItsRoom => [
+        "carrick-files a_first_write::many::whoever_copies_is_killed" says "how much room there is",
+        "carrick-files a_first_write::ships::whoever_copies_is_killed" says "how much room there is"];
+    /// A copy takes no room.
+    ACopyIsntCounted => [
+        "carrick-files a_first_write::many::no_room_for_the_copy" says "there is no room",
+        "carrick-files a_first_write::ships::no_room_for_the_copy" says "there is no room"];
+    /// Nobody copies, and a write goes to the image.
+    AWriteGoesIntoTheImage => [
+        "carrick-files a_first_write::many::two_first_writers" says "the image has changed",
+        "carrick-files a_first_write::ships::two_first_writers" says "the image has changed"];
 }

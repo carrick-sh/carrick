@@ -4,6 +4,7 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | names of a tree in memory: a rename beside another one, a look, a list and a remove, before their code (#5439, plan 2) | `trees.rs`, and the sketch in `names.rs` |
+//! | a container's root, a tree in memory over an image, before its code (#5819, plan of 6.6): the first write to a file of the image | `a_first_write.rs` |
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 
@@ -15,5 +16,6 @@ macro_rules! wrong {
     };
 }
 
+mod a_first_write;
 mod names;
 mod trees;
