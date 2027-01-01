@@ -277,6 +277,14 @@ fn a_kill_ends_a_long_write() {
     passes("a_kill_ends_a_long_write", 1);
 }
 #[test]
+fn a_long_read_gives_way_and_ends() {
+    passes("a_long_read_gives_way_and_ends", 1);
+}
+#[test]
+fn a_cut_gives_room_back_last() {
+    passes("a_cut_gives_room_back_last", 1);
+}
+#[test]
 fn two_at_the_end_lose_nothing() {
     passes("two_at_the_end_lose_nothing", 1000);
 }

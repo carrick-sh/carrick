@@ -247,6 +247,8 @@ mod rows {
         where_a_file_ends: 5;
         bytes_come_before_the_length: 5;
         a_kill_ends_a_long_write: 1;
+        a_long_read_gives_way_and_ends: 1;
+        a_cut_gives_room_back_last: 1;
         two_at_the_end_lose_nothing: 200;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;

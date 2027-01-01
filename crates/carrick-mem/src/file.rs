@@ -106,10 +106,13 @@ impl<S: Sys> Takes<S> {
         one.0 = None;
         self.pages.0 = self.pages.0.saturating_add(1)
     }
+    /// The pages have left the file, and still have their frames. So their room stays taken until [those go](Gone::go).
     fn fewer(&mut self, gone: Pages) {
         let left = self.pages.0.checked_sub(gone.0);
         self.pages.0 = must(left, "a page goes that took no room");
-        self.room.gives(gone)
+        if wrong!(RoomGoesBeforeItsPages) {
+            self.room.gives(gone)
+        }
     }
 }
 impl<S: Sys> Drop for Takes<S> {
@@ -219,7 +222,7 @@ fn page_of(place: u64) -> (PageNr, usize) {
 }
 /// So many pages go in one hold of the lock.
 const IN_ONE_HOLD: usize = 64;
-/// After so many pages a long write gives way once.
+/// After so many pages a long read or write gives way once.
 const IN_ONE_STRETCH: usize = 64;
 
 pub(crate) struct Data<S: Sys> {
@@ -332,6 +335,7 @@ impl<S: Sys> Has<S> {
             }
             if some > Pages(0) {
                 self.fewer(some, some);
+                gone.room = some;
                 return some;
             }
         }
@@ -344,6 +348,7 @@ impl<S: Sys> Has<S> {
         let pages = Pages(pages.filter(|page| page.frame().is_some()).count());
         let frames = Pages(pages.0 + 1);
         self.fewer(pages, frames);
+        gone.room = pages;
         gone.list = Some(list);
         frames
     }
@@ -364,12 +369,20 @@ struct Gone<S: Sys> {
     list: Option<List<S>>,
     /// Or some.
     some: [PageSlot<S>; IN_ONE_HOLD],
+    /// So much room they still take.
+    room: Pages,
 }
 impl<S: Sys> Gone<S> {
-    fn go(&mut self) {
+    /// First the frames are on their way back, and then their room is free. Whoever takes that room and finds no frame waits for those, and hears
+    /// of no lack of memory. They are free at this CPU's next drain point, so for a moment files may have a little more than their share.
+    fn go(&mut self, room: &TreeRoom<S>) {
         self.list = None;
         for page in &mut self.some {
             *page = PageSlot::empty()
+        }
+        let took = mem::replace(&mut self.room, Pages(0));
+        if !wrong!(RoomGoesBeforeItsPages) {
+            room.gives(took)
         }
     }
 }
@@ -407,7 +420,7 @@ impl<S: Sys> Data<S> {
         wanted: usize,
         to: &mut NextPiece<'_, S>,
     ) -> Result<usize, AccessError> {
-        let mut done = 0;
+        let (mut done, mut pages) = (0, 0);
         while done < wanted {
             let Some(place) = from.checked_add(done as u64) else {
                 break;
@@ -433,7 +446,15 @@ impl<S: Sys> Data<S> {
                 None => Piece::Zeros(zeros(some)),
             };
             to(at, me, piece)?;
-            done += some
+            drop(page);
+            done += some;
+            pages += 1;
+            if me.word().alive().is_err() && !wrong!(ALongReadIsDeaf) {
+                break;
+            }
+            if pages % IN_ONE_STRETCH == 0 && !wrong!(ALongReadKeepsItsCpu) {
+                S::pauses(&mut at.lend())
+            }
         }
         Ok(done)
     }
@@ -580,11 +601,12 @@ impl<S: Sys> Data<S> {
             let mut gone = Gone {
                 list: None,
                 some: [const { PageSlot::empty() }; IN_ONE_HOLD],
+                room: Pages(0),
             };
             while !wrong!(ACutKeepsItsPages)
                 && self.has.with(at, |has, _| has.lets_go(first, &mut gone)) > Pages(0)
             {
-                gone.go();
+                gone.go(&self.room);
                 S::pauses(&mut at.lend())
             }
             Ok(())
@@ -628,7 +650,7 @@ impl<S: Sys> MemObject<S> {
     }
     /// Gives the bytes behind `from` to `to`, as many as are wanted or there are, and says how many. It takes no turn.
     ///
-    /// If `to` takes no more, whoever calls knows how much it had taken.
+    /// If `to` takes no more, whoever calls knows how much it had taken. A kill ends it between two pages, as it does a [write](MemObject::write).
     ///
     /// Bare: a place in the file, and counts of bytes.
     pub fn read(
@@ -659,7 +681,8 @@ impl<S: Sys> MemObject<S> {
     }
     /// Makes it so long, shorter or longer. What is new is zeros.
     ///
-    /// `look` is asked in the hold that changes the length, and may refuse.
+    /// `look` is asked in the hold that changes the length, and may refuse. A kill ends only the wait for the file's turn. Once the length has
+    /// changed the cut has happened, and the pages behind the end have to go, whoever is killed. It gives way between two blocks of them.
     ///
     /// Bare: a file's length in bytes.
     pub fn cut<R>(

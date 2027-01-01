@@ -12,7 +12,7 @@ use carrick_mem::{
     Source, Sys, Tally, TreeRoom, WriteAt, WriteEnd, Written,
 };
 use carrick_sync::{At, SizeL, Until};
-use carrick_wire::Racy;
+use carrick_wire::{Count, Racy};
 use core::{
     array,
     ptr::{from_ref, null_mut},
@@ -37,6 +37,8 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "where_a_file_ends" => alone(cx, where_a_file_ends),
         "bytes_come_before_the_length" => alone(cx, bytes_come_before_the_length),
         "a_kill_ends_a_long_write" => alone(cx, a_kill_ends_a_long_write),
+        "a_long_read_gives_way_and_ends" => alone(cx, a_long_read_gives_way_and_ends),
+        "a_cut_gives_room_back_last" => alone(cx, a_cut_gives_room_back_last),
         "two_at_the_end_lose_nothing" => two_at_the_end_lose_nothing(cx),
         _ => return false,
     }
@@ -460,6 +462,55 @@ fn a_kill_ends_a_long_write(cx: &mut Cx) {
     );
     assert_eq!(pages - AT, 0, "pages after a kill");
     assert_eq!(written.expect("some is in").count, AT * PAGE, "what is in")
+}
+
+/// A read of a large file gives way again and again, and a kill ends it between two pages. It says how much it has read.
+fn a_long_read_gives_way_and_ends(cx: &mut Cx) {
+    const AT: usize = 3;
+    /// It gives way after each 64, and behind the last of these too.
+    const PAGES: usize = 3 * 64;
+    let room = room(cx, None);
+    let file = file(cx, &room, None);
+    cut(cx, &file, (PAGES * PAGE) as u64);
+    let (mut pages, mut pauses) = (0, 0);
+    let mut one_more = || {
+        pauses += 1;
+        false
+    };
+    let all = OneEach::during_if(Place::Pauses, &mut one_more, || {
+        file.read(&mut cx.at, &cx.me, 0, PAGES * PAGE, &mut |_, _, _| Ok(()))
+    });
+    assert_eq!(all.expect("they are zeros"), PAGES * PAGE);
+    assert_eq!(pauses, 3, "how often it gives way");
+    let read = file.read(&mut cx.at, &cx.me, 0, PAGES * PAGE, &mut |at, me, _| {
+        pages += 1;
+        if pages == AT {
+            me.word().kill(at)
+        }
+        Ok(())
+    });
+    assert_eq!(pages - AT, 0, "pages read after a kill");
+    assert_eq!(read.expect("some were read"), AT * PAGE, "how much it read")
+}
+
+/// The pages of a cut keep their room until they are on their way back. Then whoever takes the room and finds no frame knows that some are coming.
+fn a_cut_gives_room_back_last(cx: &mut Cx) {
+    const PAGES: usize = 9;
+    let room = room(cx, None);
+    let file = file(cx, &room, None);
+    write(cx, &file, WriteAt::End, &[1; PAGES * PAGE]).expect("there is room");
+    let (mut least, mut went) = (usize::MAX, 0);
+    let mut goes = || {
+        least = least.min(room.taken().0);
+        went += 1;
+        false
+    };
+    // The first page stays, and so does the list. The others go one by one.
+    let back = Place::Counts(Count::FrameBack);
+    OneEach::during_if(back, &mut goes, || cut(cx, &file, PAGE as u64));
+    assert_eq!(went, PAGES - 1, "pages that go");
+    assert_eq!(least, PAGES, "room while the pages go");
+    assert_eq!(room.taken(), Pages(1), "room after the cut")
 }
 
 /// The first CPU writes at the end, and is in the middle of it. The second one wants to, and waits. So the end isn't yet where it will be. Both do
