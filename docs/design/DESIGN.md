@@ -1072,7 +1072,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* scheduler and lock; Linux threads; futexes and time.
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
-**Slice 5. Signals.** In work. `SLICE5.md` is its plan, and section 3.1 there says what `main` has of each piece.
+**Slice 5. Signals.** Done on 1 January 2027 (#5400). `SLICE5.md` is its plan, as it was while it was built.
 - *Built:* the rest of handlers and restart, handlers for a program's own mistakes, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
 - *Processes as descriptors come in one piece:* `pidfd_open`, `waitid` with one, `pidfd_send_signal` and `CLONE_PIDFD` in `clone` and `clone3`. Go tries `pidfd_open` first, and then the others *(Go 1.24's source, in the review of 4.10 on #5146)*. If only some of them were there, it would find a gap. `clone pidfd` and `clone3 pidfd` ask for them.
 - *Left over from slice 4* (#5247): `CLONE_FS` for a process, which `clone folder` asks for. `CLONE_PARENT`, `CLONE_FILES` and `CLONE_SIGHAND` come after it (#5694): `clone parent` and `clone shares` ask for them.
