@@ -1187,6 +1187,104 @@ fn a_walk_crosses_mounts() {
     })
 }
 
+/// Before the walk asks its trees for the time `after`, something else happens.
+struct Meanwhile<'x, 'a, 'b, 'c> {
+    by: &'x mut By<'a, 'b, 'c>,
+    after: usize,
+    does: &'x mut dyn FnMut(&mut At<'_, Top>, &Current<'_, Fake>),
+}
+impl Loader<Fake> for Meanwhile<'_, '_, '_, '_> {
+    fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, Fake>) -> R) -> R {
+        self.by.with(what)
+    }
+    fn file_wait<T>(
+        &mut self,
+        once: impl FnMut(&mut At<'_, Top>, &carrick_files::Asker<'_, Fake>, Until) -> Result<T, FileEnd>,
+    ) -> Result<T, FileEnd> {
+        if self.after == 0 {
+            (self.does)(self.by.at, self.by.me)
+        }
+        self.after = self.after.wrapping_sub(1);
+        self.by.file_wait(once)
+    }
+    fn step(&mut self) -> Result<(), Killed> {
+        self.by.step()
+    }
+}
+/// A program walks to a file of its container's root, or through a folder there, and somebody removes that between two steps: between any two. The walk finds
+/// what was there, or nothing, and never says that there is no such process.
+#[test]
+fn a_name_goes_while_somebody_walks() {
+    use carrick_files::{Asker, Layers, NewLayer, Stamps, TreeId};
+    use carrick_kernel::Secret;
+    use carrick_mem::Tally;
+    static LAYERS: Layers<Fake> = Layers::new();
+    let mut tree = Tree::new();
+    tree.insert("d".into(), Is::Folder);
+    tree.insert("d/file".into(), Is::File);
+    tree.insert("d/empty".into(), Is::Folder);
+    in_the_kernel("paths::tests::a_name_goes_while_somebody_walks", |by| {
+        let image = Image::of(image_of(&tree, |_| 0o755)).expect("room for a small file");
+        let image = carrick_files::Node::root_of(FakeCpu::image(image.file()));
+        let image = image.expect("a good image");
+        for (goes, path) in [
+            ("file", "/d/file"),
+            ("empty", "/d/empty"),
+            ("empty", "/d/empty/"),
+            ("empty", "/d/empty/."),
+            ("empty", "/d/empty/.."),
+            ("empty", "/d/empty/nobody"),
+        ] {
+            let mut ends = [0, 0];
+            for after in 0.. {
+                let new = NewLayer {
+                    id: TreeId::new(9600),
+                    by: Tally::new(by.at).expect("there is memory"),
+                    secret: Secret::new([1, 2]),
+                };
+                let root = LAYERS.over(by.at, &image, new);
+                let root = root.expect("nobody changes an image");
+                let (asker, d) = (Asker::nobody(by.me), Name::new(b"d").expect("a name"));
+                let folder = root.lookup(by.at, &asker, d, Until::default());
+                let folder = folder.expect("it isn't damaged").expect("it's there");
+                let root = crate::node::Node::from_raw(root);
+                let mounts = Mounts::new(root, Writable::Yes);
+                let root = mounts.root();
+                let from = Location {
+                    root: root.clone(),
+                    folder: root,
+                };
+                let path = &by.path(path);
+                let mut has_gone = false;
+                let does = &mut |at: &mut At<'_, Top>, me: &Current<'_, Fake>| {
+                    let what = (
+                        Some(Name::new(goes.as_bytes()).expect("a name")),
+                        Stamps::default(),
+                    );
+                    let (asker, until) = (&Asker::nobody(me), Until::default());
+                    let done = folder.remove(at, asker, what, until, &mut |_, _| Ok(()));
+                    done.expect("it's there, and empty");
+                    has_gone = true
+                };
+                let meanwhile = &mut Meanwhile { by, after, does };
+                let end = walk(meanwhile, &mounts, from, path, Last::Follow);
+                let found = match &end {
+                    Ok(found) => found.there.is_some(),
+                    Err(WalkEnd::Refused(Errno::ENOENT)) => false,
+                    Err(why) => panic!("it has gone, and the walk says {why:?}"),
+                };
+                drop((end, mounts, folder));
+                own_errands(&mut by.at.lend());
+                if !has_gone {
+                    break;
+                }
+                ends[usize::from(found)] += 1
+            }
+            assert!(ends[0] > 0, "{goes} never goes before the walk is there")
+        }
+    })
+}
+
 /// Condition (2) & (4) of #5439: a small made-up tree whose folder can go away.
 /// `paths::walk` asks `MadeUp::alive` in each folder it looks into (for `..`, `../other`,
 /// and missing names) and at the end (for `.`), returning `FileEnd::Gone` (`ESRCH`).

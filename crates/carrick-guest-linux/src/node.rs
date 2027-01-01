@@ -90,6 +90,10 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
+    /// Whether something there may go by itself, as what is told of a process.
+    pub(crate) fn may_go(&self) -> bool {
+        self.0.node().can().nodes == carrick_files::Lasts::MayGo
+    }
     /// Whether programs can make files there.
     pub(crate) fn makes_files(&self) -> bool {
         self.0.node().can().makes.files

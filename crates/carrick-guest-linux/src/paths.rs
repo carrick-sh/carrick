@@ -431,19 +431,38 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
     /// Goes all of it.
     #[inline(never)]
     fn ends(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
-        let there = match self.goes_on(by)? {
-            End::Here => {
-                (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
-                true
-            }
-            End::Nothing => false,
-        };
+        let there = self.arrives(by).map_err(|why| self.has_gone(why))?;
         Ok(Found {
             writable: self.mounts.writable(&self.here.place),
             makes_files: self.here.place.makes_files(),
             wants: self.wants,
             there: there.then_some(self.here),
         })
+    }
+    /// Whether the last name is there.
+    #[inline(never)]
+    fn arrives(&mut self, by: &mut impl Loader<S>) -> Result<bool, WalkEnd> {
+        Ok(match self.goes_on(by)? {
+            End::Here => {
+                (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
+                true
+            }
+            End::Nothing => false,
+        })
+    }
+    /// A walk finds a name, and somebody removes it before the next step. That is as if it had never been there: ENOENT. Only where things
+    /// [go by themselves](carrick_files::Lasts::MayGo), as what is told of a process, it's ESRCH.
+    ///
+    /// A mount's folder and the root of what is mounted stay. So what has gone is in the tree where the walk is.
+    fn has_gone(&self, why: WalkEnd) -> WalkEnd {
+        match why {
+            WalkEnd::File(FileEnd::Gone)
+                if !self.here.place.may_go() && !wrong!(ANameThatGoesIsAProcess) =>
+            {
+                Errno::ENOENT.into()
+            }
+            WalkEnd::File(_) | WalkEnd::Refused(_) | WalkEnd::Killed => why,
+        }
     }
     /// Only for a mistake: the root of all, out of the process's own.
     #[inline(never)]
