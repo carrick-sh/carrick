@@ -183,7 +183,7 @@ carrick_wire::mistakes! {
     /// A program that nobody has said anything about finds a Linux without `rseq`.
     RseqIsOffAtFirst => [
         "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "Rseq at first",
-        "carrick-ladder cases_that_run_already_n_z" says "rseq: not as on Linux"];
+        "carrick-ladder cases_that_run_already_n_r" says "rseq: not as on Linux"];
     /// A thread has a sequence and isn't in it, and is sent out of it all the same.
     SentBackOutsideIt => ["carrick-linux-abi a_thread_is_in_the_middle_or_not" says "at 0xfff, with 0x20 bytes from 0x1000 on"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
