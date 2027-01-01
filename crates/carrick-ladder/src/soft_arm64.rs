@@ -356,6 +356,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     },
     ladder("ask_linux"),
     ladder("bare"),
+    ladder("before_push"),
     ladder("container"),
     ladder("d_scripts"),
     ladder("fake_cpu"),

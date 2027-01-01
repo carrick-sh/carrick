@@ -1,0 +1,50 @@
+{
+  "program": "nativeprefixwrite",
+  "arch": "aarch64",
+  "program_sha256": "30e8fa76480f35aafdad33c70c5bde29cfaecd6cc4d1cb6fc5d7430c10ae60d7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 325,
+  "stdout_sha256": "7141ce193540c8d3419cfd2b0aec7c3300d55f6c8dfa5a9c49ec7b83def7d47d",
+  "stdout": "prefix_write_ret=16\nprefix_write_errno=0\nprefix_writev_ret=5\nprefix_writev_errno=0\nunreadable_write_ret=-1\nunreadable_write_errno=14\nuntouched_write_ret=4096\nuntouched_write_errno=0\nchild_exit=0\nchild_signal=none\nchild_timeout=false\nprefix_write_size=16\nprefix_writev_size=5\nunreadable_write_size=0\nuntouched_write_size=4096\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "301b1ece4b9f1fc0ff24a01d89a533429d7dc9c3953b43e8c88c96650d3eb644",
+    "noticed": [
+      25,
+      34,
+      35,
+      56,
+      57,
+      61,
+      64,
+      66,
+      73,
+      79,
+      80,
+      134,
+      172,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      103,
+      132,
+      135,
+      214
+    ]
+  }
+}

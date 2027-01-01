@@ -225,10 +225,9 @@ mod machine {
                 .iter()
                 .map(|seed| List::new(*seed, plays.table()))
                 .collect();
-            // It's said at the end. If a list stops the kernel, nobody can tell from this which one it was.
+            // It's said at the end, and nothing is counted on the way. If a list stops the kernel, nobody can tell from this which one it was.
             let mut did = Vec::new();
             for list in &lists {
-                carrick_bare::step();
                 match plays.play(list) {
                     Ok(played @ Played::Whole(_)) => {
                         let mut tally = Tally::default();
