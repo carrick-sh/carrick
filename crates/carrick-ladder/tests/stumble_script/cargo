@@ -1,0 +1,72 @@
+#!/bin/sh
+# Stands in for Cargo in `tests/stumble_script.rs`, so no machine starts here.
+case "${RUSTFLAGS-}" in
+*"--cfg carrick_planted"*) ;;
+*) echo "missing --cfg carrick_planted in RUSTFLAGS" >&2; exit 9 ;;
+esac
+[ -n "${CARGO_TARGET_DIR-}" ] || { echo "missing CARGO_TARGET_DIR" >&2; exit 9; }
+
+case "$*" in
+"test --locked -p carrick-ladder --test stumble --no-run")
+    echo "build" >>"$ROOM/calls"
+    exit 0
+    ;;
+"test --locked -p carrick-ladder --test stumble -- --exact --test-threads=1 --nocapture memory_may_run_out_anywhere every_wait_may_take_a_while")
+    ;;
+*)
+    echo "nobody expects: cargo $*" >&2
+    exit 9
+    ;;
+esac
+
+[ "${CARRICK_ALONE-}" = 1 ] || { echo "CARRICK_ALONE must be 1"; exit 101; }
+echo "$CARRICK_CASE" >>"$ROOM/calls"
+
+if [ -e "$ROOM/drop_after_first" ]; then
+    echo 19922944 >"$ROOM/avail_kib"
+fi
+
+case "$CARRICK_CASE" in
+good)
+    echo "good on 1 CPUs: 10 places of 5 kinds, {Queued: 10}, 10ms"
+    echo "left out: 0 of 10 places of good, and 0 of 5 kinds, with a wait that takes a while on 1 CPUs"
+    echo "good on 2 CPUs: 10 places of 5 kinds, {Queued: 9, Missed: 1}, 12ms"
+    echo "left out: 1 of 10 places of good, and 0 of 5 kinds, with a wait that takes a while on 2 CPUs"
+    echo "on 1 CPUs 0 of 10 runs never got to their place"
+    echo "on 2 CPUs 1 of 10 runs never got to their place"
+    echo "good on 1 CPUs: 8 places of 6 kinds, {Refused: 8}, 9ms"
+    echo "left out: 0 of 8 places of good, and 0 of 6 kinds, without memory on 1 CPUs"
+    echo "good on 2 CPUs: 8 places of 6 kinds, {Refused: 8}, 11ms"
+    echo "left out: 0 of 8 places of good, and 0 of 6 kinds, without memory on 2 CPUs"
+    echo "on 1 CPUs 0 of 8 runs never got to their place"
+    echo "on 2 CPUs 0 of 8 runs never got to their place"
+    echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured"
+    exit 0
+    ;;
+other)
+    echo "other on 1 CPUs: 5 places of 3 kinds, {Queued: 5}, 5ms"
+    echo "on 1 CPUs 0 of 5 runs never got to their place"
+    echo "on 2 CPUs 0 of 5 runs never got to their place"
+    echo "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured"
+    exit 0
+    ;;
+broken)
+    echo "broken on 2 CPUs: 10 places of 5 kinds, {Refused: 9}, 120s"
+    echo "on 2 CPUs 0 of 10 runs never got to their place"
+    echo "broken at Futex: it still ran after 120s"
+    echo "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured"
+    exit 101
+    ;;
+nothing)
+    echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured"
+    exit 0
+    ;;
+nobody)
+    echo 'CARRICK_CASE is Some("nobody"), and this test has no such case'
+    exit 101
+    ;;
+*)
+    echo "unknown stand-in case: $CARRICK_CASE" >&2
+    exit 9
+    ;;
+esac

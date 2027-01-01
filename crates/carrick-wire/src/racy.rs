@@ -4,7 +4,12 @@
     clippy::arithmetic_side_effects,
     reason = "this is where bytes are copied by hand, so that nobody else has to"
 )]
-use crate::{Record, bytes::filled, bytes_of, check, must};
+use crate::{
+    Record,
+    bytes::filled,
+    bytes_of,
+    reason::{Reason, because, check, law, must},
+};
 use core::{
     cell::Cell,
     marker::PhantomData,
@@ -33,7 +38,11 @@ pub struct Racy<'a> {
     life: PhantomData<&'a Cell<u8>>,
 }
 
-const LENGTHS: &str = "a copy from one length to another";
+const LENGTHS: Reason = law(
+    "a copy from one length to another",
+    "whoever copies cuts both sides to one length first, or makes the one as long as the other",
+    "carrick_mem::ACopyTakesLessOfThePage",
+);
 
 impl<'a> Racy<'a> {
     /// # Safety
@@ -145,7 +154,13 @@ impl<'a> Racy<'a> {
         Some(unsafe { there.as_ref() })
     }
     fn byte(&self, at: usize) -> &'a AtomicU8 {
-        must(self.view(at), "a byte lies outside the memory it is in")
+        must(
+            self.view(at),
+            because(
+                "a byte lies outside the memory it is in",
+                "each loop that asks for one ends at the length, or at another that is checked to be the same, and a byte is always aligned",
+            ),
+        )
     }
 }
 
@@ -199,7 +214,7 @@ macro_rules! atomics {
                 ),)*
             };
             let _whole = $crate::for_atomics::ManuallyDrop::new(all);
-            $crate::check(
+            $crate::builds_if(
                 $crate::for_atomics::size_of::<$name>() == end,
                 "a gap after the last field"
             );
@@ -215,7 +230,7 @@ pub mod for_atomics {
 
     /// A field that begins at `at`, which must be where the one before it ended.
     pub const fn field<T: super::Atomics>(at: usize, end: &mut usize) -> T {
-        super::check(at == *end, "a gap before this field");
+        crate::builds_if(at == *end, "a gap before this field");
         // Both lie in one struct, so it can't wrap.
         *end = end.wrapping_add(size_of::<T>());
         // SAFETY: whatever bytes the other side writes are a value, and so are zeros.

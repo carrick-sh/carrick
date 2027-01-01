@@ -1,0 +1,44 @@
+{
+  "program": "tcp_backlog",
+  "arch": "aarch64",
+  "program_sha256": "2435fa7edf2cbabb14b6648a4480d4b54f07a677a53c652d453e472feeb7a405",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1959,
+  "stdout_sha256": "d51a64fa10877491deee58284a107de7b04696069eb6884488b0a7e6a555ec0c",
+  "stdout": "a queue of this length, and one more than fits:\n  0\n    poll at one that is in 4\n    at the one more 0\n    its connect again -114\n    its error 0\n    it writes -11\n    it reads -11\n    poll at the listener 1\n    after an accept it's connected:\n    poll 4\n    so many more were accepted 1\n    poll at the listener 0\n  1\n    poll at one that is in 4\n    at the one more 0\n    its connect again -114\n    its error 0\n    it writes -11\n    it reads -11\n    poll at the listener 1\n    after an accept it's connected:\n    poll 4\n    so many more were accepted 2\n    poll at the listener 0\n  4\n    poll at one that is in 4\n    at the one more 0\n    its connect again -114\n    its error 0\n    it writes -11\n    it reads -11\n    poll at the listener 1\n    after an accept it's connected:\n    poll 4\n    so many more were accepted 5\n    poll at the listener 0\nthe queue gets longer, and nobody accepts:\n  at the one more 0\n  listen 0\n  and then 4\nthe listener closes:\n  one that is in has sent 5\n  one that was in:\n    poll 8221\n    read -104\n    again 0\n  the one more:\n    poll 8221\n    its error 111\n    poll 8213\n    read 0\n    write -32\nthe listener ends its reading:\n  one that is in has sent 5\n  shutdown 0\n  one that was in:\n    poll 8221\n    read -104\n    again 0\n  the one more:\n    poll 8221\n    its error 111\n    poll 8213\n    read 0\n    write -32\n  accept -22\nwhat a client does before the accept:\n  it sends:\n    write 5\n    read 5\n  it sends and closes:\n    write 5\n    poll 8197\n    read 5\n    again 0\n  it sends and breaks off:\n    write 5\n    poll 8221\n    read 5\n    again -104\n    and again 0\nwho can't accept or listen:\n  a new socket accepts -22\n  it listens without an address 0\n  and has a port then 1\n  nobody is there -11\n  a flag that there isn't -22\n  a length of -1, and so many get in 3\n  a client accepts -22\n  a client listens -22\n  a server listens -22\n  a pipe accepts -88\n  a pipe listens -88\n  nothing accepts -9\n  nothing listens -9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2ff61b140b149aabc8ab63a8525b3336b6af17ddcd0519a86418641a00bd030d",
+    "noticed": [
+      57,
+      59,
+      64,
+      73,
+      122,
+      123,
+      168,
+      198,
+      200,
+      201,
+      203,
+      204,
+      206,
+      207,
+      208,
+      209,
+      210,
+      242
+    ],
+    "unnoticed": []
+  }
+}

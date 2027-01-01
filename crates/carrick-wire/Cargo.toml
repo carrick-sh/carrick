@@ -8,6 +8,8 @@ publish.workspace = true
 
 [package.metadata.carrick]
 linted = ["host", "embedder", "guest"]
+# Every stop says why no program gets there: `carrick_wire::reason`.
+gives_reasons = true
 
 [lints]
 workspace = true

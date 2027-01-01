@@ -1,6 +1,8 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_files::{Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, TreeSize};
+use carrick_files::{
+    Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, Times, TreeSize,
+};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Refuse, Setup},
@@ -25,6 +27,19 @@ use std::{
     os::unix::fs::FileExt,
     process,
 };
+
+/// As in `carrick_wire`, but the mistakes are in the list of `carrick-files`.
+macro_rules! wrong {
+    ($name:ident) => {
+        carrick_wire::planted()
+            == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
+    };
+}
+
+#[path = "files/memory.rs"]
+mod memory;
+#[path = "files/shelf.rs"]
+mod shelf;
 
 type Node = carrick_files::Node<Fake>;
 /// A thread of the kernel.
@@ -653,9 +668,9 @@ fn list_goes_on_where_it_was() {
             }
             assert!(parts == all, "{some} at a time, it went on somewhere else");
         }
-        for behind in [51, u64::from(u32::MAX), 1 << 32, u64::MAX] {
-            let (none, mark) = cx.list(&folder, Mark(behind), 9).expect("the end");
-            assert_eq!((none.len(), mark), (0, Mark(behind)));
+        for behind in [51, u64::from(u32::MAX), 1 << 32, Mark::LAST.get()] {
+            let (none, mark) = cx.list(&folder, Mark::at(behind), 9).expect("the end");
+            assert_eq!((none.len(), mark), (0, Mark::at(behind)));
         }
     })
 }
@@ -741,9 +756,6 @@ fn a_read_ends_with_the_file() {
                         continue;
                     }
                     let should = &rest[..len.min(rest.len())];
-                    let looked = cx.look_at(&file, from, len).expect("it isn't damaged");
-                    assert_eq!(looked, should, "{len} bytes of {size}, from {from} on");
-
                     let mut empty = vec![0; ROOM];
                     let mut all = Transfer::new(&space, range(TO, ROOM));
                     let wiped = all.put(cx.at, cx.me, &Racy::of(&mut empty));
@@ -766,6 +778,9 @@ fn a_read_ends_with_the_file() {
                     let (its, others) = there.split_at(got);
                     assert_eq!(its, should, "{len} bytes of {size}, from {from} on");
                     assert!(others == &[0; ROOM][got..], "it wrote behind them");
+                    // The kernel's own look goes the same way.
+                    let looked = cx.look_at(&file, from, len).expect("it isn't damaged");
+                    assert_eq!(looked, should, "{len} bytes of {size}, from {from} on");
                 }
             }
         }
@@ -906,7 +921,7 @@ fn attr_says_what_was_packed() {
                 kind,
                 size,
                 links,
-                modified: WallTime(modified),
+                times: Times::all(WallTime(modified)),
                 runnable,
                 owner: OwnerBytes::of(&owner),
             };
@@ -948,13 +963,21 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
         }
         let bytes = image.file().metadata().expect("its length").len();
         let files = all.len() as u64;
-        let want = TreeSize { bytes, files };
+        let want = TreeSize {
+            bytes,
+            files,
+            free: 0,
+        };
         for path in ["", "folder", "folder/program", "link", "null"] {
             let there = match path {
                 "" => root.clone(),
                 _ => cx.go(&root, path),
             };
-            let size = there.whole_tree(cx.at, cx.me, Until::default());
+            let size = there.whole_tree(
+                cx.at,
+                &carrick_files::Asker::nobody(cx.me),
+                Until::default(),
+            );
             assert_eq!(
                 size.expect("it's whole"),
                 want,
@@ -1010,13 +1033,112 @@ fn without_memory_nothing_is_damaged() {
     })
 }
 
+/// One function of the half that writes, on an image: it's read-only, or the wait before that has ended.
+#[cfg(carrick_planted)]
+fn writes(
+    at: &mut At<'_, Top>,
+    by: &carrick_files::Asker<'_, Fake>,
+    space: &Space<Fake>,
+    (dir, file): (&Node, &Node),
+    op: carrick_files::later::Op,
+) -> Result<(), FileEnd> {
+    use carrick_files::{
+        ChangeEnd, IfThere, Keeps, MayGetAName, New, NewKind, NewNameless, NewTimes, Seen, SeenCut,
+        SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
+    };
+    let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
+    let (stamps, times) = (Stamps::default(), NewTimes::default());
+    let look = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody looks at an image");
+    let look_at_change = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody changes an image");
+    let look_at_move = &mut |_: &mut At<'_, _>, _: SeenMove<'_>| panic!("nobody moves anything");
+    let look_at_cut = &mut |_: &mut At<'_, _>, _: SeenCut| panic!("nobody cuts anything");
+    let to = Target {
+        folder: dir,
+        name,
+        there: IfThere::Replace,
+        stamps,
+    };
+    let end = match op {
+        Op::Make => {
+            let new = New {
+                name,
+                kind: NewKind::File,
+                runnable: false,
+                owner: OwnerBytes::ZERO,
+                stamps,
+            };
+            dir.make(at, by, new, until, look).map(drop)
+        }
+        // There is nothing with this name, so nobody looks either.
+        Op::Ask => match dir.ask(at, by, Some(name), Keeps::File, until, look) {
+            Err(ChangeEnd::Missing) => Err(ChangeEnd::ReadOnly),
+            other => other.map(drop),
+        },
+        Op::MakeNameless => {
+            let new = NewNameless {
+                runnable: false,
+                owner: OwnerBytes::ZERO,
+                times,
+                later: MayGetAName::No,
+            };
+            dir.make_nameless(at, by, new, until, look).map(drop)
+        }
+        Op::Remove => dir.remove(at, by, (None, stamps), until, look),
+        Op::Rename => dir.rename(at, by, Some(name), to, until, look_at_move),
+        Op::Link => file.link(at, by, to, until, look_at_move),
+        Op::Change => file.change(at, by, until, look_at_change),
+        Op::Write => {
+            let mut from = Transfer::new(space, range(0, 0));
+            let written = file.write(
+                at,
+                by,
+                WriteTo {
+                    at: WriteAt::End,
+                    most: u64::MAX,
+                    times,
+                },
+                &mut from,
+                until,
+            );
+            written.map(drop).map_err(|why| match why {
+                WriteEnd::Change(why) => why,
+                WriteEnd::Memory(why) => panic!("nothing is copied: {why:?}"),
+            })
+        }
+        Op::Cut => file.cut(at, by, (0, times), until, look_at_cut),
+        // There is nothing to do.
+        Op::Sync => match file.sync(at, by, SyncLevel::Data, until) {
+            Ok(()) => Err(ChangeEnd::ReadOnly),
+            Err(why) => Err(why),
+        },
+        Op::Attr
+        | Op::Lookup
+        | Op::Called
+        | Op::Parent
+        | Op::List
+        | Op::LastMark
+        | Op::Read
+        | Op::LookAt
+        | Op::Target
+        | Op::Object
+        | Op::WholeTree => panic!("{op:?} only reads"),
+    };
+    match end {
+        Err(ChangeEnd::ReadOnly) => Ok(()),
+        Err(ChangeEnd::File(why)) => Err(why),
+        other => panic!("{op:?} of an image says {other:?}"),
+    }
+}
 /// Every operation of `carrick-files` reaches its always-open wait gate in a planted build,
 /// parks when held, resumes cleanly when let go, and ends with `Ended::Killed` if killed there.
 #[cfg(carrick_planted)]
 #[test]
 fn every_file_op_waits_and_hears_a_kill() {
     use carrick_bare::Meeting;
-    use carrick_files::later::{self, Op};
+    use carrick_files::{
+        ChangeEnd, MayWrite,
+        later::{self, Op},
+    };
     use carrick_ladder::one_each::{OneEach, OwnSeat, Place};
     use carrick_sync::{Ended, Word};
     use std::sync::atomic::{AtomicPtr, Ordering::*};
@@ -1024,16 +1146,28 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 9] = [
+    const OPS: [Op; 21] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
         Op::Parent,
         Op::List,
+        Op::LastMark,
         Op::Read,
         Op::LookAt,
         Op::Target,
         Op::WholeTree,
+        Op::Make,
+        Op::Ask,
+        Op::Remove,
+        Op::Rename,
+        Op::Link,
+        Op::Change,
+        Op::Write,
+        Op::Cut,
+        Op::Sync,
+        Op::Object,
+        Op::MakeNameless,
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
@@ -1083,6 +1217,11 @@ fn every_file_op_waits_and_hears_a_kill() {
                             ControlFlow::<()>::Continue(())
                         })
                         .map(drop),
+                    Op::LastMark => {
+                        let last = dir.last_mark(at, &asker, Until::default())?;
+                        assert_eq!(last, Mark::LAST, "nobody changes an image");
+                        Ok(())
+                    }
                     Op::Read => {
                         let mut to = Transfer::new(space, range(0x10_0000, 11));
                         match file.read(at, me, 0, &mut to, Until::default()) {
@@ -1106,11 +1245,30 @@ fn every_file_op_waits_and_hears_a_kill() {
                         Ok(())
                     }
                     Op::WholeTree => {
-                        let size = link.whole_tree(at, me, Until::default())?;
+                        let size = link.whole_tree(at, &asker, Until::default())?;
                         let bytes = image.file().metadata().expect("its length").len();
                         assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }
+                    Op::Object => {
+                        let object = file.object(at, &asker, MayWrite::No, Until::default());
+                        match object.map(drop) {
+                            Ok(()) => Ok(()),
+                            Err(ChangeEnd::File(why)) => Err(why),
+                            other => panic!("a mapping that reads says {other:?}"),
+                        }
+                    }
+                    // Nobody can write an image. So whoever has waited hears just that.
+                    Op::Make
+                    | Op::Ask
+                    | Op::Remove
+                    | Op::Rename
+                    | Op::Link
+                    | Op::Change
+                    | Op::Write
+                    | Op::Cut
+                    | Op::MakeNameless
+                    | Op::Sync => writes(at, &asker, space, (dir, file), op),
                 }
             };
 
@@ -1549,8 +1707,9 @@ fn a_mount_matches_folder_and_name() {
 mod made_up_tests {
     use super::*;
     use carrick_files::{
-        Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Mounts, Name, NameBuf,
-        Node as RawNode, OwnerBytes, Portion, RowNr, Shown, TreeId, WallTime, Writable,
+        AsTree, Asker, Attr, Can, Custody, Data, FileEnd, FileId, Key, Kind, Lasts, MadeUp, Mark,
+        More, Mounts, Name, NameBuf, Node as RawNode, OwnerBytes, Portion, RowNr, Shown, Times,
+        Tree, TreeId, WallTime, Writable,
     };
     use carrick_mem::{Array, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
     use carrick_sync::{At, ChangeL, Drain, Mutex, PositionL, Until};
@@ -1601,7 +1760,7 @@ mod made_up_tests {
                 kind,
                 size: 0,
                 links: 1,
-                modified: WallTime(0),
+                times: Times::all(WallTime(0)),
                 runnable: false,
                 owner: OwnerBytes::of(&[0u8; 24]),
             })
@@ -1674,44 +1833,44 @@ mod made_up_tests {
             let owner = OwnerBytes::of(&[0u8; 24]);
             match key.row {
                 ROW_SPARSE => {
-                    if after.0 == 0 {
+                    if after.get() == 0 {
                         // First portion is intentionally empty, asking caller to continue.
-                        return Ok(More::Yes(Mark(1)));
+                        return Ok(More::Yes(Mark::at(1)));
                     }
-                    if after.0 == 1 {
+                    if after.get() == 1 {
                         assert!(to.push(
                             Name::new(b"alpha").unwrap(),
                             10,
                             Kind::File,
                             owner,
-                            Mark(2)
+                            Mark::at(2)
                         ));
                         assert!(to.push(
                             Name::new(b"beta").unwrap(),
                             11,
                             Kind::File,
                             owner,
-                            Mark(3)
+                            Mark::at(3)
                         ));
                         return Ok(More::No);
                     }
                     Ok(More::No)
                 }
                 ROW_ROOT => {
-                    if after.0 == 0 {
+                    if after.get() == 0 {
                         assert!(to.push(
                             Name::new(b"hello").unwrap(),
                             2,
                             Kind::File,
                             owner,
-                            Mark(1)
+                            Mark::at(1)
                         ));
                         assert!(to.push(
                             Name::new(b"sub").unwrap(),
                             4,
                             Kind::Folder,
                             owner,
-                            Mark(2)
+                            Mark::at(2)
                         ));
                     }
                     Ok(More::No)
@@ -1750,19 +1909,19 @@ mod made_up_tests {
         }
     }
 
-    static TOY_POOL: Pool<ToyTree> = Pool::new::<Fake>();
+    static TOY_POOL: Pool<AsTree<ToyTree>> = Pool::new::<Fake>();
 
     pub fn make_toy_node(at: &mut At<'_, carrick_sync::Top>, key: Key) -> RawNode<Fake> {
         let tree = Ref::new(
             at,
             &TOY_POOL,
-            ToyTree {
+            AsTree(ToyTree {
                 tree: TreeId::new(9001),
                 reads: AtomicU64::new(0),
-            },
+            }),
         )
         .expect("toy pool room");
-        RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), key)
+        RawNode::of(as_dyn!(tree, dyn Tree<Fake>), key)
     }
 
     #[test]
@@ -1772,12 +1931,12 @@ mod made_up_tests {
         });
         in_the_kernel("made_up_tests::toy_made_up_tree_on_a_mount", |cx| {
             let outer_root = root_of(&outer);
-            assert!(outer_root.tree::<ToyTree>().is_none());
+            assert_eq!(outer_root.can(), Can::READ);
+            assert_eq!(outer_root.custody(), Custody::Frozen);
 
             let toy_root = make_toy_node(cx.at, Key::row(ROW_ROOT));
-            assert!(toy_root.is_made());
-            let (_, k) = toy_root.tree::<ToyTree>().expect("downcast ToyTree");
-            assert_eq!(k, Key::row(ROW_ROOT));
+            assert_eq!(toy_root.can().data, Data::AsAText);
+            assert_eq!(toy_root.lasts(), Lasts::AsLongAsItsTree);
 
             let mut mounts = Mounts::new(outer_root, Writable::No);
             let top = mounts.root();
@@ -2009,7 +2168,9 @@ mod made_up_tests {
             "made_up_tests::made_up_list_continues_past_empty_portion",
             |cx| {
                 let sparse = make_toy_node(cx.at, Key::row(ROW_SPARSE));
-                let (entries, _) = cx.list(&sparse, Mark(0), usize::MAX).expect("list sparse");
+                let (entries, _) = cx
+                    .list(&sparse, Mark::at(0), usize::MAX)
+                    .expect("list sparse");
                 let names: Vec<&[u8]> = entries.iter().map(|(n, _, _)| n.as_slice()).collect();
                 assert_eq!(
                     names,
@@ -2056,7 +2217,7 @@ mod made_up_tests {
                     kind,
                     size: 0,
                     links: 1,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2091,13 +2252,13 @@ mod made_up_tests {
                 after: Mark,
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
-                if key.row == ROW_ROOT && after.0 == 0 {
+                if key.row == ROW_ROOT && after.get() == 0 {
                     let _ = to.push(
                         Name::new(b"slow").unwrap(),
                         2,
                         Kind::File,
                         OwnerBytes::ZERO,
-                        Mark(1),
+                        Mark::at(1),
                     );
                 }
                 Ok(More::No)
@@ -2134,7 +2295,7 @@ mod made_up_tests {
         alone(
             "made_up_tests::slow_made_up_reader_does_not_block_another",
             || {
-                static POOL: Pool<PauseFirst> = Pool::new::<Fake>();
+                static POOL: Pool<AsTree<PauseFirst>> = Pool::new::<Fake>();
                 let setup = Setup {
                     cpus: 2,
                     ram: 32 << 20,
@@ -2142,23 +2303,23 @@ mod made_up_tests {
                 };
                 let ready = AtomicU64::new(0);
                 let done = AtomicU64::new(0);
-                let root_slot: std::sync::Mutex<Option<RawNode<Fake>>> =
-                    std::sync::Mutex::new(None);
+                type Slot = Option<(RawNode<Fake>, Ref<AsTree<PauseFirst>>)>;
+                let root_slot: std::sync::Mutex<Slot> = std::sync::Mutex::new(None);
                 Fake::run(setup, |cpu, at, me| {
                     if cpu == carrick_arch::CpuId(0) {
                         let tree = Ref::new(
                             at,
                             &POOL,
-                            PauseFirst {
+                            AsTree(PauseFirst {
                                 tree: TreeId::new(0x2_0010),
                                 paused: AtomicBool::new(false),
                                 release: AtomicBool::new(false),
-                            },
+                            }),
                         )
                         .expect("tree");
-                        let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
-                        let root = RawNode::made(dyn_tree, Key::row(ROW_ROOT));
-                        *root_slot.lock().unwrap() = Some(root.clone());
+                        let dyn_tree: Ref<dyn Tree<Fake>> = as_dyn!(tree.clone(), dyn Tree<Fake>);
+                        let root = RawNode::of(dyn_tree, Key::row(ROW_ROOT));
+                        *root_slot.lock().unwrap() = Some((root.clone(), tree));
                         ready.store(1, Ordering::Release);
 
                         let c1 = ToyCaller(1);
@@ -2180,8 +2341,7 @@ mod made_up_tests {
                         while ready.load(Ordering::Acquire) == 0 {
                             std::hint::spin_loop();
                         }
-                        let root = root_slot.lock().unwrap().as_ref().unwrap().clone();
-                        let (tree_ref, _) = root.tree::<PauseFirst>().expect("PauseFirst");
+                        let (root, tree_ref) = root_slot.lock().unwrap().clone().unwrap();
                         // Wait until Reader 1 is actually stopped inside `MadeUp::text`.
                         while !tree_ref.paused.load(Ordering::Acquire) {
                             std::hint::spin_loop();
@@ -2191,7 +2351,7 @@ mod made_up_tests {
                         // Reader 2 lists the folder, looks up the same file, and reads all of it.
                         let mut names = Vec::new();
                         let end = root
-                            .list(at, &asker2, Mark(0), Until::default(), |_, one| {
+                            .list(at, &asker2, Mark::at(0), Until::default(), |_, one| {
                                 names.push(one.name.bytes().to_vec());
                                 ControlFlow::<()>::Continue(())
                             })
@@ -2248,7 +2408,7 @@ mod made_up_tests {
                     kind: Kind::Folder,
                     size: 0,
                     links: 2,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2279,15 +2439,15 @@ mod made_up_tests {
                 after: Mark,
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
-                if after.0 < self.empties {
-                    Ok(More::Yes(Mark(after.0 + 1)))
+                if after.get() < self.empties {
+                    Ok(More::Yes(Mark::at(after.get() + 1)))
                 } else {
                     let _ = to.push(
                         Name::new(b"end").unwrap(),
                         2,
                         Kind::File,
                         OwnerBytes::ZERO,
-                        Mark(after.0 + 1),
+                        Mark::at(after.get() + 1),
                     );
                     Ok(More::No)
                 }
@@ -2308,19 +2468,19 @@ mod made_up_tests {
         in_the_kernel(
             "made_up_tests::made_up_empty_portions_yield_to_caller_and_hear_kill",
             |cx| {
-                static POOL: Pool<SparseEmpty> = Pool::new::<Fake>();
+                static POOL: Pool<AsTree<SparseEmpty>> = Pool::new::<Fake>();
                 let tree = Ref::new(
                     cx.at,
                     &POOL,
-                    SparseEmpty {
+                    AsTree(SparseEmpty {
                         tree: TreeId::new(0x2_0020),
                         empties: 100,
-                    },
+                    }),
                 )
                 .expect("tree");
-                let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let root = RawNode::of(as_dyn!(tree, dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let asker = Asker::nobody(cx.me);
-                let mut mark = Mark(0);
+                let mut mark = Mark::at(0);
                 let mut turns = 0u64;
                 let mut names = Vec::new();
                 loop {
@@ -2346,14 +2506,14 @@ mod made_up_tests {
                 let inf = Ref::new(
                     cx.at,
                     &POOL,
-                    SparseEmpty {
+                    AsTree(SparseEmpty {
                         tree: TreeId::new(0x2_0021),
                         empties: u64::MAX,
-                    },
+                    }),
                 )
                 .expect("inf");
-                let inf_root = RawNode::made(as_dyn!(inf, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
-                let mut mark = Mark(0);
+                let inf_root = RawNode::of(as_dyn!(inf, dyn Tree<Fake>), Key::row(ROW_ROOT));
+                let mut mark = Mark::at(0);
                 let mut seen = 0u64;
                 let killed_at = 5u64;
                 loop {
@@ -2399,7 +2559,7 @@ mod made_up_tests {
                             kind: Kind::Folder,
                             size: 0,
                             links: 2,
-                            modified: WallTime(0),
+                            times: Times::all(WallTime(0)),
                             runnable: false,
                             owner: OwnerBytes::ZERO,
                         })
@@ -2430,16 +2590,16 @@ mod made_up_tests {
                         after: Mark,
                         to: &mut Portion,
                     ) -> Result<More, FileEnd> {
-                        if after.0 < 20 {
-                            let s = format!("n{}", after.0);
+                        if after.get() < 20 {
+                            let s = format!("n{}", after.get());
                             let _ = to.push(
                                 Name::new(s.as_bytes()).unwrap(),
-                                after.0 + 10,
+                                after.get() + 10,
                                 Kind::File,
                                 OwnerBytes::ZERO,
-                                Mark(after.0 + 1),
+                                Mark::at(after.get() + 1),
                             );
-                            Ok(More::Yes(Mark(after.0 + 1)))
+                            Ok(More::Yes(Mark::at(after.get() + 1)))
                         } else {
                             Ok(More::No)
                         }
@@ -2455,12 +2615,15 @@ mod made_up_tests {
                         Err(FileEnd::OtherKind)
                     }
                 }
-                static ONE_POOL: Pool<OnePerPortion> = Pool::new::<Fake>();
-                let one_tree =
-                    Ref::new(cx.at, &ONE_POOL, OnePerPortion(TreeId::new(0x2_0022))).expect("one");
-                let one_root =
-                    RawNode::made(as_dyn!(one_tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
-                let mut mark = Mark(0);
+                static ONE_POOL: Pool<AsTree<OnePerPortion>> = Pool::new::<Fake>();
+                let one_tree = Ref::new(
+                    cx.at,
+                    &ONE_POOL,
+                    AsTree(OnePerPortion(TreeId::new(0x2_0022))),
+                )
+                .expect("one");
+                let one_root = RawNode::of(as_dyn!(one_tree, dyn Tree<Fake>), Key::row(ROW_ROOT));
+                let mut mark = Mark::at(0);
                 let mut yields = 0u64;
                 let mut count = 0u64;
                 loop {
@@ -2558,14 +2721,14 @@ mod made_up_tests {
                 let tree = Ref::new(
                     cx.at,
                     &TOY_POOL,
-                    ToyTree {
+                    AsTree(ToyTree {
                         tree: TreeId::new(0x2_0001),
                         reads: AtomicU64::new(0),
-                    },
+                    }),
                 )
                 .expect("toy tree");
-                let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
-                let b1 = RawNode::made(
+                let dyn_tree: Ref<dyn Tree<Fake>> = as_dyn!(tree, dyn Tree<Fake>);
+                let b1 = RawNode::of(
                     dyn_tree.clone(),
                     Key::new(
                         ROW_HELLO,
@@ -2573,7 +2736,7 @@ mod made_up_tests {
                         None,
                     ),
                 );
-                let b2 = RawNode::made(
+                let b2 = RawNode::of(
                     dyn_tree,
                     Key::new(
                         ROW_HELLO,
@@ -2619,7 +2782,7 @@ mod made_up_tests {
                     kind: Kind::Folder,
                     size: 0,
                     links: 2,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2651,7 +2814,7 @@ mod made_up_tests {
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
                 let items = self.items.lock().unwrap();
-                let start = usize::try_from(after.0).unwrap_or(items.len());
+                let start = usize::try_from(after.get()).unwrap_or(items.len());
                 for (i, name) in items.iter().enumerate().skip(start) {
                     let next = (i + 1) as u64;
                     if !to.push(
@@ -2659,9 +2822,9 @@ mod made_up_tests {
                         next + 10,
                         Kind::File,
                         OwnerBytes::ZERO,
-                        Mark(next),
+                        Mark::at(next),
                     ) {
-                        return Ok(More::Yes(Mark(i as u64)));
+                        return Ok(More::Yes(Mark::at(i as u64)));
                     }
                 }
                 Ok(More::No)
@@ -2681,22 +2844,22 @@ mod made_up_tests {
         in_the_kernel(
             "made_up_tests::made_up_multi_portion_and_break_resume",
             |cx| {
-                static POOL: Pool<ManyTree> = Pool::new::<Fake>();
+                static POOL: Pool<AsTree<ManyTree>> = Pool::new::<Fake>();
                 let want: Vec<String> = (0..25).map(|i| format!("entry-{i:02}")).collect();
                 let tree = Ref::new(
                     cx.at,
                     &POOL,
-                    ManyTree {
+                    AsTree(ManyTree {
                         tree: TreeId::new(0x2_0030),
                         items: std::sync::Mutex::new(want.clone()),
-                    },
+                    }),
                 )
                 .expect("tree");
-                let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let root = RawNode::of(as_dyn!(tree.clone(), dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let asker = Asker::nobody(cx.me);
 
                 // 1. Full multi-portion listing (> 16 entries): all 25 appear once, in order.
-                let (all, _) = cx.list(&root, Mark(0), usize::MAX).expect("all 25");
+                let (all, _) = cx.list(&root, Mark::at(0), usize::MAX).expect("all 25");
                 let got: Vec<String> = all
                     .iter()
                     .map(|(n, _, _)| String::from_utf8(n.clone()).unwrap())
@@ -2705,9 +2868,9 @@ mod made_up_tests {
 
                 // 2. Break off after 5 entries mid-portion, then resume from the returned mark.
                 let mut part1 = Vec::new();
-                let mut resume = Mark(0);
+                let mut resume = Mark::at(0);
                 let end = root
-                    .list(cx.at, &asker, Mark(0), Until::default(), |_, one| {
+                    .list(cx.at, &asker, Mark::at(0), Until::default(), |_, one| {
                         part1.push(String::from_utf8(one.name.bytes().to_vec()).unwrap());
                         resume = one.mark;
                         if part1.len() == 5 {
@@ -2725,9 +2888,8 @@ mod made_up_tests {
                 );
 
                 // Mutate entries between two portions (drop last, append "added-25").
-                let (tree_ref, _) = root.tree::<ManyTree>().expect("ManyTree");
                 {
-                    let mut items = tree_ref.items.lock().unwrap();
+                    let mut items = tree.items.lock().unwrap();
                     items.pop();
                     items.push("added-25".to_string());
                 }
@@ -2796,7 +2958,7 @@ mod made_up_tests {
                     kind,
                     size: 0,
                     links: 1,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -2853,13 +3015,13 @@ mod made_up_tests {
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
                 self.allow(by)?;
-                if key.row == ROW_ROOT && after.0 == 0 {
+                if key.row == ROW_ROOT && after.get() == 0 {
                     let _ = to.push(
                         Name::new(b"sub").unwrap(),
                         4,
                         Kind::Folder,
                         OwnerBytes::ZERO,
-                        Mark(1),
+                        Mark::at(1),
                     );
                 }
                 Ok(More::No)
@@ -2882,17 +3044,17 @@ mod made_up_tests {
         }
 
         in_the_kernel("made_up_tests::made_up_asker_identity_and_gone", |cx| {
-            static POOL: Pool<GuardedTree> = Pool::new::<Fake>();
+            static POOL: Pool<AsTree<GuardedTree>> = Pool::new::<Fake>();
             let tree = Ref::new(
                 cx.at,
                 &POOL,
-                GuardedTree {
+                AsTree(GuardedTree {
                     tree: TreeId::new(0x2_0040),
                     alive: AtomicBool::new(true),
-                },
+                }),
             )
             .expect("tree");
-            let root = RawNode::made(as_dyn!(tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+            let root = RawNode::of(as_dyn!(tree.clone(), dyn Tree<Fake>), Key::row(ROW_ROOT));
             let ok_caller = ToyCaller(7);
             let bad_caller = ToyCaller(99);
             let good = Asker::new(cx.me, &ok_caller);
@@ -2921,7 +3083,7 @@ mod made_up_tests {
             );
             let mut good_names = Vec::new();
             assert_eq!(
-                root.list(cx.at, &good, Mark(0), Until::default(), |_, one| {
+                root.list(cx.at, &good, Mark::at(0), Until::default(), |_, one| {
                     good_names.push(one.name.bytes().to_vec());
                     ControlFlow::<()>::Continue(())
                 })
@@ -2948,7 +3110,7 @@ mod made_up_tests {
                     Err(FileEnd::Gone)
                 ));
                 assert!(matches!(
-                    root.list(cx.at, who, Mark(0), Until::default(), |_, _| {
+                    root.list(cx.at, who, Mark::at(0), Until::default(), |_, _| {
                         ControlFlow::<()>::Continue(())
                     }),
                     Err(FileEnd::Gone)
@@ -2974,8 +3136,7 @@ mod made_up_tests {
             }
 
             // Once the backing entity exits, even the authorized asker gets Gone on held nodes.
-            let (tree_ref, _) = root.tree::<GuardedTree>().expect("GuardedTree");
-            tree_ref.alive.store(false, Ordering::Release);
+            tree.alive.store(false, Ordering::Release);
             assert!(matches!(
                 file.attr(cx.at, &good, Until::default()),
                 Err(FileEnd::Gone)
@@ -3037,7 +3198,7 @@ mod made_up_tests {
                     kind,
                     size: 0,
                     links: 1,
-                    modified: WallTime(0),
+                    times: Times::all(WallTime(0)),
                     runnable: false,
                     owner: OwnerBytes::ZERO,
                 })
@@ -3085,12 +3246,12 @@ mod made_up_tests {
             ) -> Result<More, FileEnd> {
                 match key.row {
                     ROW_TWO_PART_LINK => {
-                        if after.0 == 0 {
+                        if after.get() == 0 {
                             to.reserve(at, 6)?;
                             for &b in b"/first" {
                                 to.push(b).unwrap();
                             }
-                            Ok(More::Yes(Mark(1)))
+                            Ok(More::Yes(Mark::at(1)))
                         } else {
                             to.reserve(at, 7)?;
                             for &b in b"/second" {
@@ -3128,10 +3289,11 @@ mod made_up_tests {
         }
 
         in_the_kernel("made_up_tests::made_up_target_and_text_contracts", |cx| {
-            static POOL: Pool<OddTree> = Pool::new::<Fake>();
-            let tree = Ref::new(cx.at, &POOL, OddTree(TreeId::new(0x2_0050))).expect("tree");
-            let dyn_tree: Ref<dyn MadeUp<Fake>> = as_dyn!(tree, dyn MadeUp<Fake>);
-            let node = |row| RawNode::made(dyn_tree.clone(), Key::row(row));
+            static POOL: Pool<AsTree<OddTree>> = Pool::new::<Fake>();
+            let tree =
+                Ref::new(cx.at, &POOL, AsTree(OddTree(TreeId::new(0x2_0050)))).expect("tree");
+            let dyn_tree: Ref<dyn Tree<Fake>> = as_dyn!(tree, dyn Tree<Fake>);
+            let node = |row| RawNode::of(dyn_tree.clone(), Key::row(row));
             let asker = Asker::nobody(cx.me);
 
             let two = node(ROW_TWO_PART_LINK)
@@ -3192,7 +3354,7 @@ mod made_up_tests {
                 1,
                 Kind::File,
                 OwnerBytes::ZERO,
-                Mark(1)
+                Mark::at(1)
             ),
             "255-byte name fits in empty Portion"
         );
@@ -3202,7 +3364,7 @@ mod made_up_tests {
                 2,
                 Kind::File,
                 OwnerBytes::ZERO,
-                Mark(2)
+                Mark::at(2)
             ),
             "Portion byte overflow returns false"
         );
@@ -3215,7 +3377,7 @@ mod made_up_tests {
                     i as u64 + 1,
                     Kind::File,
                     OwnerBytes::ZERO,
-                    Mark(i as u64 + 1)
+                    Mark::at(i as u64 + 1)
                 ),
                 "entry {i} fits"
             );
@@ -3226,9 +3388,73 @@ mod made_up_tests {
                 99,
                 Kind::File,
                 OwnerBytes::ZERO,
-                Mark(99)
+                Mark::at(99)
             ),
             "entry past MAX_ENTRIES returns false when Portion is full"
         );
     }
+}
+
+/// Programs get a mark as a signed number and may give back any. A tree over another one needs a bit for itself.
+#[test]
+fn a_mark_has_two_bits_to_spare() {
+    let last = 1_u64 << 62;
+    assert_eq!(Mark::new(last - 1), Some(Mark::LAST));
+    assert!(Mark::new(last).is_none(), "nobody can have got it");
+    assert!(Mark::new(u64::MAX).is_none(), "nobody can have got it");
+}
+/// An image has no record of a file, and nobody can write one. So it says what is there, and a mapping only reads.
+#[test]
+fn an_image_hears_a_question_and_keeps_nothing() {
+    use carrick_files::{ChangeEnd, HasNames, Keeps, MayWrite, Refused, Seen, TakesNotes};
+    in_the_kernel("an_image_hears_a_question_and_keeps_nothing", |cx| {
+        let root = root_of(&packed(one_of_each));
+        assert_eq!(root.can().notes, TakesNotes::No);
+        let names: Vec<_> = {
+            let mut names = Vec::new();
+            let by = &carrick_files::Asker::nobody(cx.me);
+            root.list(cx.at, by, Mark::FIRST, Until::default(), |_, one| {
+                names.push((one.name.bytes().to_vec(), one.kind));
+                ControlFlow::<()>::Continue(())
+            })
+            .expect("a folder");
+            names
+        };
+        let (by, until) = (&carrick_files::Asker::nobody(cx.me), Until::default());
+        for (name, kind) in names {
+            let name = Name::new(&name).expect("a name");
+            let mut looked = false;
+            let look = &mut |_: &mut At<'_, _>, seen: Seen<'_>| {
+                let node = seen.node.expect("it's there");
+                assert_eq!(node.attr.kind, kind);
+                assert!(
+                    node.notes.is_none() && node.entry.is_none(),
+                    "nobody keeps one"
+                );
+                assert_eq!(node.names == HasNames::Yes, kind == Kind::Folder);
+                assert!(seen.folder.is_some());
+                looked = true;
+                Ok(())
+            };
+            let kept = root.ask(cx.at, by, Some(name), Keeps::File, until, look);
+            let kept = kept.expect("it's there");
+            assert!(looked, "a look at {name:?}");
+            let found = root.lookup(cx.at, by, name, until).expect("a folder");
+            assert!(kept.same(&found.expect("it's there")), "{name:?}");
+            let no = &mut |_: &mut At<'_, _>, _: Seen<'_>| Err(Refused);
+            let end = kept.ask(cx.at, by, None, Keeps::File, until, no);
+            assert!(matches!(end.map(drop), Err(ChangeEnd::Refused(Refused))));
+            let writes = kept.object(cx.at, by, MayWrite::Yes, until).map(drop);
+            match kind {
+                Kind::File => {
+                    assert!(matches!(writes, Err(ChangeEnd::ReadOnly)), "{writes:?}");
+                    kept.object(cx.at, by, MayWrite::No, until).expect("a file");
+                }
+                Kind::Folder | Kind::Link | Kind::Special => {
+                    let other = matches!(writes, Err(ChangeEnd::File(FileEnd::OtherKind)));
+                    assert!(other, "{name:?}: {writes:?}");
+                }
+            }
+        }
+    })
 }

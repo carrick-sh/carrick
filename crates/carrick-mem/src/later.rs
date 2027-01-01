@@ -12,6 +12,7 @@ use crate::Sys;
 use carrick_sync::{
     At, Current, Ended, Gate, Level, MayWaitForever, ObjectL, Prompt, State, Until,
 };
+use carrick_wire::check;
 use core::{
     convert::Infallible,
     sync::atomic::{
@@ -21,14 +22,27 @@ use core::{
 };
 
 /// How many distinct wait kinds one [`Later`] gate can count (`0..KINDS`).
-const KINDS: usize = 10;
+const KINDS: usize = 22;
+const _: () = check(KINDS <= u32::BITS as usize, "each has a bit");
 
 /// Which kind of wait a gate is closed for, or counted under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitKind(
     /// Bare: small tag (`0..KINDS`) chosen by the caller (`carrick-files` op, or 0 for an object page).
-    pub u8,
+    u8,
 );
+impl WaitKind {
+    /// It has to be one that the gate can count, or a test would wait at a gate that never closes. In a constant, that's a build error.
+    ///
+    /// Bare: a small tag (`0..KINDS`).
+    pub const fn new(kind: u8) -> WaitKind {
+        check(
+            (kind as usize) < KINDS,
+            "the gate has no room for this kind",
+        );
+        WaitKind(kind)
+    }
+}
 
 /// One-shot hold armed by a host test thread (`0` = none, `kind + 1` = `WaitKind(kind)`).
 static HOLD_FILE: AtomicU8 = AtomicU8::new(0);
@@ -40,15 +54,15 @@ static SEEN_FILE: [AtomicU32; KINDS] = [const { AtomicU32::new(0) }; KINDS];
 /// The gate's state: open for every kind unless a test has closed it for one.
 struct Open {
     /// Bitmask of held `WaitKind`s (`bit k` = `WaitKind(k)`).
-    held: u16,
+    held: u32,
     /// Bitmask of held kinds armed via a one-shot host hold.
-    one_shot: u16,
+    one_shot: u32,
     /// Bare: how many waits of each kind have reached this gate.
     seen: [u32; KINDS],
 }
 impl Open {
-    const fn bit(kind: WaitKind) -> u16 {
-        1u16 << kind.0
+    const fn bit(kind: WaitKind) -> u32 {
+        1u32 << kind.0
     }
 }
 impl State for Open {

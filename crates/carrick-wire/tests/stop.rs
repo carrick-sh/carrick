@@ -1,5 +1,9 @@
-//! `stop`, `check` and `must` stop with the law's name and the caller's line.
-use carrick_wire::{check, must, stop};
+//! `stop`, `check` and `must` stop with the law's name and the caller's line, with a reason and without one.
+use carrick_wire::{
+    check, must,
+    reason::{self, Reason, because, law},
+    stop,
+};
 use std::{
     cell::RefCell,
     panic::{self, AssertUnwindSafe, catch_unwind},
@@ -36,12 +40,20 @@ fn a_broken_law_stops_with_its_name() {
 
     check(true, "check-ok");
     assert_eq!(must(Some(7_u32), "must-ok"), 7);
+    const LAW: Reason = law("a-law", "nobody hears this", "nor this");
+    reason::check(true, LAW);
+    assert_eq!(reason::must(Some(7_u32), LAW), 7);
+    let not_there_line = line!() + 1;
+    let not_there = || reason::must::<()>(None, because("must-reason", "nobody hears this"));
 
     // Each on one line, so that `line!()` is the caller's.
     let stopped = [
         (line!(), "stop-law", catch(|| stop("stop-law"))),
         (line!(), "check-law", catch(|| check(false, "check-law"))),
         (line!(), "must-law", catch(|| must::<()>(None, "must-law"))),
+        (line!(), "a-law", catch(|| reason::stop(LAW))),
+        (line!(), "a-law", catch(|| reason::check(false, LAW))),
+        (not_there_line, "must-reason", catch(not_there)),
     ];
 
     let _ = panic::take_hook();

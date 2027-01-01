@@ -17,7 +17,7 @@
 //!
 //! `src/bin/on-linux.rs` does the part that needs root.
 use crate::{
-    facts::{self, Container, Facts, Files, Form, Image},
+    facts::{self, Container, Facts, Files, Form, Image, Mounted},
     folder::Folder,
     programs::{self, Case, TargetArch},
 };
@@ -92,6 +92,35 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         .filter(|_| case.form == Form::First && !wrong!(ProcessOneIsNothingSpecial));
     its.container.or(as_process_1.map(Container::Otherwise))
 }
+/// Whether this case has a root on which it may write.
+pub fn may_write_its_root(case: &Case) -> bool {
+    if wrong!(EverybodyMayWriteTheRoot) {
+        return true;
+    }
+    match needs_a_container(case) {
+        Some(Container::WithARootToWrite(_)) => true,
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithMounts(..)
+            | Container::Official,
+        )
+        | None => false,
+    }
+}
+/// The trees in memory that this case finds beside its root. Most have none.
+pub fn its_mounts(case: &Case) -> &'static [Mounted] {
+    match needs_a_container(case) {
+        Some(Container::WithMounts(all, _)) => all,
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithARootToWrite(_)
+            | Container::Official,
+        )
+        | None => &[],
+    }
+}
 /// Every case that has a container on every machine, and why. This is the whole list, wherever each of them stands in the facts.
 pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)> {
     facts::cases().filter_map(|its| {
@@ -103,7 +132,13 @@ pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)
 /// be one program, and compared with the record of a child if there is such a one.
 pub fn shows_whether_it_needs_one(case: &Case) -> bool {
     its_facts(case).is_some_and(|its| match its.container {
-        None | Some(Container::Never(_) | Container::Official) => false,
+        None
+        | Some(
+            Container::Never(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithMounts(..)
+            | Container::Official,
+        ) => false,
         Some(Container::Otherwise(_)) => match its.otherwise_in_a_child {
             Some(_) => case.form == Form::Child,
             None => case.form == Form::First,
@@ -312,6 +347,7 @@ impl Drop for Unpacked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::Mib;
 
     fn needs(name: &str, form: Form) -> Option<Container> {
         let its = facts::cases().find(|its| its.case.name == name);
@@ -345,6 +381,7 @@ mod tests {
                 assert!(may("clone3").is_err(), "a case's name hides its program");
                 // One that only says something else here is no danger to anybody.
                 assert_eq!(may("orphaned_group").is_ok(), cfg!(target_os = "linux"));
+                assert!(may("any_calls").is_err(), "it makes calls of any kind");
             }
             Err(_) => {
                 for (place, its) in [
@@ -405,6 +442,45 @@ mod tests {
         assert_eq!(needs("descriptors", Form::Execed), None);
         let as_a_child = needs("descriptors", Form::Child);
         assert!(as_a_child.is_some(), "nobody asks about its start");
+    }
+    /// Only Docker has such a root, so a case that needs one is in a container in each form. And no other case may write.
+    #[test]
+    fn who_writes_its_root_has_a_container_in_each_form() {
+        let writes = |form| {
+            let can = facts::cases().filter(move |its| may_write_its_root(&its.case.as_a(form)));
+            can.map(|its| its.case.name).collect::<Vec<_>>()
+        };
+        let as_first = writes(Form::First);
+        assert!(as_first.contains(&"copyup"), "copyup may write");
+        assert!(!as_first.contains(&"hello"), "hello may not write");
+        for form in [Form::Child, Form::Execed] {
+            assert_eq!(writes(form), as_first, "{form:?}")
+        }
+    }
+    /// The same for mounts: a case that has some is in a container in each form, and each has its limit. No other case gets any.
+    #[test]
+    fn who_has_mounts_has_a_container_in_each_form() {
+        for form in [Form::First, Form::Child, Form::Execed] {
+            let options = |name| {
+                let its = facts::cases()
+                    .find(|its| its.case.name == name)
+                    .expect("a case of ours");
+                let mounts = its_mounts(&its.case.as_a(form)).iter();
+                mounts.map(Mounted::option).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                options("mount_edges"),
+                [
+                    "--tmpfs=/a/in/b:size=1m,mode=1777",
+                    "--tmpfs=/a:size=1m,mode=1777"
+                ],
+                "what Docker gets for mount_edges, {form:?}"
+            );
+            assert!(options("hello").is_empty(), "hello has no mounts");
+            assert!(options("copyup").is_empty(), "copyup has no mounts");
+        }
+        let runs = Mounted::new("/a", Mib(2)).may_run();
+        assert_eq!(runs.option(), "--tmpfs=/a:size=2m,mode=1777,exec");
     }
     /// Whoever has a signal for process 1 may never be root beside the machine's own programs, in whatever form.
     #[test]

@@ -5,6 +5,8 @@
 #[cfg(not(target_os = "none"))]
 pub mod alone;
 #[cfg(not(target_os = "none"))]
+pub mod any_calls;
+#[cfg(not(target_os = "none"))]
 pub mod apart;
 #[cfg(not(target_os = "none"))]
 pub mod ask;
@@ -71,6 +73,8 @@ pub mod reach;
 #[cfg(not(target_os = "none"))]
 pub mod ready;
 #[cfg(not(target_os = "none"))]
+pub mod reasons;
+#[cfg(not(target_os = "none"))]
 pub mod refused;
 #[cfg(not(target_os = "none"))]
 pub mod rounds;
@@ -86,6 +90,8 @@ pub mod sources;
 pub mod take;
 #[cfg(not(target_os = "none"))]
 pub mod times;
+#[cfg(not(target_os = "none"))]
+pub mod trees;
 #[cfg(not(target_os = "none"))]
 pub mod under_miri;
 #[cfg(not(target_os = "none"))]
