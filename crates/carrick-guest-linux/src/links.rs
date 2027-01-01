@@ -10,7 +10,7 @@ use crate::{
     node::Place,
     paths::{LastName, Path, ToAName, Wants, find_name, no_name, path_of},
 };
-use carrick_files::{Made, Name, NewKind, NewTimes, Stamps};
+use carrick_files::{Kind, Made, Name, NewKind, NewTimes, Stamps};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, FileKind, LinkFlags, Mode, RelativeTo};
 use carrick_mem::Sys;
@@ -46,7 +46,17 @@ fn make_link<S: Sys>(
 ) -> Result<(), Early> {
     let way = path_of(cx, way)?.ok_or(Errno::ENOENT)?;
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
-    let (folder, name) = free_name(cx, me, (to, &path))?;
+    leads(cx, me, &way, (to, &path))
+}
+/// Both paths are good. So the rest hangs on the folder.
+#[inline(never)]
+fn leads<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    way: &Path<S>,
+    (to, path): (RelativeTo, &Path<S>),
+) -> Result<(), Early> {
+    let (folder, name) = free_name(cx, me, (to, path))?;
     let mode = Mode(0o777).of_a(FileKind::Link);
     match make(cx, me, (&folder, name), (NewKind::Link(way.names()), mode))? {
         Made::New(_) => Ok(()),
@@ -78,7 +88,7 @@ fn free_name<'p, S: Sys>(
         }
         .into());
     }
-    made_nowhere(cx, me, (&folder, name), folder.can().makes.links)?;
+    made_nowhere(cx, me, (&folder, name), Kind::Link)?;
     Ok((folder, name))
 }
 

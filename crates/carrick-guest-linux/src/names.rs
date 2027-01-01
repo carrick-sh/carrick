@@ -174,7 +174,7 @@ fn make_folder<S: Sys>(
         LastName::Name(name) => Name::new(name).map_err(no_name)?,
         LastName::Itself | LastName::Above | LastName::Root => return Err(Errno::EEXIST.into()),
     };
-    made_nowhere(cx, me, (&folder, name), folder.can().makes.folders)?;
+    made_nowhere(cx, me, (&folder, name), Kind::Folder)?;
     let mode = rights.of_a_folder(me.process.paths.mask(&mut cx.at));
     match make(cx, me, (&folder, name), (NewKind::Folder, mode))? {
         Made::New(_) => Ok(()),
@@ -184,15 +184,21 @@ fn make_folder<S: Sys>(
 }
 /// Where nothing can be made, whoever makes something hears first that the name isn't free. Otherwise it's EROFS, and in `/proc` ENOENT
 /// *(asked: Linux 6.12)*. A name on which something is mounted is one of the tree below too, so the tree says itself that it isn't free.
-/// `makes` says whether the folder's tree makes such a thing at all.
 pub(crate) fn made_nowhere<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (folder, name): (&Place<S>, Name<'_>),
-    makes: bool,
+    kind: Kind,
 ) -> Result<(), Early> {
     let mounts = me.process.paths.mounts(&mut cx.at);
     let writable = mounts.writable(folder) == Writable::Yes;
+    let can = folder.can().makes;
+    let makes = match kind {
+        Kind::File => can.files,
+        Kind::Folder => can.folders,
+        Kind::Link => can.links,
+        Kind::Special => can.special,
+    };
     if writable && makes {
         return Ok(());
     }
