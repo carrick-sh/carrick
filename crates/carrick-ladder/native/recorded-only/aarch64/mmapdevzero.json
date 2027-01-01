@@ -1,0 +1,39 @@
+{
+  "program": "mmapdevzero",
+  "arch": "aarch64",
+  "program_sha256": "019d1b7c0a2b0aab41a04606fc94bfd57ee767e0191facb16dcadcf3b1538a1a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 47,
+  "stdout_sha256": "9cdf0d88476f26639e3ef5da314c34e64b8bf8dc37ca9043aa8e31e09fb14fde",
+  "stdout": "zeros=true\nwritten=true\nother_still_zeros=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dfd4df8682a87d7c68e7fd22d43b3eb46a4d94804a6ca823b7fe4656ac264750",
+    "noticed": [
+      56,
+      57,
+      64,
+      73,
+      134,
+      215,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

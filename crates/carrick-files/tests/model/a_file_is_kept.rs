@@ -146,7 +146,8 @@ fn somebody_waits_and_it_goes<const SHIPS: bool>() {
         )
     })
 }
-/// The look refuses somebody, as another user of the file goes. If the record came only for the one who was refused, it goes again.
+/// The look refuses somebody, as another user of the file goes. If the record came only for the one who was refused, it goes again. If
+/// the other one still has the file, it stays.
 fn somebody_who_may_not<const SHIPS: bool>() {
     Root::<SHIPS>::with(ONE_FILE, |root| {
         let reads = root.keeps(What::Name(F), Use::Reads).expect("it's there");

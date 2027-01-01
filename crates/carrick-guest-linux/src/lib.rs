@@ -49,6 +49,8 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+#[expect(dead_code, reason = "its calls come with 6.7 (#5819)")]
+mod file_locks;
 mod file_systems;
 mod files;
 mod folders;
@@ -61,6 +63,7 @@ mod machine;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod mounting;
 mod news;
 mod node;
 mod open;

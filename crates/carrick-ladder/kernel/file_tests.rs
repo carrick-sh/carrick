@@ -1,17 +1,13 @@
-//! The tests of `kernel/memory.rs` about files whose bytes are in the machine's memory, before anybody can map one.
-use crate::{
-    cx::Cx,
-    shared_tests::alone,
-    space_tests::{Active, READ, map_at},
-};
+//! The tests of `kernel/memory.rs` about files whose bytes are in the machine's memory. Nobody has one mapped here: `mapped_file_tests.rs` has those.
+use crate::{cx::Cx, shared_tests::alone};
 use carrick_arch::{PAGE, Pages};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Array, CutEnd, MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Piece, Ref,
-    Source, Sys, Tally, TreeRoom, WriteAt, WriteEnd, Written,
+    AccessError, Array, Counted, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt,
+    WriteEnd, Written,
 };
-use carrick_sync::{At, SizeL, Until};
+use carrick_sync::{Alert, Alerts, At, Ended, SizeL, Until};
 use carrick_wire::{Count, Racy};
 use core::{
     array,
@@ -22,7 +18,9 @@ use core::{
     },
 };
 
-type File = Ref<MemObject<OneEach>>;
+pub type File = Ref<MemObject<OneEach>>;
+/// So many pages have a list together.
+const BLOCK: usize = 512;
 /// No limit but what any file has.
 const ANY: u64 = MemObject::<OneEach>::LONGEST;
 
@@ -31,27 +29,35 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "a_file_does_what_bytes_do" => alone(cx, a_file_does_what_bytes_do),
         "a_longer_file_shows_zeros" => alone(cx, a_longer_file_shows_zeros),
-        "nobody_maps_one_yet" => alone(cx, nobody_maps_one_yet),
         "a_full_tree_says_how_much_is_in" => alone(cx, a_full_tree_says_how_much_is_in),
+        "a_list_takes_room_too" => alone(cx, a_list_takes_room_too),
+        "a_refusal_gives_room_back" => alone(cx, a_refusal_gives_room_back),
         "all_files_leave_some_memory" => alone(cx, all_files_leave_some_memory),
         "where_a_file_ends" => alone(cx, where_a_file_ends),
         "bytes_come_before_the_length" => alone(cx, bytes_come_before_the_length),
         "a_kill_ends_a_long_write" => alone(cx, a_kill_ends_a_long_write),
         "a_long_read_gives_way_and_ends" => alone(cx, a_long_read_gives_way_and_ends),
         "a_cut_gives_room_back_last" => alone(cx, a_cut_gives_room_back_last),
+        "a_long_cut_in_a_block_takes_all" => alone(cx, a_long_cut_in_a_block_takes_all),
+        "a_cut_keeps_the_turn" => a_cut_keeps_the_turn(cx),
+        "a_wait_for_the_turn_ends" => a_wait_for_the_turn_ends(cx),
         "two_at_the_end_lose_nothing" => two_at_the_end_lose_nothing(cx),
         _ => return false,
     }
     true
 }
-fn room(cx: &mut Cx, most: Option<Pages>) -> Ref<TreeRoom<OneEach>> {
+pub fn room(cx: &mut Cx, most: Option<Pages>) -> Ref<TreeRoom<OneEach>> {
     TreeRoom::new(&mut cx.at, most).expect("room for a tree")
 }
-fn file(cx: &mut Cx, room: &Ref<TreeRoom<OneEach>>, tally: Option<&Ref<Tally<OneEach>>>) -> File {
+pub fn file(
+    cx: &mut Cx,
+    room: &Ref<TreeRoom<OneEach>>,
+    tally: Option<&Ref<Tally<OneEach>>>,
+) -> File {
     MemObject::of_bytes(&mut cx.at, room.clone(), tally).expect("room for a file")
 }
 /// All of `bytes`. What it says is for whoever asks.
-fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Written, WriteEnd> {
+pub fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Written, WriteEnd> {
     let mut left = bytes;
     let to = (to, ANY, bytes.len());
     file.write(
@@ -68,7 +74,7 @@ fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Written,
     )
 }
 /// Fills `to` from there on. Says how much came.
-fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
+pub fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
     let (wanted, mut done) = (to.len(), 0);
     let read = file.read(&mut cx.at, &cx.me, from, wanted, &mut |_, _, piece| {
         let len = match &piece {
@@ -87,7 +93,7 @@ fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
     assert_eq!(read, done, "it gives what it says");
     done
 }
-fn cut(cx: &mut Cx, file: &File, to: u64) {
+pub fn cut(cx: &mut Cx, file: &File, to: u64) {
     let cut = file.cut(&mut cx.at, &cx.me, to, Until::default(), |_, _| {
         Ok::<_, ()>(())
     });
@@ -294,29 +300,6 @@ fn a_longer_file_shows_zeros(cx: &mut Cx) {
     }
 }
 
-/// A cut can't take a page away from a program yet. So no program gets one.
-fn nobody_maps_one_yet(cx: &mut Cx) {
-    let room = room(cx, None);
-    let file = file(cx, &room, None);
-    let space = Active::own(cx);
-    for shared in [false, true] {
-        let source = Source {
-            object: file.clone(),
-            first: PageNr(0),
-            most: READ,
-        };
-        let what = if shared {
-            Mapped::Shared(source)
-        } else {
-            Mapped::Private(Some(source))
-        };
-        let (rights, mark) = (Some(READ), Mark::default());
-        let new = NewMapping { rights, mark, what };
-        let end = map_at(cx, &space, None, 1, new);
-        assert!(matches!(end, Err(MapError::Refused)), "{end:?}")
-    }
-}
-
 /// At the limit a write says how much is in, and the next one that there is no room. A page that is there can still be written. And there is room again
 /// once something has gone.
 fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {
@@ -369,11 +352,17 @@ fn all_files_leave_some_memory(cx: &mut Cx) {
         in_both += written.expect("there is some room").count / PAGE
     }
     let free = OneEach::memory().frames.all().0 - in_both;
+    // Each block of pages has a list, and that takes a place too. If only one is left, a page that needs a list doesn't get it.
+    let one = all.0 / 2;
+    let left = all.0 - one - one.div_ceil(BLOCK);
+    let other = left / (BLOCK + 1) * BLOCK + (left % (BLOCK + 1)).saturating_sub(1);
     assert_eq!(
-        Pages(in_both),
-        all,
+        in_both,
+        one + other,
         "two trees without a limit take so many pages, and {free} are left"
     );
+    let machine = OneEach::memory().frames.all().0;
+    assert_eq!(all.0, machine - machine / 8, "the share of all files");
     for file in &files {
         let end = write(cx, file, WriteAt::End, b"x");
         assert!(matches!(end, Err(WriteEnd::NoRoom)), "full: {end:?}")
@@ -382,6 +371,91 @@ fn all_files_leave_some_memory(cx: &mut Cx) {
     assert!(frame.is_ok(), "some memory is left");
     drop((frame, files));
     cx.drain()
+}
+
+/// A file with one page in each block has as many lists as pages. So it gets half as many pages as another one, and the same is left for others.
+fn a_list_takes_room_too(cx: &mut Cx) {
+    let room = room(cx, None);
+    let file = file(cx, &room, None);
+    let all = TreeRoom::<OneEach>::of_all().0;
+    let mut pages = 0;
+    let end = loop {
+        let to = WriteAt::Place((pages * BLOCK * PAGE) as u64);
+        match write(cx, &file, to, b"x") {
+            Ok(_) => pages += 1,
+            Err(why) => break why,
+        }
+    };
+    assert!(matches!(end, WriteEnd::NoRoom), "full: {end:?}");
+    assert_eq!(pages, all / 2, "places for pages and lists");
+    assert_eq!(room.taken(), Pages(pages), "in the tree only pages count");
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(2 * pages), "what the machine counts");
+    // In a block that has its list there may be room for one page more, and then nowhere.
+    let last = write(cx, &file, WriteAt::Place(PAGE as u64), b"x");
+    assert_eq!(last.is_ok(), all % 2 == 1, "the last place: {last:?}");
+    let frame = OneEach::memory().frames.take(&mut cx.at);
+    assert!(frame.is_ok(), "some memory is left");
+    drop(frame);
+    cut(cx, &file, 0);
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(0), "the lists give their places back")
+}
+
+/// A write of three pages in two blocks needs several pieces of memory. Each is refused once. Whatever is in the file by then has its room, and
+/// nothing else.
+fn a_refusal_gives_room_back(cx: &mut Cx) {
+    const FIRST: u64 = ((BLOCK - 1) * PAGE) as u64;
+    const ALL: usize = 3 * PAGE;
+    let tally = Tally::new(&mut cx.at).expect("room");
+    let room = room(cx, None);
+    let mut hoard = Array::<Counted<OneEach>, OneEach>::new();
+    hoard.reserve(&mut cx.at, 1 << 15).expect("room");
+    let mut refused = 0;
+    loop {
+        let file = file(cx, &room, Some(&tally));
+        while let Ok(frame) = OneEach::memory().frames.take(&mut cx.at) {
+            hoard.push(frame).ok().expect("there aren't that many")
+        }
+        (0..refused).for_each(|_| drop(hoard.pop()));
+        cx.drain();
+        let count = match write(cx, &file, WriteAt::Place(FIRST), &[5; ALL]) {
+            Ok(written) => written.count,
+            Err(WriteEnd::NoRoom) => 0,
+            Err(why) => panic!("without memory: {why:?}"),
+        };
+        cx.drain();
+        let pages = count / PAGE;
+        let lists = pages.min(2);
+        assert_eq!(file.pages(&mut cx.at), Pages(pages), "pages that are in");
+        assert_eq!(room.taken(), Pages(pages), "room after a refusal");
+        let taken = TreeRoom::<OneEach>::taken_of_all();
+        assert_eq!(
+            taken,
+            Pages(pages + lists),
+            "the machine's room after a refusal"
+        );
+        assert_eq!(
+            tally.held(),
+            Pages(pages + lists),
+            "what its container holds"
+        );
+        drop(file);
+        cx.drain();
+        assert_eq!(
+            TreeRoom::<OneEach>::taken_of_all(),
+            Pages(0),
+            "and after the file"
+        );
+        if count == ALL {
+            break;
+        }
+        refused += 1
+    }
+    drop(hoard);
+    cx.drain();
+    // Three pages and two lists.
+    assert!(refused >= 5, "only {refused} frames for all of it")
 }
 
 /// The largest length that a write may take a file to, and the largest that there is.
@@ -415,7 +489,10 @@ fn where_a_file_ends(cx: &mut Cx) {
         0,
         "behind all files"
     );
-    assert_eq!(file.pages(&mut cx.at), Pages(2), "a hole takes no page")
+    assert_eq!(file.pages(&mut cx.at), Pages(2), "a hole takes no page");
+    cut(cx, &file, 0);
+    cut(cx, &file, ANY);
+    assert_eq!(file.len(&mut cx.at), ANY, "a cut may make it just as long")
 }
 
 /// Nobody finds a file longer before the bytes are in.
@@ -513,15 +590,28 @@ fn a_cut_gives_room_back_last(cx: &mut Cx) {
     assert_eq!(room.taken(), Pages(1), "room after the cut")
 }
 
-/// The first CPU writes at the end, and is in the middle of it. The second one wants to, and waits. So the end isn't yet where it will be. Both do
-/// that again and again, and in the end every line is there, each whole.
-fn two_at_the_end_lose_nothing(cx: &mut Cx) {
-    static BOTH: Meeting = Meeting::new("two write at the end of a file");
-    static FILE: AtomicPtr<File> = AtomicPtr::new(null_mut());
-    const LINE: usize = 24;
-    let (rounds, cpu) = (cx.rounds(), cx.cpu.0 as usize);
+/// A cut ends in the middle of a page in the middle of a block. More pages go from that block than go in one hold, and all of the next one.
+fn a_long_cut_in_a_block_takes_all(cx: &mut Cx) {
+    const PAGES: usize = 1_500;
+    const STAY: usize = 700;
     let room = room(cx, None);
-    let made = (cpu == 0).then(|| file(cx, &room, None));
+    let file = file(cx, &room, None);
+    let to = (WriteAt::End, ANY, PAGES * PAGE);
+    let written = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut nothing);
+    assert_eq!(written.expect("there is room").count, PAGES * PAGE);
+    cut(cx, &file, (STAY * PAGE + 1) as u64);
+    let stay = Pages(STAY + 1);
+    assert_eq!(file.pages(&mut cx.at), stay, "pages that a long cut leaves");
+    assert_eq!(room.taken(), stay, "and their room");
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(stay.0 + 2), "with two lists")
+}
+
+/// Two CPUs have one file.
+fn with_one_file(cx: &mut Cx, body: impl FnOnce(&mut Cx, &File)) {
+    static FILE: AtomicPtr<File> = AtomicPtr::new(null_mut());
+    let room = room(cx, None);
+    let made = (cx.cpu.0 == 0).then(|| file(cx, &room, None));
     if let Some(made) = &made {
         FILE.store(from_ref(made).cast_mut(), Release)
     }
@@ -531,44 +621,144 @@ fn two_at_the_end_lose_nothing(cx: &mut Cx) {
         .expect("the first one has brought it")
         .clone();
     cx.meet();
-    let mut stays = (cpu == 0).then(|| BOTH.stays(rounds));
-    let mut comes = (cpu == 1).then(|| BOTH.comes(rounds));
-    for round in 0..rounds as usize {
-        let line = [(round % 251) as u8 + 1; LINE];
-        if let Some(both) = &mut stays {
-            let to = (WriteAt::End, ANY, LINE);
-            let mut done = 0;
-            let written = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
-                if done == 0 {
-                    both.stay()
-                }
-                to.copy_from(&line[done..done + to.len()]);
-                done += to.len();
-                (to.len(), Ok(()))
-            });
-            written.expect("there is room");
-        } else if let Some(both) = &mut comes {
-            both.wait();
-            let written = OneEach::during(Place::HasToWait, &mut || both.come(), || {
-                write(cx, &file, WriteAt::End, &line)
-            });
-            let end = written.expect("there is room").end;
-            let want = ((round + 1) * 2 * LINE) as u64;
-            assert_eq!(end, want, "the second one goes behind the first")
-        }
-        cx.meet();
-        cx.round_done()
-    }
-    if cpu == 0 {
-        for round in 0..rounds as usize {
-            let mut lines = [0; 2 * LINE];
-            let got = read(cx, &file, (round * 2 * LINE) as u64, &mut lines);
-            assert_eq!(got, 2 * LINE, "how many lines there are");
-            same(&lines, &[(round % 251) as u8 + 1; 2 * LINE])
-        }
-    }
+    body(cx, &file);
     cx.meet();
     drop((file, made));
     cx.drain();
     cx.meet()
+}
+
+/// While the pages of a cut go, a write waits. So nobody makes the file longer before they have gone.
+fn a_cut_keeps_the_turn(cx: &mut Cx) {
+    static GOES: Meeting = Meeting::new("somebody writes while a cut goes on");
+    let rounds = cx.rounds();
+    with_one_file(cx, |cx, file| {
+        let mut stays = (cx.cpu.0 == 0).then(|| GOES.stays(rounds));
+        let mut comes = (cx.cpu.0 == 1).then(|| GOES.comes(rounds));
+        for _ in 0..rounds {
+            if cx.cpu.0 == 0 {
+                write(cx, file, WriteAt::Place(0), &[1; 2 * PAGE]).expect("there is room");
+            }
+            cx.meet();
+            if let Some(goes) = &mut stays {
+                let back = Place::Counts(Count::FrameBack);
+                OneEach::during(back, || goes.stay(), || cut(cx, file, 0))
+            } else if let Some(goes) = &mut comes {
+                goes.wait();
+                let mut waited = false;
+                let waits = || {
+                    waited = true;
+                    goes.come()
+                };
+                let end = OneEach::during(Place::HasToWait, waits, || {
+                    write(cx, file, WriteAt::End, b"x")
+                });
+                assert!(waited, "a write goes on beside a cut");
+                assert_eq!(end.expect("there is room").end, 1, "it's empty by then")
+            }
+            cx.meet();
+            cx.round_done()
+        }
+    })
+}
+
+/// Whoever waits for the file's turn hears what ends the wait, and has changed nothing. The other CPU has the turn until then.
+fn a_wait_for_the_turn_ends(cx: &mut Cx) {
+    static HAS: Meeting = Meeting::new("a wait for the turn ends while another has it");
+    const CALLED: Alert = Alert::new(3);
+    let rounds = cx.rounds();
+    with_one_file(cx, |cx, file| {
+        let mut stays = (cx.cpu.0 == 0).then(|| HAS.stays(rounds));
+        let mut comes = (cx.cpu.0 == 1).then(|| HAS.comes(rounds));
+        let until = Until {
+            accept: Alerts::NONE.with(CALLED),
+            ..Until::default()
+        };
+        for round in 0..rounds {
+            if let Some(has) = &mut stays {
+                let to = (WriteAt::Place(0), ANY, 1);
+                let written =
+                    file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
+                        has.stay();
+                        (to.len(), Ok(()))
+                    });
+                written.expect("there is room");
+            } else if let Some(has) = &mut comes {
+                has.wait();
+                cx.me.word().post(&mut cx.at, CALLED);
+                let sleeps = || panic!("it sleeps, and was called before");
+                let waits = || {
+                    if round % 2 == 0 {
+                        let to = (WriteAt::End, ANY, 9);
+                        let end = file.write(&mut cx.at, &cx.me, to, until, &mut nothing);
+                        match end {
+                            Err(WriteEnd::Ended(why)) => why,
+                            other => panic!("a write has no turn: {other:?}"),
+                        }
+                    } else {
+                        let end = file.cut(&mut cx.at, &cx.me, 9, until, |_, _| Ok::<_, ()>(()));
+                        match end {
+                            Err(CutEnd::Ended(why)) => why,
+                            other => panic!("a cut has no turn: {other:?}"),
+                        }
+                    }
+                };
+                let end = OneEach::during(Place::FallsAsleep, sleeps, waits);
+                assert!(matches!(end, Ended::Attention(_)), "{end:?}");
+                assert!(cx.me.word().take_alert(CALLED), "it's still there");
+                has.come()
+            }
+            cx.meet();
+            assert_eq!(file.len(&mut cx.at), 1, "nothing else has come");
+            cx.meet();
+            cx.round_done()
+        }
+    })
+}
+
+/// The first CPU writes at the end, and is in the middle of it. The second one wants to, and waits. So the end isn't yet where it will be. Both do
+/// that again and again, and in the end every line is there, each whole.
+fn two_at_the_end_lose_nothing(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("two write at the end of a file");
+    const LINE: usize = 24;
+    let (rounds, cpu) = (cx.rounds(), cx.cpu.0 as usize);
+    with_one_file(cx, |cx, file| {
+        let mut stays = (cpu == 0).then(|| BOTH.stays(rounds));
+        let mut comes = (cpu == 1).then(|| BOTH.comes(rounds));
+        for round in 0..rounds as usize {
+            let line = [(round % 251) as u8 + 1; LINE];
+            if let Some(both) = &mut stays {
+                let to = (WriteAt::End, ANY, LINE);
+                let mut done = 0;
+                let written =
+                    file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
+                        if done == 0 {
+                            both.stay()
+                        }
+                        to.copy_from(&line[done..done + to.len()]);
+                        done += to.len();
+                        (to.len(), Ok(()))
+                    });
+                written.expect("there is room");
+            } else if let Some(both) = &mut comes {
+                both.wait();
+                let written = OneEach::during(Place::HasToWait, &mut || both.come(), || {
+                    write(cx, file, WriteAt::End, &line)
+                });
+                let end = written.expect("there is room").end;
+                let want = ((round + 1) * 2 * LINE) as u64;
+                assert_eq!(end, want, "the second one goes behind the first")
+            }
+            cx.meet();
+            cx.round_done()
+        }
+        if cpu == 0 {
+            for round in 0..rounds as usize {
+                let mut lines = [0; 2 * LINE];
+                let got = read(cx, file, (round * 2 * LINE) as u64, &mut lines);
+                assert_eq!(got, 2 * LINE, "how many lines there are");
+                same(&lines, &[(round % 251) as u8 + 1; 2 * LINE])
+            }
+        }
+    })
 }

@@ -4,7 +4,7 @@ use crate::{
     ask, crash,
     directly::{self, Unpacked},
     early::{self, Early, Image},
-    facts::{Container, Mounted},
+    facts::{Container, Mounted, Tasks},
     folder::Folder,
     images::{self, Official},
     layers::Unpacks,
@@ -1386,6 +1386,7 @@ impl Linux {
                 Container::Never(_)
                 | Container::WithARootToWrite(_)
                 | Container::WithMounts(..)
+                | Container::WithAtMost(..)
                 | Container::Official,
             ) => Ok(()),
             // If it's here only because it is otherwise as process 1, its two records say that already.
@@ -1681,7 +1682,9 @@ fn its_own_options(case: &Case) -> Vec<String> {
     let writes = directly::may_write_its_root(case).then(|| "--read-only=false".to_owned());
     let mounts = directly::its_mounts(case).iter().map(Mounted::option);
     let everybodys = wrong!(EveryCaseFindsATree).then(|| "--tmpfs=/tmp".to_owned());
+    let limit = directly::its_limit(case).filter(|_| !wrong!(ALimitIsNotPassedOn));
     let all = writes.into_iter().chain(mounts);
+    let all = all.chain(limit.map(Tasks::option));
     all.chain(everybodys).collect()
 }
 /// Whether this case has no container if somebody starts it in this way. `may` says whether this machine runs any program without one. It's an
@@ -1695,6 +1698,9 @@ fn without_a_container(way: Way, case: &Case, may: bool) -> io::Result<bool> {
         {
             Ok(may)
         }
+        (Way::AsItNeeds, Some(Container::WithAtMost(..))) if wrong!(ALimitIsLeftToTheMachine) => {
+            Ok(may)
+        }
         (Way::AsItNeeds, needs) => Ok(may && needs.is_none()),
         (
             Way::WithoutAContainer,
@@ -1702,6 +1708,7 @@ fn without_a_container(way: Way, case: &Case, may: bool) -> io::Result<bool> {
                 needs @ (Container::Never(_)
                 | Container::WithARootToWrite(_)
                 | Container::WithMounts(..)
+                | Container::WithAtMost(..)
                 | Container::Official),
             ),
         ) => Err(io::Error::other(format!(
@@ -2464,6 +2471,10 @@ mod every_case {
                     special += 1;
                     assert_eq!(options.len(), all.len(), "the trees of {name}, {form:?}")
                 }
+                Some(Container::WithAtMost(most, _)) => {
+                    special += 1;
+                    assert_eq!(options, [most.option()], "the limit of {name}, {form:?}")
+                }
                 Some(Container::WithARootToWrite(_)) => {
                     special += 1;
                     assert_eq!(options, ["--read-only=false"], "{name}, {form:?}")
@@ -2477,14 +2488,26 @@ mod every_case {
         }
         assert!(plain > special && special > 0, "{plain} and {special}");
     }
-    /// Also on a machine that runs programs without a container, and whoever asks for that.
     #[test]
     fn no_tree_is_ever_mounted_in_the_machine() {
+        never_directly(|its| matches!(its, Container::WithMounts(..)));
+        let hello = facts::cases().find(|its| its.case.name == "hello");
+        let hello = hello.expect("a case of ours").case;
+        let directly = without_a_container(Way::AsItNeeds, &hello, true);
+        assert!(directly.expect("it's a question"), "hello needs none");
+    }
+    /// Nothing would stop such a program there, if it didn't count for itself.
+    #[test]
+    fn nobody_asks_for_a_limit_without_a_container() {
+        never_directly(|its| matches!(its, Container::WithAtMost(..)));
+        assert_eq!(Tasks::new(20).option(), "--pids-limit=20")
+    }
+    /// Also on a machine that runs programs without a container, and whoever asks for that.
+    fn never_directly(is_one: fn(&Container) -> bool) {
         let may = true;
-        let with_mounts =
-            facts::cases().filter(|its| matches!(its.container, Some(Container::WithMounts(..))));
+        let those = facts::cases().filter(|its| its.container.as_ref().is_some_and(is_one));
         let mut cases = 0;
-        for (its, form) in with_mounts.flat_map(|its| FORMS.map(|form| (its, form))) {
+        for (its, form) in those.flat_map(|its| FORMS.map(|form| (its, form))) {
             let case = its.case.as_a(form);
             for way in [Way::AsItNeeds, Way::InAContainer] {
                 let directly = without_a_container(way, &case, may).expect("it's a question");
@@ -2494,10 +2517,6 @@ mod every_case {
                 .expect_err("nobody may start it without one");
             cases += 1
         }
-        assert!(cases > 0, "no case has mounts");
-        let hello = facts::cases().find(|its| its.case.name == "hello");
-        let hello = hello.expect("a case of ours").case;
-        let directly = without_a_container(Way::AsItNeeds, &hello, may);
-        assert!(directly.expect("it's a question"), "hello needs none");
+        assert!(cases > 0, "no case is one of those")
     }
 }

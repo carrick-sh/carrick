@@ -221,7 +221,8 @@ fn file_at<S: Sys>(
     from: &Location<S>,
     path: &Path<S>,
 ) -> Result<Ran<S>, Early> {
-    let file = look_up(by, me.process.paths.mounts(), from.clone(), path);
+    let mounts = me.process.paths.mounts(&mut by.cx.at);
+    let file = look_up(by, &mounts, from.clone(), path);
     file.map_err(|why| walk_end(by.cx, me, why))
 }
 /// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
@@ -242,8 +243,9 @@ where
 {
     // The caller's own strings. A script puts others before them, and then `given` counts those too.
     let own = given.told;
+    let mounts = me.process.paths.mounts(&mut by.cx.at);
     let start_from = WalkFrom {
-        mounts: me.process.paths.mounts(),
+        mounts: &mounts,
         location: from,
     };
     // It's large, and each `?` would have another copy of it on the kernel's stack.
@@ -361,6 +363,7 @@ fn not_started(why: StartError) -> Early {
         StartError::BadProgram | StartError::SharedPage => Errno::ENOEXEC.into(),
         StartError::Killed => Early::Dying,
         StartError::NotFound => Errno::ENOENT.into(),
+        StartError::BadMount => stop("nothing is mounted for a new program"),
         StartError::NoPersonality => stop("a Linux program becomes a Linux program"),
     }
 }

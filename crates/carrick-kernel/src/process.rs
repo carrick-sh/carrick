@@ -677,6 +677,7 @@ fn never_ran(why: StartError) -> End {
         StartError::NoPersonality
         | StartError::BadProgram
         | StartError::NotFound
+        | StartError::BadMount
         | StartError::SharedPage
         | StartError::Killed => How::Killed,
     };

@@ -1,0 +1,45 @@
+{
+  "program": "fdstat",
+  "arch": "aarch64",
+  "program_sha256": "265560b3e1fe12fa156165777de7704ab634ef363c75ea909e356f51f29f9e50",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 222,
+  "stdout_sha256": "30d10a7158e361beb8ca968dfcc8a6b95e4077d5ac597ddd2ae78d9a0b5109c6",
+  "stdout": "size=12 12\nmode=100644 100644\nsame_number=true\nfstat_written=true\nfstat_read=true\nstat_written=true\nstat_read=true\nstatx_size=12\nstatx_mode=100644\nstatx_same_number=true\nstatx_written=true\nstatx_without_a_name_enoent=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "63095d719207f86bab9b80b6a432b56192307bba4d15dd6f3be3e0d467eca8ee",
+    "noticed": [
+      35,
+      56,
+      57,
+      64,
+      73,
+      79,
+      80,
+      82,
+      88,
+      134,
+      222,
+      226,
+      291
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

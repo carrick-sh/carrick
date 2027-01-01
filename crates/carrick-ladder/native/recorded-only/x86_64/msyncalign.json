@@ -1,0 +1,39 @@
+{
+  "program": "msyncalign",
+  "arch": "x86_64",
+  "program_sha256": "322ee612bab18e77a50251810b649fe627147a40a725c5f4071a4c7c5bda1558",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 111,
+  "stdout_sha256": "378adaaf2856c349c8fd4a2ca9df2f681fcc375d50890d09957a0f65a5b0fcf3",
+  "stdout": "aligned=0\nunaligned_einval=true\nlen1=0\nlen0=0\nsync_and_async_einval=true\nbad_flag_einval=true\nhole_enomem=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "736f4c9ccef6d5ef25fe40761c1225c4195d1151c8e1684504cb95932545e3ea",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      13,
+      26,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

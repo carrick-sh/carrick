@@ -1,0 +1,41 @@
+{
+  "program": "readwronly",
+  "arch": "aarch64",
+  "program_sha256": "30ac31949b46de4c43bc4aed0909c1f8df9e6f7642c5718bece1ebf4ef6edb7c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 123,
+  "stdout_sha256": "ec558a617f975c7cb6a697f9ad51cb04a8b8569d495491803eaf1de0a18f0bd0",
+  "stdout": "read_wronly_ebadf=true\nread_rdonly=true\nwrite_rdonly_ebadf=true\nread_neither_ebadf=true\nwrite_neither_ebadf=true\nfile=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ae92c62a3c0aaac1e7d3f4def3a7ad5467c9956ea961ff71b8d6ee46d2fd15be",
+    "noticed": [
+      35,
+      56,
+      57,
+      63,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
