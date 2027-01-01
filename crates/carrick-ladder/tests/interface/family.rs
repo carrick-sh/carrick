@@ -155,6 +155,7 @@ impl From<NoFork> for Early {
     fn from(why: NoFork) -> Self {
         match why {
             NoFork::NoMemory => NoMemory.into(),
+            NoFork::TooMany => unreachable!("there is no limit"),
             NoFork::Killed(why) => why.into(),
         }
     }

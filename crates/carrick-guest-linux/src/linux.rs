@@ -598,6 +598,9 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             Status::try_from(end).ok(),
             "no Linux process ends like that",
         );
+        // Before anybody hears of the end, who may want the place at once. On Linux a child counts for as long as nobody has waited for it, and here
+        // it doesn't yet: that wants the place beside what is left of the child.
+        drop(last.place());
         let member = &self.family.member;
         let somebody_hears = member.has_a_parent(&mut last.at());
         // Before its files are closed, or somebody could hear of that and still find the list.

@@ -1033,8 +1033,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(RetiresWithTheMemory) {
             let goes = process.retires(&mut at, thread.id(), Retires::OfTheProgram);
             space.leave(thread, &mut at);
-            if let Goes::Last(end) = goes {
-                process.last_out(at, thread, end)
+            if let Goes::Last(end, counts) = goes {
+                process.last_out(at, thread, (end, counts))
             }
             return;
         }
@@ -1061,7 +1061,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     loan.release(&mut at)
                 }
             }
-            Goes::Last(end) => process.last_out(at, thread, end),
+            Goes::Last(end, counts) => process.last_out(at, thread, (end, counts)),
         }
     }
 }

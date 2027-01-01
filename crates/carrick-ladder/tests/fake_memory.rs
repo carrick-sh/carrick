@@ -4815,6 +4815,7 @@ fn a_parent_comes_in(name: &str, childs: Does) {
                 Forks => match space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
+                    Err(NoFork::TooMany) => unreachable!("there is no limit"),
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
                 },
                 Ends => unreachable!("an end wants no memory"),

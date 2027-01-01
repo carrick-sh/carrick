@@ -4377,6 +4377,8 @@ impl From<NoMemory> for MapError {
 #[derive(Debug)]
 pub enum NoFork {
     NoMemory,
+    /// The container has [as many](crate::MostThreads) threads and processes as it may.
+    TooMany,
     Killed(Killed),
 }
 

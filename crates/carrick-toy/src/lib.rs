@@ -227,6 +227,7 @@ impl From<NoFork> for Early {
     fn from(why: NoFork) -> Self {
         match why {
             NoFork::NoMemory => NoMemory.into(),
+            NoFork::TooMany => Refusal::NoStart.into(),
             NoFork::Killed(why) => why.into(),
         }
     }
@@ -816,6 +817,7 @@ impl<S: Sys> ToyThread<S> {
                     payload,
                     stdio,
                     image: self.process.image,
+                    most_threads: None,
                 },
             )
             .or(Err(Refusal::NoStart))?;

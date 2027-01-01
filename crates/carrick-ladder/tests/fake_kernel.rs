@@ -101,6 +101,7 @@ impl Row<'_, '_, '_> {
                 .expect("room"),
             stdio: [None, None, None],
             image: None,
+            most_threads: None,
         };
         self.kernel.launch(self.at, NAME, what).expect("a program")
     }

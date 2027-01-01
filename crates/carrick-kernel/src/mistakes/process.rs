@@ -318,4 +318,14 @@ carrick_wire::mistakes! {
     /// A program's last thread goes over the list of threads to find a hidden one, also where there is none.
     TheLastOneLooksForAHiddenOne => ["carrick-kernel model::hidden::ships::a_program_without_one_pays_nothing"
         says "steps as the last thread goes"];
+    /// A thread has gone, and its container counts it for ever.
+    AnEndedThreadStaysCounted => ["carrick-ladder a_record_that_somebody_has_takes_no_place" says "somebody has an ended thread's record"];
+    /// A process has ended, and its container counts it until nobody in the kernel has its record any more.
+    AProcessCountsWithItsRecord => [
+        "carrick-ladder a_record_that_somebody_has_takes_no_place" says "somebody has an ended process's record",
+        "carrick-ladder a_personality_may_keep_a_place" says "it has been given none"];
+    /// A program's hidden thread counts as one more thread of it.
+    AHiddenThreadCounts => ["carrick-ladder a_hidden_thread_takes_no_place" says "beside a hidden thread"];
+    /// A program's second thread does an `exec`. It's the process from then on, and counts as that and as a second thread.
+    AnExecCountsTwice => ["carrick-ladder a_second_thread_that_is_alone_takes_one_place" says "the second thread is the process now"];
 }
