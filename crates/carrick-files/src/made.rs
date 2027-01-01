@@ -5,8 +5,10 @@
 //! [`Shown`] holds a generated file's text for one open file descriptor, building a refreshed
 //! copy beside the previous one so a mid-way failure never leaves a half-built text behind.
 use crate::{
-    Attr, Can, Custody, Data, Each, FileEnd, FileId, Kind, Lasts, Listed, ListedEnd, Makes, Mark,
-    Name, OwnerBytes, ReadEnd, Removes, Takes, Tree, TreeSize, Which, Whose,
+    Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Keeps, Kind, Lasts, Listed,
+    ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, Takes, TakesNotes,
+    Tree, TreeSize, Which, Whose,
+    tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Drain, PositionL, Top, Until};
@@ -262,7 +264,7 @@ impl EntryMeta {
         kind: Kind::File,
         owner: OwnerBytes::ZERO,
         nr: 0,
-        mark: Mark(0),
+        mark: Mark::FIRST,
     };
 }
 
@@ -477,7 +479,7 @@ impl<T> AsTree<T> {
         T: MadeUp<S>,
     {
         const MAX_PORTIONS: usize = 64;
-        let mut mark = Mark(0);
+        let mut mark = Mark::default();
         for _ in 0..MAX_PORTIONS {
             let more = self.0.text(&mut at.lend::<ChangeL>(), by, key, mark, to)?;
             if to.len() > limit {
@@ -501,6 +503,7 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         Can {
             data: Data::AsAText,
             nodes: Lasts::MayGo,
+            notes: TakesNotes::No,
             makes: Makes::NOTHING,
             removes_now: Removes::No,
         }
@@ -526,7 +529,11 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         _: &Asker<'_, S>,
         _: Until,
     ) -> Result<TreeSize, FileEnd> {
-        Ok(TreeSize { files: 0, bytes: 0 })
+        Ok(TreeSize {
+            files: 0,
+            bytes: 0,
+            free: 0,
+        })
     }
     fn attr(
         &self,
@@ -660,8 +667,26 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
     ) -> Result<usize, ReadEnd> {
         Err(FileEnd::OtherKind.into())
     }
-    fn object(&self, _: &mut At<'_, PositionL>, _: &Which) -> Result<Ref<MemObject<S>>, FileEnd> {
-        Err(FileEnd::OtherKind)
+    fn object(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: MayWrite,
+        _: Until,
+    ) -> Result<Ref<MemObject<S>>, ChangeEnd> {
+        Err(FileEnd::OtherKind.into())
+    }
+    #[inline(never)]
+    fn ask(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (what, _): (tree::What<'_>, Keeps),
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        ask_where_nobody_writes(self, at, by, what, until, look)
     }
     fn text(
         &self,

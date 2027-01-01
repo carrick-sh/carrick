@@ -28,6 +28,16 @@ use std::{
     process,
 };
 
+/// As in `carrick_wire`, but the mistakes are in the list of `carrick-files`.
+macro_rules! wrong {
+    ($name:ident) => {
+        carrick_wire::planted()
+            == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
+    };
+}
+
+#[path = "files/memory.rs"]
+mod memory;
 #[path = "files/shelf.rs"]
 mod shelf;
 
@@ -658,9 +668,9 @@ fn list_goes_on_where_it_was() {
             }
             assert!(parts == all, "{some} at a time, it went on somewhere else");
         }
-        for behind in [51, u64::from(u32::MAX), 1 << 32, u64::MAX] {
-            let (none, mark) = cx.list(&folder, Mark(behind), 9).expect("the end");
-            assert_eq!((none.len(), mark), (0, Mark(behind)));
+        for behind in [51, u64::from(u32::MAX), 1 << 32, Mark::LAST.get()] {
+            let (none, mark) = cx.list(&folder, Mark::at(behind), 9).expect("the end");
+            assert_eq!((none.len(), mark), (0, Mark::at(behind)));
         }
     })
 }
@@ -953,7 +963,11 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
         }
         let bytes = image.file().metadata().expect("its length").len();
         let files = all.len() as u64;
-        let want = TreeSize { bytes, files };
+        let want = TreeSize {
+            bytes,
+            files,
+            free: 0,
+        };
         for path in ["", "folder", "folder/program", "link", "null"] {
             let there = match path {
                 "" => root.clone(),
@@ -1029,12 +1043,13 @@ fn writes(
     op: carrick_files::later::Op,
 ) -> Result<(), FileEnd> {
     use carrick_files::{
-        Change, ChangeEnd, IfThere, New, NewKind, NewTimes, Seen, SeenCut, SeenMove, Stamps,
-        SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
+        ChangeEnd, IfThere, Keeps, MayGetAName, New, NewKind, NewNameless, NewTimes, Seen, SeenCut,
+        SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
     };
     let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
     let (stamps, times) = (Stamps::default(), NewTimes::default());
     let look = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody looks at an image");
+    let look_at_change = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody changes an image");
     let look_at_move = &mut |_: &mut At<'_, _>, _: SeenMove<'_>| panic!("nobody moves anything");
     let look_at_cut = &mut |_: &mut At<'_, _>, _: SeenCut| panic!("nobody cuts anything");
     let to = Target {
@@ -1054,11 +1069,24 @@ fn writes(
             };
             dir.make(at, by, new, until, look).map(drop)
         }
-        Op::Ask => dir.ask(at, by, Some(name), until, look),
+        // There is nothing with this name, so nobody looks either.
+        Op::Ask => match dir.ask(at, by, Some(name), Keeps::File, until, look) {
+            Err(ChangeEnd::Missing) => Err(ChangeEnd::ReadOnly),
+            other => other.map(drop),
+        },
+        Op::MakeNameless => {
+            let new = NewNameless {
+                runnable: false,
+                owner: OwnerBytes::ZERO,
+                times,
+                later: MayGetAName::No,
+            };
+            dir.make_nameless(at, by, new, until, look).map(drop)
+        }
         Op::Remove => dir.remove(at, by, (None, stamps), until, look),
         Op::Rename => dir.rename(at, by, Some(name), to, until, look_at_move),
         Op::Link => file.link(at, by, to, until, look_at_move),
-        Op::Change => file.change(at, by, Change::default(), until, look),
+        Op::Change => file.change(at, by, until, look_at_change),
         Op::Write => {
             let mut from = Transfer::new(space, range(0, 0));
             let written = file.write(
@@ -1088,9 +1116,11 @@ fn writes(
         | Op::Called
         | Op::Parent
         | Op::List
+        | Op::LastMark
         | Op::Read
         | Op::LookAt
         | Op::Target
+        | Op::Object
         | Op::WholeTree => panic!("{op:?} only reads"),
     };
     match end {
@@ -1105,7 +1135,10 @@ fn writes(
 #[test]
 fn every_file_op_waits_and_hears_a_kill() {
     use carrick_bare::Meeting;
-    use carrick_files::later::{self, Op};
+    use carrick_files::{
+        ChangeEnd, MayWrite,
+        later::{self, Op},
+    };
     use carrick_ladder::one_each::{OneEach, OwnSeat, Place};
     use carrick_sync::{Ended, Word};
     use std::sync::atomic::{AtomicPtr, Ordering::*};
@@ -1113,12 +1146,13 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 18] = [
+    const OPS: [Op; 21] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
         Op::Parent,
         Op::List,
+        Op::LastMark,
         Op::Read,
         Op::LookAt,
         Op::Target,
@@ -1132,6 +1166,8 @@ fn every_file_op_waits_and_hears_a_kill() {
         Op::Write,
         Op::Cut,
         Op::Sync,
+        Op::Object,
+        Op::MakeNameless,
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
@@ -1181,6 +1217,11 @@ fn every_file_op_waits_and_hears_a_kill() {
                             ControlFlow::<()>::Continue(())
                         })
                         .map(drop),
+                    Op::LastMark => {
+                        let last = dir.last_mark(at, &asker, Until::default())?;
+                        assert_eq!(last, Mark::LAST, "nobody changes an image");
+                        Ok(())
+                    }
                     Op::Read => {
                         let mut to = Transfer::new(space, range(0x10_0000, 11));
                         match file.read(at, me, 0, &mut to, Until::default()) {
@@ -1209,6 +1250,14 @@ fn every_file_op_waits_and_hears_a_kill() {
                         assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }
+                    Op::Object => {
+                        let object = file.object(at, &asker, MayWrite::No, Until::default());
+                        match object.map(drop) {
+                            Ok(()) => Ok(()),
+                            Err(ChangeEnd::File(why)) => Err(why),
+                            other => panic!("a mapping that reads says {other:?}"),
+                        }
+                    }
                     // Nobody can write an image. So whoever has waited hears just that.
                     Op::Make
                     | Op::Ask
@@ -1218,6 +1267,7 @@ fn every_file_op_waits_and_hears_a_kill() {
                     | Op::Change
                     | Op::Write
                     | Op::Cut
+                    | Op::MakeNameless
                     | Op::Sync => writes(at, &asker, space, (dir, file), op),
                 }
             };
@@ -1783,44 +1833,44 @@ mod made_up_tests {
             let owner = OwnerBytes::of(&[0u8; 24]);
             match key.row {
                 ROW_SPARSE => {
-                    if after.0 == 0 {
+                    if after.get() == 0 {
                         // First portion is intentionally empty, asking caller to continue.
-                        return Ok(More::Yes(Mark(1)));
+                        return Ok(More::Yes(Mark::at(1)));
                     }
-                    if after.0 == 1 {
+                    if after.get() == 1 {
                         assert!(to.push(
                             Name::new(b"alpha").unwrap(),
                             10,
                             Kind::File,
                             owner,
-                            Mark(2)
+                            Mark::at(2)
                         ));
                         assert!(to.push(
                             Name::new(b"beta").unwrap(),
                             11,
                             Kind::File,
                             owner,
-                            Mark(3)
+                            Mark::at(3)
                         ));
                         return Ok(More::No);
                     }
                     Ok(More::No)
                 }
                 ROW_ROOT => {
-                    if after.0 == 0 {
+                    if after.get() == 0 {
                         assert!(to.push(
                             Name::new(b"hello").unwrap(),
                             2,
                             Kind::File,
                             owner,
-                            Mark(1)
+                            Mark::at(1)
                         ));
                         assert!(to.push(
                             Name::new(b"sub").unwrap(),
                             4,
                             Kind::Folder,
                             owner,
-                            Mark(2)
+                            Mark::at(2)
                         ));
                     }
                     Ok(More::No)
@@ -2118,7 +2168,9 @@ mod made_up_tests {
             "made_up_tests::made_up_list_continues_past_empty_portion",
             |cx| {
                 let sparse = make_toy_node(cx.at, Key::row(ROW_SPARSE));
-                let (entries, _) = cx.list(&sparse, Mark(0), usize::MAX).expect("list sparse");
+                let (entries, _) = cx
+                    .list(&sparse, Mark::at(0), usize::MAX)
+                    .expect("list sparse");
                 let names: Vec<&[u8]> = entries.iter().map(|(n, _, _)| n.as_slice()).collect();
                 assert_eq!(
                     names,
@@ -2200,13 +2252,13 @@ mod made_up_tests {
                 after: Mark,
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
-                if key.row == ROW_ROOT && after.0 == 0 {
+                if key.row == ROW_ROOT && after.get() == 0 {
                     let _ = to.push(
                         Name::new(b"slow").unwrap(),
                         2,
                         Kind::File,
                         OwnerBytes::ZERO,
-                        Mark(1),
+                        Mark::at(1),
                     );
                 }
                 Ok(More::No)
@@ -2299,7 +2351,7 @@ mod made_up_tests {
                         // Reader 2 lists the folder, looks up the same file, and reads all of it.
                         let mut names = Vec::new();
                         let end = root
-                            .list(at, &asker2, Mark(0), Until::default(), |_, one| {
+                            .list(at, &asker2, Mark::at(0), Until::default(), |_, one| {
                                 names.push(one.name.bytes().to_vec());
                                 ControlFlow::<()>::Continue(())
                             })
@@ -2387,15 +2439,15 @@ mod made_up_tests {
                 after: Mark,
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
-                if after.0 < self.empties {
-                    Ok(More::Yes(Mark(after.0 + 1)))
+                if after.get() < self.empties {
+                    Ok(More::Yes(Mark::at(after.get() + 1)))
                 } else {
                     let _ = to.push(
                         Name::new(b"end").unwrap(),
                         2,
                         Kind::File,
                         OwnerBytes::ZERO,
-                        Mark(after.0 + 1),
+                        Mark::at(after.get() + 1),
                     );
                     Ok(More::No)
                 }
@@ -2428,7 +2480,7 @@ mod made_up_tests {
                 .expect("tree");
                 let root = RawNode::of(as_dyn!(tree, dyn Tree<Fake>), Key::row(ROW_ROOT));
                 let asker = Asker::nobody(cx.me);
-                let mut mark = Mark(0);
+                let mut mark = Mark::at(0);
                 let mut turns = 0u64;
                 let mut names = Vec::new();
                 loop {
@@ -2461,7 +2513,7 @@ mod made_up_tests {
                 )
                 .expect("inf");
                 let inf_root = RawNode::of(as_dyn!(inf, dyn Tree<Fake>), Key::row(ROW_ROOT));
-                let mut mark = Mark(0);
+                let mut mark = Mark::at(0);
                 let mut seen = 0u64;
                 let killed_at = 5u64;
                 loop {
@@ -2538,16 +2590,16 @@ mod made_up_tests {
                         after: Mark,
                         to: &mut Portion,
                     ) -> Result<More, FileEnd> {
-                        if after.0 < 20 {
-                            let s = format!("n{}", after.0);
+                        if after.get() < 20 {
+                            let s = format!("n{}", after.get());
                             let _ = to.push(
                                 Name::new(s.as_bytes()).unwrap(),
-                                after.0 + 10,
+                                after.get() + 10,
                                 Kind::File,
                                 OwnerBytes::ZERO,
-                                Mark(after.0 + 1),
+                                Mark::at(after.get() + 1),
                             );
-                            Ok(More::Yes(Mark(after.0 + 1)))
+                            Ok(More::Yes(Mark::at(after.get() + 1)))
                         } else {
                             Ok(More::No)
                         }
@@ -2571,7 +2623,7 @@ mod made_up_tests {
                 )
                 .expect("one");
                 let one_root = RawNode::of(as_dyn!(one_tree, dyn Tree<Fake>), Key::row(ROW_ROOT));
-                let mut mark = Mark(0);
+                let mut mark = Mark::at(0);
                 let mut yields = 0u64;
                 let mut count = 0u64;
                 loop {
@@ -2762,7 +2814,7 @@ mod made_up_tests {
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
                 let items = self.items.lock().unwrap();
-                let start = usize::try_from(after.0).unwrap_or(items.len());
+                let start = usize::try_from(after.get()).unwrap_or(items.len());
                 for (i, name) in items.iter().enumerate().skip(start) {
                     let next = (i + 1) as u64;
                     if !to.push(
@@ -2770,9 +2822,9 @@ mod made_up_tests {
                         next + 10,
                         Kind::File,
                         OwnerBytes::ZERO,
-                        Mark(next),
+                        Mark::at(next),
                     ) {
-                        return Ok(More::Yes(Mark(i as u64)));
+                        return Ok(More::Yes(Mark::at(i as u64)));
                     }
                 }
                 Ok(More::No)
@@ -2807,7 +2859,7 @@ mod made_up_tests {
                 let asker = Asker::nobody(cx.me);
 
                 // 1. Full multi-portion listing (> 16 entries): all 25 appear once, in order.
-                let (all, _) = cx.list(&root, Mark(0), usize::MAX).expect("all 25");
+                let (all, _) = cx.list(&root, Mark::at(0), usize::MAX).expect("all 25");
                 let got: Vec<String> = all
                     .iter()
                     .map(|(n, _, _)| String::from_utf8(n.clone()).unwrap())
@@ -2816,9 +2868,9 @@ mod made_up_tests {
 
                 // 2. Break off after 5 entries mid-portion, then resume from the returned mark.
                 let mut part1 = Vec::new();
-                let mut resume = Mark(0);
+                let mut resume = Mark::at(0);
                 let end = root
-                    .list(cx.at, &asker, Mark(0), Until::default(), |_, one| {
+                    .list(cx.at, &asker, Mark::at(0), Until::default(), |_, one| {
                         part1.push(String::from_utf8(one.name.bytes().to_vec()).unwrap());
                         resume = one.mark;
                         if part1.len() == 5 {
@@ -2963,13 +3015,13 @@ mod made_up_tests {
                 to: &mut Portion,
             ) -> Result<More, FileEnd> {
                 self.allow(by)?;
-                if key.row == ROW_ROOT && after.0 == 0 {
+                if key.row == ROW_ROOT && after.get() == 0 {
                     let _ = to.push(
                         Name::new(b"sub").unwrap(),
                         4,
                         Kind::Folder,
                         OwnerBytes::ZERO,
-                        Mark(1),
+                        Mark::at(1),
                     );
                 }
                 Ok(More::No)
@@ -3031,7 +3083,7 @@ mod made_up_tests {
             );
             let mut good_names = Vec::new();
             assert_eq!(
-                root.list(cx.at, &good, Mark(0), Until::default(), |_, one| {
+                root.list(cx.at, &good, Mark::at(0), Until::default(), |_, one| {
                     good_names.push(one.name.bytes().to_vec());
                     ControlFlow::<()>::Continue(())
                 })
@@ -3058,7 +3110,7 @@ mod made_up_tests {
                     Err(FileEnd::Gone)
                 ));
                 assert!(matches!(
-                    root.list(cx.at, who, Mark(0), Until::default(), |_, _| {
+                    root.list(cx.at, who, Mark::at(0), Until::default(), |_, _| {
                         ControlFlow::<()>::Continue(())
                     }),
                     Err(FileEnd::Gone)
@@ -3194,12 +3246,12 @@ mod made_up_tests {
             ) -> Result<More, FileEnd> {
                 match key.row {
                     ROW_TWO_PART_LINK => {
-                        if after.0 == 0 {
+                        if after.get() == 0 {
                             to.reserve(at, 6)?;
                             for &b in b"/first" {
                                 to.push(b).unwrap();
                             }
-                            Ok(More::Yes(Mark(1)))
+                            Ok(More::Yes(Mark::at(1)))
                         } else {
                             to.reserve(at, 7)?;
                             for &b in b"/second" {
@@ -3302,7 +3354,7 @@ mod made_up_tests {
                 1,
                 Kind::File,
                 OwnerBytes::ZERO,
-                Mark(1)
+                Mark::at(1)
             ),
             "255-byte name fits in empty Portion"
         );
@@ -3312,7 +3364,7 @@ mod made_up_tests {
                 2,
                 Kind::File,
                 OwnerBytes::ZERO,
-                Mark(2)
+                Mark::at(2)
             ),
             "Portion byte overflow returns false"
         );
@@ -3325,7 +3377,7 @@ mod made_up_tests {
                     i as u64 + 1,
                     Kind::File,
                     OwnerBytes::ZERO,
-                    Mark(i as u64 + 1)
+                    Mark::at(i as u64 + 1)
                 ),
                 "entry {i} fits"
             );
@@ -3336,9 +3388,73 @@ mod made_up_tests {
                 99,
                 Kind::File,
                 OwnerBytes::ZERO,
-                Mark(99)
+                Mark::at(99)
             ),
             "entry past MAX_ENTRIES returns false when Portion is full"
         );
     }
+}
+
+/// Programs get a mark as a signed number and may give back any. A tree over another one needs a bit for itself.
+#[test]
+fn a_mark_has_two_bits_to_spare() {
+    let last = 1_u64 << 62;
+    assert_eq!(Mark::new(last - 1), Some(Mark::LAST));
+    assert!(Mark::new(last).is_none(), "nobody can have got it");
+    assert!(Mark::new(u64::MAX).is_none(), "nobody can have got it");
+}
+/// An image has no record of a file, and nobody can write one. So it says what is there, and a mapping only reads.
+#[test]
+fn an_image_hears_a_question_and_keeps_nothing() {
+    use carrick_files::{ChangeEnd, HasNames, Keeps, MayWrite, Refused, Seen, TakesNotes};
+    in_the_kernel("an_image_hears_a_question_and_keeps_nothing", |cx| {
+        let root = root_of(&packed(one_of_each));
+        assert_eq!(root.can().notes, TakesNotes::No);
+        let names: Vec<_> = {
+            let mut names = Vec::new();
+            let by = &carrick_files::Asker::nobody(cx.me);
+            root.list(cx.at, by, Mark::FIRST, Until::default(), |_, one| {
+                names.push((one.name.bytes().to_vec(), one.kind));
+                ControlFlow::<()>::Continue(())
+            })
+            .expect("a folder");
+            names
+        };
+        let (by, until) = (&carrick_files::Asker::nobody(cx.me), Until::default());
+        for (name, kind) in names {
+            let name = Name::new(&name).expect("a name");
+            let mut looked = false;
+            let look = &mut |_: &mut At<'_, _>, seen: Seen<'_>| {
+                let node = seen.node.expect("it's there");
+                assert_eq!(node.attr.kind, kind);
+                assert!(
+                    node.notes.is_none() && node.entry.is_none(),
+                    "nobody keeps one"
+                );
+                assert_eq!(node.names == HasNames::Yes, kind == Kind::Folder);
+                assert!(seen.folder.is_some());
+                looked = true;
+                Ok(())
+            };
+            let kept = root.ask(cx.at, by, Some(name), Keeps::File, until, look);
+            let kept = kept.expect("it's there");
+            assert!(looked, "a look at {name:?}");
+            let found = root.lookup(cx.at, by, name, until).expect("a folder");
+            assert!(kept.same(&found.expect("it's there")), "{name:?}");
+            let no = &mut |_: &mut At<'_, _>, _: Seen<'_>| Err(Refused);
+            let end = kept.ask(cx.at, by, None, Keeps::File, until, no);
+            assert!(matches!(end.map(drop), Err(ChangeEnd::Refused(Refused))));
+            let writes = kept.object(cx.at, by, MayWrite::Yes, until).map(drop);
+            match kind {
+                Kind::File => {
+                    assert!(matches!(writes, Err(ChangeEnd::ReadOnly)), "{writes:?}");
+                    kept.object(cx.at, by, MayWrite::No, until).expect("a file");
+                }
+                Kind::Folder | Kind::Link | Kind::Special => {
+                    let other = matches!(writes, Err(ChangeEnd::File(FileEnd::OtherKind)));
+                    assert!(other, "{name:?}: {writes:?}");
+                }
+            }
+        }
+    })
 }

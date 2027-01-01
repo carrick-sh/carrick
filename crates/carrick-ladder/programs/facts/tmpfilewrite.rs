@@ -9,6 +9,7 @@ pub const PROGRAM: Program = Program::old(
             &[exits(0), exits(101), ABORTS],
             "without memory, a child or a thread it says so and ends, and else it prints what happened",
         ),
+        may_miss: &[FUTEX, GETTID],
         ..Facts::of(Case::plain("tmpfilewrite"))
     }],
 );
