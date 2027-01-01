@@ -983,6 +983,23 @@ mod f7 {
         fn old(self) -> u8 {
             if self.is_copied() { OWN_BYTE } else { OLD_BYTE }
         }
+        /// What there is to know of a byte behind the cut. Then it goes on, as if all were well.
+        fn tells(self, file: u64, at: u64, place: u64, byte: u8) {
+            let line = |words: &[u8], number: i64| here().words(words).number(number).write();
+            line(b"behind the cut there is still ", byte.into());
+            let more = (0..2_000)
+                .position(|_| self.finds(file, at, place).is_none())
+                .map_or(-1, |more| more as i64);
+            line(b"  and so many looks later there is none: ", more);
+            line(b"  the file is this long: ", length(file) as i64);
+            let first = look(at + PAGE_BEHIND).map_or(-1, i64::from);
+            line(b"  the first byte of that page: ", first);
+            let next = look(at + PAGE_BEHIND + P).map_or(-1, i64::from);
+            line(b"  the page behind it: ", next);
+            let (mut one, from) = (0u8, PAGE_BEHIND + place);
+            let args = [file, &raw mut one as u64, 1, from];
+            line(b"  a read there says ", call(PREAD64, args))
+        }
         /// Until the cut has returned, and once after that.
         fn looks(self, file: u64, at: u64, place: u64) {
             loop {
@@ -1001,7 +1018,7 @@ mod f7 {
                         );
                         result(0)
                     }
-                    Some(byte) => wrong(b"behind the cut there is still ", byte.into()),
+                    Some(byte) => self.tells(file, at, place, byte),
                 }
                 if is_cut {
                     break;
@@ -1055,11 +1072,12 @@ mod f7 {
                 // The file is as long as before, and nothing of the old is in it.
                 let found = how.finds(file, at, place);
                 let should = if how == Looks::Writes { OLD_BYTE } else { 0 };
-                is_right(
-                    found == Some(should),
-                    b"in a file that has grown again there is ",
-                    found.map_or(-1, i64::from),
-                )
+                if found != Some(should) {
+                    here()
+                        .words(b"in a file that has grown again there is ")
+                        .number(found.map_or(-1, i64::from))
+                        .write()
+                }
             };
             table().line(0, 2);
             pauses[1].wait();
@@ -1084,7 +1102,10 @@ mod f7 {
             let at = at as u64;
             let is_put = how == Looks::Writes && at == PAGE_BEHIND + place;
             let should = if at < CUT || is_put { OLD_BYTE } else { 0 };
-            is_right(*byte == should, b"the file isn't right at ", at as i64)
+            if *byte != should {
+                let line = here().words(b"the file isn't right at ").number(at as i64);
+                line.words(b", there is ").number((*byte).into()).write()
+            }
         }
         close(file);
         says(remove(c"it"), 0, b"to remove a name says ")

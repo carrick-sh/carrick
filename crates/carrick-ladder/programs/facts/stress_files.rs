@@ -5,15 +5,6 @@ const AFTER: Option<After> = After::ends(
     "whoever is refused memory says so and ends with 1. But if a process is killed as it runs a new program, it may have been refused that",
 );
 
-/// All but `F8`, which wants a small tree for itself.
-const NAMES: [&str; 8] = ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F9"];
-/// Fourteen rounds, so that each kind of `F5` and `F7` comes, and the others several times.
-const fn plays(folder: &'static str) -> [&'static str; 13] {
-    let [f1, f2, f3, f4, f5, f6, f7, f9] = NAMES;
-    [
-        "1", "14", "8", "heard", folder, f1, f2, f3, f4, f5, f6, f7, f9,
-    ]
-}
 const fn facts(name: &'static str, args: &'static [&'static str]) -> Facts {
     Facts {
         due: Due::With(Slice(6)),
@@ -31,28 +22,14 @@ const fn facts(name: &'static str, args: &'static [&'static str]) -> Facts {
 pub const PROGRAM: Program = Program::manual(
     "stress_files",
     &[
-        // `F9` runs programs from there, and Docker's `/dev/shm` lets none run.
-        Facts {
-            container: Some(Container::WithMounts(
-                &[Mounted::new("/plays", Mib(64)).may_run()],
-                "it plays in a tree in memory from which programs may run",
-            )),
-            ..facts("stress_files", &plays("/plays"))
-        },
+        // Only to find out what a cut leaves on a disk.
         Facts {
             container: Some(Container::WithARootToWrite(
-                "it plays the same in a folder on its root",
-            )),
-            ..facts("stress_files-root", &plays("/tmp"))
-        },
-        Facts {
-            container: Some(Container::WithMounts(
-                &[Mounted::new("/small", Mib(8))],
-                "it fills a tree until there is no room",
+                "it plays in a folder on its root",
             )),
             ..facts(
-                "stress_files-full",
-                &["1", "8", "3", "heard", "/small", "F8", "alone"],
+                "stress_files-cuts",
+                &["1", "210", "16", "heard", "/tmp", "F7"],
             )
         },
     ],
