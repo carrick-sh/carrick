@@ -60,7 +60,7 @@ pub fn take_loads() -> u32 {
     LOADS.take()
 }
 
-/// Which process it is, counted from the first one. Nobody gets a number twice.
+/// Which process it is, counted from the first one since the launch. Nobody gets a number twice before the next launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Nth(u32);
 impl Nth {
@@ -308,8 +308,9 @@ impl<S: Sys> Named for Plain<S> {
 }
 impl<S: Sys> Personality<S> for Plain<S> {
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
-        let (nth, roles) = self.process(at, first_program::<S, Program<S>>());
-        assert_eq!(nth, Nth::FIRST, "there is one launch in each order");
+        // If there was one before, it's over: `starts_with` has looked.
+        self.numbers.store(0, Relaxed);
+        let (_, roles) = self.process(at, first_program::<S, Program<S>>());
         Ok(roles?)
     }
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {

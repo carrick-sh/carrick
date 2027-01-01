@@ -444,7 +444,8 @@ mod tests {
     use crate::{
         crash,
         facts::{self, Stumbles},
-        named::who_tries_some,
+        named::who_tries_some_of,
+        programs::TargetArch,
     };
     use std::fs;
 
@@ -762,7 +763,10 @@ jobs:
         let long = facts::names(|its| matches!(its.stumbles, Stumbles::InParts(_)));
         assert_eq!(long_cases_not_tried(night, &long), [""; 0], "night.yml");
         // Cargo passes if it has a test for only one of these names. The lists of mistakes have them too, and there each has to exist.
-        for test in who_tries_some() {
+        let who =
+            [TargetArch::X86_64, TargetArch::Aarch64].map(|arch| who_tries_some_of(&long, arch));
+        assert!(who.iter().all(|who| who.len() == 2), "{who:?}");
+        for test in who.concat() {
             let (_, test) = test.split_once(' ').expect("a package and a test");
             let asks = LONG_CASES.iter().any(|line| line.contains(test));
             assert!(asks, "nobody asks for {test}")

@@ -73,6 +73,8 @@ pub mod reach;
 #[cfg(not(target_os = "none"))]
 pub mod ready;
 #[cfg(not(target_os = "none"))]
+pub mod reasons;
+#[cfg(not(target_os = "none"))]
 pub mod refused;
 #[cfg(not(target_os = "none"))]
 pub mod rounds;

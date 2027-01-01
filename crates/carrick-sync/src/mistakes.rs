@@ -78,8 +78,13 @@ carrick_wire::mistakes! {
         "carrick-sync model::threads::many::kill"
             says "a thread sleeps for ever"];
     /// A test wants a wait to take a while. The gate knows that it needn't, and lets the thread go at once.
-    NobodyQueuesLate => ["carrick-ladder every_wait_may_take_a_while"
-        says "nobody has queued for what was there"];
+    NobodyQueuesLate => [
+        "carrick-ladder every_wait_may_take_a_while"
+            says "nobody has queued for what was there",
+        "carrick-ladder every_wait_may_take_a_while_in_slice_4"
+            says "nobody has queued for what was there",
+        "carrick-ladder every_wait_may_take_a_while_since_slice_5"
+            says "nobody has queued for what was there"];
     /// Two lock holds where there must be one. On real CPUs only luck shows it: if the host stops the CPU that is next in line, the lock
     /// is anybody's after a while (#4521), and nobody comes in between. The models always see it.
     CheckThenEnrol => [

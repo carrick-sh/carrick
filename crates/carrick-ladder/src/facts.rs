@@ -218,13 +218,19 @@ pub enum Container {
     /// It says something else without one. A test tries that, and refuses the word if it isn't so:
     /// `Linux::is_where_it_belongs`.
     Otherwise(&'static str),
+    /// **It writes into its root folder.** Every other case has a root on which nobody may write. This one has Docker's own kind: what it
+    /// writes lies over the image, and goes with its container. Each run has a container of its own, so it never finds what another one has
+    /// left. Nobody ever tries it without one: there its root would be a folder of the machine.
+    WithARootToWrite(&'static str),
     /// It isn't ours, and brings its own image. No facts say this: the image does. For now all of these stay in Docker (#5143).
     Official,
 }
 impl Container {
     pub const fn why(self) -> &'static str {
         match self {
-            Container::Never(why) | Container::Otherwise(why) => why,
+            Container::Never(why)
+            | Container::Otherwise(why)
+            | Container::WithARootToWrite(why) => why,
             Container::Official => "it is somebody else's program, in an image of theirs",
         }
     }

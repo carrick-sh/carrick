@@ -64,7 +64,7 @@ use carrick_ladder::{
     facts::{self, Came, OTHERS, WITH_A_LIBRARY},
     gets_on::{GetsOn, Limits, Work},
     named::{
-        self, ALONE, CASE, LEFT_OUT, OF_ALL, Spot, asked_part, asked_spot, has_time_for_all,
+        self, ALONE, CASE, LEFT_OUT, OF_ALL, Share, Spot, asked_part, asked_spot, has_time_for_all,
         only_a_part,
     },
     native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of, record_of},
@@ -1513,9 +1513,9 @@ fn stumbles(
     }
     trial.wrong
 }
-/// All that slice 2 has and carrick can run.
-fn everywhere(what: Stumble) {
-    each_stumbles(what, Goes::AsTimeAllows, || {
+/// All that carrick can run of this share.
+fn everywhere(what: Stumble, share: Share) {
+    each_stumbles(what, Goes::AsTimeAllows, Some(share), || {
         let is_night = times() > 1;
         let mut cases =
             cases(|name| !NOT_YET.contains(&name) && (is_night || !AT_NIGHT.contains(&name)));
@@ -1526,7 +1526,7 @@ fn everywhere(what: Stumble) {
 }
 /// The programs that came with the places of threads, at each of these.
 fn at_each_place_of_threads(what: Stumble) {
-    each_stumbles(what, Goes::ToEachPlace, || {
+    each_stumbles(what, Goes::ToEachPlace, None, || {
         let its = cases(|name| {
             let has_lost_it =
                 name == "execve_threads-fails-in-turns" && wrong!(AProgramLosesItsMark);
@@ -1568,7 +1568,14 @@ impl Who {
     }
 }
 /// Each program stumbles on one CPU and on two, or only on as many as it can run on.
-fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
+///
+/// If several tests share these programs, this one has only its `share`. Each program does as much as if one test had them all.
+fn each_stumbles(
+    what: Stumble,
+    goes: Goes,
+    share: Option<Share>,
+    all: impl FnOnce() -> Vec<Who> + Send + 'static,
+) {
     // All places of one program take as long as they take. If one of its runs hangs, `HANGS` ends that long before.
     let as_long_as = if env::var_os(ALONE).is_some() { 4 } else { 1 };
     alone(LIMIT * times() * as_long_as, move || {
@@ -1578,13 +1585,15 @@ fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Sen
         println!("on {}", cpus::name().expect("its name"));
         let all = all();
         let each = all.iter();
-        let all: Vec<_> = each
+        let mut all: Vec<_> = each
             .flat_map(|who| [(who, 1), (who, 2)])
             .filter(|(who, cpus)| {
                 let not_on = if *cpus == 1 { &ON_TWO } else { &ON_ONE };
                 !not_on.contains(&who.name()) && (*cpus == 1 || goes == Goes::AsTimeAllows)
             })
             .collect();
+        let programs = all.len();
+        all.retain(|(who, _)| share.is_none_or(|share| Share::with(who.name()) == share));
         let (only, spot) = asked_spot();
         // What is left is for the last run, and for what the test says in the end.
         let limit = (LIMIT * times() * as_long_as).time();
@@ -1610,7 +1619,7 @@ fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Sen
             }
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
-            let budget = Budget::of_one_in(all.len());
+            let budget = Budget::of_one_in(programs);
             who.with(|program| {
                 stumbles(
                     program,
@@ -1685,7 +1694,23 @@ fn side_by_side<T: Sync, R: Send>(all: &[T], each: impl Fn(usize, &T) -> R + Syn
     ignore = "only a build with planted mistakes has these places"
 )]
 fn memory_may_run_out_anywhere() {
-    everywhere(Stumble::NoMemory)
+    everywhere(Stumble::NoMemory, Share::First)
+}
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn memory_may_run_out_anywhere_in_slice_4() {
+    everywhere(Stumble::NoMemory, Share::Slice4)
+}
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn memory_may_run_out_anywhere_since_slice_5() {
+    everywhere(Stumble::NoMemory, Share::Since5)
 }
 /// The same at each place of the programs that came with the places of threads.
 #[test]
@@ -1713,7 +1738,7 @@ fn each_wait_of_threads_may_take_a_while() {
 )]
 fn a_program_from_an_image_stumbles() {
     for what in [Stumble::NoMemory, Stumble::WaitOnce] {
-        each_stumbles(what, Goes::AsTimeAllows, || {
+        each_stumbles(what, Goes::AsTimeAllows, None, || {
             Program::in_their_images(&FROM_AN_IMAGE)
         })
     }
@@ -1723,7 +1748,7 @@ fn a_program_from_an_image_stumbles() {
 #[ignore = "it may ask a registry on the internet"]
 fn a_program_of_an_official_image_stumbles() {
     for what in [Stumble::NoMemory, Stumble::WaitOnce] {
-        each_stumbles(what, Goes::AsTimeAllows, || {
+        each_stumbles(what, Goes::AsTimeAllows, None, || {
             Program::in_their_images(&SOMEBODY_ELSES)
         })
     }
@@ -2458,7 +2483,23 @@ fn the_first_program_does_not_speak_for_all() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn every_wait_may_take_a_while() {
-    everywhere(Stumble::WaitOnce)
+    everywhere(Stumble::WaitOnce, Share::First)
+}
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn every_wait_may_take_a_while_in_slice_4() {
+    everywhere(Stumble::WaitOnce, Share::Slice4)
+}
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn every_wait_may_take_a_while_since_slice_5() {
+    everywhere(Stumble::WaitOnce, Share::Since5)
 }
 /// A program is killed in the middle of an `execve` that would work, once at each place where that could wait. One of them is right
 /// before `narrow`, when the new program is complete and nothing has changed yet. Of that one nothing stays either.

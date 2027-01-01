@@ -416,10 +416,16 @@ carrick_wire::mistakes! {
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
     /// A pull request with a missing record starts all the big jobs anyway.
     AMissingRecordStartsEverything => ["carrick-ladder a_missing_record_stops_the_run" says "a missing record must fail"];
+    /// `scripts/stumble.sh` goes on even when less than 20 GiB of disk space is free.
+    AStumbleWithoutRoomGoesOn => ["carrick-ladder low_disk_space_stops_the_run" says "must stop below 20 GiB free"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
     /// A case that still misses a call stumbles too, and no record says what is right for it there.
     WhoeverWaitsStumblesToo => ["carrick-ladder named::tests::whoever_waits_doesnt_stumble" says "a case that still misses a call stumbles"];
+    /// Each of the tests that share the new cases counts only its own, so together they try too many alone.
+    EachPartCountsForItself => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "each part counts for itself"];
+    /// Three tests share the programs that stumble. None of them has this one.
+    AProgramIsInNoShare => ["carrick-ladder named::tests::each_program_is_in_one_share" says "a program is in no share, or in two"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
     /// Nobody hears that a new test may notice nothing at all.
@@ -853,6 +859,9 @@ carrick_wire::mistakes! {
     /// A case that asks what it finds at its start is never asked without an `execve` before it.
     NobodyAsksWithoutAnExecve => ["carrick-ladder directly::tests::who_asks_about_its_start_is_asked_without_an_execve_too"
         says "nobody asks about its start"];
+    /// The root of every case can be written, and a program that asks what a root says on which nobody may write hears something else.
+    EverybodyMayWriteTheRoot => ["carrick-ladder directly::tests::who_writes_its_root_has_a_container_in_each_form"
+        says "hello may not write"];
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
         says "as a child it has a parent that is process 1"] only_on "x86_64";
@@ -921,6 +930,31 @@ carrick_wire::mistakes! {
     /// `on-linux kill` accepts process numbers below 2 (0 or 1).
     AllowLowPid => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
         says "pid below 2 must be refused"];
+    /// A law stays when nobody relies on it any more.
+    ALawNeedsNoPlace => ["carrick-ladder a_law_has_a_place_and_somebody_shows_it" says "nobody relies on OLD any more"];
+    /// A law names a planted mistake that isn't there, or a test.
+    NobodyShowsALaw => ["carrick-ladder a_law_has_a_place_and_somebody_shows_it" says "which isn't there"];
+    /// A law's planted mistake stops with another sentence, so it shows another law.
+    AMistakeMaySayAnything => ["carrick-ladder a_law_has_a_place_and_somebody_shows_it" says "a test hears"];
+    /// A reason is an empty text, or says only what is broken once more.
+    AnEmptyReasonWillDo => ["carrick-ladder every_stop_gives_a_reason" says "this reason says nothing"];
+    /// `stop`, `check` or `must` takes a bare text in a crate that gives its reasons.
+    AStopNeedsNoReason => ["carrick-ladder every_stop_gives_a_reason" says "this stop gives no reason"];
+    /// Somebody stops with `todo!` or `assert!`.
+    OtherWaysToStopPass => ["carrick-ladder every_stop_gives_a_reason" says "this stops, and gives no reason"];
+    /// An index that may stop the kernel has the same place as the sum that begins with it, and is taken for one.
+    AnIndexPassesForASum => ["carrick-ladder an_index_doesnt_pass_for_a_sum" says "an index passes for a sum"];
+    /// A sum in parentheses has the place of the parenthesis, and the reader looks only for the place of its first number.
+    AParenthesisHidesASum => ["carrick-ladder a_parenthesis_belongs_to_what_is_in_it" says "a sum in parentheses is refused"];
+    /// A crate without the promise has a function of its own called `because`, and is refused for that.
+    AnyBecauseIsAReason => ["carrick-ladder a_crate_without_the_promise_may_use_the_names" says "nobody has promised anything here"];
+    /// A function has `track_caller`, so the kernel has the place of its caller and not of its stop.
+    TheCallersPlaceWillDo => ["carrick-ladder every_stop_gives_a_reason" says "`track_caller` hides where this stops"];
+    /// A crate writes its promise a little differently, and is left out without a word.
+    AnOddPromiseIsNone => ["carrick-ladder no_promise_is_lost" says "nobody hears of this promise"];
+    /// The kernel can stop at a place that the reader of the sources has missed.
+    NobodyLooksIntoTheKernel => ["carrick-ladder the_kernel_stops_only_where_somebody_says_why"
+        says "nobody misses the reason at"];
     /// `is_in_group` matches a substring of a PID line instead of the whole line.
     MatchPidSubstring => ["carrick-ladder directly::tests::is_in_group_matches_whole_lines_only"
         says "prefix must not match"];
