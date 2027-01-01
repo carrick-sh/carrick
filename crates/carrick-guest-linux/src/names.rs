@@ -79,7 +79,7 @@ fn belongs(owner: &mut OwnerBytes, kind: Kind, folder: Option<&Attr>) {
     };
     *owner = OwnerBytes::of(&Owner::new(its.is, its.user, folder.group, mode))
 }
-/// Makes it, or finds what has the name by now. Whoever calls this has asked whether anybody may write there, and whether something is mounted there.
+/// Makes it, or finds what has the name by now. Whoever calls this has asked whether anybody may write there.
 #[inline(never)]
 fn make<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -245,7 +245,7 @@ fn make_any<S: Sys>(
     }
 }
 /// Where nothing can be made, whoever makes something hears first that the name isn't free. Otherwise it's EROFS, and in `/proc` ENOENT
-/// *(asked: Linux 6.12)*. What is mounted there is no free name either, whatever the tree below knows of it.
+/// *(asked: Linux 6.12)*. A name on which something is mounted is one of the tree below too, so the tree says itself that it isn't free.
 fn made_nowhere<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -254,7 +254,7 @@ fn made_nowhere<S: Sys>(
     let mounts = me.process.paths.mounts(&mut cx.at);
     let writable = mounts.writable(folder) == Writable::Yes;
     let makes = folder.can().makes.folders;
-    if writable && makes && !mounts.is_mounted_on(folder, name) {
+    if writable && makes {
         return Ok(());
     }
     if is_there(cx, me, (folder, name))? {

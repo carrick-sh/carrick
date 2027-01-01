@@ -227,6 +227,7 @@ impl<S: Sys> LinuxThread<S> {
             rseq,
         };
         let process = Ref::new(at, &linux.processes, process)?;
+        process.paths.comes(at);
         Ok(linux.roles(at, process, thread)?)
     }
     /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
@@ -352,6 +353,7 @@ where
             rseq: rseq::OfThread::none(),
         };
         let process = Ref::new(at, &self.processes, process)?;
+        process.paths.comes(at);
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
         Family::leak_for_planted(&member.family(), at);
@@ -389,6 +391,7 @@ where
         process.paths.sees(at, mounts);
         let family = process::OfThread::of_the_first(&process.family.member);
         let process = Ref::new(at, &self.processes, process)?;
+        process.paths.comes(at);
         let thread = LinuxThread {
             process,
             family,
@@ -577,7 +580,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        if Member::never_ran(&self.family.member, at) {
+        Member::never_ran(&self.family.member, at);
+        if !wrong!(ARefusedChildKeepsItsFolder) {
             self.paths.leaves(at)
         }
     }
