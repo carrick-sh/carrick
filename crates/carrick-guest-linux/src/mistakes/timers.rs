@@ -35,6 +35,16 @@ carrick_wire::mistakes! {
     AnIgnoredTimerRingsOn => ["carrick-ladder alarms::an_ignored_alarm_doesnt_ring" says "it rings on"];
     /// A process has used so much, and that was enough for a time that a program has changed meanwhile.
     AnOldWorkTimeRings => ["carrick-guest-linux timers::many::enough_work_beside_a_later_time" says "it rang for a time that was gone"];
+    /// What a process has used is read, and only then comes the hold that looks at its timer. It may have rung in between.
+    WhatIsUsedIsReadBeforeTheHold => [
+        "carrick-guest-linux timers::many::whoever_asks_beside_enough_work"
+            says "more is left than there ever was",
+        "carrick-guest-linux timers::ships::whoever_asks_beside_enough_work"
+            says "more is left than there ever was",
+        "carrick-guest-linux timers::many::a_new_time_beside_enough_work"
+            says "more is left than there ever was",
+        "carrick-guest-linux timers::ships::a_new_time_beside_enough_work"
+            says "more is left than there ever was"];
     /// With no time until the first signal it's off, and forgets the time between two.
     AWorkTimerThatIsOffForgetsAll => ["carrick-ladder work::one_that_is_off_keeps_the_time_between" says "how it ended"];
     /// `ITIMER_PROF` waits for a handler before it goes on, as `ITIMER_REAL` does, and nobody hears it any more.

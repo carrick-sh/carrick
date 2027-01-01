@@ -234,6 +234,8 @@ fn launch(job: JobId, terminal: Offer, payload: &[u8]) -> Command {
         payload: payload.len() as u32,
         image: 0,
         image_len: 0,
+        most_threads: ThreadsWord::NO_LIMIT,
+        _spare: 0,
     }
 }
 

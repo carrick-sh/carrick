@@ -324,6 +324,8 @@ carrick_wire::mistakes! {
     AProcessCountsWithItsRecord => [
         "carrick-ladder a_record_that_somebody_has_takes_no_place" says "somebody has an ended process's record",
         "carrick-ladder a_personality_may_keep_a_place" says "it has been given none"];
+    /// A thread leaves, and its personality is told that it has no place in the container. So that one stays taken until the thread has retired.
+    AThreadTakesNoPlaceAlong => ["carrick-ladder a_personality_may_keep_a_place" says "a thread has been given none"];
     /// A program's hidden thread counts as one more thread of it.
     AHiddenThreadCounts => ["carrick-ladder a_hidden_thread_takes_no_place" says "beside a hidden thread"];
     /// A program's second thread does an `exec`. It's the process from then on, and counts as that and as a second thread.

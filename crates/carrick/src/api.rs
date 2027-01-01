@@ -14,7 +14,7 @@ use carrick_machine::{
     Backend, BadKernel, Bell, CpuCount, CpuError, CreateError, KernelFile, LoadError, MapError,
     Noted, Roster, Start, VmConfig, Wreck, wall_at_zero,
 };
-use carrick_wire::{Count, End, JobId, PersonalityName, StartError, Stumbling, wrong};
+use carrick_wire::{Count, End, JobId, MostThreads, PersonalityName, StartError, Stumbling, wrong};
 use std::{
     borrow::Cow,
     fmt,
@@ -501,6 +501,11 @@ pub struct LaunchSpec {
     /// **Nobody may write to the file or shorten it in all that time.** That can end this whole process. The file may be
     /// deleted. If the machine ended without one of its CPUs ([`Wreck::left_behind`]), the file stays mapped until the host lets go of that one.
     pub image: Option<Arc<File>>,
+    /// So many threads and processes may it have together with all that it starts, as with Docker's `--pids-limit`. A process counts as one, and each
+    /// thread beside its first as one more. `None` is no limit.
+    ///
+    /// Whoever wants one more hears no. For a Linux program that's EAGAIN.
+    pub most_threads: Option<MostThreads>,
 }
 impl LaunchSpec {
     /// Nobody hears what it says.
@@ -512,6 +517,7 @@ impl LaunchSpec {
             stdout: Stdio::Null,
             stderr: Stdio::Null,
             image: None,
+            most_threads: None,
         }
     }
 }

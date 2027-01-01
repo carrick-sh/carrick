@@ -76,7 +76,7 @@ enum Does {
     Is(Test),
     Sleeps,
     Leaves,
-    /// Its role keeps its place in the container after its end.
+    /// Its role keeps its place in the container after its end, also if it's a thread.
     LeavesItsPlace,
     /// The second thread of its process. It wants to be alone, as for an `exec`.
     IsAlone,
@@ -106,7 +106,7 @@ struct Counted<S: Sys> {
     family: Locked<Kept<S>, FamilyL, S>,
     never: Gate<Never, ObjectL, S>,
 }
-/// The place of a process that has ended.
+/// The place of a process or thread that has ended.
 struct Kept<S: Sys>(Option<OneThread<S>>);
 impl<S: Sys> Law for Kept<S> {
     /// Nobody waits for it.
@@ -349,7 +349,10 @@ impl<S: Sys> Counted<S> {
             Test::EachWayTakesOne => self.each_way_takes_one(cx),
             Test::LacksMemory => self.lacks_memory(cx),
             Test::HoldsRecords => self.holds_records(cx),
-            Test::KeepsAPlace => self.keeps_a_place(cx),
+            Test::KeepsAPlace => {
+                self.keeps_a_place(cx);
+                self.keeps_a_threads_place(cx)
+            }
             Test::HasAHiddenOne => self.has_a_hidden_one(cx),
             Test::BecomesItsSecond => {
                 self.sibling(cx, Does::IsAlone);
@@ -467,6 +470,19 @@ impl<S: Sys> Counted<S> {
         drop(kept);
         assert_eq!(self.room(cx), LEFT, "its personality has let go")
     }
+    /// A thread's place goes back as its personality says, and not only once it has retired.
+    fn keeps_a_threads_place(&'static self, cx: &mut Cx<'_, S>) {
+        let gone = LEFT_BY.load(Relaxed);
+        drop(self.sibling(cx, Does::LeavesItsPlace));
+        while LEFT_BY.load(Relaxed) == gone {
+            cx.give_way()
+        }
+        let kept = self.family.with(&mut cx.at, |kept, _| kept.0.take());
+        assert!(kept.is_some(), "a thread has been given none");
+        assert_eq!(self.room(cx), LEFT - 1, "its personality has its place");
+        drop(kept);
+        assert_eq!(self.room(cx), LEFT, "its personality has let go")
+    }
     fn has_a_hidden_one(&'static self, cx: &mut Cx<'_, S>) {
         let hidden = cx.hidden_one(|at, _| {
             let role = Ref::new(at, &self.hidden, Unseen(self))?;
@@ -569,8 +585,14 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
     fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
         unreachable!("nobody posts an alert")
     }
-    fn ending(&self, _: &mut Exiting<'_, S>) {
-        if self.does == Does::Leaves {
+    fn ending(&self, exiting: &mut Exiting<'_, S>) {
+        if self.does == Does::LeavesItsPlace
+            && let Some(its) = exiting.place()
+        {
+            let before = (self.all.family).with(&mut exiting.at(), |kept, _| kept.0.replace(its));
+            assert!(before.is_none(), "only one of them ends")
+        }
+        if [Does::Leaves, Does::LeavesItsPlace].contains(&self.does) {
             LEFT_BY.fetch_add(1, Relaxed);
         }
     }
