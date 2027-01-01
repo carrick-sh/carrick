@@ -202,6 +202,9 @@ fn found_or_new<S: Sys, C: Cpu>(
     Ok((file, IsNew::No))
 }
 /// Before anything in it changes, and after all else that can be wrong: nobody runs it.
+///
+/// A new file is made in one hold and counted in this one. If somebody runs it in between, its maker hears ETXTBSY, and the file stays. That ends once
+/// a look at [something new](carrick_files::SeenNew) has a place for a note.
 #[inline(never)]
 fn is_written<S: Sys>(
     cx: &mut Cx<'_, S>,

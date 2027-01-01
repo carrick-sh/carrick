@@ -102,6 +102,10 @@ impl<const SHIPS: bool> File<SHIPS> {
         let Inside { write, run } = inside;
         assert!(write == 0 || run == 0, "a file is written and runs")
     }
+    /// It's inside for a while. Without this, loom would never stop one who is in, and so never see two.
+    fn stays(&self) {
+        loom::thread::yield_now()
+    }
     /// From here to [`written`](Self::written) it writes.
     fn writes(&self) -> Result<Writes<Loom<SHIPS>>, Errno> {
         let writes = self.looks(AtAFile::is_written)?;
@@ -109,6 +113,7 @@ impl<const SHIPS: bool> File<SHIPS> {
         Ok(writes)
     }
     fn written(&self, writes: Writes<Loom<SHIPS>>) {
+        self.stays();
         self.is_in(|inside| inside.write -= 1);
         drop(writes)
     }
@@ -118,6 +123,7 @@ impl<const SHIPS: bool> File<SHIPS> {
         Ok(runs)
     }
     fn has_run(&self, runs: Runs<Loom<SHIPS>>) {
+        self.stays();
         self.is_in(|inside| inside.run -= 1);
         drop(runs)
     }

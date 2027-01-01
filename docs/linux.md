@@ -1143,6 +1143,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **Writing to a program that runs.**
   Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written.
 
+- **A new file that somebody runs at once.**
+  If that happens right after `open` with `O_CREAT` has made it and before `open` is over, its maker hears ETXTBSY, and the file stays there, empty. Nobody has asked Linux what it does then.
+
 - **A damaged image.**
   Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there.
 
