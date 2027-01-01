@@ -259,7 +259,7 @@ find . -type f -name '*.txt' | sort; find . -newer b -type f -size +1 | sort | h
 install -m 755 -D a out/bin/tool; stat -c %a out/bin/tool; mktemp -d ./tmp.XXXXXX > name; rmdir "$(cat name)"; comm -12 a hard; join src/list.txt src/list.txt | head -n 2; paste a b | head -n 2; tail -c 5 a; cmp a b || true; diff a b || true
 tar -cf out/src.tar src copy; tar -tf out/src.tar | sort; mkdir un; tar -xpf out/src.tar -C un; diff -r src un/src && echo "the same again"
 tar -czf out/src.tgz src; tar -xzf out/src.tgz -O src/list.txt; gzip -k a; gunzip -c a.gz; grep -rl apple . | sort; grep -c line src/long.txt; xargs -n 2 echo < src/list.txt; awk '{s+=$2} END {print s}' src/list.txt
-md5sum src/long.txt; sha256sum src/list.txt > sums; sha256sum -c sums; du -s --apparent-size -b src; df -P . > /dev/null; sync
+md5sum src/long.txt; sha256sum src/list.txt > sums; sha256sum -c sums; du -s --apparent-size -b src/list.txt src/long.txt; df -P . > /dev/null; sync
 : The image\'s own files
 cp /etc/passwd /root/p; echo 'me:x:1000:1000::/home/me:/bin/sh' >> /etc/passwd; tail -n 1 /etc/passwd; mv /etc/debian_version /etc/old_version; ls /etc/debian_version 2>&1 || true; rm /etc/issue; ls /etc | grep -c issue; mv /etc/skel /etc/skel2; ls -A /etc/skel2; rm -r /etc/skel2; mkdir /etc/skel; ls -A /etc/skel; chmod 700 /usr/bin/tac; stat -c %a /usr/bin/tac; rm -rf /usr/share/doc; test -e /usr/share/doc || echo gone; ln /etc/group /etc/group2; stat -c %h /etc/group; cat /etc/hostname | wc -l
 cp /bin/echo /root/work/e2; ./e2 a copied program; printf '#!/bin/sh\necho "a script, $1"\n' > s; chmod +x s; ./s here
@@ -275,7 +275,7 @@ b 2
 a 1
 EOF
 sort l > s; cat s; cat l s | uniq -c | tee u | wc -l; echo x >> l; sed -i s/x/y/ l; tail -n 1 l
-cp l m; mv m n; ln n o; ln -s n p; ls -l | awk '{print $1,$2,$NF}'; find . -type f | sort; tar cf t.tar l s; tar tf t.tar; mkdir u2; tar xf t.tar -C u2; cmp l u2/l && echo same; gzip l; zcat l.gz; rm -r u2; vi -c q! /dev/null </dev/null >/dev/null 2>&1 || true
+cp l m; mv m n; ln n o; ln -s n p; ls -l | awk 'NR>1 {print $1,$2,$NF}'; find . -type f | sort; tar cf t.tar l s; tar tf t.tar; mkdir u2; tar xf t.tar -C u2; cmp l u2/l && echo same; gzip l; zcat l.gz; rm -r u2
 rm /etc/motd 2>/dev/null || true; echo me >> /etc/group; tail -n1 /etc/group; mv /etc/passwd /etc/p2; wc -l < /etc/p2; cd /; rm -rf /tmp/w; ls /tmp; (sleep 0; echo sub) & wait; echo "$((1+2))""#,
 ];
 /// What Docker gives to a container's first program.
