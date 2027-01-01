@@ -1,0 +1,3 @@
+Slice 5's remaining non-timer old programs (`clone3exithandled`, `cloneexithandled`, `futexforkwakegroups`, `futexwaiterstates`, `shmnestedfork`, `waitidspec`, from `old`) live in `../std-slice5-rest.x86_64.tar.xz` and `../std-slice5-rest.aarch64.tar.xz`. What we changed:
+
+- **No sleeps or `ENOSYS` excuses:** `clone3exithandled` and `cloneexithandled` block `SIGCHLD` and wait in `sigsuspend` instead of polling with `usleep`, and fail if `clone3` or `clone` returns an error. `shmnestedfork` and `waitidspec` use pipes and `until_it_sleeps` instead of `usleep`. `futexwaiterstates` and `futexforkwakegroups` record thread IDs via `gettid`, exit on `futex` `ENOSYS`, and yield instead of sleeping.
