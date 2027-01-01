@@ -2,6 +2,7 @@
 use crate::{
     Counted, Held, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     TakeError, Tally, Vacant,
+    file::Data,
     frames::{Need, Nr},
     list::List,
     space::{BlockNr, Shows},
@@ -25,10 +26,10 @@ use core::{
 ///
 /// **A page of the kernel's own file** is as one of an image: see [`KernelPage`].
 pub struct MemObject<S: Sys> {
-    back: Back<S>,
+    pub(crate) back: Back<S>,
 }
 /// Where its pages come from.
-enum Back<S: Sys> {
+pub(crate) enum Back<S: Sys> {
     Image {
         image: ImageBytes,
         file: FileBytes,
@@ -38,6 +39,8 @@ enum Back<S: Sys> {
         len: Pages,
         touched: Locked<Touched<S>, PagesL, S>,
     },
+    /// A file in memory, which programs write and cut.
+    File(Data<S>),
     /// One page, and nothing behind it: there is more of the kernel.
     Kernels(Frame),
 }
@@ -116,7 +119,7 @@ impl<S: Sys, T: Atomics> LivePage<S, T> {
     }
 }
 /// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
-struct Touched<S: Sys> {
+pub(crate) struct Touched<S: Sys> {
     all: Map<BlockNr, List<S>, S>,
     /// Those pages and lists, for the container whose program has made the object. For none are a [`LivePage`] and those of tests.
     held: Option<Held<S>>,
@@ -169,7 +172,7 @@ impl<S: Sys> MemObject<S> {
         let frame = S::memory().frames.frame_of_the_kernel(page);
         MemObject::new(at, Back::Kernels(frame))
     }
-    fn new<H: carrick_sync::MayAllocate>(
+    pub(crate) fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         back: Back<S>,
     ) -> Result<Ref<MemObject<S>>, TakeError> {
@@ -190,6 +193,7 @@ impl<S: Sys> MemObject<S> {
                 Name::Zeros(Nr(ptr::from_ref(self).addr() as u64))
             }
             Back::Zeros { nr, .. } => Name::Zeros(*nr),
+            Back::File(data) => Name::InMemory(data.nr),
             Back::Kernels(its) => Name::Kernels(*its),
         })
     }
@@ -198,7 +202,7 @@ impl<S: Sys> MemObject<S> {
     fn for_all(&self, most: Rights) -> Rights {
         let writes = match &self.back {
             Back::Image { .. } | Back::Kernels(_) => wrong!(AnImageIsSharedToWrite),
-            Back::Zeros { .. } => true,
+            Back::Zeros { .. } | Back::File(_) => true,
         };
         Rights {
             write: most.write && writes,
@@ -210,6 +214,8 @@ impl<S: Sys> MemObject<S> {
             Back::Image { image, file } => (image, file),
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
             Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
+            // Nobody maps one yet.
+            Back::File(_) => return Below::Nothing,
             Back::Kernels(its) if nr == PageNr(0) => return Below::Image(*its),
             Back::Kernels(its) if wrong!(MoreOfTheKernelIsBehind) => {
                 return Below::Image(Frame(its.0.saturating_add(nr.0)));
@@ -231,6 +237,7 @@ impl<S: Sys> MemObject<S> {
     fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
         match &self.back {
             Back::Image { .. } | Back::Kernels(_) => true,
+            Back::File(_) => false,
             Back::Zeros { touched, .. } => {
                 let (block, place) = BlockNr::of_page(nr);
                 touched.with(at, |Touched { all, .. }, _| {
@@ -256,6 +263,7 @@ enum Name {
         file: FileBytes,
     },
     Zeros(Nr),
+    InMemory(Nr),
     Kernels(Frame),
 }
 /// One byte of an object. It's the same one for all who can get there, whatever its address is for each of them.
@@ -417,7 +425,7 @@ pub(crate) struct Everybodys<'a, S: Sys> {
     nr: PageNr,
 }
 /// An object's list for 2 MiB without pages, and its place among the others. Both are taken before the lock.
-pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
+pub(crate) struct NewBlock<S: Sys>(pub(crate) Vacant<BlockNr, List<S>, S>, pub(crate) List<S>);
 impl<S: Sys> NewBlock<S> {
     pub(crate) fn take<H: MayAllocate>(
         at: &mut At<'_, H>,
@@ -490,11 +498,14 @@ impl<S: Sys> Everybodys<'_, S> {
 }
 impl<S: Sys> Mapped<S> {
     /// What nobody can have yet.
-    pub(crate) fn is_private_over_shared(&self) -> bool {
-        match self {
-            Mapped::Private(Some(source)) => matches!(source.object.back, Back::Zeros { .. }),
-            Mapped::Private(None) | Mapped::Reserved | Mapped::Shared(_) => false,
-        }
+    pub(crate) fn cant_be_yet(&self) -> bool {
+        let is_private = matches!(self, Mapped::Private(_));
+        self.source()
+            .is_some_and(|source| match &source.object.back {
+                Back::Zeros { .. } => is_private,
+                Back::File(_) => true,
+                Back::Image { .. } | Back::Kernels(_) => false,
+            })
     }
     fn source(&self) -> Option<&Source<S>> {
         match self {

@@ -4,6 +4,7 @@ use carrick_ladder::mistakes;
 use carrick_ladder::{
     apart::{Crates, LEFT, differs},
     programs::TargetArch,
+    trees,
 };
 use carrick_wire::wrong;
 use std::{
@@ -194,6 +195,18 @@ fn the_core_names_no_linux() {
     let found = crates.names_linux(&root).expect("their files");
     let wrong = differs(&found, LEFT);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"))
+}
+
+/// `DESIGN.md` 4.11, rule 8: whoever has a file asks what its tree can do. A question for the kind would have to be answered anew, in each such
+/// place, for each kind that comes: a tree in memory, a container's root, a folder of the host's.
+#[test]
+fn nobody_asks_which_kind_a_tree_is() {
+    let here = std::env::var("CARGO_MANIFEST_DIR").expect("run it with `cargo test`");
+    let found = trees::ask_for_a_kind(&Path::new(&here).join("..")).expect("our files");
+    assert!(
+        found.is_empty(),
+        "ask what the tree `can` do instead, or add a line to `Can`: {found:?}"
+    )
 }
 
 /// Every feature of our crates, and what it switches on. Whoever needs another adds it here, so that a reviewer sees it. The test

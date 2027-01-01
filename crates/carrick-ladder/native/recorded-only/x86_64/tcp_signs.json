@@ -1,0 +1,50 @@
+{
+  "program": "tcp_signs",
+  "arch": "x86_64",
+  "program_sha256": "c4d673640234ac1acc320ea59863f7d0566c779a63d1e89b921e5137f2f54ae8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1253,
+  "stdout_sha256": "cac9f869cd86579e7fc517af623875474c200c4df33a9aa3bc8b2722f00db0a1",
+  "stdout": "what poll says, asked for everything:\n  a new one 276\n  it has an address 276\n  it listens 0\n  one has come 65\n  that one 260\n  one that isn't in 0\n  something is there 325\n  and then the end 8517\n  all is read 8517\nedges, and it was watched before its connect:\n  at first 20\n  it's connected 4\nanother one has to wait until there is room:\n  at first 20\n  it waits 0\n  there was room 4\nnobody listens:\n  at first 20\n  it's refused 8221\na listener's:\n  at first 0\n  one has come 1\n  another one, and nobody has accepted 1\n  one is accepted 0\n  both are 0\n  it has stopped listening 20\nbytes come, 5 at a time:\n  at first 4\n  the first 5 5\n  5 more, and nobody has read 5\n  3 are read 0\n  all are read 0\n  it has sent some itself 0\n  and the other end has read them 0\nends:\n  at first 4\n  the other one sends no more 8197\n  and it itself doesn't 8213\nit ends its own reading:\n  at first 4\n  and then 8197\n  bytes come all the same 8197\nthe other one closes:\n  at first 4\n  and then 8197\n  its error 0\n  nothing new comes of that 0\nthe other one closes, and hasn't read all:\n  at first 4\n  and then 8221\n  its error 104\n  nothing new comes of that 0\na lot, and its writer sleeps until the next edge:\n  there is no room\n  all are sent 1\n  and all have come\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4bce9397fd4702e48afd53037aa570086adaf26b55069dcc084efa9ae1330093",
+    "noticed": [
+      0,
+      1,
+      3,
+      16,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      55,
+      56,
+      61,
+      203,
+      204,
+      233,
+      271,
+      281,
+      288,
+      291,
+      293,
+      309
+    ],
+    "unnoticed": []
+  }
+}

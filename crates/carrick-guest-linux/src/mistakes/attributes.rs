@@ -9,6 +9,8 @@ carrick_wire::mistakes! {
     /// Two containers from two images have files with the same device and the same number, so a program that sees both takes two
     /// different files for one.
     AllImagesAreOneDevice => ["carrick-guest-linux attributes::tests::each_image_is_a_device" says "the second image"];
+    /// `stat` says that a file was read when it was written last.
+    AReadIsAWrite => ["carrick-guest-linux attributes::tests::stat_tells_the_times_apart" says "each time in its place"];
     /// `access` treats a writable mount such as `/proc` as read-only and returns EROFS for `W_OK`.
     AccessIgnoresWritable => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "faccessat2 AT_EMPTY_PATH W_OK on /proc"];
 }

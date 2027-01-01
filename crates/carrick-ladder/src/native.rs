@@ -340,6 +340,17 @@ pub fn early_record_path(name: &str, arch: TargetArch) -> PathBuf {
         .join(arch.name())
         .join(format!("{name}.json"))
 }
+/// Path to an older-Linux record for an early case (`recorded-only/<arch>/<case>-linux-<version>.json`).
+pub fn early_older_record_path(
+    name: &str,
+    version: crate::facts::OlderLinuxVersion,
+    arch: TargetArch,
+) -> PathBuf {
+    records_dir()
+        .join("recorded-only")
+        .join(arch.name())
+        .join(format!("{name}-linux-{version}.json"))
+}
 fn program_sha256(case: &Case, arch: TargetArch) -> io::Result<String> {
     if case.is_ours {
         Ok(sha256_hex(&case.file(arch)?))
@@ -434,6 +445,16 @@ pub fn early_record_of(
     now: &Taken,
 ) -> Result<NativeRecord, RecordError> {
     let json = kept(case, &early_record_path(case.name, arch))?;
+    early_record_in(&json, case, arch, now)
+}
+/// The same for an older-Linux record of an early case.
+pub fn early_older_record_of(
+    case: &Case,
+    version: crate::facts::OlderLinuxVersion,
+    arch: TargetArch,
+    now: &Taken,
+) -> Result<NativeRecord, RecordError> {
+    let json = kept(case, &early_older_record_path(case.name, version, arch))?;
     early_record_in(&json, case, arch, now)
 }
 /// What `early_record_of` wants of a record, for one that has no file yet.

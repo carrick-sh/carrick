@@ -5955,7 +5955,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             assert_eq!(nb.as_bytes(), b"task");
             assert_eq!(above_tid_task, Some(by_tid));
             let mut po = Portion::new();
-            let _ = MadeUp::list(&proc, &mut at.lend(), &by, by_tid, Mark(0), &mut po).unwrap();
+            let _ = MadeUp::list(&proc, &mut at.lend(), &by, by_tid, Mark::at(0), &mut po).unwrap();
             let task_d_ino = po
                 .iter()
                 .find(|e| e.name.bytes() == b"task")
@@ -5968,7 +5968,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             );
 
             let mut buf = Array::new();
-            MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark(0), &mut buf).unwrap();
+            MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark::at(0), &mut buf).unwrap();
             assert!(
                 core::str::from_utf8(&buf).unwrap().contains("(old-one)"),
                 "before exit must see old-one"
@@ -5979,7 +5979,7 @@ fn proc_thread_birth_rejects_reused_tid() {
 
             assert!(
                 matches!(
-                    MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark(0), &mut Array::new()),
+                    MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark::at(0), &mut Array::new()),
                     Err(FileEnd::Gone)
                 ),
                 "gone thread stat must be Gone"
@@ -5993,7 +5993,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             );
             po.clear();
             assert!(matches!(
-                MadeUp::list(&proc, &mut at.lend(), &by, by_tid, Mark(0), &mut po),
+                MadeUp::list(&proc, &mut at.lend(), &by, by_tid, Mark::at(0), &mut po),
                 Err(FileEnd::Gone)
             ));
             assert!(matches!(
@@ -6016,7 +6016,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             ));
             po.clear();
             assert!(matches!(
-                MadeUp::list(&proc, &mut at.lend(), &by, by_tid_task, Mark(0), &mut po),
+                MadeUp::list(&proc, &mut at.lend(), &by, by_tid_task, Mark::at(0), &mut po),
                 Err(FileEnd::Gone)
             ));
 
@@ -6028,7 +6028,7 @@ fn proc_thread_birth_rejects_reused_tid() {
 
             assert!(
                 matches!(
-                    MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark(0), &mut Array::new()),
+                    MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark::at(0), &mut Array::new()),
                     Err(FileEnd::Gone)
                 ),
                 "reused tid must not match old thread birth"
@@ -6068,7 +6068,7 @@ fn proc_root_lists_only_processes() {
             let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let mut names: Vec<String> = Vec::new();
-            let mut mark = Mark(0);
+            let mut mark = Mark::at(0);
             let mut po = Portion::new();
             loop {
                 po.clear();
@@ -6154,7 +6154,7 @@ fn proc_task_list_checks_birth() {
             let mut po = Portion::new();
             assert!(
                 matches!(
-                    MadeUp::list(&proc, &mut at.lend(), &by, old_task, Mark(0), &mut po),
+                    MadeUp::list(&proc, &mut at.lend(), &by, old_task, Mark::at(0), &mut po),
                     Err(FileEnd::Gone)
                 ),
                 "reused pid task list must reject old birth"
@@ -6215,7 +6215,7 @@ fn proc_task_list_across_portions_keeps_all() {
                 .unwrap();
 
                 let mut listed = Vec::new();
-                let mut mark = Mark(0);
+                let mut mark = Mark::at(0);
                 let mut po = Portion::new();
                 loop {
                     po.clear();
@@ -6267,7 +6267,7 @@ fn proc_root_list_portions() {
             let root = Key::row(RowNr::new(0));
             let mut seen_self = false;
             let mut listed = Vec::new();
-            let mut mark = Mark(0);
+            let mut mark = Mark::at(0);
             let mut po = Portion::new();
             loop {
                 po.clear();
@@ -6518,7 +6518,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 };
                 let read_text = |at: &mut At<'_, Top>, k: Key| {
                     let mut out = Array::<u8, Fake>::new();
-                    MadeUp::text(&proc, &mut at.lend(), &by, k, Mark(0), &mut out)
+                    MadeUp::text(&proc, &mut at.lend(), &by, k, Mark::at(0), &mut out)
                 };
 
                 // --- Part 1: Every row of /proc/P and /proc/P/task/T rejects a reused process PID ---
@@ -6621,7 +6621,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert!(matches!(find(at, p_dir, "stat"), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "syscall"), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "exe"), Err(FileEnd::Gone)));
-                assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark(0), &mut po), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark::at(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_stat), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_syscall, Asks::Stands), Err(FileEnd::Gone)));
@@ -6636,7 +6636,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 );
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_task, &p_pid.get().to_string()), Err(FileEnd::Gone)));
-                assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark(0), &mut po), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark::at(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, pt_dir, "stat"), Ok(None)));
                 assert!(matches!(find(at, pt_dir, "syscall"), Ok(None)));
                 assert!(matches!(read_text(at, pt_stat), Err(FileEnd::Gone)));
@@ -6785,7 +6785,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let r_task = find(at, r_dir, "task").unwrap().unwrap();
                 po.clear();
                 let More::Yes(next_mark) =
-                    MadeUp::list(&proc, &mut at.lend(), &by, r_task, Mark(0), &mut po).unwrap()
+                    MadeUp::list(&proc, &mut at.lend(), &by, r_task, Mark::at(0), &mut po).unwrap()
                 else {
                     panic!("expected multi-portion task listing");
                 };
