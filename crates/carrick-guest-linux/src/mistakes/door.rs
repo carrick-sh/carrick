@@ -1,5 +1,7 @@
 //! What can go wrong in `door.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// Somebody asks for what isn't written yet. That's counted, and nobody hears which call it was.
+    NobodySaysWhichCallIsMissing => ["carrick-guest-linux calls::an_unwritten_case_is_counted" says "which calls are missing"];
     /// A program makes a call that we don't have, and nobody hears of that.
     UnknownCallNotCounted => ["carrick-ladder on_carrick::an_unknown_call_is_counted"
         says "unknown calls were counted"];
