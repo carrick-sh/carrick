@@ -2446,8 +2446,21 @@ mod tests {
         );
         PrebuiltScope::parse(Some(OsStr::new("other"))).expect_err("unknown scope must be refused");
 
-        #[cfg_attr(not(carrick_planted), allow(unused_mut))]
-        let mut packages: BTreeSet<&str> = BTreeSet::from([
+        let extra: Vec<&str> = {
+            #[cfg(carrick_planted)]
+            {
+                every_mistake()
+                    .into_iter()
+                    .flat_map(|m| m.tests)
+                    .map(|w| w.test.split_once(' ').expect("`package test::path`").0)
+                    .collect()
+            }
+            #[cfg(not(carrick_planted))]
+            {
+                Vec::new()
+            }
+        };
+        let packages: BTreeSet<&str> = [
             "carrick",
             "carrick-bare",
             "carrick-guest-linux",
@@ -2455,14 +2468,10 @@ mod tests {
             "carrick-ladder",
             "carrick-mem",
             "carrick-net",
-        ]);
-        #[cfg(carrick_planted)]
-        packages.extend(
-            every_mistake()
-                .into_iter()
-                .flat_map(|m| m.tests)
-                .map(|w| w.test.split_once(' ').expect("`package test::path`").0),
-        );
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect();
         assert!(!packages.is_empty());
         let mut core_count = 0;
         let mut ladder_count = 0;
@@ -2518,7 +2527,7 @@ mod tests {
             &root,
             commit,
             &[extra.as_path()],
-            &[core_bin.clone()],
+            std::slice::from_ref(&core_bin),
             &m_core,
             None,
         )
@@ -2531,7 +2540,7 @@ mod tests {
             .expect("two manifests load together");
         assert_eq!(loaded.len(), 2);
 
-        let missing_extra = load_manifests(&root, commit, &[m_ladder.clone()], &req)
+        let missing_extra = load_manifests(&root, commit, std::slice::from_ref(&m_ladder), &req)
             .expect_err("ladder manifest alone lacks required extra");
         assert!(missing_extra.contains("extra-bin"), "{missing_extra}");
 
