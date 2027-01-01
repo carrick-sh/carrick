@@ -74,7 +74,10 @@ fn holds_are_short(same: SameNames) {
             let (by, until) = (&Asker::nobody(me), Until::default());
             let new = NewTree {
                 id: TreeId::new(9300),
-                limits: Limits { files: None },
+                limits: Limits {
+                    files: None,
+                    pages: None,
+                },
                 by: Tally::new(at).expect("there is memory"),
                 secret: Secret::new([3, 4]),
                 same,

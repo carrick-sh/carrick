@@ -94,6 +94,14 @@ carrick_wire::mistakes! {
     AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
     /// Whoever moves a folder is killed in the middle of a long climb, and goes on to the top.
     AClimbIsDeaf => ["carrick-ladder memory::a_climb_hears_a_kill" says "a climb goes on after a kill"];
+    /// What a program writes to a file in memory counts for nobody.
+    ATreesBytesCountForNobody => ["carrick-ladder bytes::bytes_have_a_limit_and_an_owner" says "whose memory the bytes are"];
+    /// A program writes to a file, and its times stay as they were.
+    AWriteLeavesTheTimes => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// The times come when a write is over. So somebody who looks at a long one sees a file that grows and that nobody has written to.
+    TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
+    /// A look sees every file empty.
+    ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
     /// A full tree doesn't open what is in it, if somebody would have made it otherwise.

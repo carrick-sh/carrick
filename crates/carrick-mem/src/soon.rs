@@ -5,7 +5,7 @@
 )]
 use crate::{ImageBytes, Sys};
 use carrick_arch::{Arch, Frame, Hears, PAGE};
-use carrick_sync::{At, Top};
+use carrick_sync::{At, SizeL};
 use carrick_wire::{
     Count, Gpa,
     image::{FileBytes, Soon},
@@ -54,8 +54,9 @@ impl<S: Sys> Wanted<S> {
     /// Somebody will use this place, and more around it. It says so to the host, unless somebody has. A place outside the
     /// images is none of its business.
     ///
-    /// The host does its work on this CPU meanwhile. That's why it takes a place at the [`Top`]: whoever has a lock has none.
-    pub(crate) fn soon(&self, _: &mut At<'_, Top>, images: &Range<Gpa>, place: Gpa) {
+    /// The host does its work on this CPU meanwhile. So nobody has a lock here but a file's position and its [turn](SizeL), for whoever writes to one
+    /// file what is in another one. Only those wait for it who want the same file.
+    pub(crate) fn soon(&self, _: &mut At<'_, SizeL>, images: &Range<Gpa>, place: Gpa) {
         if self.in_vain.load(Relaxed) {
             return;
         }
@@ -91,7 +92,7 @@ impl ImageBytes {
     /// Bare: a place in the file, and a count of bytes.
     pub fn wanted_soon<S: Sys>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         file: FileBytes,
         from: u64,
         len: usize,

@@ -338,7 +338,7 @@ impl Tree<Fake> for Shelf {
     }
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, Fake>,
         of: &Which,
         from: u64,
@@ -612,7 +612,7 @@ impl Tree<Fake> for Shelf {
     }
     fn write(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
         to: WriteTo,
@@ -662,7 +662,7 @@ impl Tree<Fake> for Shelf {
     }
     fn cut(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
         (to, times): (u64, NewTimes),

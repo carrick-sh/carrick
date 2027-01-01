@@ -1,16 +1,15 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, ChangeEnd, Custody, IfThere, Keeps, Lasts, Link, Look,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Gives, IfThere, Keeps, Lasts, Link, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
     OwnerBytes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd, WriteTo,
     Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
-    AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError, Transfer,
-    UserRange,
+    AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError,
 };
-use carrick_sync::{At, Current, Drain, Ended, MayWaitForever, PositionL, Top, Until};
+use carrick_sync::{At, Current, Drain, Ended, MayWaitForever, PositionL, SizeL, Top, Until};
 use carrick_wire::{Racy, image::NodeNr, must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -466,17 +465,17 @@ impl<S: Sys> Node<S> {
     /// much it is, this doesn't breathe, so a caller cuts a long read into stretches.
     ///
     /// Bare: a place in the file, and a count of bytes.
-    pub fn read<L: Iterator<Item = UserRange>>(
+    pub fn read<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         from: u64,
-        to: &mut Transfer<'_, S, L>,
+        to: &mut dyn Takes<S>,
         until: Until,
     ) -> Result<usize, ReadEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::Read, until)?;
-        self.ask_its_tree(|tree, which| tree.read(at, me, which, from, to, until))
+        self.ask_its_tree(|tree, which| tree.read(&mut at.lend(), me, which, from, to, until))
     }
     /// The same for the kernel's own eyes: the head of a program, and the first line of a script.
     ///
@@ -492,6 +491,7 @@ impl<S: Sys> Node<S> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::LookAt, until)?;
         let mut to = Ours { to, done: 0 };
+        let at = &mut at.lend();
         let read = self.ask_its_tree(|tree, which| tree.read(at, me, which, from, &mut to, until));
         read.map_err(|why| match why {
             ReadEnd::File(why) => why,
@@ -676,24 +676,24 @@ impl<S: Sys> Node<S> {
         self.ask_its_tree(|tree, which| tree.change(at, by, which, until, look))
     }
     /// [`Tree::write`].
-    pub fn write<L: Iterator<Item = UserRange>>(
+    pub fn write<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         by: &Asker<'_, S>,
         to: WriteTo,
-        from: &mut Transfer<'_, S, L>,
+        from: &mut dyn Gives<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Write, until).map_err(ChangeEnd::File)?;
-        self.ask_its_tree(|tree, which| tree.write(at, by, which, to, from, until))
+        self.ask_its_tree(|tree, which| tree.write(&mut at.lend(), by, which, to, from, until))
     }
     /// [`Tree::cut`].
     ///
     /// Bare: a file's length in bytes.
-    pub fn cut(
+    pub fn cut<H: MayWaitForever>(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, H>,
         by: &Asker<'_, S>,
         to: (u64, NewTimes),
         until: Until,
@@ -701,7 +701,7 @@ impl<S: Sys> Node<S> {
     ) -> Result<(), ChangeEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Cut, until)?;
-        self.ask_its_tree(|tree, which| tree.cut(at, by, which, to, until, look))
+        self.ask_its_tree(|tree, which| tree.cut(&mut at.lend(), by, which, to, until, look))
     }
     /// [`Tree::sync`].
     pub fn sync(
@@ -743,7 +743,7 @@ impl<S: Sys> Takes<S> for Ours<'_> {
     }
     fn takes(
         &mut self,
-        _: &mut At<'_, Top>,
+        _: &mut At<'_, SizeL>,
         _: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError> {
@@ -755,7 +755,7 @@ impl<S: Sys> Takes<S> for Ours<'_> {
     }
     fn takes_racy(
         &mut self,
-        _: &mut At<'_, Top>,
+        _: &mut At<'_, SizeL>,
         _: &Current<'_, S>,
         bytes: &Racy<'_>,
     ) -> Result<(), AccessError> {

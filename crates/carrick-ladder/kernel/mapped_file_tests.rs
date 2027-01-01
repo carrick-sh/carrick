@@ -67,7 +67,7 @@ fn frames_out() -> u64 {
 fn cut_and_ask(cx: &mut Cx, file: &File, to: usize) -> Maps {
     let mut maps = None;
     let cut = file.cut(
-        &mut cx.at,
+        &mut cx.at.lend(),
         &cx.me,
         to as u64,
         Until::default(),
@@ -75,6 +75,7 @@ fn cut_and_ask(cx: &mut Cx, file: &File, to: usize) -> Maps {
             maps = Some(mapped);
             Ok::<_, ()>(())
         },
+        |_| (),
     );
     cut.expect("nobody refuses");
     let maps = maps.expect("the look is asked");
@@ -353,9 +354,13 @@ fn a_write_of_nothing_leaves_nothing(cx: &mut Cx) {
     let file = file_tests::file(cx, &room, None);
     for place in [0, 5, 512, 3 * 512 + 1] {
         let to = (WriteAt::Place((place * PAGE) as u64), u64::MAX, PAGE);
-        let end = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, _| {
-            (0, Err(AccessError::Fault { done: 0 }))
-        });
+        let end = file.write(
+            &mut cx.at.lend(),
+            &cx.me,
+            to,
+            Until::default(),
+            &mut |_, _, _| (0, Err(AccessError::Fault { done: 0 })),
+        );
         end.expect_err("there is no byte");
         cx.drain();
         let left = (file.len(&mut cx.at), room.taken(), frames_out() - before);
@@ -368,9 +373,13 @@ fn a_write_of_nothing_leaves_nothing(cx: &mut Cx) {
         .expect("there is room");
     let nothing = |cx: &mut Cx, place: usize| {
         let to = (WriteAt::Place((place * PAGE) as u64), u64::MAX, PAGE);
-        let end = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, _| {
-            (0, Err(AccessError::Fault { done: 0 }))
-        });
+        let end = file.write(
+            &mut cx.at.lend(),
+            &cx.me,
+            to,
+            Until::default(),
+            &mut |_, _, _| (0, Err(AccessError::Fault { done: 0 })),
+        );
         end.expect_err("there is no byte");
         room.taken()
     };
@@ -398,7 +407,7 @@ fn a_file_copies_from_itself(cx: &mut Cx) {
     let mut from = Transfer::new(&space, from);
     let to = (WriteAt::Place(2 * PAGE as u64), u64::MAX, 2 * PAGE);
     let written = file.write(
-        &mut cx.at,
+        &mut cx.at.lend(),
         &cx.me,
         to,
         Until::default(),
