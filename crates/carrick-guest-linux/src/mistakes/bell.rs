@@ -10,6 +10,10 @@ carrick_wire::mistakes! {
     WhatComesAfterTheGrantIsLost => ["carrick-ladder timerfds::a_late_clock_loses_no_time" says "how it ended, reads: true"];
     /// `timerfd_gettime` goes by whoever was there last, and not by the clock.
     WhatIsLeftIsOld => ["carrick-ladder timerfds::a_late_clock_loses_no_time" says "how it ended, reads: false"];
+    /// A `poll` finds a timer only once its clock has rung, however late it is.
+    ALookWaitsForTheRing => [
+        "carrick-guest-linux bells::many::a_poll_before_the_ring" says "a poll waits for the ring",
+        "carrick-guest-linux bells::ships::a_poll_before_the_ring" says "a poll waits for the ring"];
     /// Nobody tells the clock when it comes next.
     NobodySetsTheClock => ["carrick-ladder timerfds::one_that_nobody_reads_rings_once" says "how often it rings"];
     /// A clock rings for a time that a program has changed meanwhile, and that counts for the new one.
