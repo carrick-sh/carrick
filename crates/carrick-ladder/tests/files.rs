@@ -746,9 +746,6 @@ fn a_read_ends_with_the_file() {
                         continue;
                     }
                     let should = &rest[..len.min(rest.len())];
-                    let looked = cx.look_at(&file, from, len).expect("it isn't damaged");
-                    assert_eq!(looked, should, "{len} bytes of {size}, from {from} on");
-
                     let mut empty = vec![0; ROOM];
                     let mut all = Transfer::new(&space, range(TO, ROOM));
                     let wiped = all.put(cx.at, cx.me, &Racy::of(&mut empty));
@@ -771,6 +768,9 @@ fn a_read_ends_with_the_file() {
                     let (its, others) = there.split_at(got);
                     assert_eq!(its, should, "{len} bytes of {size}, from {from} on");
                     assert!(others == &[0; ROOM][got..], "it wrote behind them");
+                    // The kernel's own look goes the same way.
+                    let looked = cx.look_at(&file, from, len).expect("it isn't damaged");
+                    assert_eq!(looked, should, "{len} bytes of {size}, from {from} on");
                 }
             }
         }
