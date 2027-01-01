@@ -610,7 +610,13 @@ impl<'s, S: Sys> Shootdown<'s, S> {
                 self.list = None
             }
             if !wrong!(ProtectDoesntFlush) {
-                S::A::flush(self.space.root(), range).wait()
+                let asked = S::A::flush(self.space.root(), range);
+                if wrong!(PagesGoDuringTheFlush) {
+                    self.pages = [const { PageSlot::empty() }; ROOM];
+                    self.list = None
+                }
+                S::count(Count::FlushAsked);
+                asked.wait()
             }
             self.space.layout.is_heard()
         }

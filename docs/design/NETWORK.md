@@ -9,7 +9,8 @@ Nothing here is built. No signature on this page has been compiled.
 | Mark | What it means |
 |---|---|
 | *(code)* | Read in the code of `main` at `f306d0e04f` (1 January 2027) |
-| *(asked once)* | Asked by hand in Docker without a network, on Linux 6.12 on x86-64. **No record yet, and nobody has asked arm64.** Section 9 has them |
+| *(`tcp_…`)* | The record of this program says so: real Linux 7.0, on both CPUs |
+| *(asked once)* | Asked by hand in Docker without a network, on Linux 6.12 on x86-64. **No record, and nobody has asked arm64.** Section 9 says what is left |
 | *(Windows)* | From the answer of the Windows side on #5840 |
 | *(census)* | Counted in the traces of `census.txt` |
 | *(inferred)* | Concluded, and nobody has tried it |
@@ -39,14 +40,18 @@ A server and its clients run in one container. They find each other at `127.0.0.
 | Thing | What it owns | Who has it, and until when |
 |---|---|---|
 | **`Network`** | the table of ports of one network namespace, and the next port to try | each process in it, and each socket. It goes with the last of them |
-| **`Socket`** | its face, its claim on a port, and what it has become | the personality's open file, or nobody but the accept that has just made it |
+| **`Socket`** | its face, its claim on a port, and what it has become | the personality's open file, or nobody but the accept that has just made it. **Each call that sleeps there has it too** (see below) |
 | **`Face`** | one gate with what the socket shows | the socket, its way, and whoever watches. A face has no reference to anything, so there is no circle |
 | **`Way`** | two halves. Each has a turn, pages, a line of readers and a line of writers | both sockets, or the listener as long as nobody has accepted |
 | **`Listener`** | the queue of connections, and the door: those who came when the queue was full | its socket, the table, and a connect that is looking at it just now |
 
 **A way knows no address and no port.** Those belong to the sockets. So a Unix socket, which has a name instead, can use ways and listeners as they are.
 
-**What a program has between `socket` and `connect` is a socket with a face** and nothing else. It becomes one of three things: bound, listening, or connected. Once connected it never becomes anything else. A listener can stop listening and begin again *(asked once)*, and a socket whose connect was refused can try elsewhere *(asked once)*. A connected socket that is told to forget its peer (`AF_UNSPEC`) is refused, a difference for `docs/linux.md`.
+**What a program has between `socket` and `connect` is a socket with a face** and nothing else. It becomes one of three things: bound, listening, or connected. Once connected it never becomes anything else. A listener can stop listening and begin again *(`tcp_halves`)*, and a socket whose connect was refused can try elsewhere *(`tcp_connects`)*. A connected socket that is told to forget its peer (`AF_UNSPEC`) breaks the connection off on Linux, and can connect anew *(`tcp_connects`)*. Here it is refused, a difference for `docs/linux.md`.
+
+**A close ends no wait by itself.** Linux lets a thread go on that sleeps in `accept`, `recv`, `send` or `connect` while another one closes the number: a client still gets in, bytes still come, and all that the sender had is still sent *(`tcp_sleepers`)*. So a call has the open file for as long as it runs, sleeping or not. The socket goes with the last of them, and that is a number or a call. Until then a listener listens and keeps its port. If a call is the last one, its end is the close, also if the end is a kill. So step 3 of section 6 mustn't sleep there either.
+
+**On Windows a close does end what waits** *(Windows)*. So the core has both: a socket can be told to end its waits, and then each of them comes back with "ended", once. The NT personality says so at each close, and Linux never does.
 
 **An accept makes the socket,** from memory that it took before it looked. Windows wants the end for an accept to be there before the connection *(Windows)*. That is its own object, with an empty place for a `Socket`. The accept fills that place, and if the object is closed before, the accept ends. So the core needs no second kind of accept.
 
@@ -77,16 +82,17 @@ pub struct Shows {
     room: There,           // at least a third of the most is free
     comes: Direction,      // Open, Ended, Broken: what the other side did
     goes: Direction,       // the same for what we send
-    has_gone: Option<How>, // the last handle on this socket is closed: cleanly, or with something unread
+    has_gone: Option<How>, // nobody has this socket any more, by a number or in a call: cleanly, or with something unread
     bytes_came: Times, room_came: Times,  // news, for whoever waits for the next one
 }
 ```
 
-- **A direction changes once, and the first one stays.** If the other side has ended cleanly and the connection breaks later, reading still says "the end", and only sending says "broken" *(asked once)*.
-- **Bytes that had come before a break stay there.** Linux gives them out first and then says ECONNRESET *(asked once)*. On Windows they are lost *(Windows)*. So whoever reads says which of the two it wants, and the core does both.
-- **Whoever ends its own reading** hears the end as soon as nothing is there. Bytes may still come, and can be read *(asked once)*. So "no byte after the end" holds for a sender's end, not for this one.
-- **"Broken" is a state, and never used up.** Linux tells an error once: a read says ECONNRESET, and the next one says the end *(asked once)*. Which calls have told it is kept in Linux's own part of the socket.
+- **A direction changes once, and the first one stays.** If the other side has ended cleanly and the connection breaks later, reading still says "the end", and only sending says "broken" *(`tcp_breaks`)*.
+- **Bytes that had come before a break stay there.** Linux gives them out first and then says ECONNRESET *(`tcp_breaks`)*. On Windows they are lost *(Windows)*. So whoever reads says which of the two it wants, and the core does both.
+- **Whoever ends its own reading** hears the end as soon as nothing is there. Bytes may still come, and can be read *(`tcp_halves`)*. So "no byte after the end" holds for a sender's end, not for this one.
+- **"Broken" is a state, and never used up.** Linux tells an error once: a read says ECONNRESET, and the next one says the end *(`tcp_breaks`)*. Which calls have told it is kept in Linux's own part of the socket.
 - **Room shows once a third is free,** as on Linux, where `poll` was silent until 0.9 of 2.6 MB had been read *(asked once)*. Whoever writes and doesn't sleep uses any free page. Nobody can sleep for ever by this: a reader that has taken all has freed all.
+- **What is news** *(`tcp_signs`)*: each piece that comes, also if nobody has read the one before, and each connection that gets into the queue. Who watches for both directions then hears of the room as well, because an edge tells all that is so. It's no news that the other side has read something, unless there was no room before. An end or a break is news once, and telling the error makes none.
 
 ## 5. The locks
 
@@ -123,8 +129,10 @@ pub struct Shows {
 3. **Close.** It can't sleep, so it can't take a turn. In one hold of its own face it looks whether bytes are there, and says with `has_gone` how it went: cleanly, or with something unread. Then, in one hold of the other face, it says what follows. After a clean close that is `comes: Ended`, and after the other kind both directions are `Broken`.
 4. **A write into a half whose reader has gone.** At the end of each turn the writer shows `bytes` at the reader's face. If it finds `has_gone` there, it says at its own face **all that the closer says there, and that sending is broken.** So after a clean close it reads the end and not a break, also if the closer hasn't come to its second hold yet. That write still counts as done. Since 3 and 4 use the same hold, exactly one of them finds the bytes.
 5. **`shutdown` for sending takes the turn of its half,** marks the end, and shows it at both faces. So no byte can come after the end, whatever another thread is writing just then. Writers of its own that sleep wake up.
-6. **A listener that stops** says so in one hold. Nobody comes in any more after that. Then its port is free, before the call returns. Then, in portions, those in the queue hear a break, and so do those at the door. That's what Linux says to both *(asked once)*.
+6. **A listener that stops** says so in one hold. Nobody comes in any more after that. Then its port is free, before the call returns. Then, in portions, **those in the queue hear a break, and those at the door hear "nobody listens"** *(`tcp_backlog`: ECONNRESET and ECONNREFUSED)*. A client at the door was never connected, so its face goes from `Connecting` to `Refused`, and with it both its directions are over. The queue and the door are two lists, and each has its own word.
 7. **A client that gives up at the door** takes itself out, in a hold of the listener. If it isn't there any more, it has been let in, and this is an ordinary close.
+8. **A `shutdown` on a socket that connects** ends the connect, whichever direction it names, as step 7 does. Whoever sleeps in the connect hears a break, and the socket is as good as new *(`tcp_sleepers`: ECONNRESET, and `poll` says what it says of a new one)*.
+9. **An accept that can't say who has come** closes the connection that it has taken. Linux says EFAULT, the client reads a clean end, and the next accept gets the next one *(`tcp_echo`)*. That is the personality's part: the core has given the socket away by then, and the personality drops it.
 
 **What stays in a half after a break** goes with the next turn there, or with the way. It counts until then.
 
@@ -136,14 +144,14 @@ pub struct Shows {
 - an address beside the one for all addresses,
 - the same port in the other family.
 
-These are data and no callback, because the table looks at them under its lock. **A claim is good if both sides let it pass,** the one that is there and the one that comes. So each personality gets its own rule, and neither knows the other's. `listen` asks again in the same way, because Linux lets two sockets share an address with `SO_REUSEADDR` until one of them listens *(asked once)*.
+These are data and no callback, because the table looks at them under its lock. **A claim is good if both sides let it pass,** the one that is there and the one that comes. So each personality gets its own rule, and neither knows the other's. `listen` asks again, but only those that listen already, because Linux lets two sockets share an address with `SO_REUSEADDR` until one of them listens *(asked once)*. Two that listen never have the very same address, whatever both let pass. A claim for `::` also says whether it takes IPv4: only then does it meet claims of the other family.
 
 - **The table has numbers, not lists:** for each port, and for each address there, how many claims let what pass, and the one that listens. So a hold takes the same few steps with one claim and with ten thousand.
 - **Who counts at a port:** whoever is bound there, whoever listens, and each accepted connection until its socket closes. Linux refuses a second `bind` while such a connection lives, unless `SO_REUSEADDR` is set *(asked once)*.
 - **A claim is given back by the close itself, and never by a reference that goes.** Otherwise a connect on another CPU, which still looks at the listener, would keep the port for a moment, and the next `bind` would fail now and then.
 - **A closed port is free at once.** Linux blocks it for a while if the server closed first *(asked once)*, against packets that come late. Here none can. Windows asks for the same. A difference for `docs/linux.md`.
 - **Each connection has a port of its own at the side that connects.** So a network has about 28,000 at a time with Linux's range. Linux gives one port to two connections if they go to different places. A difference for `docs/linux.md`, until somebody needs more.
-- **Port 0** and a connect without a port get the next free one of the personality's range. The search goes on from the last one, in portions, and its last step and the claim are one hold. After one full round it says "no port left".
+- **Port 0** and a connect without a port get the next free one of the personality's range. The table knows its rows of taken ports. So the search is two looks at most, from behind the last port found to the end of the range and then from its beginning, and both are in one hold with the claim. "No port left" is true at that moment.
 - **A connect looks for the very address first,** and then for the listener for all addresses.
 
 **Addresses.** One type with two kinds, IPv4 and IPv6, from the first day. All of `127.0.0.0/8` is ours, and `::1`. A connect to `0.0.0.0` goes to `127.0.0.1` *(asked once)*. Everything else is "not an address of ours". Linux says EADDRNOTAVAIL for `bind`, and ENETUNREACH for `connect` in a container without a network *(asked once)*. Slice 8 changes that.
@@ -154,10 +162,10 @@ These are data and no callback, because the table looks at them under its lock. 
 
 | What goes | What happens |
 |---|---|
-| A thread in a call | Its wait ends. Bytes that have moved stay moved. It has no turn and no place in a line afterwards. A connect at the door goes on without it after a signal *(asked once: EINTR, then EALREADY)* |
-| A program | Its files close, in any order. So it's the same as a close: with something unread the other side hears a break, otherwise the end *(asked once, both)* |
+| A thread in a call | Its wait ends. Bytes that have moved stay moved. It has no turn and no place in a line afterwards. A connect at the door goes on without it after a signal *(`tcp_connects`: EINTR, then EALREADY. With SA_RESTART it sleeps on)* |
+| A program | Its files close, in any order. So it's the same as a close: with something unread the other side hears a break, otherwise the end *(`tcp_breaks`, both)* |
 | A program between two steps of a connect or an accept | The connection is there or it isn't, by the one hold of the listener. A connection that an accept has taken and not given away yet is closed by whoever has it |
-| A socket that several programs have | Nothing, until the last handle goes. The same for operations: they belong to the socket *(Windows)* |
+| A socket that several programs have | Nothing, until the last handle goes, and the last call that is in it *(`tcp_sleepers`)*. Operations belong to the socket *(Windows)* |
 | A container | Its programs go, in portions, and with them their sockets. There is no second way |
 | A network namespace | Nothing is left to do. Its table is empty, because each socket has kept it. It checks that |
 
@@ -168,7 +176,7 @@ These are data and no callback, because the table looks at them under its lock. 
 | Bytes on their way | the container of the program that wrote them, page by page (`Held`) | for each half, 2.5 MiB to begin with. Linux took 2.6 MB from a writer that nobody read *(asked once)*. `SO_SNDBUF` makes it smaller |
 | The list of a half's pages | the same | it begins with 16 places, as a pipe does, and doubles as long as a writer finds it full |
 | A socket, a way, a listener | the container of the program that made it. They are small, so they share a `Purse` | the files that a program may have open |
-| A connection that nobody has accepted | whoever connected | the queue: as `listen` says, at most 4,096. Linux takes one more than it says *(asked once)*, and that one is Linux's to add |
+| A connection that nobody has accepted | whoever connected | the queue: as `listen` says, at most 4,096. Linux takes one more than it says *(`tcp_backlog`)*, and that one is Linux's to add |
 | Those at the door | whoever connected | each is an open socket of its own program |
 | Ports | nobody | 65,535 for an address, and for port 0 the range: 32768 to 60999 on Linux *(asked once)*, 49152 to 65535 on Windows *(Windows)* |
 
@@ -195,7 +203,7 @@ The switches `sockets` and `internet` are there already. `carrick-net` is the fi
 
 ### What Linux has to be asked first
 
-**Asked once** (all marks above), and needed as records from both CPUs, without a network: `--network none`, because a machine of GitHub has a way out and says something else for other addresses.
+**These have records from both CPUs.** All of them talk over loopback only, so they say the same with a network and without one.
 
 | Program | What it asks |
 |---|---|
@@ -205,18 +213,44 @@ The switches `sockets` and `internet` are there already. `carrick-net` is the fi
 | `tcp_backlog` | how many fit, a full queue, a listener that goes with some in the queue and at the door |
 | `tcp_binds` | every pair of two addresses, with and without `SO_REUSEADDR`, listening or not, with a living connection |
 | `tcp_connects` | refused, in progress, again, already, a signal in the middle, `SO_SNDTIMEO` |
-| `tcp_signs` | what `poll` says in each state |
+| `tcp_sleepers` | what a thread hears that sleeps in `accept`, `recv`, `send` or `connect` when another one closes the socket or ends a direction, or the other end goes |
+| `tcp_signs` | what `poll` says in each state, and what an edge of `epoll` is |
 
-**Never asked:**
+**Not in a record yet:**
 
-- What an edge of `epoll` is for a socket: for each piece that comes, for room, and if only the other direction has news. What an `epoll` hears that watched a socket before its connect.
-- What a thread hears that sleeps in `accept`, `recv` or `send` when another one closes the descriptor or calls `shutdown`.
-- What becomes of an accepted connection if its address can't be written.
-- When a connect at a full queue gives up by itself. We would wait for ever, or until the program's own limit. If Linux's answer is a time, it becomes a timer of the call or a difference.
-- `MSG_PEEK` and `MSG_WAITALL` beside an end and a break.
-- IPv4 into a listener at `::`, its addresses, and the pairs of binds between the families.
+- IPv4 into a listener at `::`, its addresses, and the pairs of binds between the families. Before N8.
+- How much room there is, and when `poll` says so again; the range of free ports; what Linux says for an address outside. These depend on the machine and its settings. The room of ours is a choice, and a test holds it.
+- A port after the server has closed first. Here it's a difference on purpose (section 7).
+- When a connect at a full queue gives up by itself. tcp(7) has a time for that, about two minutes. We wait for ever, or until the program's own limit: a difference for `docs/linux.md`, until something needs it.
 
-**Which calls real programs make** is being traced. From the census it's known that Node and Go use `accept4`, `getsockname`, `getpeername`, `SO_ERROR`, the five options above that are remembered or set, and `somaxconn`. The trace can add lines to N5 and N6, and changes nothing below them.
+### What five real servers ask for
+
+Traced in Docker with official images pinned by digest (`nginx:1.27`, `redis:7.4`, `python:3.13`, `golang:1.24`, `node:22`), client and server on one machine over `127.0.0.1` and `::1` only (`strace -f -c` and `-s 256` on Linux 6.12 x86-64; script and full output in [#5840](https://github.com/carrick-sh/carrick/issues/5840#issuecomment-8272952402)). Each "tried" refusal below was verified in Docker with `--security-opt seccomp=...` (or an empty `tmpfs` over `/proc/sys/net/core`). Calls and files that none of the five asked for (such as `/proc/net/*`, `AF_NETLINK`, legacy `accept`, `sendmmsg`, `recvmmsg`, `sendfile`) are left out.
+
+| Call, option or file | Flags / values | Family | Cases | Piece |
+|---|---|---|---|---|
+| `socket` | `SOCK_STREAM`, optional `SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_IP`/`IPPROTO_TCP` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `socket` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_MPTCP` | `AF_INET`, `AF_INET6` | go | **says no** (`EPROTONOSUPPORT`; Go probes once at startup and falls back to TCP; tried) |
+| `socket` + `connect` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `/var/run/nscd/socket` | `AF_UNIX` | nginx+curl, python | **says no** (`EAFNOSUPPORT`; glibc falls back to `/etc/nsswitch.conf` and `/etc/hosts`; tried) |
+| `socketpair`, `sendmsg`, `recvmsg`, `ioctl(FIOASYNC)`, `fcntl(F_SETOWN)` | `SOCK_STREAM`, `0` (nginx master/worker channel) | `AF_UNIX` | nginx+curl | **needed by nginx as it comes** (`socketpair` refused with `EAFNOSUPPORT`: `master_process on` serves nothing, `master_process off` serves 200; tried) |
+| `bind` | `127.0.0.1` / `::1`, fixed port or `0` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `listen` | backlog `5`, `511`, `4096` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `accept4` | `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, both; addr or `NULL` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `connect` | `0`, `EINPROGRESS`, `ECONNREFUSED` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `getsockname`, `getpeername` | – | `AF_INET` / `AF_INET6` | nginx+curl, python, go, node (`getpeername`: nginx+curl, go) | **N5** / **N8** |
+| `getsockopt` | `SOL_SOCKET`, `SO_ERROR` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node | **N5** |
+| `setsockopt` | `SOL_SOCKET`, `SO_REUSEADDR` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `setsockopt` | `SOL_TCP`, `TCP_NODELAY` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N6** |
+| `setsockopt` | `SOL_SOCKET`, `SO_KEEPALIVE` (`[1]`), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node (`TCP_KEEPCNT`: redis, go, node) | **N6** |
+| `setsockopt` | `SOL_IPV6`, `IPV6_V6ONLY` (`[1]` and `[0]`) | `AF_INET6` | nginx+curl, redis, go, node | **N8** |
+| `sendto`, `recvfrom` | `0` or `MSG_NOSIGNAL`, `addr=NULL` | `AF_INET`, `AF_INET6` | nginx+curl, redis, python (`MSG_NOSIGNAL`: nginx+curl) | **N5** |
+| `read`, `write`, `writev` | stream I/O directly (`go` and `node` use no `sendto`/`recvfrom`) | `AF_INET`, `AF_INET6` | all 5 (`writev`: nginx, node) | **N5** |
+| `shutdown` | `SHUT_WR` | `AF_INET`, `AF_INET6` | python | **N5** |
+| `ioctl` | `FIONBIO`, `FIOCLEX` | `AF_INET`, `AF_INET6` | nginx+curl, node (`FIONBIO`); python (`FIOCLEX`) | **N5** |
+| `fcntl` | `F_GETFD`, `F_SETFD FD_CLOEXEC`, `F_GETFL`, `F_SETFL O_NONBLOCK`, `F_DUPFD` | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `poll`, `epoll_*` | `POLLIN`/`OUT`/`ERR`/`HUP`; `EPOLLIN`/`OUT`/`RDHUP`/`ET` | `AF_INET`, `AF_INET6` | all 5 (Go and Node use `epoll` and never `poll`) | **N6** |
+| `/proc/sys/net/core/somaxconn` | default listen backlog (`4096`) | – | redis, go | **N5** (if missing: both Go and Redis still serve cleanly; tried) |
+| `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/resolv.conf`, `/etc/host.conf` | local name resolution | – | nginx+curl, python, node | container image (Go skips them for numeric `127.0.0.1`/`::1`) |
 
 ## 10. The models, before any code
 
@@ -228,7 +262,8 @@ Each is a sketch that loom runs in every order, first without the kernel's types
 | `the_end_of_a_direction` | `shutdown`, a writer in its turn, a writer that sleeps, a reader | nothing comes after the end, and both writers hear it |
 | `one_gate_for_both` | a break beside a thread that reads and then writes | it never hears "broken" from one direction and "go on" from the other |
 | `a_queue_and_a_door` | two connects, an accept, room for one | each is connected once. Nobody stays at the door while there is room. No client has bytes before it is connected |
-| `a_listener_goes` | a connect, an accept, the listener's end, a client that gives up | each connection is accepted or hears a break, and never both or neither |
+| `a_listener_goes` | a connect, an accept, the listener's end, a client that gives up | each connection is accepted or hears a break, whoever stands at the door hears "nobody listens", and nobody hears two things or none |
+| `a_close_beside_a_sleeper` | a close, a reader that sleeps, bytes from the other end | the reader gets them, and only then the connection ends. If the close is to end the waits, the reader comes back once, and no byte is lost in silence |
 | `who_has_the_port` | two binds, a listen, a close, a connect that still looks | at most one gets it. After the close the next bind gets it, always |
 | `a_watcher_from_before` | `epoll` on a new socket, a connect that is let in, bytes | it hears of each change, or sees it when it looks |
 
@@ -253,15 +288,15 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N1. Done when** all tests, models and planted mistakes of the pipes pass unchanged, and the exact counts of a pipe are what they were. *Planted:* nothing new. A mistake that is no longer noticed means that the piece is wrong.
 
-**N2. Done when** two toy programs send both ways at once, more than fits; each way to end or break says the right word at each side; 2,000 rounds leave as much as 1,000; and memory may be missing at each place. *Planted:* a close that doesn't look for unread bytes; a write that doesn't see that the reader has gone; a break that reaches one direction only; a `shutdown` without the turn; an end that turns into a break, because the writer says "broken" in both directions; a page that isn't counted; room that shows too late for a writer that sleeps.
+**N2. Done when** two toy programs send both ways at once, more than fits; each way to end or break says the right word at each side; 2,000 rounds leave as much as 1,000; and memory may be missing at each place. *Planted:* a close that doesn't look for unread bytes; a write that doesn't see that the reader has gone; a break that reaches one direction only; a `shutdown` without the turn; an end that turns into a break, because the writer says "broken" in both directions; a page that isn't counted; a close that ends the connection under somebody who sleeps there; room that shows too late for a writer that sleeps.
 
-**N3. Done when** every pair of claims gives the same answer in both orders; the last free port is found, and one more says so; and the hold is at most 6,000 steps with every port taken. *Planted:* only one side is asked; the last look keeps the port; the search stops before its round is over; the listener for all addresses comes before the very one.
+**N3. Done when** every pair of claims gives the same answer in both orders; the last free port is found, and one more says so; and the hold is at most 6,000 steps with every port taken. *Planted:* only one side is asked; the last look keeps the port; the search stops at the last port of the range; the listener for all addresses comes before the very one.
 
-**N4. Done when** the toy programs meet, also with a queue for one and many at the door; a listener with a full queue ends in portions; and a kill at every step leaves nothing behind. *Planted:* an accept that lets nobody in; a client that hears of its connection too late; a listener that takes one more after its end; a client that gave up and is still accepted as if it waited; the rest of a queue is forgotten; a full queue that refuses whoever wanted to wait.
+**N4. Done when** the toy programs meet, also with a queue for one and many at the door; a listener with a full queue ends in portions; and a kill at every step leaves nothing behind. *Planted:* an accept that lets nobody in; a client that hears of its connection too late; a listener that takes one more after its end; a client that gave up and is still accepted as if it waited; a client at the door that hears a break; the rest of a queue is forgotten; a full queue that refuses whoever wanted to wait.
 
-**N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds` and `tcp_connects` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
+**N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds`, `tcp_connects` and `tcp_sleepers` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
 
-**N6. Done when** `tcp_signs` and the programs about edges agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
+**N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
 
 **N7. Done when** the echo runs with operations only, in the model and with the toy personality, and a cancelled send says how much is in. From the Windows side:
 
@@ -283,7 +318,7 @@ It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *
 
 ## 12. Where I'm least sure
 
-1. **One gate with two kinds of news.** An `epoll` entry that waits for bytes and for room stands there once. What counts as news for it must be right in both directions. N0 asks Linux, and the last model tries it.
+1. **One gate with two kinds of news.** An `epoll` entry that waits for bytes and for room stands there once. What counts as news for it must be right in both directions. `tcp_signs` has what Linux says, and the last model tries it.
 2. **How much room.** 2.5 MiB copies one answer of Linux, where it also depends on the size of the writes. Many connections that nobody reads can hold a lot of their own container's memory. N9 measures whether a smaller most is as fast.
 3. **Two copies for each byte,** from the writer into a page and from there to the reader, as in a pipe. One copy straight across would need both programs' memories in one hold. Nothing is done before a trace asks for it.
 4. **The table's lock** is one for the whole network. A client that connects anew for each request takes it twice or three times. N9 looks at it in a trace.

@@ -1392,6 +1392,7 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_look::mistakes::MISTAKES,
         carrick_machine::mistakes::MISTAKES,
         carrick_mem::mistakes::MISTAKES,
+        carrick_net::mistakes::MISTAKES,
         carrick_oci::mistakes::MISTAKES,
         carrick_pack::mistakes::MISTAKES,
         carrick_soft::mistakes::MISTAKES,

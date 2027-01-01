@@ -191,7 +191,7 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
 #[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 47 - Count::ALL], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten }
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten, FlushAsked }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -779,6 +779,7 @@ One trait, `Tree`, in `carrick-files`. The code decides the signatures.
 - **Whoever mounts one says its limit in bytes, or that there is none.** The call has no form that leaves it open. At the limit a write answers "no room", and `space` tells the truth. Its frames are in the container's `Tally`, with a limit or without.
 - **A container's own writable layer has no limit unless somebody sets one,** like the container's memory (#4980). It counts all the same.
 - **It lives as long as its mount.**
+- **Which names are one name is the personality's to say.** Whoever makes a tree gives it that: names with the same bytes, as Linux has it, or a function that says what a letter has in common with others, such as `a` with `A`. The tree orders its names by that, so of two programs that make `a` and `A` at once, one makes it and the other finds it. Two names that are the same for a tree can't both stand in one folder of it. A name keeps the letters in which it was made. The function holds for everybody who uses that tree. No tree has two personalities in it yet. The first one that has may need a word at each call, and that can come then.
 - **An embedder mounts one over a path** when it starts a container. **The builder has no `mount` today:** `Container` in `carrick-linux` has the calls `new`, `command`, `as_root` and `launch`, and public fields such as `env` and `folder`, but nothing for a mount. So this call is new in slice 6, and the launch's payload gets a list of mounts:
 
 ```rust

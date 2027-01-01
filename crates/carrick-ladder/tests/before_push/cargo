@@ -1,0 +1,37 @@
+#!/bin/sh
+# Stand-in for `cargo` used by `tests/before_push.rs`.
+set -eu
+echo "cargo $*" >> "$ROOM/calls"
+case "${1-}" in
+fmt)
+    [ "${FAKE_FMT_FAIL-}" != "1" ]
+    ;;
+test)
+    [ "${FAKE_LIST_FAIL-}" != "1" ]
+    ;;
+build)
+    exit 0
+    ;;
+run)
+    case " $* " in
+    *" --bin take_records "*)
+        [ "${FAKE_RECORDS_FAIL-}" != "1" ]
+        ;;
+    *" --bin mistakes -- list "*)
+        if [ -n "${FAKE_MISTAKES_LIST-}" ]; then
+            printf '%s\n' "$FAKE_MISTAKES_LIST"
+        fi
+        [ "${FAKE_MISTAKES_LIST_FAIL-}" != "1" ]
+        ;;
+    *" --bin mistakes "*)
+        [ "${FAKE_MISTAKES_FAIL-}" != "1" ]
+        ;;
+    *)
+        exit 0
+        ;;
+    esac
+    ;;
+*)
+    exit 0
+    ;;
+esac

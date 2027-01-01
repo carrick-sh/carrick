@@ -254,6 +254,9 @@ pub enum GitHubChecks {
     NotYet(String),
 }
 
+/// The parts of `scripts/lint.sh`. GitHub has a job for each, `lint (normal)` and so on.
+pub const LINT_PARTS: [&str; 4] = ["normal", "planted-x86-mac", "planted-arm-bare", "kernels"];
+
 /// Whether a GitHub check-run name belongs to the lints or the quick set.
 /// Full-set-only jobs (`miri`, `soft-arm64`, `ships`, `sync`, `slices`, `mistakes-build`,
 /// `mistakes-arm64`, `mac-m4`, `review`, `ask Linux`) do not count here.
@@ -386,15 +389,13 @@ fn parse_check_runs(text: &str, head: &Commit) -> GitHubChecks {
             "no lint or quick-set check has passed on GitHub for {head} yet"
         ));
     }
-    let has_lint_normal = green_names.contains("lint (normal)");
-    let has_lint_planted = green_names.contains("lint (planted)");
-    let any_lint_ran = has_lint_normal || has_lint_planted;
-    let docs_only = green_names.contains("documents") && !any_lint_ran;
+    let lints = LINT_PARTS.map(|part| green_names.contains(&*format!("lint ({part})")));
+    let docs_only = green_names.contains("documents") && lints == [false; LINT_PARTS.len()];
     if !docs_only {
-        let has_lints = has_lint_normal && has_lint_planted;
+        let has_lints = lints == [true; LINT_PARTS.len()];
         if !has_lints && !wrong!(MissingLintIsGreen) {
             return GitHubChecks::NotYet(format!(
-                "GitHub's lints haven't both passed for {head} yet"
+                "GitHub's lints haven't all passed for {head} yet"
             ));
         }
         if !green_names.contains("limits") && !wrong!(MissingLimitsIsGreen) {
@@ -1103,13 +1104,19 @@ mod tests {
         std::fs::write(dir.join("gh.code"), code.to_string()).expect("write gh.code");
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ready/gh")
     }
+    /// All parts of the lints are green, and GitHub says this of the others.
+    fn all_lints_and(others: &str) -> String {
+        let green = |(part, nr): (&str, u32)| format!("{nr}\tlint ({part})\tcompleted\tsuccess\n");
+        let lints: String = LINT_PARTS.into_iter().zip(100..).map(green).collect();
+        lints + others
+    }
 
     #[test]
     fn github_checks_reports_red_checks() {
         let dir = Folder::new("ready-gh-red").expect("dir");
         let head = Commit("a".repeat(40));
         let body = "1\tlint (normal)\tcompleted\tsuccess\n\
-                    2\tlint (planted)\tcompleted\tfailure\n\
+                    2\tlint (planted-x86-mac)\tcompleted\tfailure\n\
                     3\tchecks (ladder)\tcompleted\tsuccess\n\
                     4\tchecks (kernel)\tcompleted\ttimed_out\n";
         let gh = stand_in_gh(&dir, &head, body, 0);
@@ -1118,7 +1125,7 @@ mod tests {
             got,
             GitHubChecks::Red(vec![
                 "checks (kernel)".to_owned(),
-                "lint (planted)".to_owned(),
+                "lint (planted-x86-mac)".to_owned(),
             ]),
             "red check must be reported with its name"
         );
@@ -1127,7 +1134,7 @@ mod tests {
         assert!(!report.is_right(), "red check makes report not ready");
         let text = report.to_string();
         assert!(text.contains("ISN'T READY for a review"), "{text}");
-        assert!(text.contains("lint (planted)"), "{text}");
+        assert!(text.contains("lint (planted-x86-mac)"), "{text}");
         assert!(text.contains("checks (kernel)"), "{text}");
     }
 
@@ -1136,12 +1143,12 @@ mod tests {
         let dir = Folder::new("ready-gh-running").expect("dir");
         let head = Commit("b".repeat(40));
         let body = "1\tlint (normal)\tcompleted\tsuccess\n\
-                    2\tlint (planted)\tin_progress\t\n\
+                    2\tlint (planted-x86-mac)\tin_progress\t\n\
                     3\tchecks (ladder)\tqueued\t\n";
         let gh = stand_in_gh(&dir, &head, body, 0);
         let got = github_checks_with(&gh, &dir, &head);
         assert!(
-            matches!(got, GitHubChecks::NotYet(ref why) if why.contains("lint (planted)") && why.contains("checks (ladder)")),
+            matches!(got, GitHubChecks::NotYet(ref why) if why.contains("lint (planted-x86-mac)") && why.contains("checks (ladder)")),
             "still running check must report NotYet, got {got:?}"
         );
         let mut report = Report::new(head, "main", Commit("c".repeat(40)));
@@ -1156,26 +1163,28 @@ mod tests {
     fn github_checks_skipped_is_no_green() {
         let dir = Folder::new("ready-gh-skipped").expect("dir");
         let head = Commit("c".repeat(40));
-        let all_skipped = "1\tdocuments\tcompleted\tskipped\n\
-                           2\tlint (normal)\tcompleted\tskipped\n\
-                           3\tlint (planted)\tcompleted\tskipped\n\
-                           4\tlimits\tcompleted\tskipped\n";
-        let gh = stand_in_gh(&dir, &head, all_skipped, 0);
+        // No lint is missing here, so it's only the skipping that can be wrong.
+        let all_skipped = all_lints_and(
+            "1\tdocuments\tcompleted\tsuccess\n\
+             4\tlimits\tcompleted\tsuccess\n",
+        )
+        .replace("success", "skipped");
+        let gh = stand_in_gh(&dir, &head, &all_skipped, 0);
         let got = github_checks_with(&gh, &dir, &head);
         assert!(
             matches!(got, GitHubChecks::NotYet(_)),
             "skipped jobs must never count as green, got {got:?}"
         );
 
-        let mixed = "1\tlint (normal)\tcompleted\tsuccess\n\
-                     2\tlint (planted)\tcompleted\tsuccess\n\
-                     3\tlimits\tcompleted\tsuccess\n\
-                     4\tdocuments\tcompleted\tskipped\n";
-        let gh2 = stand_in_gh(&dir, &head, mixed, 0);
+        let mixed = all_lints_and(
+            "3\tlimits\tcompleted\tsuccess\n\
+             4\tdocuments\tcompleted\tskipped\n",
+        );
+        let gh2 = stand_in_gh(&dir, &head, &mixed, 0);
         let got2 = github_checks_with(&gh2, &dir, &head);
         assert_eq!(
             got2,
-            GitHubChecks::Green { count: 3 },
+            GitHubChecks::Green { count: 5 },
             "skipped job must not be counted in green total"
         );
     }
@@ -1215,21 +1224,21 @@ mod tests {
         let dir = Folder::new("ready-gh-quick").expect("dir");
         let head = Commit("e".repeat(40));
         // Old failed lint (id 1) superseded by green re-run (id 10), plus full-set jobs that must not count.
-        let body = "1\tlint (normal)\tcompleted\tfailure\n\
-                    10\tlint (normal)\tcompleted\tsuccess\n\
-                    11\tlint (planted)\tcompleted\tsuccess\n\
+        let body = all_lints_and(
+            "1\tlint (normal)\tcompleted\tfailure\n\
                     12\tchecks (ladder)\tcompleted\tsuccess\n\
                     13\tlimits\tcompleted\tsuccess\n\
                     14\tmiri (files)\tcompleted\tsuccess\n\
                     15\tships (1/2)\tcompleted\tsuccess\n\
                     16\tsoft-arm64 (1)\tcompleted\tsuccess\n\
                     17\tmac-m4\tcompleted\tsuccess\n\
-                    18\treview\tcompleted\tsuccess\n";
-        let gh = stand_in_gh(&dir, &head, body, 0);
+                    18\treview\tcompleted\tsuccess\n",
+        );
+        let gh = stand_in_gh(&dir, &head, &body, 0);
         let got = github_checks_with(&gh, &dir, &head);
         assert_eq!(
             got,
-            GitHubChecks::Green { count: 4 },
+            GitHubChecks::Green { count: 6 },
             "only lints and quick set must be counted"
         );
         let mut report = Report::new(head, "main", Commit("f".repeat(40)));
@@ -1237,7 +1246,7 @@ mod tests {
         assert!(report.is_right());
         let text = report.to_string();
         assert!(
-            text.contains("GitHub's lints and quick set (4 green)"),
+            text.contains("GitHub's lints and quick set (6 green)"),
             "{text}"
         );
         assert!(text.contains("is ready for its review"), "{text}");
@@ -1247,15 +1256,22 @@ mod tests {
     fn github_checks_requires_lints() {
         let dir = Folder::new("ready-gh-lints").expect("dir");
         let head = Commit("f".repeat(40));
-        let no_planted = "1\tlint (normal)\tcompleted\tsuccess\n\
-                          2\tchecks (ladder)\tcompleted\tsuccess\n\
-                          3\tlimits\tcompleted\tsuccess\n";
-        let gh = stand_in_gh(&dir, &head, no_planted, 0);
-        let got = github_checks_with(&gh, &dir, &head);
-        assert!(
-            matches!(got, GitHubChecks::NotYet(_)),
-            "lints required: missing lint (planted) must be NotYet, got {got:?}"
+        let all = all_lints_and(
+            "2\tchecks (ladder)\tcompleted\tsuccess\n\
+             3\tlimits\tcompleted\tsuccess\n",
         );
+        for part in LINT_PARTS {
+            let job = format!("lint ({part})");
+            let others = all
+                .split_inclusive('\n')
+                .filter(|line| !line.contains(&job));
+            let gh = stand_in_gh(&dir, &head, &others.collect::<String>(), 0);
+            let got = github_checks_with(&gh, &dir, &head);
+            assert!(
+                matches!(got, GitHubChecks::NotYet(_)),
+                "lints required: without {job} it isn't ready, got {got:?}"
+            );
+        }
 
         // Text-only PR: `documents` alone is green (no lint ran, no limits needed).
         let docs = "1\tdocuments\tcompleted\tsuccess\n\
@@ -1284,11 +1300,9 @@ mod tests {
         let dir = Folder::new("ready-gh-limits").expect("dir");
         let head = Commit("9".repeat(40));
 
-        // Both lints green, but `limits` has not run yet (other jobs may still be pending or red).
-        let no_limits = "1\tlint (normal)\tcompleted\tsuccess\n\
-                         2\tlint (planted)\tcompleted\tsuccess\n\
-                         3\tchecks (ladder)\tcompleted\tsuccess\n";
-        let gh = stand_in_gh(&dir, &head, no_limits, 0);
+        // All lints green, but `limits` has not run yet (other jobs may still be pending or red).
+        let no_limits = all_lints_and("3\tchecks (ladder)\tcompleted\tsuccess\n");
+        let gh = stand_in_gh(&dir, &head, &no_limits, 0);
         let got = github_checks_with(&gh, &dir, &head);
         assert!(
             matches!(got, GitHubChecks::NotYet(_)),
@@ -1296,10 +1310,8 @@ mod tests {
         );
 
         // `limits` skipped is also not green.
-        let skipped_limits = "1\tlint (normal)\tcompleted\tsuccess\n\
-                              2\tlint (planted)\tcompleted\tsuccess\n\
-                              3\tlimits\tcompleted\tskipped\n";
-        let gh_skip = stand_in_gh(&dir, &head, skipped_limits, 0);
+        let skipped_limits = all_lints_and("3\tlimits\tcompleted\tskipped\n");
+        let gh_skip = stand_in_gh(&dir, &head, &skipped_limits, 0);
         assert!(
             matches!(
                 github_checks_with(&gh_skip, &dir, &head),
@@ -1309,13 +1321,11 @@ mod tests {
         );
 
         // Once `limits` is green, the quick set is complete.
-        let with_limits = "1\tlint (normal)\tcompleted\tsuccess\n\
-                           2\tlint (planted)\tcompleted\tsuccess\n\
-                           3\tlimits\tcompleted\tsuccess\n";
-        let gh_ok = stand_in_gh(&dir, &head, with_limits, 0);
+        let with_limits = all_lints_and("3\tlimits\tcompleted\tsuccess\n");
+        let gh_ok = stand_in_gh(&dir, &head, &with_limits, 0);
         assert_eq!(
             github_checks_with(&gh_ok, &dir, &head),
-            GitHubChecks::Green { count: 3 }
+            GitHubChecks::Green { count: 5 }
         );
     }
 
@@ -1333,7 +1343,7 @@ mod tests {
         );
         assert!(report.github_not_checked());
         assert!(!report.is_right());
-        report.update_github(GitHubChecks::Green { count: 4 }, Duration::ZERO);
+        report.update_github(GitHubChecks::Green { count: 6 }, Duration::ZERO);
         assert!(!report.github_not_checked());
         assert!(report.is_right());
         let text = report.to_string();

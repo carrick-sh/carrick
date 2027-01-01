@@ -82,7 +82,7 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --bin sort_probes
 
-  # What needs no guest to run.
+  # What needs no guest to run. In parts, because all planted lints in one job came close to the limit (#5860).
   lint:
     needs: what
     if: needs.what.outputs.code == 'true'
@@ -91,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [normal, planted]
+        part: [normal, planted-x86-mac, planted-arm-bare, kernels]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,13 +100,13 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       # Every lint, for every target. DESIGN.md 3.1 has the reasons.
-      - run: scripts/lint.sh ${{ matrix.mode }}
-      - if: matrix.mode == 'normal'
+      - run: scripts/lint.sh ${{ matrix.part }}
+      - if: matrix.part == 'normal'
         run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
-      - if: matrix.mode == 'normal'
+      - if: matrix.part == 'normal'
         run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
       # The bare guest has to link, not only type-check.
-      - if: matrix.mode == 'normal'
+      - if: matrix.part == 'normal'
         run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
 
   # In parts, because one after the other they came close to the limit (#5208). `scripts/checks.sh` says what is in each.
@@ -217,9 +217,18 @@ jobs:
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
       - name: Download prebuilt planted binaries
+        id: download-pack
         if: needs.what.outputs.full == 'true'
-        # It takes seconds, and once it took 28 of the job's 30 minutes (#5646). So it's red by itself, and nobody looks for a slow test.
-        timeout-minutes: 5
+        # It takes seconds, and once it took 28 of the job's 30 minutes (#5646). Try once more if it hangs; the first failure stays in the log.
+        timeout-minutes: 3
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: planted-mistakes-pack
+          path: ${{ runner.temp }}
+      - name: Retry download prebuilt planted binaries
+        if: needs.what.outputs.full == 'true' && steps.download-pack.outcome != 'success'
+        timeout-minutes: 3
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: planted-mistakes-pack

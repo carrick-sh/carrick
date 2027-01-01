@@ -1034,6 +1034,9 @@ carrick_wire::mistakes! {
     PagesGoBeforeTheFlush => [
         "carrick-ladder unmap_beside_a_copy" says "a copy writes to a page that goes back",
         "carrick-ladder rows::unmap_beside_a_copy" says "a copy writes to a page that goes back"];
+    /// They go once every CPU has been asked, and not once every CPU has answered.
+    PagesGoDuringTheFlush => ["carrick-ladder rows::the_last_mapping_keeps_its_pages_until_the_flush"
+        says "every CPU has been asked"];
     /// A CPU that remembers the page without the new right refuses once more. That is right for one page that somebody writes to:
     /// `Tables::adds_write`. But here it may be a whole mapping, and one flush does for all of it.
     /// AMD's look at the page table again first (AMD64 manual, Vol. 2, "Invalidation of Table Entry

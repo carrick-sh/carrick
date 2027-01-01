@@ -55,6 +55,15 @@ impl Secret {
     pub const fn new(bits: [u64; 2]) -> Secret {
         Secret(bits)
     }
+    /// Whoever orders something by a hash of this can't be met by keys that somebody has chosen.
+    #[expect(
+        deprecated,
+        reason = "`std` has another name for it, and `core` has none"
+    )]
+    pub fn hasher(&self) -> core::hash::SipHasher {
+        let Secret([one, other]) = *self;
+        core::hash::SipHasher::new_with_keys(one, other)
+    }
 }
 /// A count of sleepers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -379,14 +388,7 @@ impl<K: SleepKey, M: SleepMark, S: Sys> Sleepers<K, M, S> {
         Sleepers { gates, secret }
     }
     fn of(&self, key: &K) -> &'static Door<K, M, S> {
-        #[expect(
-            deprecated,
-            reason = "`std` has another name for it, and `core` has none"
-        )]
-        let mut hash = {
-            let Secret([one, other]) = self.secret;
-            core::hash::SipHasher::new_with_keys(one, other)
-        };
+        let mut hash = self.secret.hasher();
         key.hash(&mut hash);
         let nr = hash.finish().checked_rem(GATES as u64);
         let nr = nr.and_then(|nr| usize::try_from(nr).ok());
