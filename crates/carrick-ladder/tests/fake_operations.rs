@@ -19,7 +19,8 @@ use carrick_ladder::{
     one_each::{OneEach, Place, own_errands},
 };
 use carrick_mem::{
-    Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Tally, Transfer, UserRange, as_dyn,
+    Most, Parts, Pool, Pooled, Purse, Ref, STEPS_IN_ONE_HOLD, Space, Tally, Transfer, UserRange,
+    as_dyn,
 };
 use carrick_sync::{At, Current, Drain, Level, Top};
 use carrick_wire::{Count, Racy};
@@ -350,6 +351,26 @@ fn a_programs_pieces_have_a_limit_too() {
         }
         other.close(&mut program.at.lend());
     })
+}
+/// An owner has one thing with parts, and as many parts as it may have. One without any still gets its place, and the limit on things is there as before.
+#[test]
+fn whoever_brings_no_parts_has_no_limit_there() {
+    static PURSES: Pool<Purse<Fake>> = Pool::new::<Fake>();
+    once(
+        "whoever_brings_no_parts_has_no_limit_there",
+        8 << 20,
+        |program| {
+            let purse = Purse::new(program.by.clone());
+            let purse = Ref::new(program.at, &PURSES, purse).expect("there is memory");
+            let parts = Parts(2);
+            let with_parts = Purse::one_more_of(&purse, 1, parts, Most { things: 2, parts });
+            let without = Purse::one_more(&purse, 1, 2);
+            assert!(without.is_some(), "one without parts is refused");
+            assert!(Purse::one_more(&purse, 1, 2).is_none(), "one too many");
+            drop((with_parts.expect("the first one"), without));
+            assert_eq!(purse.many(), 0, "what has gone still counts")
+        },
+    )
 }
 /// Reads into the program's last pages, without an operation, and says what was there.
 fn reads(program: &mut Program, reader: &Reader<Fake>, most: usize) -> Vec<u8> {

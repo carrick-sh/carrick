@@ -1604,6 +1604,8 @@ carrick_wire::mistakes! {
     PartsHaveNoLimit => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "one piece too many"];
     /// Something is refused for its parts, and counts as one of the things all the same.
     WhoIsRefusedForItsPartsCounts => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "whoever was refused left something behind"];
+    /// A thing without parts comes to an owner that has things with parts. It's refused for parts that it doesn't bring.
+    WhoBringsNoPartsAsksForThem => ["carrick-ladder whoever_brings_no_parts_has_no_limit_there" says "one without parts is refused"];
     /// Something goes, and its parts count for good.
     PartsStayCounted => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "there is room again"];
     /// One of them has gone, and still counts there. Then there is never room for another one.

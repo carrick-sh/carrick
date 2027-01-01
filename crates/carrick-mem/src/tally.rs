@@ -317,7 +317,7 @@ impl<S: Sys> Purse<S> {
             bytes,
         }
     }
-    /// One more of those that have a limit. `None` if there are `most` already. Two CPUs never get the last one both.
+    /// One more of those that have a limit, without parts. `None` if there are `most` already. Two CPUs never get the last one both.
     ///
     /// Bare: a count of bytes, and one of things.
     pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
@@ -329,7 +329,8 @@ impl<S: Sys> Purse<S> {
         Self::one_more_of(this, bytes, none, most).ok()
     }
     /// The same for one that has so many parts. It gets all that it needs, or nothing stays counted. For a moment it may count as one thing that is
-    /// then refused for its parts, so another CPU may hear of a full purse a little early, and never late.
+    /// then refused for its parts, so another CPU may hear of a full purse a little early, and never late. Whoever brings no parts is never refused for
+    /// them, whatever the others have.
     ///
     /// Bare: a count of bytes.
     pub fn one_more_of(
@@ -351,7 +352,8 @@ impl<S: Sys> Purse<S> {
         if !takes::<S>(&this.many, 1, things) {
             return Err(NoMore::Things);
         }
-        if !takes::<S>(&this.parts, index(parts.0.into()), all_parts) {
+        let brings_some = parts != Parts(0) || wrong!(WhoBringsNoPartsAsksForThem);
+        if brings_some && !takes::<S>(&this.parts, index(parts.0.into()), all_parts) {
             if !wrong!(WhoIsRefusedForItsPartsCounts) {
                 this.many.sub(1, Relaxed);
             }
