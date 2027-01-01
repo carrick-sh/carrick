@@ -5,7 +5,7 @@
 //! container writes over its image. This asks open(2), mmap(2), ftruncate(2), rename(2) and unlink(2) there.
 //!
 //! **What no page says:** the first open for writing leaves a file's number as it was. Whoever had it open before reads the new bytes, but
-//! finds the old ones in memory, also in a mapping that is made only then.
+//! finds the old ones in memory, also in a mapping that is made only then. That last one is a part of its own.
 //!
 //! **Not everywhere the same:** whether a folder of the image can get another name. Linux 7.0 on GitHub's machines gives it one, and Linux
 //! 6.12 on one of ours says EXDEV. The machine's kernel decides whether overlays may rename folders: `docs/linux.md`, "Container images". So both are right here, and no
@@ -81,10 +81,30 @@ fn same(one: &Stat, other: &Stat) -> i64 {
     (one.inode == other.inode && one.device == other.device).into()
 }
 
-pub fn main(_: Start) {
-    writes_to_it();
-    names();
-    own()
+pub fn main(start: Start) {
+    match start.part {
+        b"" => {
+            writes_to_it();
+            names();
+            own()
+        }
+        b"mapped-later" => mapped_later(),
+        _ => no_such_part(),
+    }
+}
+
+/// Carrick will say something else here, on purpose: this case's facts have the reason.
+fn mapped_later() {
+    title(b"a file of the image, open for reading:");
+    let old = must(open(FROM_THE_IMAGE, 0));
+    say(b"  it begins with ", byte_at(old, 0));
+    let file = must(open(FROM_THE_IMAGE, O_RDWR));
+    say(b"somebody else writes one byte ", write_at(file, 0, b"N"));
+    say(b"  whoever had it open reads ", byte_at(old, 0));
+    say(
+        b"  and finds in a mapping made only now ",
+        get(map(old, ONLY_READ, SHARED)),
+    );
 }
 
 fn writes_to_it() {
@@ -106,7 +126,6 @@ fn writes_to_it() {
     say(b"  and finds in memory ", get(shared));
     say(b"  in memory for this program alone ", get(private));
     say(b"  where nobody had touched it ", get(untouched));
-    say(b"  in a new mapping ", get(map(old, ONLY_READ, SHARED)));
     say(
         b"  whoever writes maps ",
         get(map(file, READ_WRITE, SHARED)),

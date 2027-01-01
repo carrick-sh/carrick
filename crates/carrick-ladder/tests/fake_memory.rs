@@ -276,6 +276,8 @@ mod rows {
         a_cut_keeps_the_turn: 200;
         a_wait_for_the_turn_ends: 200;
         two_at_the_end_lose_nothing: 200;
+        two_write_with_one_position: 200;
+        a_file_is_written_from_a_file: 2;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;
         a_new_page_takes_few_holds: 2;
@@ -4840,6 +4842,7 @@ fn a_parent_comes_in(name: &str, childs: Does) {
                 Forks => match space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
+                    Err(NoFork::TooMany) => unreachable!("there is no limit"),
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
                 },
                 Ends => unreachable!("an end wants no memory"),

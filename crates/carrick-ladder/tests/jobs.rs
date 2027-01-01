@@ -990,6 +990,7 @@ impl Loads<Machine> for Leaver {
                     payload: Bytes::new(&mut cx.at, payload)?.share(&mut cx.at)?,
                     stdio: [None, None, None],
                     image: None,
+                    most_threads: None,
                 };
                 cx.kernel().launch(&mut cx.at, LEAVER, another)?;
             }

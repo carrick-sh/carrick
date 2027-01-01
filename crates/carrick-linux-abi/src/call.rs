@@ -93,6 +93,39 @@ calls! {
     /// Only x86-64 has it.
     Readlink,
     Readlinkat,
+    // What changes a folder or a file's attributes.
+    /// Only x86-64 has it.
+    Creat,
+    /// Only x86-64 has it.
+    Mkdir,
+    Mkdirat,
+    /// Only x86-64 has it.
+    Rmdir,
+    /// Only x86-64 has it.
+    Unlink,
+    Unlinkat,
+    /// Only x86-64 has it.
+    Chmod,
+    Fchmod,
+    Fchmodat,
+    Fchmodat2,
+    /// Only x86-64 has it.
+    Chown,
+    Fchown,
+    /// Only x86-64 has it.
+    Lchown,
+    Fchownat,
+    /// Only x86-64 has it.
+    Utime,
+    /// Only x86-64 has it.
+    Utimes,
+    /// Only x86-64 has it.
+    Futimesat,
+    Utimensat,
+    Sync,
+    Listxattr,
+    Llistxattr,
+    Flistxattr,
     // Memory.
     Brk,
     Mmap,
@@ -287,7 +320,16 @@ pub mod x86_64 {
         SYS_GETCWD = 79 => Getcwd,
         SYS_CHDIR = 80 => Chdir,
         SYS_FCHDIR = 81 => Fchdir,
+        SYS_MKDIR = 83 => Mkdir,
+        SYS_RMDIR = 84 => Rmdir,
+        SYS_CREAT = 85 => Creat,
+        SYS_UNLINK = 87 => Unlink,
         SYS_READLINK = 89 => Readlink,
+        SYS_CHMOD = 90 => Chmod,
+        SYS_FCHMOD = 91 => Fchmod,
+        SYS_CHOWN = 92 => Chown,
+        SYS_FCHOWN = 93 => Fchown,
+        SYS_LCHOWN = 94 => Lchown,
         SYS_UMASK = 95 => Umask,
         SYS_GETTIMEOFDAY = 96 => Gettimeofday,
         SYS_GETRUSAGE = 98 => Getrusage,
@@ -311,11 +353,16 @@ pub mod x86_64 {
         SYS_RT_SIGQUEUEINFO = 129 => RtSigqueueinfo,
         SYS_RT_SIGSUSPEND = 130 => RtSigsuspend,
         SYS_SIGALTSTACK = 131 => Sigaltstack,
+        SYS_UTIME = 132 => Utime,
         SYS_STATFS = 137 => Statfs,
         SYS_FSTATFS = 138 => Fstatfs,
         SYS_PRCTL = 157 => Prctl,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
+        SYS_SYNC = 162 => Sync,
         SYS_GETTID = 186 => Gettid,
+        SYS_LISTXATTR = 194 => Listxattr,
+        SYS_LLISTXATTR = 195 => Llistxattr,
+        SYS_FLISTXATTR = 196 => Flistxattr,
         SYS_TKILL = 200 => Tkill,
         SYS_TIME = 201 => Time,
         SYS_FUTEX = 202 => Futex,
@@ -333,15 +380,22 @@ pub mod x86_64 {
         SYS_EPOLL_WAIT = 232 => EpollWait,
         SYS_EPOLL_CTL = 233 => EpollCtl,
         SYS_TGKILL = 234 => Tgkill,
+        SYS_UTIMES = 235 => Utimes,
         SYS_WAITID = 247 => Waitid,
         SYS_OPENAT = 257 => Openat,
+        SYS_MKDIRAT = 258 => Mkdirat,
+        SYS_FCHOWNAT = 260 => Fchownat,
+        SYS_FUTIMESAT = 261 => Futimesat,
         SYS_NEWFSTATAT = 262 => Newfstatat,
+        SYS_UNLINKAT = 263 => Unlinkat,
         SYS_READLINKAT = 267 => Readlinkat,
+        SYS_FCHMODAT = 268 => Fchmodat,
         SYS_FACCESSAT = 269 => Faccessat,
         SYS_PSELECT6 = 270 => Pselect6,
         SYS_PPOLL = 271 => Ppoll,
         SYS_SET_ROBUST_LIST = 273 => SetRobustList,
         SYS_GET_ROBUST_LIST = 274 => GetRobustList,
+        SYS_UTIMENSAT = 280 => Utimensat,
         SYS_EPOLL_PWAIT = 281 => EpollPwait,
         SYS_SIGNALFD = 282 => Signalfd,
         SYS_TIMERFD_CREATE = 283 => TimerfdCreate,
@@ -366,6 +420,7 @@ pub mod x86_64 {
         SYS_CLOSE_RANGE = 436 => CloseRange,
         SYS_FACCESSAT2 = 439 => Faccessat2,
         SYS_EPOLL_PWAIT2 = 441 => EpollPwait2,
+        SYS_FCHMODAT2 = 452 => Fchmodat2,
     }
     /// Highest address accepted by zero-length `write` on Linux x86-64 (one page below `2^47`):
     /// `edges` observed `write(1, 0x7fff_ffff_f000, 0) == 0` and
@@ -399,6 +454,9 @@ pub mod aarch64 {
     use carrick_wire::{low_half, wrong};
 
     numbers! {
+        SYS_LISTXATTR = 11 => Listxattr,
+        SYS_LLISTXATTR = 12 => Llistxattr,
+        SYS_FLISTXATTR = 13 => Flistxattr,
         SYS_GETCWD = 17 => Getcwd,
         SYS_EVENTFD2 = 19 => Eventfd2,
         SYS_EPOLL_CREATE1 = 20 => EpollCreate1,
@@ -408,11 +466,17 @@ pub mod aarch64 {
         SYS_DUP3 = 24 => Dup3,
         SYS_FCNTL = 25 => Fcntl,
         SYS_IOCTL = 29 => Ioctl,
+        SYS_MKDIRAT = 34 => Mkdirat,
+        SYS_UNLINKAT = 35 => Unlinkat,
         SYS_STATFS = 43 => Statfs,
         SYS_FSTATFS = 44 => Fstatfs,
         SYS_FACCESSAT = 48 => Faccessat,
         SYS_CHDIR = 49 => Chdir,
         SYS_FCHDIR = 50 => Fchdir,
+        SYS_FCHMOD = 52 => Fchmod,
+        SYS_FCHMODAT = 53 => Fchmodat,
+        SYS_FCHOWNAT = 54 => Fchownat,
+        SYS_FCHOWN = 55 => Fchown,
         SYS_OPENAT = 56 => Openat,
         SYS_CLOSE = 57 => Close,
         SYS_PIPE2 = 59 => Pipe2,
@@ -429,9 +493,11 @@ pub mod aarch64 {
         SYS_READLINKAT = 78 => Readlinkat,
         SYS_NEWFSTATAT = 79 => Newfstatat,
         SYS_FSTAT = 80 => Fstat,
+        SYS_SYNC = 81 => Sync,
         SYS_TIMERFD_CREATE = 85 => TimerfdCreate,
         SYS_TIMERFD_SETTIME = 86 => TimerfdSettime,
         SYS_TIMERFD_GETTIME = 87 => TimerfdGettime,
+        SYS_UTIMENSAT = 88 => Utimensat,
         SYS_EXIT = 93 => Exit,
         SYS_EXIT_GROUP = 94 => ExitGroup,
         SYS_WAITID = 95 => Waitid,
@@ -514,6 +580,7 @@ pub mod aarch64 {
         SYS_CLOSE_RANGE = 436 => CloseRange,
         SYS_FACCESSAT2 = 439 => Faccessat2,
         SYS_EPOLL_PWAIT2 = 441 => EpollPwait2,
+        SYS_FCHMODAT2 = 452 => Fchmodat2,
     }
     /// End of user space (`2^48`) on Linux arm64: `edges` observed `write(1, 1 << 48, 0) == 0`
     /// and `write(1, 1 << 49, 0) == -EFAULT` on Linux 7.0.0-1020-azure (`ubuntu-24.04-arm`).

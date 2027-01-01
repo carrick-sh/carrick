@@ -1,0 +1,45 @@
+{
+  "program": "splicepipe",
+  "arch": "x86_64",
+  "program_sha256": "6ceeef087d7e4e76f4ab31c7d4c1f562a3dd6cf5280b4bc052b7e3423d2fa894",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 346,
+  "stdout_sha256": "b9000d68bb98c24b3785452c6953678b97f20b8b2554e68a5bea510314f7603f",
+  "stdout": "to_a_file=6 places=None None\nplace=6 file=splice\nto_a_place=3 places=None Some(4)\nplace=6 file=s-byce\nto_a_pipe=4 places=None None\npipe=tes!\nfrom_a_file=4 places=Some(6) None\nplace=6 pipe=byce\nfrom_its_end=0 places=None None\nwithout_a_pipe=errno 22\na_place_in_a_pipe=errno 29\nto_itself=errno 22\nfrom_the_wrong_end=errno 9\nfrom_a_bad_file=errno 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8753548a14f166efa2f06f5a16bb9128f25f994c20219c05515f36c4bb460c20",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      87,
+      158,
+      275
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218,
+      293
+    ]
+  }
+}

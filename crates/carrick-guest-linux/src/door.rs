@@ -5,10 +5,10 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
+    attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal, signalfd,
-    sleep, sockets, start, timers, turns, usage, users, write,
+    machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
+    signalfd, sleep, sockets, start, timers, turns, usage, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -125,6 +125,28 @@ where
         | Call::Readlinkat
         | Call::Lseek
         | Call::Pread64 => to_a_file(cx, me, call, passed),
+        Call::Creat
+        | Call::Mkdir
+        | Call::Mkdirat
+        | Call::Rmdir
+        | Call::Unlink
+        | Call::Unlinkat
+        | Call::Chmod
+        | Call::Fchmod
+        | Call::Fchmodat
+        | Call::Fchmodat2
+        | Call::Chown
+        | Call::Fchown
+        | Call::Lchown
+        | Call::Fchownat
+        | Call::Utime
+        | Call::Utimes
+        | Call::Futimesat
+        | Call::Utimensat
+        | Call::Sync
+        | Call::Listxattr
+        | Call::Llistxattr
+        | Call::Flistxattr => changes_a_file(cx, me, call, passed),
         Call::Stat
         | Call::Lstat
         | Call::Fstat
@@ -326,6 +348,46 @@ where
         _ => Err(Early::Unwritten),
     }
 }
+/// The calls of `names.rs` and `change.rs`, and `creat`.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn changes_a_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    match call {
+        Call::Creat => passed.to(|args| open::creat(cx, me, args)),
+        Call::Mkdir => passed.to(|args| names::mkdir(cx, me, args)),
+        Call::Mkdirat => passed.to(|args| names::mkdirat(cx, me, args)),
+        Call::Rmdir => passed.to(|args| names::rmdir(cx, me, args)),
+        Call::Unlink => passed.to(|args| names::unlink(cx, me, args)),
+        Call::Unlinkat => passed.to(|args| names::unlinkat(cx, me, args)),
+        Call::Chmod => passed.to(|args| change::chmod(cx, me, args)),
+        Call::Fchmod => passed.to(|args| change::fchmod(cx, me, args)),
+        Call::Fchmodat => passed.to(|args| change::fchmodat(cx, me, args)),
+        Call::Fchmodat2 => passed.to(|args| change::fchmodat2(cx, me, args)),
+        Call::Chown => passed.to(|args| change::chown(cx, me, args)),
+        Call::Fchown => passed.to(|args| change::fchown(cx, me, args)),
+        Call::Lchown => passed.to(|args| change::lchown(cx, me, args)),
+        Call::Fchownat => passed.to(|args| change::fchownat(cx, me, args)),
+        Call::Utime => passed.to(|args| change::utime(cx, me, args)),
+        Call::Utimes => passed.to(|args| change::utimes(cx, me, args)),
+        Call::Futimesat => passed.to(|args| change::futimesat(cx, me, args)),
+        Call::Utimensat => passed.to(|args| change::utimensat(cx, me, args)),
+        Call::Sync => answer(change::sync()),
+        Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
+        Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),
+        Call::Flistxattr => passed.to(|args| attributes::flistxattr(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
 /// The calls of `attributes.rs`, `folders.rs` and `file_systems.rs`, and two of `files.rs` that move no bytes either.
 #[expect(
     clippy::wildcard_enum_match_arm,
@@ -479,7 +541,8 @@ fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {
 }
 impl Passed {
     /// Whatever has to be asked of every call before anybody reads an argument is asked here.
-    #[inline]
+    // Every call stands on the door's frame. If the compiler put some of them into it, their room would be there beneath each other one too.
+    #[inline(never)]
     fn to<A: Arguments, T: Into<Answer>>(
         &self,
         call: impl FnOnce(A) -> Result<T, Early>,

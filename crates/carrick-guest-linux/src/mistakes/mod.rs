@@ -4,6 +4,7 @@ mod args;
 mod attributes;
 mod bell;
 mod chain;
+mod change;
 mod clock;
 mod counter;
 mod descriptors;
@@ -21,10 +22,12 @@ mod folders;
 mod futex;
 mod launch;
 mod linux;
+mod listed;
 mod load;
 mod machine;
 mod memory;
 mod mounting;
+mod names;
 mod node;
 mod open;
 mod paths;
@@ -54,6 +57,7 @@ carrick_wire::mistakes_of!(
     attributes,
     bell,
     chain,
+    change,
     clock,
     counter,
     descriptors,
@@ -71,10 +75,12 @@ carrick_wire::mistakes_of!(
     futex,
     launch,
     linux,
+    listed,
     load,
     machine,
     memory,
     mounting,
+    names,
     node,
     open,
     paths,
