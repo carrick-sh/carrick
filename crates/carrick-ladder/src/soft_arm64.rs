@@ -410,6 +410,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("plant"),
     ladder("reasons"),
     ladder("run_bg"),
+    ladder("shell_session"),
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),

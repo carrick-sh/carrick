@@ -349,7 +349,8 @@ fn main() -> std::process::ExitCode {
         ImageName::Alpine => Official::Alpine,
     };
 
-    // 1. Run Docker TWICE for each image; any disagreement is a fault of our session list.
+    // 1. Ensure Docker has each image locally (so `docker run` never prints pull progress to stderr),
+    //    then run Docker TWICE for each image; any disagreement is a fault of our session list.
     let mut docker_first = BTreeMap::new();
     let mut docker_second = BTreeMap::new();
     for &img in &images {
@@ -360,6 +361,22 @@ fn main() -> std::process::ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        let have_image = Command::new("docker")
+            .args(["image", "inspect", &image_ref])
+            .stdout(OsStdio::null())
+            .stderr(OsStdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !have_image {
+            let pulled = Command::new("docker")
+                .args(["pull", "-q", &image_ref])
+                .stdout(OsStdio::null())
+                .status();
+            if !pulled.is_ok_and(|s| s.success()) {
+                eprintln!("shell-session: docker pull {image_ref} failed");
+                return ExitCode::FAILURE;
+            }
+        }
         let r1 = match run_docker(img, &image_ref) {
             Ok(r) => r,
             Err(why) => {
