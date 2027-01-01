@@ -608,7 +608,7 @@ fn a_long_cut_in_a_block_takes_all(cx: &mut Cx) {
 }
 
 /// Two CPUs have one file.
-fn with_one_file(cx: &mut Cx, body: impl FnOnce(&mut Cx, &File)) {
+pub fn with_one_file(cx: &mut Cx, body: impl FnOnce(&mut Cx, &File)) {
     static FILE: AtomicPtr<File> = AtomicPtr::new(null_mut());
     let room = room(cx, None);
     let made = (cx.cpu.0 == 0).then(|| file(cx, &room, None));
