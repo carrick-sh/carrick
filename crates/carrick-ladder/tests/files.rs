@@ -28,6 +28,14 @@ use std::{
     process,
 };
 
+/// As in `carrick_wire`, but the mistakes are in the list of `carrick-files`.
+macro_rules! wrong {
+    ($name:ident) => {
+        carrick_wire::planted()
+            == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
+    };
+}
+
 #[path = "files/shelf.rs"]
 mod shelf;
 

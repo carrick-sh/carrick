@@ -112,6 +112,9 @@ struct Shelf {
 impl Pooled for Shelf {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+/// A change that meets another one: [`Tree::change`] does it before its own hold, once. Each test has a process of its own, and so has this.
+static MEETS: Mutex<Option<OtherChange>> = Mutex::new(None);
+type OtherChange = fn(&Shelf, &mut At<'_, PositionL>, &Asker<'_, Fake>, &Which);
 static SHELVES: Pool<Shelf> = Pool::new::<Fake>();
 static RECORDS: Pool<Record> = Pool::new::<Fake>();
 
@@ -576,13 +579,29 @@ impl Tree<Fake> for Shelf {
         look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         let it = self.record(of);
-        self.names.with(at, |names, at| {
+        let mut looks = |at: &mut At<'_, TreeL>, names: &Names| {
             let entry = place_of(names, What::Opened(of));
             let entry = entry.map(|place| names.entries[place].nr);
-            let change = seen(at, (it, entry), by.whose, |at, node| {
+            seen(at, (it, entry), by.whose, |at, node| {
                 let (folder, node) = (None, Some(node));
                 look(at, Seen { folder, node })
-            })?;
+            })
+        };
+        let earlier = if wrong!(AChangeIsMadeFromAnEarlierLook) {
+            Some(self.names.with(at, |names, at| looks(at, names))?)
+        } else {
+            None
+        };
+        // Another change comes just before the hold of this one.
+        let meets = MEETS.lock().expect("nobody has failed").take();
+        if let Some(other) = meets {
+            other(self, at, by, of)
+        }
+        self.names.with(at, |names, at| {
+            let change = match earlier {
+                Some(change) => change,
+                None => looks(at, names)?,
+            };
             it.stamps(change.times);
             let mut kept = it.kept();
             kept.attr.runnable = change.runnable.unwrap_or(kept.attr.runnable);
@@ -1140,28 +1159,32 @@ fn attributes_change_as_the_look_allows() {
     })
 }
 
-/// Each of two changes another part of the same bytes, as `chmod` and `chown` do. A look is all that
-/// they have to make the new ones from, so what one has changed is there for the next.
+/// Of two who change different parts of the same bytes at once, as `chmod` and `chown` do, neither loses what the other one has done. The second
+/// change comes from inside of the first one's call, right before its hold.
 #[test]
 fn two_who_change_other_parts_lose_nothing() {
+    fn sets(part: usize, seen: Seen<'_>) -> Result<Change, Refused> {
+        let node = seen.node.expect("it's open");
+        let mut parts = node.attr.owner.read::<[u64; 3]>();
+        parts[part] = 7;
+        Ok(Change {
+            owner: Some(OwnerBytes::of(&parts)),
+            ..Change::default()
+        })
+    }
     in_the_kernel("shelf::two_who_change_other_parts_lose_nothing", |cx| {
         let root = new_shelf(cx.at, 9111);
         let one = new_file(cx, &root, b"one");
         let (by, until) = (&Asker::nobody(cx.me), Until::default());
-        let before = one.attr(cx.at, by, until).expect("it's open").owner;
-        assert_eq!(before, OwnerBytes::ZERO);
-        for part in [0, 2] {
-            let sets = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
-                let node = seen.node.expect("it's open");
-                let mut parts = node.attr.owner.read::<[u64; 3]>();
-                parts[part] = 7;
-                Ok(Change {
-                    owner: Some(OwnerBytes::of(&parts)),
-                    ..Change::default()
-                })
-            };
-            one.change(cx.at, by, until, sets).expect("it may");
-        }
+        let other: OtherChange = |shelf, at, by, of| {
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| sets(2, seen);
+            let end = shelf.change(at, by, of, Until::default(), look);
+            end.expect("it may")
+        };
+        *MEETS.lock().expect("nobody has failed") = Some(other);
+        let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| sets(0, seen);
+        one.change(cx.at, by, until, look).expect("it may");
+        assert!(MEETS.lock().expect("nobody has failed").is_none());
         let now = one.attr(cx.at, by, until).expect("it's open").owner;
         assert_eq!(now, OwnerBytes::of(&[7_u64, 0, 7]), "both are there");
     })

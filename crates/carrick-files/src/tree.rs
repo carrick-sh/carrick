@@ -183,6 +183,9 @@ pub enum HasNames {
 }
 /// A file, folder, link or device, as a look sees it.
 pub struct SeenNode<'a> {
+    /// All of it is as it is in this hold, but for the size. **The tree reads that without a lock,** as it does [`Self::mapped`]. It's a length that the
+    /// file has had: never older than the last write or cut that was over before this hold. One that goes on just now may show or not. Whoever has to
+    /// be sure of a length looks in [`Tree::cut`].
     pub attr: &'a Attr,
     /// By which entry it's meant: the one with the name, or the one by which it was opened. `None` for a root, for a file that has no name or only now
     /// gets one, and in a tree that nobody can change.
