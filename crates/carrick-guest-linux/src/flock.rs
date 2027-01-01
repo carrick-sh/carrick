@@ -47,7 +47,11 @@ pub(crate) fn flock<S: Sys>(
     let file = not_a_place(me.process.files.open.get(&mut cx.at, fd)?)?;
     let its = match file.lock(&mut cx.at) {
         Some(its) => its,
-        None => first_lock(cx, me, &file)?,
+        // flock(2) has a word of its own for that.
+        None => first_lock(cx, me, &file).map_err(|why| match why {
+            Early::Refused(Errno::ENOMEM) => Early::NoMemory(Errno::ENOLCK),
+            why => why,
+        })?,
     };
     let LockAsks::Takes { kind, may_wait } = asks else {
         its.lock.lets_go(&mut cx.at);
