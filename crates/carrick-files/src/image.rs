@@ -6,7 +6,7 @@ use crate::{
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
-use carrick_sync::{At, Current, PositionL, Top, Until};
+use carrick_sync::{At, Current, PositionL, SizeL, Top, Until};
 use carrick_wire::{
     Cursor, Record,
     image::{
@@ -362,10 +362,23 @@ impl<S: Sys> Tree<S> for Image {
         }
         Ok(Bytes::new(at, way)?)
     }
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
+        // Whatever is wrong with the file, the read says it.
+        let Ok((_, What::File(file))) = self.reader().and_then(|all| all.node(nr(of))) else {
+            return;
+        };
+        let left = file.piece().len().saturating_sub(from);
+        let len = if wrong!(AReadWantsTheNextFileToo) {
+            len
+        } else {
+            usize::try_from(left).map_or(len, |left| left.min(len))
+        };
+        self.0.wanted_soon::<S>(at, file, from, len)
+    }
     /// Straight from where they are in the image.
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -384,7 +397,6 @@ impl<S: Sys> Tree<S> for Image {
         let rest = behind(all, from);
         let wanted = to.left();
         let some = rest.get(..wanted).unwrap_or(rest);
-        self.0.wanted_soon::<S>(at, file, from, some.len());
         to.takes(at, me, some).map_err(ReadEnd::Memory)?;
         if wrong!(ReadGoesPastTheEnd) {
             return Ok(wanted);

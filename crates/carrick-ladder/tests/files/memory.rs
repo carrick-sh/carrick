@@ -18,7 +18,7 @@ use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
-const NO_LIMIT: Limits = Limits {
+pub const NO_LIMIT: Limits = Limits {
     files: None,
     bytes: None,
 };
@@ -52,7 +52,7 @@ fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
     grows_for(cx, by, limits)
 }
-fn grows_for(
+pub fn grows_for(
     cx: &mut Cx<'_, '_, '_>,
     by: Ref<Tally<Fake>>,
     limits: Limits,
@@ -76,7 +76,7 @@ fn grows_with(
     Ok(TREES.grow(cx.at, new)?)
 }
 impl Cx<'_, '_, '_> {
-    fn tree(&mut self) -> Node {
+    pub fn tree(&mut self) -> Node {
         grows(self, NO_LIMIT).expect("there is memory")
     }
     pub fn makes(
@@ -109,7 +109,7 @@ impl Cx<'_, '_, '_> {
         let what = (called, Stamps::default());
         of.remove(self.at, by, what, Until::default(), &mut may)
     }
-    fn renames(
+    pub fn renames(
         &mut self,
         (of, called): (&Node, &str),
         (folder, new): (&Node, &str),
@@ -154,6 +154,10 @@ fn names_come_and_go() {
         assert!(matches!(in_a_file, Err(ChangeEnd::NoFolder)));
         let link = cx.makes(&dir, "link", NewKind::Link(b"file"));
         assert!(matches!(link, Err(ChangeEnd::NotThisKind)));
+        let device = cx.has(&root, "device", NewKind::Special);
+        let attr = cx.attr(&device).expect("it's there");
+        assert_eq!((attr.kind, attr.links), (Kind::Special, 1), "a device");
+        cx.removes(&root, Some("device")).expect("it's there");
 
         // Each folder in it is one more, as on Linux.
         assert_eq!(cx.attr(&root).expect("it's there").links, 3);

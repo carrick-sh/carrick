@@ -36,6 +36,8 @@ macro_rules! wrong {
     };
 }
 
+#[path = "files/bytes.rs"]
+mod bytes;
 #[path = "files/layer.rs"]
 mod layer;
 #[path = "files/memory.rs"]
@@ -1162,7 +1164,7 @@ fn writes(
                 WriteTo {
                     at: WriteAt::End,
                     most: u64::MAX,
-                    times,
+                    times: &|| times,
                 },
                 &mut from,
                 until,
@@ -1172,7 +1174,7 @@ fn writes(
                 WriteEnd::Memory(why) => panic!("nothing is copied: {why:?}"),
             })
         }
-        Op::Cut => file.cut(at, by, (0, times), until, look_at_cut),
+        Op::Cut => file.cut(at, by, (0, &|| times), until, look_at_cut),
         // There is nothing to do.
         Op::Sync => match file.sync(at, by, SyncLevel::Data, until) {
             Ok(()) => Err(ChangeEnd::ReadOnly),

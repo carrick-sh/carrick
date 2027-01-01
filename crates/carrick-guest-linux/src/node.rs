@@ -44,7 +44,7 @@ impl<S: Sys> Clone for Node<S> {
     }
 }
 impl<S: Sys> Node<S> {
-    /// Makes this folder for a mount that goes there. Only the launch does that, and nobody else can be in the tree yet.
+    /// Makes what a mount needs there: a folder, or a device in `/dev`. Only the launch does that, and nobody else can be in the tree yet.
     pub(crate) fn make_for_a_mount(
         &self,
         by: &mut Steps<'_, '_, S>,
@@ -237,10 +237,11 @@ impl<S: Sys> Place<S> {
 }
 
 /// What Linux mounts.
-const MOUNTED: [FileSystemKind; 3] = [
+const MOUNTED: [FileSystemKind; 4] = [
     FileSystemKind::Image,
     FileSystemKind::Proc,
     FileSystemKind::Memory,
+    FileSystemKind::Devices,
 ];
 /// This bit is above all kinds.
 const NO_PROGRAMS: u32 = 1 << 8;

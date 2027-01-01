@@ -223,7 +223,7 @@ pub(crate) fn timerfd_gettime<S: Sys>(
 fn bell_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Bell<S>>, Errno> {
     match file.what() {
         What::Timer(bell) => Ok(bell),
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)

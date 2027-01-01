@@ -21,7 +21,7 @@ use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
     Array, Bytes, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, Top, Until};
+use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, SizeL, Top, Until};
 use carrick_wire::must;
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
 
@@ -662,10 +662,18 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let which = self.is_below(nr::<S>(of)).ok_or(FileEnd::OtherKind)?;
         self.below().target(at, by, &which, until)
     }
+    /// A new file has nothing yet.
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
+        if let Some(which) = self.is_below(nr::<S>(of))
+            && !wrong!(ALayerTellsTheHostNothing)
+        {
+            self.below().wanted_soon(at, &which, from, len)
+        }
+    }
     /// Nothing is in a new file yet.
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
