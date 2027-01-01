@@ -29,9 +29,9 @@ fn all_cases(arch: TargetArch) -> Vec<(&'static Case, Taken)> {
 /// to pass by now, and `the_list_is_the_query` has those.
 const ONLY_OURS: [u8; 1] = [3];
 /// Slices that have only some of the page's programs so far. The rest of slice 5's come when somebody has looked through them. Slice
-/// 6 hasn't begun, and has two cases of ours and none of the page's. Of slice 8 there are only those that the network inside the machine needs
-/// first (#5840).
-const ONLY_SOME: [u8; 3] = [5, 6, 8];
+/// 6 hasn't begun, and has two cases of ours and none of the page's. Of slice 7 there is only what `splice` does at a
+/// terminal (#5819), and of slice 8 there are only those that the network inside the machine needs first (#5840).
+const ONLY_SOME: [u8; 4] = [5, 6, 7, 8];
 
 /// We have every program of the old carrick that the page gives a slice, or say why not.
 #[test]
