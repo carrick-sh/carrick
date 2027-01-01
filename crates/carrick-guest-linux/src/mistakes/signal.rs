@@ -108,21 +108,21 @@ carrick_wire::mistakes! {
     /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
     ChildrenEndUnheard => ["carrick-ladder a_handler_hears_of_a_childs_end" says "a handler for SIGCHLD"];
     /// A handler hears that process 1 has sent its signal with `kill`, whoever it was.
-    EverybodyIsProcessOne => ["carrick-ladder cases_that_run_already_s_z" says "who_sent: not as on Linux"];
+    EverybodyIsProcessOne => ["carrick-ladder cases_that_run_already_t_z" says "who_sent: not as on Linux"];
     /// The embedder asks a program to end, and its handler hears that it was the program itself.
     ItHasAskedItself => ["carrick-ladder a_program_is_asked" says "what the program says next"];
     /// `tgkill` and `tkill` say `SI_USER`, as `kill` does. So a C library takes its own signal for a stranger's.
-    ATgkillIsAKill => ["carrick-ladder cases_that_run_already_s_z" says "who_sent: not as on Linux"];
+    ATgkillIsAKill => ["carrick-ladder cases_that_run_already_t_z" says "who_sent: not as on Linux"];
     /// Two send the same signal while it's held back, or two children end. It comes once, and names the second one.
     TheLastSenderCounts => [
         "carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended",
-        "carrick-ladder cases_that_run_already_s_z" says "who_sent: not as on Linux"];
+        "carrick-ladder cases_that_run_already_t_z" says "who_sent: not as on Linux"];
     /// A signal waits for the thread and for the process, from two senders. The thread's own comes first, and names the process's sender. So a SIGCHLD
     /// that a program has sent itself with `tkill` tells of a child.
     AThreadsOwnHasTheProcessesSender => [
         "carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
             says "it sends SIGCHLD to the thread: how the parent ended",
-        "carrick-ladder cases_that_run_already_s_z" says "who_sent: not as on Linux"];
+        "carrick-ladder cases_that_run_already_t_z" says "who_sent: not as on Linux"];
     /// A program has ignored the signal of a child that ended, and sends itself another SIGCHLD later. That one tells of the child.
     AnIgnoredChildIsStillNews => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
         says "it has ignored SIGCHLD in between: how the parent ended"];
@@ -382,12 +382,12 @@ carrick_wire::mistakes! {
     ABreathTakesAHandlersSignal => [
         "carrick-ladder handlers::a_long_call_keeps_a_handlers_signal" says "answer"];
     /// A handler comes without `SA_RESTORER`, and goes back to whatever its action says all the same. On x86-64 it should never run.
-    EveryActionHasARestorer => ["carrick-ladder cases_that_run_already_s_z" says "way_back: not as on Linux"];
+    EveryActionHasARestorer => ["carrick-ladder cases_that_run_already_t_z" says "way_back: not as on Linux"];
     /// A child has a copy of its parent's memory, and nobody says where the page is in there that a handler goes back to.
-    AChildHasNoWayBack => ["carrick-ladder cases_that_run_already_s_z"
+    AChildHasNoWayBack => ["carrick-ladder cases_that_run_already_t_z"
         says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// The same for a program that has taken another one's place.
-    ANewProgramHasNoWayBack => ["carrick-ladder cases_that_run_already_s_z"
+    ANewProgramHasNoWayBack => ["carrick-ladder cases_that_run_already_t_z"
         says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
