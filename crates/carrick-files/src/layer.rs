@@ -36,9 +36,6 @@ impl<S: Sys> Below for Under<S> {
     fn free_numbers(&self) -> Found {
         self.frozen().free_numbers()
     }
-    fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd> {
-        self.frozen().folder_above(folder)
-    }
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd> {
         self.frozen().count(folder)
     }
@@ -82,6 +79,14 @@ impl<S: Sys> Layers<S> {
     ///
     /// Bare: bytes, of theirs and of the file's record.
     pub const AN_OPEN_FILE: [usize; 2] = Keeper::<S>::SIZES;
+    /// What counts for a new file, a new folder, a name of the image that has gone, and a removal that may come later: [`Over::SIZES`].
+    ///
+    /// Bare: bytes.
+    pub const RECORDS: [usize; 4] = ItsNames::<S>::SIZES;
+    /// What counts for a name beside its own bytes.
+    ///
+    /// Bare: bytes.
+    pub const A_NAME: usize = size_of::<ItsBytes<S>>();
     #[expect(clippy::new_without_default, reason = "it's made once, in a `static`")]
     pub const fn new() -> Self {
         Layers {
@@ -589,7 +594,10 @@ impl<S: Sys> Tree<S> for Layer<S> {
         of: &Which,
         _: Until,
     ) -> Result<Which, FileEnd> {
-        Ok(match self.names.above(at, (nr::<S>(of), has(of)))? {
+        let folder = nr::<S>(of);
+        // Before the hold, because the tree below may have to wait for its host.
+        let below = (self.is_below(folder)).map(|_| self.below().folder_above(folder));
+        Ok(match self.names.above(at, (folder, has(of)), below)? {
             Above::Is(folder) => key(folder),
             Above::Was(keeper) => which(NO_ENTRY, keeper),
         })

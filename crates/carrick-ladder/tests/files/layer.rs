@@ -597,14 +597,49 @@ fn a_file_loses_one_of_two_names() {
         let root = over(cx, &image);
         let other = cx.go(&root, "other");
         assert_eq!(links(cx, &other), 2);
+        let all = files_in(cx, &root);
         cx.removes(&root, Some("one")).expect("it's there");
         assert_eq!(links(cx, &other), 1);
+        assert_eq!(files_in(cx, &root), all, "the file is still there");
         assert!(cx.go(&root, "other").same(&other));
         assert!(cx.names(&root).contains(&"other".to_owned()));
         assert!(!cx.names(&root).contains(&"one".to_owned()));
         cx.removes(&root, Some("other")).expect("it's there");
         assert!(is_gone(&cx.attr(&other)), "both names have gone");
+        assert_eq!(files_in(cx, &root), all - 1);
         assert!(!cx.names(&root).contains(&"other".to_owned()))
+    })
+}
+/// Somebody has a file of the image open. Its name goes, and then its folder, which takes along that the name has gone. By the entry nobody finds it all the
+/// same.
+#[test]
+fn an_entry_goes_before_its_folder() {
+    in_the_kernel("layer::an_entry_goes_before_its_folder", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let (a, b) = (cx.go(&root, "a"), cx.go(&root, "a/b"));
+        let c = Some(name(b"c"));
+        let open = b.ask(cx.at, by, c, Keeps::FileAndName, until, &mut may);
+        let open = open.expect("it's there");
+        cx.removes(&b, Some("c")).expect("it's there");
+        cx.removes(&a, Some("b")).expect("it's empty");
+        let all = files_in(cx, &root);
+        let mut entry = None;
+        let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            entry = seen.node.and_then(|node| node.entry);
+            Ok(())
+        };
+        let again = open.ask(cx.at, by, None, Keeps::FileAndName, until, look);
+        drop(again.expect("somebody has it"));
+        assert_eq!(entry, None, "its entry is there again");
+        let now = open.remove_now(&mut cx.at.lend(), Whose::First, Stamps::default(), &mut may);
+        for no in [now, cx.removes(&open, None)] {
+            assert!(
+                matches!(no, Err(ChangeEnd::Missing)),
+                "its entry is there again: {no:?}"
+            )
+        }
+        assert_eq!(files_in(cx, &root), all, "how many files there are")
     })
 }
 /// Somebody works in a folder of the image that goes, and then those above it go too. `..` still leads up, one after the other.
@@ -879,6 +914,96 @@ fn names_count_for_the_container() {
         assert!(held(cx) <= gone / 4, "the folder has gone");
         drop((folder, root));
         assert_eq!(held(cx), 0, "the layer has gone")
+    })
+}
+/// Each record of the layer's own counts, whatever it's for.
+#[test]
+fn each_record_counts_for_the_container() {
+    in_the_kernel("layer::each_record_counts_for_the_container", |cx| {
+        const MANY: usize = 256;
+        let names: Vec<_> = (0..MANY).map(|n| format!("{n:0>4}")).collect();
+        let image = root_of(&packed(|packer| folder_of_links(packer, "/f", &names)));
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = layer(cx, &image, by.clone()).expect("nobody changes an image");
+        let folder = cx.go(&root, "f");
+        // What the two folders have for themselves comes with their first change.
+        for folder in [&root, &folder] {
+            drop(cx.file(folder, "first"))
+        }
+        let is_right = |cx: &mut Cx<'_, '_, '_>, what: &str, each: usize, before: usize| {
+            cx.settles();
+            let more = by.held().0 - before;
+            let all = (MANY * each).div_ceil(4096);
+            assert!(
+                more.abs_diff(all) <= 1,
+                "{MANY} {what} count: {more} pages, and not {all}"
+            )
+        };
+        let a_name = Layers::<Fake>::A_NAME + 4;
+        let [file, a_folder, gone, later] = Layers::<Fake>::RECORDS;
+        let before = by.held().0;
+        names.iter().for_each(|name| drop(cx.file(&root, name)));
+        is_right(cx, "new files", file + a_name, before);
+        for name in &names {
+            cx.removes(&root, Some(name)).expect("it's there")
+        }
+        cx.settles();
+        let before = by.held().0;
+        names.iter().for_each(|name| drop(cx.folder(&root, name)));
+        is_right(cx, "new folders", a_folder + a_name, before);
+        for name in &names {
+            cx.removes(&root, Some(name)).expect("it's empty")
+        }
+        cx.settles();
+        let (asker, until) = (&Asker::nobody(cx.me), Until::default());
+        let before = by.held().0;
+        let open: Vec<_> = (names.iter())
+            .map(|called| {
+                let called = Some(name(called.as_bytes()));
+                let keeps = Keeps::FileAndName;
+                let open = folder.ask(cx.at, asker, called, keeps, until, &mut may);
+                open.expect("it's there")
+            })
+            .collect();
+        let an_open_file: usize = Layers::<Fake>::AN_OPEN_FILE.iter().sum();
+        is_right(
+            cx,
+            "removals for later",
+            later + a_name + an_open_file,
+            before,
+        );
+        drop(open);
+        cx.settles();
+        let before = by.held().0;
+        for name in &names {
+            cx.removes(&folder, Some(name)).expect("it's there")
+        }
+        is_right(cx, "names that have gone", gone + a_name, before)
+    })
+}
+/// The second personality makes a file, and what it says of the owner is for itself only.
+#[test]
+fn each_personality_has_its_own_owner() {
+    in_the_kernel("layer::each_personality_has_its_own_owner", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let first = &Asker::nobody(cx.me);
+        let second = &Asker {
+            whose: Whose::Second,
+            ..Asker::nobody(cx.me)
+        };
+        let owner = OwnerBytes::of(&[7_u64, 8, 9]);
+        let new = New {
+            owner,
+            ..memory::new(b"new", NewKind::File)
+        };
+        let made = root.make(cx.at, second, new, Until::default(), &mut may);
+        let Ok(Made::New(made)) = made else {
+            panic!("it wasn't there")
+        };
+        for (who, owner) in [(second, owner), (first, OwnerBytes::ZERO)] {
+            let attr = made.attr(cx.at, who, Until::default());
+            assert_eq!(attr.expect("it's there").owner, owner, "whose owner it is")
+        }
     })
 }
 const MANY_NAMES: usize = if cfg!(miri) { 64 } else { 2048 };

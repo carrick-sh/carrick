@@ -190,6 +190,25 @@ carrick_wire::mistakes! {
     AnOpenFileCountsForNobody => ["carrick-ladder layer::an_open_file_counts_and_keeps_its_layer" says "200 opens count"];
     /// An open file counts, and its record doesn't.
     ARecordCountsForNobody => ["carrick-ladder layer::an_open_file_counts_and_keeps_its_layer" says "200 opens count"];
+    /// New files and folders of a container count with their names' own bytes, and with nothing that the layer has of them.
+    ANameCountsForNobody => ["carrick-ladder layer::each_record_counts_for_the_container" says "256 new files count"];
+    /// The same, and only for what a folder has beside a file.
+    AFoldersRecordCountsForNobody => ["carrick-ladder layer::each_record_counts_for_the_container" says "256 new folders count"];
+    /// The same for a file of the image that has gone.
+    WhatHasGoneCountsForNobody => ["carrick-ladder layer::each_record_counts_for_the_container" says "256 names that have gone count"];
+    /// Somebody opens a file and may want to remove it at a drain point. What that will need counts for nobody.
+    ALaterRemovalCountsForNobody => ["carrick-ladder layer::each_record_counts_for_the_container" says "256 removals for later count"];
+    /// A file loses one of its two names, and there is one file less.
+    ALostNameIsALostFile => ["carrick-ladder layer::a_file_loses_one_of_two_names" says "the file is still there"];
+    /// Somebody has a file open, and its name has gone. Then its folder goes, and by its entry the name is there again.
+    AnEntryOutlivesItsFolder => [
+        "carrick-ladder layer::an_entry_goes_before_its_folder" says "its entry is there again",
+        "carrick-files a_folder_over_another::many::an_open_file_is_removed_beside_its_folder" says "a name goes twice, because its folder has gone",
+        "carrick-files a_folder_over_another::ships::an_open_file_is_removed_beside_its_folder" says "a name goes twice, because its folder has gone"];
+    /// The second personality makes a file, and the first one finds its owner there.
+    TheSecondsOwnerIsTheFirsts => ["carrick-ladder layer::each_personality_has_its_own_owner" says "whose owner it is"];
+    /// The end of a layer leaves the places of all its entries to its very last step.
+    TheEndForgetsThePlaces => ["carrick-ladder layer::a_folder_with_many_gone_names_ends_in_parts" says "each entry has gone with its name"];
     /// Somebody writes to one file of a container, and so no other file there can be run.
     AllFilesHaveOneRecord => ["carrick-ladder layer::each_file_has_its_own_note" says "another file has the note"];
     /// Somebody looks at a file that they have open, and doesn't see what is noted there.

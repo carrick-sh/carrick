@@ -847,7 +847,8 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<Which, ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
-    /// Takes a name away. The file lives until its last user has gone. A folder has to be empty.
+    /// Takes a name away. The file lives until its last user has gone. A folder has to be empty. That is the one thing that may still fail after a look has
+    /// said yes: a personality may have a word of its own for a folder with names in it, so it looks first. What the look has left at the folder stays then.
     fn remove(
         &self,
         _at: &mut At<'_, PositionL>,

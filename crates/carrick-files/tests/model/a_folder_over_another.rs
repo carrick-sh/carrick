@@ -26,6 +26,7 @@ carrick_kernel::scenarios! {
     a_rename_over_a_folder_that_only_the_image_fills = a_rename_over_one_that_only_the_image_fills::<SHIPS>, None, None;
     a_list_beside_a_name_that_is_made_again = a_list_beside_a_name_made_again::<SHIPS>, Some(3), Some(3);
     somebody_works_in_a_folder_that_goes = somebody_works_in_a_folder_that_goes::<SHIPS>, Some(3), Some(3);
+    an_open_file_is_removed_beside_its_folder = an_open_file_is_removed::<SHIPS>, Some(3), Some(3);
 }
 
 const ROOT: FileNr = Image::<char>::ROOT;
@@ -474,5 +475,26 @@ fn somebody_works_in_a_folder_that_goes<const SHIPS: bool>() {
             let above = layer.above(folder);
             assert_eq!(above, Err(No::FolderHasGone), "nobody has it any more")
         }
+    })
+}
+/// Somebody has `d/a` open and removes it, wherever it is. Meanwhile somebody else removes it by its name, and then `d`. Only one of them takes it away.
+fn an_open_file_is_removed<const SHIPS: bool>() {
+    Real::<SHIPS>::with(A_FOLDER, |layer| {
+        let has = layer.keeps(What::Name((D, 'a')), Use::Reads);
+        let has = has.expect("it's there");
+        let other = on_another_cpu(layer, |layer| {
+            let by_name = layer.removes((D, 'a'));
+            assert_eq!(layer.removes(at_the_top('d')), Ok(()));
+            by_name
+        });
+        let mut both = [layer.removes_what_is_open(&has, (D, 'a')), other.hears()];
+        both.sort_by_key(Result::is_err);
+        assert_eq!(
+            both,
+            [Ok(()), Err(No::NotThere)],
+            "a name goes twice, because its folder has gone"
+        );
+        drop(has);
+        finishes::<SHIPS>()
     })
 }

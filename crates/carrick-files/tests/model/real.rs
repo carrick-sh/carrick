@@ -79,6 +79,11 @@ impl Under {
     fn has(&self, file: FileNr) -> bool {
         file < self.free_numbers().file
     }
+    /// Only for what it has.
+    fn folder_above(&self, folder: FileNr) -> Option<Result<FileNr, FileEnd>> {
+        let its = self.0.0.iter().find(|it| it.2 == folder);
+        self.has(folder).then(|| Ok(its.map_or(folder, |it| it.0)))
+    }
     /// What it says of a file that somebody has looked up.
     fn attr_of(&self, file: FileNr) -> Option<Attr> {
         let is = |it: &&(FileNr, char, FileNr, super::layers::Kind)| it.2 == file;
@@ -95,10 +100,6 @@ impl Below for Under {
             entry: EntryNr(100),
             file: FileNr(100),
         }
-    }
-    fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd> {
-        let its = self.0.0.iter().find(|it| it.2 == folder);
-        Ok(its.map_or(folder, |it| it.0))
     }
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd> {
         Ok(self.0.0.iter().filter(|it| it.0 == folder).count() as u64)
@@ -140,6 +141,7 @@ impl Pooled for Does {
 /// Somebody keeps a file, and that is the note they have found or left.
 pub struct Has<const SHIPS: bool> {
     keeper: Ref<over::Keeper<char, Under, Loom<SHIPS>>>,
+    entry: EntryNr,
     pub note: Ref<dyn Note>,
 }
 impl<const SHIPS: bool> Has<SHIPS> {
@@ -238,8 +240,9 @@ impl<const SHIPS: bool> Real<SHIPS> {
                 Over::ask(&self.0, at, &Wants::Looked(file, below.as_ref()), WE, look)
             }
         };
-        let has = kept.map(|(_, keeper)| Has {
+        let has = kept.map(|(entry, keeper)| Has {
             keeper,
+            entry,
             note: is.take().expect("it's there by now"),
         });
         drop(ours);
@@ -283,10 +286,27 @@ impl<const SHIPS: bool> Real<SHIPS> {
         finishes::<SHIPS>();
         Ok(done?)
     }
+    /// The entry by which somebody has opened something, wherever that is now. `place` is where the image has it.
+    pub fn removes_what_is_open(&self, has: &Has<SHIPS>, place: Name) -> Result<(), No> {
+        let at = &mut top();
+        let done = self.with_place(place, |its| {
+            let needs = Over::removal(&self.0, at, its, place.1);
+            let mut needs = needs.expect("there is memory");
+            let rooms = needs.first_mut().map(|it| &mut it.rooms);
+            let what = Aim::Entry(has.entry, Some(*its));
+            (self.0).remove(at, &what, rooms, (STAMPS, WE), &mut may)
+        });
+        finishes::<SHIPS>();
+        Ok(done?)
+    }
     pub fn above(&self, folder: FileNr) -> Result<FileNr, No> {
         let above = match self
             .0
-            .above(&mut top(), (folder, over::Has::TheFile))
+            .above(
+                &mut top(),
+                (folder, over::Has::TheFile),
+                self.0.below().folder_above(folder),
+            )
             .map_err(gone)?
         {
             Above::Is(folder) => folder,

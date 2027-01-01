@@ -34,7 +34,6 @@ use core::sync::atomic::Ordering::Relaxed;
 /// What is asked of the tree below in a hold, because it depends on what is found there: [`Frozen`](super::Frozen) has the rules.
 pub trait Below: Send + Sync + 'static {
     fn free_numbers(&self) -> Found;
-    fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd>;
     /// Bare: how many names a folder has.
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd>;
 }
@@ -111,6 +110,7 @@ impl<S: Sys> Own<S> {
         let [first, second] = &mut owners;
         match whose {
             Whose::First => *first = its.owner,
+            Whose::Second if wrong!(TheSecondsOwnerIsTheFirsts) => *first = its.owner,
             Whose::Second => *second = its.owner,
         }
         Own {
@@ -454,7 +454,18 @@ const BELOW: &str = "what has no record was asked below";
 
 impl<N: Called, B: Below, S: Sys> All<N, B, S> {
     fn share<K, V>(&self) -> Share<S> {
-        Purse::also(&self.purse, size_of::<(K, V)>())
+        let bytes = if wrong!(ANameCountsForNobody) {
+            0
+        } else {
+            size_of::<(K, V)>()
+        };
+        Purse::also(&self.purse, bytes)
+    }
+    fn folders_share(&self) -> Share<S> {
+        if wrong!(AFoldersRecordCountsForNobody) {
+            return Purse::also(&self.purse, 0);
+        }
+        self.share::<FileNr, Folder<N, B, S>>()
     }
     fn is_below(&self, file: FileNr) -> bool {
         file < self.first.file
@@ -532,7 +543,12 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
                         });
                     }
                 }
-                let here = self.at(place.as_ref().ok_or(ChangeEnd::Missing)?)?;
+                let place = place.as_ref().ok_or(ChangeEnd::Missing)?;
+                // A folder takes its record along, and with it that the name has gone. So only the tree below would answer.
+                if !self.is_there(place.folder) && !wrong!(AnEntryOutlivesItsFolder) {
+                    return Err(ChangeEnd::Missing);
+                }
+                let here = self.at(place)?;
                 if here.entry == *entry {
                     Ok(here)
                 } else {
@@ -617,7 +633,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
         room: &mut Room<FileNr, Folder<N, B, S>, S>,
     ) -> &mut Folder<N, B, S> {
         if self.folders.get(&nr).is_none() {
-            let its = Folder::new(None, None, self.share::<FileNr, Folder<N, B, S>>());
+            let its = Folder::new(None, None, self.folders_share());
             self.folders.insert(must(room.take(), ROOM), nr, its);
         }
         must(self.folders.get_mut(&nr), "it has one now")
@@ -648,7 +664,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
         let own = Own::new(begins, whose, share);
         (self.own).insert(must(new.own.take(), ROOM), file, own);
         if let Some(room) = new.folder.take() {
-            let share = self.share::<FileNr, Folder<N, B, S>>();
+            let share = self.folders_share();
             let above = Some((place.folder, name.clone()));
             let its = Folder::new(above, new.rest.take(), share);
             self.folders.insert(room, file, its);
@@ -731,7 +747,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
             let rest = rooms.as_mut().and_then(|rooms| rooms.rest.take());
             self.leaves(at, (file, folder), rest, &mut out)
         }
-        if is_last {
+        if is_last || wrong!(ALostNameIsALostFile) {
             self.lost = self.lost.saturating_add(1)
         }
         let less = u32::from(kind == Kind::Folder);
@@ -772,7 +788,11 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
         }
         if self.is_below(file) && !wrong!(OnlyTheNameIsGone) {
             let gone = rooms.as_mut().and_then(|rooms| rooms.gone.take());
-            let share = self.share::<FileNr, Share<S>>();
+            let share = if wrong!(WhatHasGoneCountsForNobody) {
+                Purse::also(&self.purse, 0)
+            } else {
+                self.share::<FileNr, Share<S>>()
+            };
             out._gone = self.gone.insert(must(gone, ROOM), file, share)
         }
         if !is_kept {
@@ -853,6 +873,18 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             few,
         }
     }
+    /// What counts for a new file, for one that is a folder, for a name that the tree below has and that has gone, and for a removal that may come later. The
+    /// names' own bytes count beside that.
+    ///
+    /// Bare: bytes.
+    pub const SIZES: [usize; 4] = {
+        let entry = size_of::<(N, Entry<S>)>();
+        let file = entry + size_of::<((FileNr, Own<S>), (Mark, N, EntryNr, Named<N>))>();
+        let [keeper, record] = Keeper::<N, B, S>::SIZES;
+        let folder = file + size_of::<(FileNr, Folder<N, B, S>)>() + keeper + record;
+        let gone = entry + size_of::<(FileNr, Share<S>)>();
+        [file, folder, gone, size_of::<Removal<N, B, S>>()]
+    };
     pub fn below(&self) -> &B {
         &self.below
     }
@@ -1314,7 +1346,11 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 its: *its,
                 below: *below,
                 rooms: Self::rooms(this, at, name, (its, below))?,
-                _share: this.share(size_of::<Removal<N, B, S>>()),
+                _share: this.share(if wrong!(ALaterRemovalCountsForNobody) {
+                    0
+                } else {
+                    size_of::<Removal<N, B, S>>()
+                }),
             };
             must(needs.push(removal).ok(), ROOM)
         }
@@ -1477,11 +1513,13 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             Ok(Mark::at(next.get().saturating_sub(1)))
         })
     }
-    /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. The root's is the root.
+    /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. The root's is the root. `below` is what the tree
+    /// below says, if it has this one.
     pub fn above<H: Level>(
         &self,
         at: &mut At<'_, H>,
         (folder, has): (FileNr, Has),
+        below: Option<Result<FileNr, FileEnd>>,
     ) -> Result<Above<N, B, S>, FileEnd> {
         self.all.with(at, |all, at| {
             all.may_have_names(folder)?;
@@ -1501,7 +1539,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             let its = all.folders.get(&folder).and_then(|its| its.above.as_ref());
             Ok(Above::Is(match its {
                 Some((above, _)) => *above,
-                None => self.below.folder_above(folder)?,
+                None => must(below, BELOW)?,
             }))
         })
     }
@@ -1535,7 +1573,9 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                             && let Is::There { entry, mark, .. } = &one.is
                         {
                             out._listed = its.list.take(mark);
-                            out._place = all.places.take(entry)
+                            if !wrong!(TheEndForgetsThePlaces) {
+                                out._place = all.places.take(entry)
+                            }
                         }
                     }
                     (None, _) | (_, None) => out._folder = all.folders.remove(&nr),
@@ -1545,6 +1585,9 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             } else if let Some(&nr) = all.gone.first().map(|(nr, _)| nr) {
                 out._gone = all.gone.remove(&nr)
             } else {
+                // Or very many would go at once, after the last part.
+                let no_entry = all.places.first().is_none().then_some(());
+                must(no_entry, "each entry has gone with its name");
                 return (out, Left::Nothing);
             }
             (out, Left::More)
