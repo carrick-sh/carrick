@@ -4,7 +4,7 @@ use carrick_linux_abi::{
     Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
     SockaddrIn, SocketFamily, SocketKind, SocketOption,
 };
-use carrick_wire::{Cursor, Record, bytes_of};
+use carrick_wire::{Cursor, Record, Writer, bytes_of};
 use core::{net::Ipv4Addr, num::NonZeroU16};
 
 /// The type is in the lowest four bits, and `SOCK_NONBLOCK` and `SOCK_CLOEXEC` stand beside it.
@@ -125,8 +125,9 @@ fn read<T: Record>(bytes: &[u8]) -> T {
 /// As a program writes it: the family as its CPU has it, and then the port and the address with the high byte first.
 fn address(family: u16, rest: [u8; 14]) -> SockaddrIn {
     let mut bytes = [0; 16];
-    bytes[..2].copy_from_slice(&family.to_ne_bytes());
-    bytes[2..].copy_from_slice(&rest);
+    let mut to = Writer::new(&mut bytes);
+    to.put(&family).expect("there is room");
+    to.bytes(&rest).expect("there is room");
     read(&bytes)
 }
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -200,10 +201,7 @@ fn room_is_never_negative() {
     ] {
         assert_eq!(RoomFor::from(raw).of(16), fits, "room for {raw:#x}");
     }
-    assert_eq!(
-        RoomFor::AN_ADDRESS,
-        RoomFor::from(size_of::<SockaddrIn>() as u32)
-    );
+    assert_eq!(RoomFor::AN_ADDRESS, RoomFor::from(16));
 }
 #[test]
 fn a_queue_has_room_for_one_more() {
@@ -310,8 +308,10 @@ fn an_option_is_a_number_at_least() {
 }
 fn linger(is_on: i32, seconds: i32) -> Linger {
     let mut bytes = [0; 8];
-    bytes[..4].copy_from_slice(&is_on.to_ne_bytes());
-    bytes[4..].copy_from_slice(&seconds.to_ne_bytes());
+    let mut to = Writer::new(&mut bytes);
+    for number in [is_on, seconds] {
+        to.put(&number.cast_unsigned()).expect("there is room")
+    }
     read(&bytes)
 }
 /// In the order of `tcp_arguments`, and with its answers.
@@ -336,6 +336,10 @@ fn only_no_time_breaks_off() {
     assert!(!linger(1, 3).breaks_off(), "it has 3 seconds");
     assert!(!Linger::OFF.breaks_off());
 }
+/// As a program passes an `int`.
+fn arg(raw: i32) -> u64 {
+    raw.cast_unsigned().into()
+}
 /// No mistake: the C library's headers say the same about each number and place, for this CPU.
 #[test]
 fn the_numbers_are_those_of_the_headers() {
@@ -346,7 +350,7 @@ fn the_numbers_are_those_of_the_headers() {
     assert_eq!(offset_of!(sockaddr_in, sin_addr), 4);
     assert_eq!(size_of::<sockaddr_storage>(), 128);
     assert_eq!(size_of::<Linger>(), size_of::<libc::linger>());
-    let flag = |raw: i32| MessageFlags::from_any_arg(raw as u64);
+    let flag = |raw: i32| MessageFlags::from_any_arg(arg(raw));
     assert!(flag(libc::MSG_OOB).is_urgent());
     assert!(flag(libc::MSG_PEEK).only_looks());
     assert!(flag(libc::MSG_TRUNC).throws_away());
@@ -363,23 +367,23 @@ fn the_numbers_are_those_of_the_headers() {
         (libc::SO_PROTOCOL, SocketOption::Protocol),
         (libc::SO_DOMAIN, SocketOption::Family),
     ] {
-        assert_eq!(SocketOption::from_arg(raw as u64), Some(option));
+        assert_eq!(SocketOption::from_arg(arg(raw)), Some(option));
     }
-    let level = OptionLevel::from_any_arg(libc::SOL_SOCKET as u64);
+    let level = OptionLevel::from_any_arg(arg(libc::SOL_SOCKET));
     assert_eq!(level, OptionLevel::Socket);
-    let family = SocketFamily::from_arg(libc::AF_INET as u64);
+    let family = SocketFamily::from_arg(arg(libc::AF_INET));
     assert_eq!(family, Some(SocketFamily::Ipv4));
     let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;
-    let kind = SocketKind::from_arg(kind as u64).expect("the page has them");
+    let kind = SocketKind::from_arg(arg(kind)).expect("the page has them");
     let flags = kind.flags();
     assert!(kind.is_a_stream() && flags.never_waits() && flags.closes().0);
-    let tcp = Protocol::from_arg(libc::IPPROTO_TCP as u64);
+    let tcp = Protocol::from_arg(arg(libc::IPPROTO_TCP));
     assert!(tcp.is_some_and(Protocol::is_for_a_stream));
     for (raw, how) in [
         (libc::SHUT_RD, Shutdown::Reading),
         (libc::SHUT_WR, Shutdown::Writing),
         (libc::SHUT_RDWR, Shutdown::Both),
     ] {
-        assert_eq!(Shutdown::from_arg(raw as u64), Some(how));
+        assert_eq!(Shutdown::from_arg(arg(raw)), Some(how));
     }
 }
