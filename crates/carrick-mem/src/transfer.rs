@@ -365,7 +365,9 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
 /// Bare: a count of bytes, those that came before.
 fn not_copied(why: TouchError, done: usize) -> AccessError {
     match why {
-        TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done },
+        TouchError::Fault(_) | TouchError::PastTheEnd | TouchError::NoRoom => {
+            AccessError::Fault { done }
+        }
         TouchError::Killed(why) => AccessError::Killed(why),
         TouchError::NoMemory => AccessError::NoMemory,
     }

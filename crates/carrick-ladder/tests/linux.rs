@@ -280,7 +280,7 @@ mod carrick {
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
     use carrick_ladder::run::{self, ANSWERS, InRoot, image_of, watched};
     use carrick_linux::{Features, Image};
-    use carrick_linux_abi::First;
+    use carrick_linux_abi::{First, MountList};
     use carrick_wire::End;
     use std::{ffi::CString, time::Duration};
 
@@ -374,6 +374,7 @@ mod carrick {
             path: c"/asks",
             folder: c"/",
             features,
+            mounts: MountList::default(),
         };
         LaunchSpec {
             stdout: match case.out {
@@ -2276,14 +2277,14 @@ mod on_carrick {
     use carrick_elf::*;
     use carrick_ladder::{
         programs::{LINUX as PROGRAMS, TOY, WRITTEN},
-        run::{self as runs_from, image_of, loaded_by},
+        run::{self as runs_from, InRoot, image_of, loaded_by},
     };
-    use carrick_linux::{Feature, Features};
+    use carrick_linux::{Container, Feature, Features, Memory};
     #[cfg(target_arch = "aarch64")]
     use carrick_linux_abi::aarch64::CALLS;
     #[cfg(target_arch = "x86_64")]
     use carrick_linux_abi::x86_64::CALLS;
-    use carrick_linux_abi::{First, LINUX};
+    use carrick_linux_abi::{First, LINUX, MountList};
     use carrick_wire::{Count, How, Writer, bytes_of};
     use std::{
         env,
@@ -2321,6 +2322,37 @@ mod on_carrick {
                     assert_eq!(counts[out as usize], counts[back as usize], "{out:?}");
                 }
             }
+        })
+    }
+    /// A container with a tree in memory over the folder of its program doesn't find that, and over another one it runs. An image has no folder for
+    /// the last one, and that is said as what it is. What a program sees in such a tree: `carrick-guest-linux`, `mounting/tests.rs`.
+    #[test]
+    fn a_container_gets_its_mounts() {
+        alone(|| {
+            let machine = machine();
+            let image = image_of(vec![InRoot {
+                name: "bin/hello".into(),
+                runs: true,
+                bytes: program("hello"),
+            }]);
+            for (path, ends) in [
+                ("/tmp", None),
+                ("/bin", Some(StartError::NotFound)),
+                ("/nowhere", Some(StartError::BadMount)),
+            ] {
+                let container = Container::new(image.clone()).command(["/bin/hello"]);
+                let container = container.mount(path, Memory::without_limit());
+                let spec = LaunchSpec {
+                    stdout: ALL,
+                    ..container.launch().expect("good mounts")
+                };
+                match (run(&machine, spec), ends) {
+                    (Ok(got), None) => assert_eq!(got.stdout.bytes, b"hello from carrick\n"),
+                    (Err(Error::NotStarted(why)), Some(want)) => assert_eq!(why, want, "on {path}"),
+                    (got, _) => panic!("a mount on {path}: {got:?}"),
+                }
+            }
+            stop(machine);
         })
     }
     /// Whoever sends both to one place, such as a terminal or `2>&1`, reads them in the order of the calls. The program
@@ -2799,6 +2831,7 @@ mod on_carrick {
                     path,
                     folder: c"/",
                     features: Features::default(),
+                    mounts: MountList::default(),
                 };
                 let args: Vec<_> = args.iter().map(|one| CString::from(*one)).collect();
                 let env = [c"PATH=/nowhere:/bin".to_owned()];
@@ -2849,11 +2882,17 @@ mod on_carrick {
             [0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653, 0xb819d2bd, 0x1aed8da0, 0xccef36a8, 0xc70d778b],
             [0x7c5941da, 0x8d485751, 0x3fe02477, 0x374ad8b8, 0xf4b8436a, 0x1ca11815, 0x69b687c3, 0x8665eeb2],
         ];
-        // The first block with the key that this leaves. A few lines of Python say so, written from section 2.3, and `FIRST` too.
+        // The block with the key that this leaves, and then the one after that. A few lines of Python say so, written from section 2.3, and `FIRST`
+        // too. The second half of `SECOND` goes to the names of trees in memory, also before any program.
         #[rustfmt::skip]
         const SECOND: [[u32; 8]; 2] = [
             [0xff14fdb0, 0xa1bda096, 0x0829c354, 0x33659c2c, 0x73944cbb, 0x13de5dbf, 0xacc9828f, 0x58d95355],
             [0x28adbdaf, 0xdb3cb945, 0x6364feb2, 0x2a16fed2, 0xe6f6e0da, 0x4249f076, 0x05cef518, 0x5c9fe796],
+        ];
+        #[rustfmt::skip]
+        const THIRD: [[u32; 8]; 2] = [
+            [0xb64fb4e8, 0xc33f4281, 0x7357dc10, 0xb31403ae, 0x017143d1, 0xd9426701, 0xf5625a20, 0xa2da500f],
+            [0x77965c83, 0x1a6158f5, 0x6e9b3869, 0x30043be9, 0xd257b629, 0x75c74431, 0x4b45d0f0, 0x671260ce],
         ];
         alone(|| {
             for kernel in [&BOTH, &SHIPS] {
@@ -2876,7 +2915,10 @@ mod on_carrick {
                 let [first, tables] = &FIRST;
                 gone(&one, first, "the first key of all");
                 gone(&one, tables, "the futexes' own key");
-                let [next, own] = &SECOND;
+                let [second, names] = &SECOND;
+                gone(&one, second, "the second key");
+                gone(&one, names, "the key of the trees' names");
+                let [next, own] = &THIRD;
                 // The kernel needs this one, so it shows that a key is found where there is one.
                 let there = traces(&one, next);
                 assert_eq!(there.len(), 7, "seven pairs of the next key: {there:x?}");
