@@ -628,7 +628,8 @@ impl<N: Called, S: Sys> Layer<N, S> {
             }
             match all.files.get(&nr) {
                 Some(State::Has(known)) if known.has_a_name || wrong!(ANamelessFileIsFound) => {
-                    let (record, is_new) = (known.record.clone(), new.is_none());
+                    let is_new = new.is_none() || wrong!(ARefusedOneTakesTheRecordAlong);
+                    let record = known.record.clone();
                     if let Err(why) = known.note.lets(what) {
                         // Nobody else knows a record that came just now.
                         if is_new && !wrong!(ARefusedOneLeavesItsRecord) {
@@ -675,8 +676,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let mut trash = Trash::default();
         let goes = |all: &mut All<N, S>| {
             let Some(State::Has(known)) = all.files.get_mut(&nr) else {
-                // Only with a mistake.
-                return false;
+                unreachable!("somebody keeps it, and nobody finds its record")
             };
             known.note.ends(what);
             known.users -= 1;
@@ -760,7 +760,9 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let (mut rooms, mut trash) = (self.rooms(at, Need::REMOVE)?, Trash::default());
         let below = self.image.find(place);
         let looks = |all: &All<N, S>| {
-            all.is_there(&self.image, place.0)?;
+            if !wrong!(ARemoveDoesntAskTheFolder) {
+                all.is_there(&self.image, place.0)?
+            }
             let (file, kind, _) = all.named(place, below).ok_or(No::NotThere)?;
             if kind == Kind::Folder && all.has_names(&self.image, file) {
                 return Err(No::HasNames);
@@ -826,7 +828,9 @@ impl<N: Called, S: Sys> Layer<N, S> {
         let [from_below, to_below] = [from, to].map(|place| self.image.find(place));
         let is_theirs = turn == Turn::IsTheirs || wrong!(ImageFoldersMoveWithoutATurn);
         let mut done = |all: &mut All<N, S>| {
-            all.is_there(&self.image, from.0)?;
+            if !wrong!(ARenameDoesntAskTheSource) {
+                all.is_there(&self.image, from.0)?
+            }
             if !wrong!(ARenameDoesntAskTheTarget) {
                 all.is_there(&self.image, to.0)?
             }
@@ -904,6 +908,12 @@ impl<N: Called, S: Sys> Layer<N, S> {
         folder: FileNr,
         mut behind: Mark,
     ) -> Result<Option<(Mark, N, FileNr)>, No> {
+        let is_there = |all: &All<N, S>| {
+            if wrong!(AListDoesntAskTheFolder) {
+                return Ok(());
+            }
+            all.is_there(&self.image, folder)
+        };
         while behind < Mark::SECOND_HALF {
             let Some((mark, name, file)) = self.image.behind(folder, behind) else {
                 behind = Mark(Mark::SECOND_HALF.0 - 1);
@@ -911,7 +921,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
             };
             let below = Some((file, Kind::File));
             let it = self.all.with(at, |all, _| {
-                all.is_there(&self.image, folder)?;
+                is_there(all)?;
                 Ok::<_, No>(all.named((folder, name), below))
             })?;
             if let Some((file, _, InTheList::AsInTheImage)) = it {
@@ -920,7 +930,7 @@ impl<N: Called, S: Sys> Layer<N, S> {
             behind = mark
         }
         self.all.with(at, |all, _| {
-            all.is_there(&self.image, folder)?;
+            is_there(all)?;
             let Some(its) = all.folders.get(&folder) else {
                 return Ok(None);
             };
