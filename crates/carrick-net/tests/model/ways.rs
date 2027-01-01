@@ -2,7 +2,7 @@
 //! the code does what the sketch says where two CPUs meet: at a close, at an end, and as somebody falls asleep.
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
-use super::way::{BeforeABreak, By, Connected, Direction, Moved, Shows, Ways, Why};
+use super::way::{BeforeABreak, By, Connected, Direction, Moved, Shows, Waits, Ways, Why};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
     drain_here, finishes,
@@ -15,15 +15,20 @@ use carrick_kernel::{
 use carrick_mem::{
     MapError, Mapped, Mark, NewMapping, Pool, Purse, Ref, Space, Tally, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, SizeL, Until};
+use carrick_sync::{At, Current, SizeL, Until, Watched, wait_any};
 use carrick_wire::Racy;
+use std::{
+    pin::{Pin, pin},
+    sync::{Arc, Mutex},
+};
 
 carrick_kernel::scenarios! {
-    a_close_beside_a_write = a_close_beside_a_write::<SHIPS>, Some(2), Some(2);
-    a_write_beside_an_end = a_write_beside_an_end::<SHIPS>, Some(2), Some(2);
-    a_break_beside_an_end = a_break_beside_an_end::<SHIPS>, Some(2), Some(2);
-    a_close_beside_a_reader = || a_close_beside_a_reader::<SHIPS>(Close::Alone), Some(1), Some(1);
-    a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaits), Some(1), Some(1);
+    a_close_beside_a_write = a_close_beside_a_write::<SHIPS>, None, None;
+    a_write_beside_an_end = a_write_beside_an_end::<SHIPS>, None, None;
+    a_break_beside_an_end = a_break_beside_an_end::<SHIPS>, None, None;
+    a_close_beside_a_reader = || a_close_beside_a_reader::<SHIPS>(Close::Alone), Some(3), Some(3);
+    a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaitsInSilence), None, None;
+    a_byte_beside_a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaits), Some(3), Some(3);
     a_writer_sleeps_beside_a_close = a_writer_sleeps_beside_a_close::<SHIPS>, Some(2), Some(2);
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -113,9 +118,10 @@ fn goes_back<const SHIPS: bool>(all: impl Sized) {
 fn looks<const SHIPS: bool>(end: &End<SHIPS>) -> Shows {
     end.looks(&mut top())
 }
-type Does<const SHIPS: bool> = fn(&'static World<SHIPS>, [Program<SHIPS>; 3], [End<SHIPS>; 2]);
 /// Three programs, and two ends. This CPU has the first one. In the end nothing is left.
-fn with<const SHIPS: bool>(does: Does<SHIPS>) {
+fn with<const SHIPS: bool>(
+    does: impl FnOnce(&'static World<SHIPS>, [Program<SHIPS>; 3], [End<SHIPS>; 2]),
+) {
     start_with::<SHIPS>(1024, |_, _| Ok(()));
     have_pages();
     let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
@@ -153,15 +159,18 @@ fn a_close_beside_a_write<const SHIPS: bool>() {
     });
     nothing_is_left::<SHIPS>()
 }
-/// Two threads have one end. One writes, and the other ends the sending. Whoever reads has the byte before the end, if it has gone in at all.
+/// Two threads have one end. One writes, and the other ends the sending and then looks at the other end: nothing comes there after that.
 fn a_write_beside_an_end<const SHIPS: bool>() {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
-        let its = one.clone();
+        let (its, reads) = (one.clone(), other.clone());
+        let seen = Arc::new(Mutex::new(None));
+        let there = seen.clone();
         beside::<SHIPS>(move || {
             runs(world.me(1));
             let done = its.ends_sending(&mut top(), &second.me);
             done.expect("nobody is killed");
-            goes_back::<SHIPS>((second, its))
+            *there.lock().unwrap() = Some(looks(&reads).bytes);
+            goes_back::<SHIPS>((second, its, reads))
         });
         let why = first.writes(&one, 1);
         let went_in = match why {
@@ -174,6 +183,10 @@ fn a_write_beside_an_end<const SHIPS: bool>() {
             | Why::NoPage
             | Why::Stopped(_) => panic!("a write beside an end: {why:?}"),
         };
+        join_all::<SHIPS>();
+        // What was there as the end had come. Nobody has read since.
+        let seen = seen.lock().unwrap().expect("the other one has looked");
+        assert_eq!(looks(&other).bytes, seen, "a byte comes after the end");
         let mut read = 0;
         loop {
             let Moved { bytes, why } = third.reads(&other);
@@ -189,15 +202,7 @@ fn a_write_beside_an_end<const SHIPS: bool>() {
                 | Why::Stopped(_) => panic!("a reader beside an end: {why:?}"),
             }
         }
-        // Nothing comes after the end.
-        join_all::<SHIPS>();
-        assert_eq!(looks(&other).comes, Direction::Ended);
-        let pages = one.pages(&mut top(), &first.me).expect("nobody is killed");
-        assert_eq!(
-            (read, pages),
-            (went_in, Pages(0)),
-            "a byte comes after the end"
-        );
+        assert_eq!(read, went_in, "what has gone in");
         goes_back::<SHIPS>((first, third, one, other))
     });
     nothing_is_left::<SHIPS>()
@@ -207,8 +212,14 @@ fn a_break_beside_an_end<const SHIPS: bool>() {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
         beside::<SHIPS>(move || {
             runs(world.me(1));
-            let Moved { bytes, why } = second.reads(&other);
-            assert!(bytes == 0 && matches!(why, Why::Ended), "{bytes}: {why:?}");
+            // It only watches. A read would wait for the turn, and that is over once both faces say it.
+            {
+                let watch = pin!(other.watch(&second.me, Waits::ToRead));
+                let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+                let came = wait_any(&mut top(), &second.me, &set, Until::default());
+                assert_eq!(came.expect("nobody is killed"), 0)
+            }
+            assert_eq!(looks(&other).comes, Direction::Ended);
             other.breaks_off_when_it_goes(&mut top());
             goes_back::<SHIPS>((second, other))
         });
@@ -229,16 +240,14 @@ fn a_break_beside_an_end<const SHIPS: bool>() {
 enum Close {
     Alone,
     EndsWaits,
+    /// The same, and no byte comes.
+    EndsWaitsInSilence,
 }
 /// A thread reads, another one closes the number that both have, and the other end sends a byte. The reader has the socket as long as it is in there. So it
-/// gets its byte, and only then the connection ends. If the close ends the waits, the reader may come back without it, and then the byte breaks the
-/// connection.
+/// gets its byte, and only then the connection ends. If the close ends the waits, the reader may come back without it, and then the connection is
+/// broken.
 fn a_close_beside_a_reader<const SHIPS: bool>(close: Close) {
-    let does: Does<SHIPS> = match close {
-        Close::Alone => |world, programs, ends| reads(world, programs, ends, Close::Alone),
-        Close::EndsWaits => |world, programs, ends| reads(world, programs, ends, Close::EndsWaits),
-    };
-    with::<SHIPS>(does);
+    with::<SHIPS>(|world, programs, ends| reads(world, programs, ends, close));
     nothing_is_left::<SHIPS>()
 }
 fn reads<const SHIPS: bool>(
@@ -252,25 +261,32 @@ fn reads<const SHIPS: bool>(
         runs(world.me(1));
         let Moved { bytes, why } = second.reads(&its);
         match (bytes, why) {
-            (1, Why::Done) => {}
-            (0, Why::Closed) if close == Close::EndsWaits => {}
+            (1, Why::Done) if close != Close::EndsWaitsInSilence => {}
+            (0, Why::Closed) if close != Close::Alone => {}
             (bytes, why) => panic!("a reader beside a close: {bytes}, {why:?}"),
         }
         goes_back::<SHIPS>((second, its))
     });
-    if close == Close::EndsWaits {
+    if close != Close::Alone {
         one.ends_waits(&mut top())
     }
     goes_back::<SHIPS>(one);
-    let why = first.writes(&other, 1);
-    assert!(matches!(why, Why::Done), "{why:?}");
+    if close != Close::EndsWaitsInSilence {
+        let why = first.writes(&other, 1);
+        // If the reader has been sent away before, the connection is broken already.
+        let was_late = close == Close::EndsWaits && matches!(why, Why::Broken);
+        assert!(was_late || matches!(why, Why::Done), "{why:?}")
+    }
     join_all::<SHIPS>();
     let Shows { comes, goes, .. } = looks(&other);
     // Its reader has the byte, or it's lost and everybody knows.
     match goes {
-        Direction::Open => assert_eq!(comes, Direction::Ended, "the last one has gone"),
+        Direction::Open => {
+            assert!(close != Close::EndsWaitsInSilence, "somebody was sent away");
+            assert_eq!(comes, Direction::Ended, "the last one has gone")
+        }
         Direction::Broken => {
-            assert!(close == Close::EndsWaits, "it was read, and is broken");
+            assert!(close != Close::Alone, "it was read, and is broken");
             assert_ne!(comes, Direction::Open, "the last one has gone")
         }
         Direction::Ended => panic!("nobody has ended that"),

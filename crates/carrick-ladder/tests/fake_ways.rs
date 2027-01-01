@@ -158,7 +158,6 @@ enum Said {
     WouldWait,
     Ended,
     Broken,
-    Closed,
 }
 impl From<Why> for Said {
     fn from(why: Why) -> Said {
@@ -166,8 +165,9 @@ impl From<Why> for Said {
             Why::WouldWait => Said::WouldWait,
             Why::Ended => Said::Ended,
             Why::Broken => Said::Broken,
-            Why::Closed => Said::Closed,
-            Why::Done | Why::Pause | Why::NoPage | Why::Stopped(_) => panic!("{why:?}"),
+            Why::Closed | Why::Done | Why::Pause | Why::NoPage | Why::Stopped(_) => {
+                panic!("{why:?}")
+            }
         }
     }
 }
@@ -286,7 +286,7 @@ fn both_ways_at_once_and_more_than_has_room() {
 /// What both ends can come to, one after the other. `one` does something, and the other end hears of it.
 #[test]
 fn each_way_to_end_says_the_right_word() {
-    use Said::{Broken, Closed, Ended, Goes, WouldWait};
+    use Said::{Broken, Ended, Goes, WouldWait};
     on("each_way_to_end_says_the_right_word", 1, |program| {
         let [one, other] = program.connects(4);
         assert_eq!(program.hears(&one), [WouldWait, Goes], "a new one");
@@ -305,7 +305,7 @@ fn each_way_to_end_says_the_right_word() {
         program.writes(&other, b"lost");
         program.lets_go(one);
         let read = program.reads(&other, 2, Waits::Never);
-        assert_eq!(read.unwrap(), b"ab", "before the break");
+        assert_eq!(read.ok().as_deref(), Some(&b"ab"[..]), "before the break");
         assert_eq!(program.reads(&other, 2, Waits::Never).unwrap(), b"c");
         assert_eq!(program.hears(&other), [Broken, Broken], "then the break");
         assert_eq!(program.hears(&other), [Broken, Broken], "once more");
@@ -388,8 +388,29 @@ fn each_way_to_end_says_the_right_word() {
         program.writes(&other, b"a");
         one.ends_waits(program.at);
         assert_eq!(program.hears(&one), [Goes, Goes], "it needn't wait");
-        assert_eq!(program.hears(&one), [Closed, Goes], "it would have to");
+        assert_eq!(program.hears(&one), [WouldWait, Goes], "it mustn't wait");
+        let Moved { bytes, why } = program.takes(&one, 1, BeforeABreak::CanBeRead, Waits::Forever);
+        assert!(bytes == 0 && matches!(why, Why::Closed), "{bytes}: {why:?}");
+        // Somebody was sent away, and that breaks the connection, whatever has been read.
+        let all = program.reads(&other, 9, Waits::Never).unwrap();
+        assert_eq!(all.len(), 2, "what was sent before");
         program.lets_go(one);
+        assert_eq!(
+            program.hears(&other),
+            [Broken, Broken],
+            "somebody waited as it closed"
+        );
+        program.lets_go(other);
+
+        // The same close, and nobody waits.
+        let [one, other] = program.connects(4);
+        one.ends_waits(program.at);
+        program.lets_go(one);
+        assert_eq!(
+            program.hears(&other),
+            [Ended, Goes],
+            "nobody waited as it closed"
+        );
         program.lets_go(other)
     })
 }
@@ -590,7 +611,8 @@ fn nothing_is_left_behind_after_many_connections() {
             for nr in 0..1_000 {
                 let [one, other] = program.connects(640);
                 // Some have a long list, and some go with bytes that nobody has read.
-                program.writes(&one, &vec![b'x'; 1 + nr % 30 * PAGE]);
+                let pages = if nr % 50 == 0 { PAGES - 1 } else { nr % 2 };
+                program.writes(&one, &vec![b'x'; 1 + pages * PAGE]);
                 program.writes(&other, b"y");
                 if nr % 2 == 0 {
                     program

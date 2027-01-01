@@ -263,6 +263,7 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
             })
         };
         let mut is_lost = false;
+        // Nobody can read or write here before this turn is over, but anybody can look, or wait for a change.
         if self.also == Also::TheEnd && !wrong!(TheOtherEndHearsFirst) {
             // Whoever hears of the end may close, and break whatever is open. By then this direction isn't. Nothing has gone in, so nothing is lost.
             let to_writers = writers(at, false);
@@ -304,7 +305,7 @@ pub enum Why {
     /// For a reader: all bytes are read, and no more come. For a writer: its own end has ended that.
     Ended,
     Broken,
-    /// Its number has closed, and that [ends the waits](Connected::ends_waits).
+    /// Its number has closed, and that [ends the waits](Connected::ends_waits). The connection breaks off for that.
     Closed,
     /// There is no memory for one more page of it.
     NoPage,
@@ -424,12 +425,14 @@ impl<S: Sys> Connected<S> {
                 _ if face.reads_no_more => Turn::Over(Why::Ended),
                 Direction::Ended => Turn::Over(Why::Ended),
                 Direction::Broken => Turn::Over(Why::Broken),
-                Direction::Open if face.ends_waits => Turn::Over(Why::Closed),
-                Direction::Open => Turn::FoundNothing(*asked.get_or_insert_with(|| until(at))),
+                Direction::Open => match *asked.get_or_insert_with(|| until(at)) {
+                    Some(_) if face.ends_waits => Turn::Over(Why::Closed),
+                    until => Turn::FoundNothing(until),
+                },
             })
         });
         let (Ok(why) | Err(why)) = all;
-        Moved { bytes, why }
+        self.leaves(at, bytes, why)
     }
     /// Waits until all of it is on its way. Once it finds no room it asks how long it may wait, and asks again whenever some of it has gone in. With `None`
     /// it mustn't wait.
@@ -452,25 +455,37 @@ impl<S: Sys> Connected<S> {
                 Direction::Broken => return Ok(Turn::Over(Why::Broken)),
             }
             let before = bytes;
-            ring.write(at, me, from, begins, &mut bytes)?;
+            ring.write(at, me, from, (begins, UNTIL_A_PAUSE), &mut bytes)?;
             if from.left() == 0 {
                 return Ok(Turn::Over(Why::Done));
-            }
-            if face.ends_waits {
-                return Ok(Turn::Over(Why::Closed));
             }
             if bytes > before {
                 asked = None
             }
             let until = *asked.get_or_insert_with(|| until(at));
-            let pauses = bytes >= UNTIL_A_PAUSE && until.is_some();
-            Ok(if pauses {
-                Turn::Over(Why::Pause)
-            } else {
-                Turn::FoundNothing(until)
+            if until.is_none() {
+                // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
+                ring.write(at, me, from, (begins, usize::MAX), &mut bytes)?;
+                if from.left() == 0 {
+                    return Ok(Turn::Over(Why::Done));
+                }
+            }
+            Ok(match until {
+                Some(_) if bytes >= UNTIL_A_PAUSE => Turn::Over(Why::Pause),
+                Some(_) if face.ends_waits => Turn::Over(Why::Closed),
+                until => Turn::FoundNothing(until),
             })
         });
         let (Ok(why) | Err(why)) = all;
+        self.leaves(at, bytes, why)
+    }
+    /// Whoever is sent away breaks the connection off. It says so before it lets go of this end, so the last one knows.
+    ///
+    /// Bare: a count of bytes.
+    fn leaves<H: MayAllocate>(&self, at: &mut At<'_, H>, bytes: usize, why: Why) -> Moved {
+        if matches!(why, Why::Closed) && !wrong!(WhoeverIsSentAwayLeavesInSilence) {
+            self.breaks_off_when_it_goes(at)
+        }
         Moved { bytes, why }
     }
     /// This end sends no more. All that it has sent before can still be read, and nothing comes after it: this takes the turn of a writer, and so waits
@@ -496,7 +511,8 @@ impl<S: Sys> Connected<S> {
     pub fn ends_reading<H: MayAllocate>(&self, at: &mut At<'_, H>) {
         self.face().changes(at, |face| face.reads_no_more = true)
     }
-    /// Each call that waits here comes back, as [`Closed`](Why::Closed), and so does each that would have to wait from now on. For a system where that
+    /// Each call that waits here comes back, as [`Closed`](Why::Closed), and so does each that would have to wait from now on. If there is
+    /// one, the connection breaks off. For a system where that
     /// comes with a close, and only with the one of the last number: nobody takes it back.
     pub fn ends_waits<H: MayAllocate>(&self, at: &mut At<'_, H>) {
         self.face().changes(at, |face| face.ends_waits = true)

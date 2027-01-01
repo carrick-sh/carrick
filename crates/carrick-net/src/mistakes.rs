@@ -52,6 +52,11 @@ carrick_wire::mistakes! {
     /// A program ends its sending, and the other end hears of it first and breaks off. A writer here hears "broken", and its own end had come before that.
     TheOtherEndHearsFirst => ["carrick-net ways::many::a_break_beside_an_end" says "its own end came first",
         "carrick-net ways::ships::a_break_beside_an_end" says "its own end came first"];
+    /// A close ends the waits, and somebody waited. The other end hears a clean end, as if nothing had been under way.
+    WhoeverIsSentAwayLeavesInSilence => [
+        "carrick-ladder each_way_to_end_says_the_right_word" says "somebody waited as it closed",
+        "carrick-net ways::many::a_close_that_ends_the_waits" says "somebody was sent away",
+        "carrick-net ways::ships::a_close_that_ends_the_waits" says "somebody was sent away"];
     /// The number of a socket closes, on a system where that ends the waits. A thread that reads there sleeps on.
     AClosedNumberLeavesItsSleepers => [
         "carrick-net ways::many::a_close_that_ends_the_waits" says "a thread sleeps for ever",
