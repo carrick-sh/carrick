@@ -1,7 +1,7 @@
-//! Reading a file of an image, and where in it: read(2) and readv(2) of a file, pread(2) and lseek(2).
+//! Reading a file, and where in it: read(2) and readv(2) of a file, pread(2) and lseek(2).
 //!
 //! The next read of an open file begins where the last one ended, also if that was a child's. A reader takes its stretch of the
-//! file in one short hold and moves that place behind it, before it copies anything. So two of them never get the same
+//! file in one short turn and moves that place behind it, before it copies anything. So two of them never get the same
 //! bytes, nobody waits for a long copy, and each gets as much as it would alone.
 use crate::{
     ReadOrWriteBuffer,
@@ -12,14 +12,14 @@ use crate::{
     folders::in_turn,
     linux::{Early, LinuxThread},
     node::{NodeReadEnd, Place},
-    signal,
+    signal::{self, AtWait},
     write::{behind, split},
 };
 use carrick_files::Attr;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, Fd, Offset, Position, Whence};
 use carrick_mem::{Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex, ObjectL, PositionL};
+use carrick_sync::{Mutex, PositionL};
 use carrick_wire::wrong;
 use core::iter;
 
@@ -53,8 +53,8 @@ impl Stretch {
     }
 }
 /// Asks an open file for its attributes anew each time; nothing from `open` is kept.
-pub(crate) fn attr_of<S: Sys>(
-    cx: &mut Cx<'_, S>,
+pub(crate) fn attr_of<S: Sys, W: AtWait<S>>(
+    at: &mut W,
     me: &LinuxThread<S>,
     #[cfg_attr(
         not(carrick_planted),
@@ -73,15 +73,15 @@ pub(crate) fn attr_of<S: Sys>(
     {
         return Ok(kept);
     }
-    file.attr(cx, me).map_err(|why| why.into_early(other_kind))
+    file.attr(at, me).map_err(|why| why.into_early(other_kind))
 }
-fn attr<S: Sys>(
-    cx: &mut Cx<'_, S>,
+fn attr<S: Sys, W: AtWait<S>>(
+    at: &mut W,
     me: &LinuxThread<S>,
     open: &OpenFile<S>,
     file: &Place<S>,
 ) -> Result<Attr, Early> {
-    attr_of(cx, me, open, file, Errno::EINVAL)
+    attr_of(at, me, open, file, Errno::EINVAL)
 }
 
 /// Goes on where the last read has ended.
@@ -173,29 +173,30 @@ fn copy_text_slice<S: Sys>(
 fn read_in_place<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Mutex<Next, PositionL, S>),
     asked: usize,
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
-    let attr = attr(cx, me, open, file)?;
-    let (stretch, mine) = next.with(&mut cx.at, |next, _| {
+    let (stretch, mine) = in_turn(cx, me, next, |next, mut turn| {
+        // In the turn: whoever stands there by now may have written what this finds.
+        let attr = attr(&mut turn, me, open, file)?;
         let stretch = Stretch::of(&attr, next.at(), asked, len)?;
         // Nobody has moved it if there is nothing to read. Otherwise whoever stands before a hole would leave its rest to nobody.
         let only_asks = stretch.len == 0 && !wrong!(WhoeverAsksHasSetIt);
         let copies_first = wrong!(AReaderCopiesFirst);
         let stays = only_asks || copies_first || wrong!(ReadersHaveTheirOwnPosition);
         let mine = (!stays).then(|| next.set(stretch.after(stretch.len)));
-        Ok::<_, Errno>((stretch, mine))
-    })?;
+        Ok::<_, Early>((stretch, mine))
+    })??;
     let (done, end) = copy(cx, me, file, stretch, buffers);
     if wrong!(AReaderCopiesFirst) {
-        next.with(&mut cx.at, |next, _| {
+        in_turn(cx, me, next, |next, _| {
             next.set(stretch.after(done));
-        })
+        })?
     }
     if done < stretch.len && !wrong!(AHoleIsPassedOver) {
-        next.with(&mut cx.at, |next, _| {
+        in_turn(cx, me, next, |next, _| {
             let is_mine = if wrong!(OnlyThePlaceIsCompared) {
                 next.at() == stretch.after(stretch.len)
             } else {
@@ -213,7 +214,7 @@ fn read_in_place<S: Sys>(
                     }
                 }
             }
-        })
+        })?
     }
     so_far(done, end)
 }
@@ -304,7 +305,7 @@ pub(crate) fn left<S: Sys>(
     match reads {
         Reads::InPlace(next) => {
             let size = attr(cx, me, open, file)?.size;
-            let here = next.with(&mut cx.at, |next, _| next.at());
+            let here = in_turn(cx, me, next, |next, _| next.at())?;
             let left = size.cast_signed().saturating_sub(here.get().cast_signed());
             Ok(ControlNumber::new(left))
         }
@@ -420,7 +421,7 @@ fn pread_text<S: Sys>(
 fn pread_in_place<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (open, file, next): (&OpenFile<S>, &Place<S>, &Locked<Next, ObjectL, S>),
+    (open, file, next): (&OpenFile<S>, &Place<S>, &Mutex<Next, PositionL, S>),
     from: Position,
     asked: usize,
     all: UserRange,
@@ -429,9 +430,9 @@ fn pread_in_place<S: Sys>(
     let stretch = Stretch::of(&attr, from, asked, all.len())?;
     let (done, end) = copy(cx, me, file, stretch, iter::once(all));
     if wrong!(PreadMovesThePosition) {
-        next.with(&mut cx.at, |next, _| {
+        in_turn(cx, me, next, |next, _| {
             next.set(stretch.after(done));
-        })
+        })?
     }
     so_far(done, end)
 }
@@ -468,10 +469,10 @@ pub(crate) fn lseek<S: Sys>(
         // ESPIPE on Linux 6.12, and there is no record of it yet.
         What::Somebody(_) => Err(Early::Unwritten),
         What::File(file, reads) => match reads {
-            Reads::InPlace(next) => {
-                let end = Position::new(attr(cx, me, &open, file)?.size);
-                Ok(next.with(&mut cx.at, |next, _| next.moves(whence, by, end))?)
-            }
+            Reads::InPlace(next) => in_turn(cx, me, next, |next, mut turn| {
+                let end = Position::new(attr(&mut turn, me, &open, file)?.size);
+                Ok(next.moves(whence, by, end)?)
+            })?,
             Reads::Text(state) => Ok(in_turn(cx, me, state, |state, _| {
                 state.pos.moves(whence, by, None)
             })??),

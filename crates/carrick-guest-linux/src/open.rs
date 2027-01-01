@@ -4,7 +4,7 @@
 use crate::{
     CpuOf, LinuxRegs, RoomForALink, RoomForAPath, Text,
     args::not_copied,
-    arguments, change,
+    arguments,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     files,
@@ -16,16 +16,17 @@ use crate::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
     },
+    write_file,
 };
 use carrick_arch::Arch;
 use carrick_files::{Data, FileEnd, Kind, Made, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
-    Owner, RelativeTo, Rights,
+    Owner, Position, RelativeTo, Rights,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex};
+use carrick_sync::Mutex;
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -218,7 +219,7 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
     };
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let reads = Reads::InPlace(Locked::new(Next::beginning()));
+    let reads = Reads::InPlace(Mutex::new(Next::beginning()));
     let (now, kept) = remembered(flags);
     let open = OpenFile::opened(What::File(there.place, reads), access, now, kept);
     #[cfg(carrick_planted)]
@@ -236,7 +237,7 @@ fn empties<S: Sys>(
         && place.can().makes.files
         && !wrong!(AnEmptyFileStaysAsOld)
     {
-        change::is_emptied(cx, me, place)?
+        write_file::cut(cx, me, place, Position::START)?
     }
     Ok(())
 }
@@ -279,7 +280,7 @@ fn opened<S: Sys, C: Cpu>(
                             })),
                         )
                     } else {
-                        What::File(there.place, Reads::InPlace(Locked::new(begin)))
+                        What::File(there.place, Reads::InPlace(Mutex::new(begin)))
                     }
                 }
                 Kind::Folder => What::Folder(there.place, Mutex::new(begin)),

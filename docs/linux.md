@@ -152,6 +152,16 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pread64`:** All of it.
 
+- **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`truncate`:** All of it, in a tree in memory. In the image it's EROFS *(record: `writes_files`)*.
+
+- **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fdatasync`:** The same.
+
 - **`chdir`:** All of it.
 
 - **`fchdir`:** All of it.
@@ -162,7 +172,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`readlinkat`:** All of it.
 
-- **`write`:** To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in.
+- **`write`:** To any descriptor that is open for writing. What one call writes into a file goes in as one piece, and `RLIMIT_FSIZE` holds: whoever goes behind it gets SIGXFSZ and EFBIG *(record: `writes_files`)*. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in.
 
 - **`writev`:** Like one `write` of all its pieces.
 
