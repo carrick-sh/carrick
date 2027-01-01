@@ -101,6 +101,41 @@ Slice 5's `itimer` program (from `old`) lives in `../std-slice5-itimer.x86_64.ta
 
 - **No wall-clock timeout in the spin loop:** `itimer` spins until the expected signals arrive instead of giving up after 10 s, so a lost signal hangs rather than failing on a slow machine, and checks every syscall return value with `must`.
 
+Slice 6's first programs (`aliassize`, `cluster10errno`, `fallocatebig`, `fchmoddir`, `fdio`, `fdstat`, `fgetflcreate`, `fileaccessmode`, `forkfault`, `forkfiletable`, `forkreadexitcow`, `forkshared`, `fsetfl`, `fstatatflags`, `iovecedge`, `memmap`, `mmapfile`, `mmapprivfile`, `oappendroundtrip`, `preadvwronly`, from `old`) live in `../std-slice6-files.x86_64.tar.xz` and `../std-slice6-files.aarch64.tar.xz`, using `src/slice6/`. What we changed:
+
+- **They work in a folder that their first argument names, or in `/dev/shm`.** That is a tmpfs, new and empty for each run. The old ones used `/tmp`. Each file must be new, and has to go at the end.
+- **A call that fails is seen.** A `close`, `write`, `ftruncate`, `munmap` or `unlink` that nobody looked at now ends the program.
+- **No limit of time.** `forkshared` and `forkfiletable` waited for some seconds and then went on. Now each step waits for the one before, and somebody who has gone is an end of a pipe.
+- **They print what they found and not only whether it was right,** where that is always the same: a length, the rights, the place in a file.
+- **More is asked where it cost nothing:** `cluster10errno` also asks for an advice that is good, and what a refused cut leaves. `fallocatebig` looks at the length. `iovecedge` writes a good piece before a bad one, and looks into the file. `fdstat` asks for the time of the last read, parts of a second, and an empty name without `AT_EMPTY_PATH`. `mmapfile` looks into the file. `mmapprivfile` compares whole pages.
+- **`fdstat` gave `statx` a record of 240 bytes, and Linux writes 256.** So the last 16 went over whatever came behind it.
+
+The next ones (`futexghost`, `futexpingpong`, `futexsharedto`, `memfdcreate`, `mincoreedge`, `mkdirsetgid`, `mmapdevzero`, `mmapexecshared`, `mmapfileforkwriteback`, `mmapmunmap`, `mremapfixedshared`, `mremapmove`, `mremapsharedshrink`, `msyncalign`, `odirectory`, `openexcldir`, `patherrno`, `preadspecial`, `readpasteof`, `readwronly`, `seekholedata`, `zerolenio`) live in `../std-slice6-files-2.x86_64.tar.xz` and `../std-slice6-files-2.aarch64.tar.xz`. The same has changed in them, and this:
+
+- **`futexpingpong` waits without a limit.** It took half a second without a wake for a lost one. Now a lost wake leaves both waiting for ever.
+- **Nothing is printed between a page's end and the look at where it was.** To print may take memory, and it can come to just that place.
+- **More is asked:** `mmapexecshared` also takes a file that never had a name, because Docker's `/dev/shm` lets nobody run what is in it. `mmapmunmap` and the three `mremap…` look at whether the old place is really nobody's. `patherrno` asks for the longest name and the longest path that are fine, and for a stroke behind a file's name. `odirectory` asks about links. `seekholedata` says where the hole is. `mkdirsetgid` also makes a file. `msyncalign` and `mincoreedge` ask about more wrong arguments.
+
+And these (`clonefileshare`, `futexshare`, `futexsharedalias`, `futexwakecount`, `memfdsharedcoherence`, `mmapfileshare_mt`, `mmapprivatefiletrack`, `otmpfileforkexec`, `pathnonutf8`, `pipeextra`, `protnonesyscall`, `roreadwrite`, `seekholemap`, `telemetrymap`, `tmpfileatime`, `tmpfilewrite`, `unicodenorm`, `unlinkatbindmount`, `writeseek`) live in `../std-slice6-files-3.x86_64.tar.xz` and `../std-slice6-files-3.aarch64.tar.xz`. Besides the same changes:
+
+- **Nobody is woken by luck.** `futexshare`, `futexsharedalias` and `futexwakecount` slept for a while and then hoped that everybody was asleep. Now they look (`src/slice5/sleeps.rs`), so the count of the woken is exact. The child in `futexshare` maps the file at an address of its own.
+- **Threads and children wait for each other, not for a time.** `mmapfileshare_mt` and `telemetrymap` have barriers, and `clonefileshare` reads from pipes.
+- **The numbers themselves are printed** by `seekholemap`, `memfdsharedcoherence` and `mmapprivatefiletrack`, in pages and bytes.
+- **More is asked:** `protnonesyscall` and `roreadwrite` also read from a file, and look whether the page and the file are untouched. `tmpfileatime` also reads the file, and that does change the time. `unicodenorm` makes both files. `unlinkatbindmount` removes a folder as a file, and a file as a folder. `pipeextra` also looks at a packet that doesn't fit. `writeseek` also opens the file a second time.
+
+The last ones of slice 6.4 (`clonefilesexec`, `hostreadunmap`, `ltpcheckpoint`, `ltpcheckpointexec`, `memflagmatrix`, `siglongjmpaltstack`) live in `../std-slice6-files-4.x86_64.tar.xz` and `../std-slice6-files-4.aarch64.tar.xz`. Besides the same changes:
+
+- **`clonefilesexec` says what it has seen with its exit code,** and not through a pipe that nobody could see the end of.
+- **`hostreadunmap` runs 50 rounds, not four seconds.** In each, the buffer has been taken away at least once since the round began. It no longer prints whether a write got through: that is luck.
+- **`ltpcheckpoint` and `ltpcheckpointexec` look whether the other one sleeps** before they wake it, so one wake is enough.
+- **`memflagmatrix` is a table now.** It prints the error of each call. It asks `mprotect` directly, because the C library makes an odd address even. A child of a child also looks at a page that was mapped where the first child had none.
+- **`siglongjmpaltstack` jumps in a function that does nothing else,** because a variable of Rust may have any value after such a jump.
+
+Slice 6's first old programs (`pathflagmatrix`, `nativeprefixwrite`, from `old`) live in `../std-slice6-prep.x86_64.tar.xz` and `../std-slice6-prep.aarch64.tar.xz`. What we changed:
+
+- **`pathflagmatrix` sizes `Statx` to 256 bytes (`_rest: [u8; 256 - 128]`)** instead of 240 bytes, with a compile-time size assertion, so `statx` no longer overwrites the stack; uses `/dev/shm/pathflagmatrix_<pid>` so it runs on a read-only rootfs; and cuts the deferred `openat2` section (#5824) and `renameat2_cross_dir_exchange_ok` (`RENAME_EXCHANGE`, #5826) while keeping all 51 checks across `fstatat`, `statx`, `renameat2`, `unlinkat`, `faccessat2`, `fchownat`, and `utimensat`.
+- **`nativeprefixwrite` creates and cleans up its own directory in `/dev/shm/nativeprefixwrite_<pid>`** instead of expecting a harness-provided `/out` directory.
+
 Slice 6's `dentrycache` program (from `old`) lives in `../std-slice6-dentrycache.x86_64.tar.xz` and `../std-slice6-dentrycache.aarch64.tar.xz`. What we changed:
 
 - **`dentrycache` targets `/etc` (with `passwd` as the lower image file) and `/var` (for a surviving lower `DT_DIR`)** instead of `/usr/lib` and `os-release`, matching `Image::Small`'s layout, runs with `Container::WithARootToWrite`, calls `SYS_utimensat` directly (so musl's `futimens` does not mask an `ENOSYS` by falling back to `utimes` on x86-64), and checks its cleanup calls.

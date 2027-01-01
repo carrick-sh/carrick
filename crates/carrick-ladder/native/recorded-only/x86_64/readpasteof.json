@@ -1,0 +1,44 @@
+{
+  "program": "readpasteof",
+  "arch": "x86_64",
+  "program_sha256": "1e7b3a999e12d28f12cff1d35e83d948a0927bd347dbd40b4eca1806a079a59d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 82,
+  "stdout_sha256": "6ff66d820acf6cd32beed3e6875d957de2ec63289a794013a410ceb55d938a7d",
+  "stdout": "read_at_the_end=0\nseek=1048576\nread_past_it=0\npread_past_it=0\nplace=1048576\nend=5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4329ea457fbb6089b7e173dac1f6a1da000b68132b6040848c84ab3d96bcea59",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      17,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

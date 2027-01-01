@@ -1,0 +1,46 @@
+{
+  "program": "clonefileshare",
+  "arch": "x86_64",
+  "program_sha256": "f862eedbaf41a908de610a0f00dcf9e2ff331c207db40747f0197e2afd0c7903",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 150,
+  "stdout_sha256": "5eae40f180b3b30cde3a2921e85a1340a17369c7fbd467f1401272f3c5f86bbd",
+  "stdout": "child_opens=Ok(0)\nparent_closes_ebadf=true\nparent_copies=true\nchild_takes_the_flag_away=Ok(0)\nchild_sets_append=true\nchild=exit:0\ncopy_after_it=Ok(0)\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d4f9f97a8f73bcd4239130d2f06a2504fcdfa74f98194755a76a291bf5770e09",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      56,
+      61,
+      72,
+      87,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

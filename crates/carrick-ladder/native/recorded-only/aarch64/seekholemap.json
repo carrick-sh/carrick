@@ -1,0 +1,45 @@
+{
+  "program": "seekholemap",
+  "arch": "aarch64",
+  "program_sha256": "b308291e250455e845e1ce61d6f19edb596866e538476697700cc015b4bc1643",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 565,
+  "stdout_sha256": "f649736841f19f50f13f08317a696f4db2a6c1d0562e581d554d624ded2f266d",
+  "stdout": "first=[\"0 pages and 0\", \"1 pages and 0\"]\nin_the_first=[\"0 pages and 100\", \"1 pages and 0\"]\nsecond=[\"128 pages and 0\", \"1 pages and 0\"]\nmiddle=[\"128 pages and 0\", \"129 pages and 0\"]\nbehind_the_middle=[\"ENXIO\", \"129 pages and 0\"]\nend=[\"ENXIO\", \"ENXIO\"]\nbehind_the_end=[\"ENXIO\", \"ENXIO\"]\nbefore_it=[\"ENXIO\", \"ENXIO\"]\npipe=[\"ESPIPE\", \"ESPIPE\"]\none_byte=[\"0 pages and 0\", \"0 pages and 257\"]\none_byte=[\"0 pages and 0\", \"0 pages and 2049\"]\none_byte=[\"1 pages and 0\", \"0 pages and 0\"]\none_byte=[\"2 pages and 0\", \"0 pages and 0\"]\none_byte=[\"4 pages and 0\", \"0 pages and 0\"]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f7d61c298d919d6292dd14eb23bd96516507b688d69ad64e776c57d532b1e4a8",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      59,
+      62,
+      64,
+      68,
+      73,
+      82,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

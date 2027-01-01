@@ -226,6 +226,9 @@ pub enum Container {
     /// **It finds these trees in memory,** and otherwise what every case finds. Docker mounts them before it begins, and only for this case. They
     /// are empty, and they go with its container. Nobody ever tries it without one: there they would be mounted in the machine.
     WithMounts(&'static [Mounted], &'static str),
+    /// **Its container may have only so many threads and processes together.** Docker sets the limit before it begins, and only for this case. Nobody
+    /// ever tries it without one: there nothing would stop it. So the program has to count for itself too.
+    WithAtMost(Tasks, &'static str),
     /// It isn't ours, and brings its own image. No facts say this: the image does. For now all of these stay in Docker (#5143).
     Official,
 }
@@ -235,9 +238,48 @@ impl Container {
             Container::Never(why)
             | Container::Otherwise(why)
             | Container::WithARootToWrite(why)
-            | Container::WithMounts(_, why) => why,
+            | Container::WithMounts(_, why)
+            | Container::WithAtMost(_, why) => why,
             Container::Official => "it is somebody else's program, in an image of theirs",
         }
+    }
+}
+/// How many threads and processes a container may have together, its first process too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tasks(
+    /// Bare: a count of threads.
+    u32,
+);
+impl Tasks {
+    /// In a fact this is looked at as it's compiled. Docker reads a 0 as "no limit", and GitHub's machines are small.
+    ///
+    /// ```
+    /// use carrick_ladder::facts::Tasks;
+    /// const GOOD: Tasks = Tasks::new(20);
+    /// # assert_eq!(GOOD, GOOD);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::facts::Tasks;
+    /// const NO_LIMIT: Tasks = Tasks::new(0);
+    /// # assert_eq!(NO_LIMIT, NO_LIMIT);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::facts::Tasks;
+    /// const TOO_MANY: Tasks = Tasks::new(101);
+    /// # assert_eq!(TOO_MANY, TOO_MANY);
+    /// ```
+    ///
+    /// Bare: a count of threads.
+    pub const fn new(most: u32) -> Tasks {
+        assert!(
+            most > 0 && most <= 100,
+            "a container may have at least one thread and at most 100"
+        );
+        Tasks(most)
+    }
+    /// What `docker create` gets for it.
+    pub fn option(self) -> String {
+        format!("--pids-limit={}", self.0)
     }
 }
 /// A size in MiB.

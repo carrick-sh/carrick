@@ -1,0 +1,43 @@
+{
+  "program": "oappendroundtrip",
+  "arch": "aarch64",
+  "program_sha256": "1e15c8913921d7051863885a6fe02911367dba1454dbff6dfc44757623dc86eb",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 103,
+  "stdout_sha256": "609c8cc9a7d03cc7e79220120e990c98fc28955ed7000e7da63acb4f0e03a61a",
+  "stdout": "append_reported_before=true\nappend_survives_roundtrip=true\nappended_after_seek_zero=true\nplace_after=8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b18d231dadd0cfbe9f9266397d386b883fe664cd25ab864cfdcbeff1f7807fcb",
+    "noticed": [
+      25,
+      35,
+      56,
+      57,
+      62,
+      63,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

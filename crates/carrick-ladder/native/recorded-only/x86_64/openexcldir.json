@@ -1,0 +1,41 @@
+{
+  "program": "openexcldir",
+  "arch": "x86_64",
+  "program_sha256": "1e469febe201f04cdae80f611685d0239ae5916ab36ed90c8953e7b9d7306c5c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 61,
+  "stdout_sha256": "03154e3016c5be18257f3bc6f67ec6cbf2ab23c9085a6e8dac188997b1f33522",
+  "stdout": "excl_eexist=true\ncreat_eisdir=true\ncreat_to_read_eisdir=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a7aeee86014c32c5a70756b2a8a4f6f8174a88b8568fbe55e3fa305b3a826fd8",
+    "noticed": [
+      1,
+      2,
+      7,
+      9,
+      10,
+      13,
+      83,
+      84,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

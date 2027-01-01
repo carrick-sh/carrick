@@ -1,0 +1,46 @@
+{
+  "program": "mremapsharedshrink",
+  "arch": "x86_64",
+  "program_sha256": "be43ef98888bd6f1066ccd9034f92aad3480630272f7476a074e72a83b6d9125",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 118,
+  "stdout_sha256": "2e1d9871cdaa4568e630722b2aeafb1fb0abb0b9c6424caf51c23ad7b9455609",
+  "stdout": "file_stays=true\nfile_first=0x5a\nfile_second=SIGSEGV\nfile_has=[90]\nanon_stays=true\nanon_first=0x5a\nanon_second=SIGSEGV\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3bb8bb5a154c2fdaa408980d68a4decd9a4f70a374a732540d47ab2cba5e43dd",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      25,
+      57,
+      61,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
