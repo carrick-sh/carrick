@@ -190,11 +190,11 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`socket`:** Streams of IPv4, with both flags. They go from one program of a container to another one, by any address of 127.0.0.0/8. ESOCKTNOSUPPORT for the other types of IPv4, such as datagrams, and EAFNOSUPPORT for every other family, also for IPv6 and Unix sockets. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know. Without the feature `internet` there is no IPv4 either. **No byte goes through a connection yet:** each call that reads from a socket or writes into it is ENOSYS, and counted, and so are `shutdown`, `send`, `recv` and `fstat`. `poll`, `ppoll`, `select` and `pselect6` wait for a socket, and `epoll_ctl` is ENOSYS.
 
-- **`bind`:** An address of 127.0.0.0/8, or 0.0.0.0 for all of them, and a port or 0 for a free one. Who may have a port beside whom is as on Linux, also with `SO_REUSEADDR` *(record: `tcp_binds`)*. `connect` looks at the length of the address before it asks whether the descriptor is a socket, and `bind` does so after that.
+- **`bind`:** An address of 127.0.0.0/8, or 0.0.0.0 for all of them, and a port or 0 for a free one. Who may have a port beside whom is as on Linux, also with `SO_REUSEADDR` *(record: `tcp_binds`)*. `connect` looks at the length of the address once it knows that the descriptor is open (EBADF), and before it asks whether that is a socket (ENOTSOCK). `bind` does so after both.
 
 - **`listen`:** All of it.
 
-- **`accept`, `accept4`:** All of it. An unknown flag comes before the question whether the descriptor is a socket.
+- **`accept`, `accept4`:** All of it. An unknown flag comes after the question whether the descriptor is open (EBADF), and before the one whether it's a socket (ENOTSOCK).
 
 - **`connect`:** To any address of 127.0.0.0/8, and to 0.0.0.0, which means 127.0.0.1. Any other address is ENETUNREACH. `AF_UNSPEC` is EAFNOSUPPORT: see "Different on purpose".
 

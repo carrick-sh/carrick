@@ -273,7 +273,7 @@ Each is a sketch that loom runs in every order, first without the kernel's types
 | `a_listener_begins_again` | a stop and a `listen` of one socket, a connect, an accept, a queue that gets longer, the last close | nobody from before is in the new queue, each client is news, and the port is free after the last one |
 | `a_close_beside_a_sleeper` | a close, a reader that sleeps, bytes from the other end | the reader gets them, and only then the connection ends. If the close is to end the waits, the reader comes back once, and no byte is lost in silence |
 | `who_has_the_port` | two binds, a listen, a close, a connect that still looks | at most one gets it. After the close the next bind gets it, always |
-| `a_watcher_from_before` | `epoll` on a new socket, a connect that is let in, bytes | it hears of each change, or sees it when it looks |
+| `a_watcher_from_before` | `epoll` on a new socket; then a connect that is let in, and bytes, or a `listen`, and whoever comes | it hears of each change, or sees it when it looks |
 
 ## 11. The pieces
 
@@ -304,7 +304,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds`, `tcp_connects` and `tcp_sleepers` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
 
-**N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
+**N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect, or from before the `listen`, that hears nothing.
 
 **N7. Done when** the echo runs with operations only, in the model and with the toy personality, and a cancelled send says how much is in. From the Windows side:
 
