@@ -422,6 +422,33 @@ fn a_listener_that_is_over_listens_no_more() {
         })
     })
 }
+/// A stop and then a close, and its `listen` hasn't come so far yet. So that one closes it, and the port is free.
+#[test]
+fn a_close_after_a_stop_before_the_listen() {
+    let name = "listeners::a_close_after_a_stop_before_the_listen";
+    on(name, 1, |program| {
+        let net = program.network();
+        let face = program.face();
+        let claim = program.claims(&net).expect("there is memory");
+        let by = By {
+            bytes: &program.tallies[1],
+            itself: &program.purses[1],
+        };
+        let server = LISTENERS.new_one(program.at, &face, most(1), by);
+        let server = server.expect("there is memory");
+        assert!(server.stops(program.at).is_none(), "it has no claim yet");
+        server.ends_waits(program.at);
+        let began = server.listens(program.at, (claim, Lets::EVERYTHING));
+        assert!(
+            matches!(began, Ok(Began::Closed)),
+            "somebody has closed it, and it only stops"
+        );
+        // It panics if somebody has the port.
+        let claim = program.claims(&net).expect("there is memory");
+        drop(claim.closes(program.at));
+        program.lets_all_go((server, face, net))
+    })
+}
 /// With no memory at the first place, then at the second, and so on.
 fn loop_until<T>(
     program: &mut Program,

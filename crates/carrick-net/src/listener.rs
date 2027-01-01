@@ -138,8 +138,8 @@ impl<S: Sys> Ready<S> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Is {
-    /// Its `listen` may still come to nothing. Clients come from the moment that it has the port, but nobody waits here for one: in the middle of a `listen`
-    /// the face would wake them again and again.
+    /// Its `listen` may still come to nothing, and nobody has come. So an accept may say that it doesn't listen. The first client ends this: it has found
+    /// the listener in the table, so this one listens, whether its `listen` has returned or not.
     NotYet,
     Open,
     Over,
@@ -343,6 +343,10 @@ impl<S: Sys> Listener<S> {
                 who,
                 _share: share,
             };
+            // In this hold, because whoever hears of the client may accept at once.
+            if !wrong!(OnlyTheListenOpensTheQueue) {
+                it.is = Is::Open
+            }
             let nr = it.next;
             it.next = Nr(nr.0.wrapping_add(1));
             let to = if has_room {
@@ -424,6 +428,9 @@ impl<S: Sys> Holds<S> {
             Holds::NotYet if wrong!(NobodyHearsOfAnEarlyEnd) => Holds::NotYet,
             Holds::NotYet => Holds::EndsFirst(how),
             // A close takes the port too.
+            Holds::EndsFirst(How::Stops) if wrong!(AStopHidesALaterClose) => {
+                Holds::EndsFirst(How::Stops)
+            }
             Holds::EndsFirst(How::Stops) => Holds::EndsFirst(how),
             Holds::EndsFirst(How::Closes) => Holds::EndsFirst(How::Closes),
             Holds::Claim(_) | Holds::Gone => Holds::Gone,
@@ -559,6 +566,7 @@ impl<S: Sys> Listening<S> {
             }
             return Err((CantListen::Taken, claim));
         }
+        // Nobody may have come yet. A client does the same.
         self.its.queue.with(at, |it, _| {
             it.is = Is::Open;
             if wrong!(AListenerIsFoundTooEarly) {
@@ -568,6 +576,16 @@ impl<S: Sys> Listening<S> {
         let ended = self.claim.with(at, |its, _| its.comes(claim));
         Ok(match ended {
             None => Began::Listens,
+            #[cfg(carrick_planted)]
+            Some((How::Stops, mut claim))
+                if wrong!(AnEarlyStopForgetsWhoComesNow)
+                    && self.its.queue.with(at, |it, _| it.queue.first().is_none()) =>
+            {
+                drop(claim.stops(at));
+                let says = self.its.queue.with(at, |it, _| it.says());
+                face.hears_of_a_stop(&mut at.lend(), says);
+                Began::Stopped(claim)
+            }
             Some((How::Stops, claim)) => Began::Stopped(self.stops_with(at, claim)),
             Some((How::Closes, claim)) => {
                 self.closes_with(&mut at.lend(), claim);
@@ -689,6 +707,10 @@ impl<S: Sys> Listening<S> {
             it.is = Is::Over;
             if !wrong!(TheEndIsNoNews) {
                 it.counts.came.once_more()
+            }
+            if wrong!(TheEndOfAQueueIsNoChange) {
+                let (somebody, counts) = (There::Nothing, it.counts);
+                return QueueSays { somebody, counts };
             }
             it.says()
         });
