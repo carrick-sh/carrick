@@ -85,6 +85,11 @@ carrick_wire::mistakes! {
     AFolderEndsInsideAnother => ["carrick-files trees::many::a_tree_ends_in_parts" says "how many folders go in one part"];
     /// No hash comes before the bytes of a name. So a look-up in a large folder compares twenty long names, or more.
     NamesAreOrderedByTheirBytes => ["carrick-ladder no_change_of_a_name_is_a_long_hold" says "too many steps in one hold: a folder"];
+    /// A long name takes as many steps as a short one. So the longest hold is longer than the count says.
+    ACompareCountsNoSteps => [
+        "carrick-ladder no_change_of_a_name_is_a_long_hold" says "a long name counts as long as it takes",
+        "carrick-ladder no_change_of_a_name_with_letters_is_a_long_hold" says "a long name counts as long as it takes",
+    ];
     /// A name from one tree goes into a folder of another, which has never heard of that file.
     AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
     /// Whoever moves a folder is killed in the middle of a long climb, and goes on to the top.

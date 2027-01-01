@@ -82,8 +82,7 @@ fn holds_are_short(same: SameNames) {
                 times: NewTimes::default(),
             };
             let root = TREES.grow(at, new).expect("there is memory");
-            let makes = |at: &mut At<'_, Top>, folder: &Node<Fake>, name: u32| {
-                let name = long(name);
+            let makes_called = |at: &mut At<'_, Top>, folder: &Node<Fake>, name: &str| {
                 let new = New {
                     name: Name::new(name.as_bytes()).expect("a name"),
                     kind: NewKind::Folder,
@@ -97,6 +96,26 @@ fn holds_are_short(same: SameNames) {
                     Err(why) => panic!("{name}: {why:?}"),
                 }
             };
+            let makes =
+                |at: &mut At<'_, Top>, folder: &Node<Fake>, n| makes_called(at, folder, &long(n));
+            // Each of these is alone in its folder, so nothing but its length makes a difference.
+            let [one, all] = ["1", &long(1)].map(|name| {
+                let folder = makes_called(at, &root, &format!("for {}", name.len()));
+                makes_called(at, &folder, name);
+                let name = Name::new(name.as_bytes()).expect("a name");
+                let (found, steps) =
+                    Fake::longest_hold(|| folder.lookup(at, by, name, until).expect("it's there"));
+                assert!(found.is_some(), "it's there");
+                steps
+            });
+            let more = match same {
+                SameNames::Bytes => 255_u64.div_ceil(8) - 1,
+                SameNames::Letters(_) => 255 - 1,
+            };
+            assert!(
+                all >= one + more,
+                "a long name counts as long as it takes: {all}, and a short one {one}"
+            );
             let [from, to] = [0, 1].map(|name| makes(at, &root, name));
             for n in 0..MANY {
                 makes(at, &from, n);

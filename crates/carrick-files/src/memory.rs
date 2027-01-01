@@ -45,6 +45,12 @@ pub struct Letter {
     /// Bare: how many bytes of the name it takes. At least one is taken, whatever this says.
     pub long: usize,
 }
+/// A piece of a name has been compared.
+fn counts<S: Sys>() {
+    if !wrong!(ACompareCountsNoSteps) {
+        S::step()
+    }
+}
 /// One letter after the other.
 struct Letters<'a> {
     rest: &'a [u8],
@@ -81,11 +87,11 @@ impl SameNames {
         match self {
             SameNames::Letters(of) if !wrong!(ALookSeesHowANameIsWritten) => {
                 let [one, other] = [one, other].map(|rest| Letters { rest, of });
-                one.inspect(|_| S::step()).cmp(other)
+                one.inspect(|_| counts::<S>()).cmp(other)
             }
             SameNames::Bytes | SameNames::Letters(_) => {
                 let both = one.len().min(other.len());
-                (0..both.div_ceil(8)).for_each(|_| S::step());
+                (0..both.div_ceil(8)).for_each(|_| counts::<S>());
                 one.cmp(other)
             }
         }
