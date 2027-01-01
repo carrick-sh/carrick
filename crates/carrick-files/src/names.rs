@@ -206,8 +206,8 @@ impl<S: Sys> File<S> {
     /// Whether a program has a part of it mapped.
     fn mapped(&self) -> Mapped {
         match self.data.as_ref().map(|data| data.is_mapped()) {
-            Some(Maps::Somebody) => Mapped::Yes,
-            Some(Maps::Nobody) | None => Mapped::No,
+            Some(Maps::Somebody) if !wrong!(ALookSeesNoMapping) => Mapped::Yes,
+            Some(Maps::Somebody | Maps::Nobody) | None => Mapped::No,
         }
     }
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {

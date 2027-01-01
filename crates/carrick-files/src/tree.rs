@@ -293,6 +293,8 @@ pub struct NewTimes {
     pub written: Option<WallTime>,
     pub changed: Option<WallTime>,
 }
+/// Says the [`NewTimes`] of a file whose bytes change. It's asked once, in the file's turn: whoever gets that later never brings an older time.
+pub type SaysTimes<'a> = dyn Fn() -> NewTimes + 'a;
 /// [`NewTimes`] of the folders, and of what is in them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stamps {
@@ -406,15 +408,15 @@ pub enum WriteAt {
     End,
 }
 /// Where bytes go, and what goes with them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriteTo {
+#[derive(Clone, Copy)]
+pub struct WriteTo<'a> {
     pub at: WriteAt,
     /// How long the file may get by this: no byte goes behind it. Only the tree knows where the end is by then. If not one byte has room before it,
     /// that's [`ChangeEnd::TooLarge`].
     ///
     /// Bare: a file's length in bytes.
     pub most: u64,
-    pub times: NewTimes,
+    pub times: &'a SaysTimes<'a>,
 }
 /// What is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -889,7 +891,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        _to: WriteTo,
+        _to: WriteTo<'_>,
         _from: &mut dyn Gives<S>,
         _until: Until,
     ) -> Result<Written, WriteEnd> {
@@ -906,7 +908,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        (_len, _times): (u64, NewTimes),
+        (_len, _times): (u64, &SaysTimes<'_>),
         _until: Until,
         _look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {

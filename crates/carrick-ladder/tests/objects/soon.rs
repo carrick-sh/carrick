@@ -85,6 +85,23 @@ fn a_file_that_is_read_twice_is_wanted_once() {
     )
 }
 
+/// Somebody reads a small file into much room. The host brings its stretch, and none of the large file behind it.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_read_wants_no_more_than_the_file() {
+    alone_with_files("objects::soon::a_read_wants_no_more_than_the_file", |cx| {
+        FakeCpu::hears_wishes();
+        let files = Files::new(&[('a', text('a', PAGE)), ('b', text('b', LONG))]);
+        let file = files.node(cx, 'a');
+        let mut much = vec![0; 2 * STRETCH];
+        let got = file.look_at(&mut cx.at, &cx.me, 0, &mut much, Until::default());
+        assert_eq!(got.expect("it isn't damaged"), PAGE);
+        assert_eq!(wishes(), [0], "only the file's own");
+        file.wanted_soon(&mut cx.at, PAGE as u64, STRETCH);
+        assert_eq!(wishes(), NONE, "nothing is behind its end")
+    })
+}
+
 /// A program uses its files where they are mapped. The first fault in a stretch names it. After that a fork, another space and a
 /// write find that somebody has, and what isn't an image's page is nobody's business.
 #[test]

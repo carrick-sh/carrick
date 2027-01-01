@@ -5,15 +5,29 @@ use super::{
     memory::{NO_LIMIT, grows_for},
     range,
 };
-use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Refused, Seen,
-    SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, ChangeEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Refused,
+    SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd, WriteTo, Written,
 };
-use carrick_ladder::{fake_cpu::Fake, toy::map_pages};
-use carrick_mem::{AccessError, Maps, Piece, Ref, Space, Tally, Transfer};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::{Fake, FakeCpu, Setup},
+    one_each::own_errands,
+    toy::map_pages,
+};
+use carrick_mem::{
+    AccessError, Maps, Mark, NewMapping, PageNr, Piece, Ref, Source, Space, Sys, Tally, Transfer,
+};
 use carrick_sync::{At, Current, PagesL, SizeL, Top, TreeL, Until};
 use carrick_wire::Racy;
+use std::{
+    sync::{
+        Barrier, Mutex,
+        atomic::{AtomicI64, Ordering::SeqCst},
+    },
+    thread,
+};
 
 const START: u64 = 1 << 21;
 /// A program's memory, from which bytes come.
@@ -40,6 +54,15 @@ impl Program {
         cx: &mut Cx<'_, '_, '_>,
         file: &Node,
         (to, times): (WriteAt, NewTimes),
+        bytes: &[u8],
+    ) -> Result<Written, WriteEnd> {
+        self.writes_at(cx, file, (to, &|| times), bytes)
+    }
+    fn writes_at(
+        &self,
+        cx: &mut Cx<'_, '_, '_>,
+        file: &Node,
+        (to, times): (WriteAt, &SaysTimes<'_>),
         bytes: &[u8],
     ) -> Result<Written, WriteEnd> {
         assert!(bytes.len() <= self.pages.0 * PAGE, "the test's own");
@@ -89,7 +112,8 @@ impl Cx<'_, '_, '_> {
             saw = Some(seen);
             says
         };
-        let end = file.cut(self.at, by, to, Until::default(), look);
+        let (to, times) = to;
+        let end = file.cut(self.at, by, (to, &|| times), Until::default(), look);
         match end {
             Ok(()) => (saw, true),
             Err(ChangeEnd::Refused(Refused)) => (saw, false),
@@ -229,7 +253,7 @@ fn times_come_before_the_first_byte() {
         let long = WriteTo {
             at: WriteAt::End,
             most: u64::MAX,
-            times: written(7),
+            times: &|| written(7),
         };
         let mut looks = Looks {
             file: &file,
@@ -247,7 +271,7 @@ fn times_come_before_the_first_byte() {
         program.writes(cx, &file, end, b"").expect("nothing to do");
         let mut from = Transfer::new(&program.space, range(START + PAGE as u64, 5));
         let to = WriteTo {
-            times: written(9),
+            times: &|| written(9),
             ..long
         };
         assert_eq!(cx.when_written(&file), WallTime(7), "nothing was to write");
@@ -280,6 +304,157 @@ fn times_come_before_the_first_byte() {
             WallTime(12),
             "a read writes nothing"
         )
+    })
+}
+
+/// Two change one file, and one of them has its turn. The other one waits and comes later. So it brings a later time, whoever has asked first. That
+/// goes for a write as for a cut.
+#[test]
+fn whoever_is_later_brings_a_later_time() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Later {
+        Writes,
+        Cuts,
+    }
+    /// The clock on the wall. It goes on as soon as somebody waits for the turn.
+    static NOW: AtomicI64 = AtomicI64::new(0);
+    static FILE: Mutex<Option<Node>> = Mutex::new(None);
+    /// One CPU is in its turn, and the other one has done what it was to.
+    static STEPS: Barrier = Barrier::new(2);
+    fn now() -> NewTimes {
+        written(NOW.load(SeqCst))
+    }
+    /// Gives its bytes as soon as the other CPU sleeps.
+    struct Waits(usize);
+    impl Gives<Fake> for Waits {
+        fn left(&self) -> usize {
+            self.0
+        }
+        fn gives(
+            &mut self,
+            _: &mut At<'_, SizeL>,
+            _: &Current<'_, Fake>,
+            to: &Racy<'_>,
+        ) -> Result<(), AccessError> {
+            STEPS.wait();
+            while !FakeCpu::sleeps_on(CpuId(1)) {
+                thread::yield_now()
+            }
+            NOW.fetch_add(1, SeqCst);
+            to.copy_from(&vec![1; to.len()]);
+            self.0 -= to.len();
+            Ok(())
+        }
+    }
+    const NAME: &str = "bytes::whoever_is_later_brings_a_later_time";
+    alone(NAME, || {
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |cpu, at, me| {
+            let cx = &mut Cx { at, me };
+            for later in [Later::Writes, Later::Cuts] {
+                if cpu.0 == 0 {
+                    let root = cx.tree();
+                    let file = cx.file(&root, "file");
+                    *FILE.lock().expect("nobody panics with it") = Some(file.clone());
+                    let first = NOW.load(SeqCst);
+                    let to = WriteTo {
+                        at: WriteAt::End,
+                        most: u64::MAX,
+                        times: &now,
+                    };
+                    let by = &Asker::nobody(cx.me);
+                    let done = file.write(cx.at, by, to, &mut Waits(5), Until::default());
+                    assert_eq!(done.expect("there is room").count, 5);
+                    STEPS.wait();
+                    let last = WallTime(first + 1);
+                    assert_eq!(
+                        cx.when_written(&file),
+                        last,
+                        "the time of whoever came last"
+                    );
+                    drop((file, root));
+                    cx.settles()
+                } else {
+                    STEPS.wait();
+                    let file = FILE.lock().expect("nobody panics with it").take();
+                    let file = file.expect("the other one has made it");
+                    match later {
+                        Later::Writes => {
+                            let program = Program::new(cx, Pages(1));
+                            program
+                                .writes_at(cx, &file, (WriteAt::End, &now), b"x")
+                                .expect("there is room");
+                        }
+                        Later::Cuts => {
+                            let by = &Asker::nobody(cx.me);
+                            let look = &mut |_: &mut At<'_, PagesL>, _| Ok(());
+                            let cut = file.cut(cx.at, by, (1, &now), Until::default(), look);
+                            cut.expect("nobody refuses");
+                        }
+                    }
+                    drop(file);
+                    cx.settles();
+                    STEPS.wait();
+                }
+            }
+        });
+    })
+}
+
+/// Whoever wants to change a file, or a name of it, hears whether a program has it mapped.
+#[test]
+fn a_look_says_whether_it_is_mapped() {
+    in_the_kernel("bytes::a_look_says_whether_it_is_mapped", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        cx.cuts(&file, PAGE as u64, NewTimes::default());
+        let object = {
+            let by = &Asker::nobody(cx.me);
+            file.object(cx.at, by, MayWrite::Yes, Until::default())
+        };
+        let what = carrick_mem::Mapped::Shared(Source {
+            object: object.expect("a file can be mapped"),
+            first: PageNr(0),
+            most: Rights {
+                write: true,
+                execute: false,
+            },
+        });
+        let (rights, mark) = (None, Mark::default());
+        let new = NewMapping { rights, mark, what };
+        let all = VaRange {
+            start: UserVa::new(START).expect("an address of a program"),
+            pages: Pages(1),
+        };
+        let space = Space::<Fake>::new(cx.at).expect("there is memory");
+        let (at, me) = (&mut *cx.at, cx.me);
+        let mapped = space.change(at, me, |list, at| list.map(at, me, all, new));
+        mapped.expect("there is memory");
+        let sees = |cx: &mut Cx<'_, '_, '_>, want| {
+            let mut saw = None;
+            let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                saw = seen.node.map(|node| node.mapped);
+                Err(Refused)
+            };
+            let by = &Asker::nobody(cx.me);
+            let name = carrick_files::Name::new(b"file").expect("a name");
+            let what = (Some(name), Stamps::default());
+            let no = root.remove(cx.at, by, what, Until::default(), looks);
+            assert!(matches!(no, Err(ChangeEnd::Refused(_))), "{no:?}");
+            assert_eq!(saw, Some(want), "what a look sees");
+            let no = (PAGE as u64, NewTimes::default());
+            let (saw, _) = cx.cuts_if(&file, no, Err(Refused));
+            let saw = saw.map(|seen| seen.mapped);
+            assert_eq!(saw, Some(want), "what a look at a cut sees")
+        };
+        sees(cx, Mapped::Yes);
+        drop(space);
+        cx.settles();
+        sees(cx, Mapped::No)
     })
 }
 
@@ -357,6 +532,81 @@ fn what_cant_be_written() {
         let end = program.writes(cx, &file, end, b"x");
         let long = matches!(end, Err(WriteEnd::Change(ChangeEnd::TooLarge)));
         assert!(long, "behind the last place: {end:?}");
+        // Whoever writes may say how long the file gets by it.
+        let mut from = Transfer::new(&program.space, range(START, 5));
+        let to = WriteTo {
+            at: WriteAt::End,
+            most: 3,
+            times: &NewTimes::default,
+        };
+        let empty = cx.attr(&file).expect("it's there").size;
+        assert_eq!(empty, 0);
+        let by = &Asker::nobody(cx.me);
+        let some = file.write(cx.at, by, to, &mut from, Until::default());
+        let some = some.expect("three have room");
+        assert_eq!(
+            (some.count, some.end),
+            (3, 3),
+            "up to the end that it may have"
+        );
+        cx.cuts(&file, 0, NewTimes::default());
         assert_eq!(cx.attr(&file).expect("it's there").size, 0)
+    })
+}
+
+/// Somebody asks for a limit that ends inside of a page, and the tree has all of that page.
+#[test]
+fn a_limit_ends_with_a_page() {
+    in_the_kernel("bytes::a_limit_ends_with_a_page", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        for (bytes, pages) in [(1, 1), (PAGE, 1), (PAGE + 1, 2)] {
+            let limits = Limits {
+                bytes: Some(bytes as u64),
+                ..NO_LIMIT
+            };
+            let root = grows_for(cx, by.clone(), limits).expect("there is memory");
+            let free = cx.space(&root).free;
+            assert_eq!(
+                free,
+                (pages * PAGE) as u64,
+                "{bytes} bytes, more than one page or not"
+            )
+        }
+    })
+}
+
+/// What a tree says is free is no more than what the files of all trees may still have, and no more than what the machine has.
+#[test]
+fn what_others_have_isnt_free() {
+    in_the_kernel("bytes::what_others_have_isnt_free", |cx| {
+        const FEW: usize = 20;
+        // A small one, so that the machine has more left than files may have.
+        let program = Program::new(cx, Pages(128));
+        let root = cx.tree();
+        let other = cx.tree();
+        let file = cx.file(&other, "file");
+        let some = vec![1; program.pages.0 * PAGE];
+        while program.writes(cx, &file, END, &some).is_ok() {}
+        cx.settles();
+        let free = cx.space(&root).free;
+        assert!(
+            free < PAGE as u64,
+            "the other tree has all that files may have, and {free} are free"
+        );
+        drop(file);
+        cx.removes(&other, Some("file")).expect("it's there");
+        cx.settles();
+        let frames = &Fake::memory().frames;
+        let mut all = Vec::new();
+        while frames.free(&mut cx.at.lend()) > Pages(FEW) {
+            all.push(frames.take(cx.at).expect("it's free"))
+        }
+        let free = cx.space(&root).free;
+        let few = (FEW * PAGE) as u64;
+        assert!(
+            free <= few,
+            "nobody has more than a few pages, and {free} are free"
+        );
+        drop(all)
     })
 }
