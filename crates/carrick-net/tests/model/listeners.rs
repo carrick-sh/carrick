@@ -336,7 +336,8 @@ pub type Net<S> = Network<Ref<Listener<S>>, S>;
 pub enum Close {
     /// Nothing. The listener goes on until the last of them has gone, as on Linux.
     LetsThemWait,
-    /// Their waits end, and so does the listener, as on Windows.
+    /// Their waits end, and so does the listener, as on Windows. Only the close of the last handle says this: as long as there is another one, an accept goes
+    /// on *(Windows Server 2025, for a receive)*.
     EndsTheWaits,
 }
 /// Who still has the listener: each handle, and each call that is in it.
