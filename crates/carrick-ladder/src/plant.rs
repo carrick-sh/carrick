@@ -2051,7 +2051,8 @@ pub fn load_manifests(
         return Err("no prebuilt manifest paths given".to_owned());
     }
     let mut present_extras = BTreeSet::new();
-    let mut seen_bins = BTreeSet::new();
+    let mut seen_packages = BTreeSet::new();
+    let mut seen_exes = BTreeSet::new();
     let mut binaries = Vec::new();
     for manifest_path in manifest_paths {
         let text = std::fs::read_to_string(manifest_path)
@@ -2077,13 +2078,21 @@ pub fn load_manifests(
                 }
             }
         }
+        let mut this_manifest_packages = BTreeSet::new();
         for entry in manifest.binaries {
-            if !seen_bins.insert((entry.package.clone(), entry.target.clone())) {
+            if seen_packages.contains(&entry.package) {
                 return Err(format!(
-                    "prebuilt binary ({}, {}) appears in more than one manifest",
-                    entry.package, entry.target
+                    "prebuilt package {} appears in more than one manifest",
+                    entry.package
                 ));
             }
+            if !seen_exes.insert(entry.exe.clone()) {
+                return Err(format!(
+                    "prebuilt binary ({}, {}, {}) appears in more than one manifest",
+                    entry.package, entry.target, entry.exe
+                ));
+            }
+            this_manifest_packages.insert(entry.package.clone());
             let exe = root.join(&entry.exe);
             let got = sha256_file(&exe)?;
             if got != entry.sha256 && !wrong!(WrongDigestIgnored) {
@@ -2102,6 +2111,7 @@ pub fn load_manifests(
                 uses_vm: entry.uses_vm,
             });
         }
+        seen_packages.extend(this_manifest_packages);
     }
     if !wrong!(MissingRequiredKernelIgnored) {
         for needed in required_extras {
@@ -2496,10 +2506,14 @@ mod tests {
         let extra = root.join("extra-bin");
         let core_exe = root.join("core-bin");
         let ladder_exe = root.join("ladder-bin");
+        let ladder_same_name_bin = root.join("rebalance-bin");
+        let ladder_same_name_test = root.join("rebalance-test");
         let manifest_toml = root.join("Cargo.toml");
         std::fs::write(&extra, b"runner").expect("write extra");
         std::fs::write(&core_exe, b"core-exe").expect("write core exe");
         std::fs::write(&ladder_exe, b"ladder-exe").expect("write ladder exe");
+        std::fs::write(&ladder_same_name_bin, b"rebalance-bin").expect("write bin");
+        std::fs::write(&ladder_same_name_test, b"rebalance-test").expect("write test");
         std::fs::write(&manifest_toml, b"[package]").expect("write toml");
 
         let core_bin = TestBinary {
@@ -2516,8 +2530,29 @@ mod tests {
             target: "plant".to_owned(),
             exe: ladder_exe,
             manifest_dir: root.to_path_buf(),
-            manifest_path: manifest_toml,
+            manifest_path: manifest_toml.clone(),
             tests: BTreeSet::from(["t_ladder".to_owned()]),
+            uses_vm: false,
+        };
+        // A single crate can have both a `bin` target and an integration `test` target with the
+        // same name (e.g. `src/bin/rebalance.rs` and `tests/rebalance.rs`): distinct executables
+        // in the same manifest must load cleanly.
+        let same_name_bin = TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "rebalance".to_owned(),
+            exe: ladder_same_name_bin,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml.clone(),
+            tests: BTreeSet::new(),
+            uses_vm: false,
+        };
+        let same_name_test = TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "rebalance".to_owned(),
+            exe: ladder_same_name_test,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml.clone(),
+            tests: BTreeSet::from(["t_rebalance".to_owned()]),
             uses_vm: false,
         };
         let commit = "0123456789abcdef0123456789abcdef01234567";
@@ -2532,21 +2567,47 @@ mod tests {
             None,
         )
         .expect("save core manifest");
-        save_manifest(&root, commit, &[], &[ladder_bin], &m_ladder, None)
-            .expect("save ladder manifest");
+        save_manifest(
+            &root,
+            commit,
+            &[],
+            &[ladder_bin, same_name_bin, same_name_test],
+            &m_ladder,
+            None,
+        )
+        .expect("save ladder manifest");
 
         let req = vec!["extra-bin".to_owned()];
         let loaded = load_manifests(&root, commit, &[m_core.clone(), m_ladder.clone()], &req)
-            .expect("two manifests load together");
-        assert_eq!(loaded.len(), 2);
+            .expect("two manifests with same-name bin+test in one manifest load together");
+        assert_eq!(loaded.len(), 4);
 
         let missing_extra = load_manifests(&root, commit, std::slice::from_ref(&m_ladder), &req)
             .expect_err("ladder manifest alone lacks required extra");
         assert!(missing_extra.contains("extra-bin"), "{missing_extra}");
 
         let dup = load_manifests(&root, commit, &[m_core.clone(), m_core.clone()], &req)
-            .expect_err("duplicate binary across manifests must be refused");
+            .expect_err("duplicate package across manifests must be refused");
         assert!(dup.contains("more than one manifest"), "{dup}");
+
+        // A second manifest with another target from the same package must also be refused.
+        let other_core_exe = root.join("other-core-bin");
+        std::fs::write(&other_core_exe, b"other-core-exe").expect("write other core");
+        let other_core_bin = TestBinary {
+            package: "carrick-kernel".to_owned(),
+            target: "other".to_owned(),
+            exe: other_core_exe,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml,
+            tests: BTreeSet::from(["t_other".to_owned()]),
+            uses_vm: false,
+        };
+        let m_split_pkg = root.join("manifest-split-pkg.json");
+        save_manifest(&root, commit, &[], &[other_core_bin], &m_split_pkg, None)
+            .expect("save split-pkg manifest");
+        let split_err = load_manifests(&root, commit, &[m_core.clone(), m_split_pkg], &req)
+            .expect_err("same package in two manifests must be refused");
+        assert!(split_err.contains("more than one manifest"), "{split_err}");
 
         let m_wrong = root.join("manifest-wrong.json");
         save_manifest(&root, "deadbeef", &[], &[core_bin], &m_wrong, None)
@@ -2554,5 +2615,46 @@ mod tests {
         let wrong_commit = load_manifests(&root, commit, &[m_core, m_wrong], &req)
             .expect_err("mismatched commit in second manifest must be refused");
         assert!(wrong_commit.contains("deadbeef"), "{wrong_commit}");
+    }
+
+    #[test]
+    fn every_workspace_package_and_binary_lands_in_exactly_one_prebuilt_half() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let out = Command::new(cargo)
+            .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+            .current_dir(&root)
+            .output()
+            .expect("cargo metadata");
+        assert!(out.status.success(), "cargo metadata failed");
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse cargo metadata");
+        let packages = json["packages"].as_array().expect("packages array");
+        assert!(!packages.is_empty());
+        let mut core_targets = 0usize;
+        let mut ladder_targets = 0usize;
+        for pkg in packages {
+            let name = pkg["name"].as_str().expect("package name");
+            let in_core = PrebuiltScope::Core.includes_package(name);
+            let in_ladder = PrebuiltScope::Ladder.includes_package(name);
+            assert!(
+                in_core ^ in_ladder,
+                "workspace package `{name}` must be in exactly one of core or ladder"
+            );
+            let targets = pkg["targets"].as_array().expect("targets array");
+            for t in targets {
+                let tname = t["name"].as_str().expect("target name");
+                assert!(
+                    in_core ^ in_ladder,
+                    "target ({name}, {tname}) must be in exactly one half"
+                );
+                if in_core {
+                    core_targets += 1;
+                } else {
+                    ladder_targets += 1;
+                }
+            }
+        }
+        assert!(core_targets > 0 && ladder_targets > 0);
     }
 }
