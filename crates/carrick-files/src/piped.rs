@@ -8,12 +8,11 @@
 //!
 //! What a call answers, and where a file's position is afterwards, is its personality's. The position goes on by as much as the pipe has taken or given.
 use crate::{
-    Asker, CopyEnd, FileEnd, Gives, Node, Part, ReadEnd, Source, WriteEnd, WriteTo, Writes,
-    node::APage,
+    Asker, CopyEnd, Gives, Node, Part, ReadEnd, Source, WriteEnd, WriteTo, Writes, node::APage,
 };
 use carrick_arch::PAGE;
 use carrick_kernel::half::Stops;
-use carrick_kernel::pipe::{End, Lent, Others, Reader, There, Untold, Writer};
+use carrick_kernel::pipe::{End, Hand, Lent, Others, Reader, There, Untold, Writer};
 use carrick_mem::{AccessError, Sys, TakeError};
 use carrick_sync::{At, Current, Ended, SizeL, StreamL, Top, Until};
 use carrick_wire::{Racy, wrong};
@@ -142,31 +141,28 @@ impl From<NoPage> for PipedEnd {
 }
 /// Bare: `done` counts bytes that the pipe has taken.
 fn fills<S: Sys>(
-    Part {
-        file,
-        at: mut place,
-        len,
-    }: Part<'_, S>,
+    from: Part<'_, S>,
     at: &mut At<'_, Top>,
     by: &Asker<'_, S>,
     (to, until): (&Writer<S>, Option<Until>),
     done: &mut usize,
 ) -> Result<(), PipedEnd> {
-    let source = |why: FileEnd| PipedEnd::File(CopyEnd::Source(why));
     let waits_for_the_file = until.unwrap_or_default();
-    let size = file
-        .size_to_copy(at, by, waits_for_the_file)
-        .map_err(source)?;
-    let (mut left, mut hand) = (len.min(IN_ONE_CALL), to.hand());
-    if place < size {
-        file.wanted_soon(at, place, left)
+    let size = from.file.size_to_copy(at, by, waits_for_the_file);
+    let size = size.map_err(|why| PipedEnd::File(CopyEnd::Source(why)))?;
+    let mut left = Part {
+        len: from.len.min(IN_ONE_CALL),
+        ..from
+    };
+    if left.at < size {
+        left.file.wanted_soon(at, left.at, left.len)
     }
+    let mut hand = to.hand();
     loop {
         // Once something has gone in, it waits for nobody.
         let until = until.filter(|_| *done == 0);
-        let taken = to
-            .takes(at, by.me, &mut hand, until)
-            .map_err(PipedEnd::Pipe)?;
+        let taken = to.takes(at, by.me, &mut hand, until);
+        let taken = taken.map_err(PipedEnd::Pipe)?;
         if !wrong!(WhatWasReadCounts) {
             *done = done.saturating_add(taken.bytes)
         }
@@ -174,37 +170,50 @@ fn fills<S: Sys>(
             continue;
         }
         for _ in 0..taken.room.0.min(hand.room().0) {
-            // A page here is a part of one page there, so that what follows begins with one.
-            let within = usize::try_from(place % PAGE as u64).unwrap_or_default();
-            let len = left.min(PAGE.saturating_sub(within));
-            if len == 0 {
-                break;
-            }
-            let filled = hand.fills(at, len, |at, to| {
-                let mut page = APage { to, done: 0 };
-                let read = file.read_in_a_turn(at, by.me, place, &mut page, waits_for_the_file);
-                read.map(|_| page.done).map_err(NoPage::File)
-            });
-            let filled = match filled {
-                Ok(filled) => filled,
+            match fills_a_page(&mut left, at, by, &mut hand, waits_for_the_file) {
+                Ok(0) => break,
+                Ok(filled) => {
+                    if wrong!(WhatWasReadCounts) {
+                        *done = done.saturating_add(filled)
+                    }
+                }
                 // What is in hand goes first. Then it finds the same again.
                 Err(_) if !hand.is_empty() => break,
                 Err(why) if *done == 0 => return Err(why.into()),
                 Err(_) => return Ok(()),
-            };
-            place = place.saturating_add(filled as u64);
-            left = left.saturating_sub(filled);
-            if wrong!(WhatWasReadCounts) {
-                *done = done.saturating_add(filled)
-            }
-            if filled < len {
-                break;
             }
         }
         if hand.is_empty() {
             return Ok(());
         }
     }
+}
+/// One more page in hand, with the next bytes of `left`. None, if there are no more.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn fills_a_page<S: Sys>(
+    left: &mut Part<'_, S>,
+    at: &mut At<'_, Top>,
+    by: &Asker<'_, S>,
+    hand: &mut Hand<S>,
+    until: Until,
+) -> Result<usize, NoPage> {
+    // A page here is a part of one page there, so that what follows begins with one.
+    let within = left.at.checked_rem(PAGE as u64).unwrap_or_default();
+    let within = usize::try_from(within).unwrap_or_default();
+    let len = left.len.min(PAGE.saturating_sub(within));
+    if len == 0 {
+        return Ok(0);
+    }
+    let filled = hand.fills(at, len, |at, to| {
+        let mut page = APage { to, done: 0 };
+        let read = (left.file).read_in_a_turn(at, by.me, left.at, &mut page, until);
+        read.map(|_| page.done).map_err(NoPage::File)
+    })?;
+    left.at = left.at.saturating_add(filled as u64);
+    left.len = left.len.saturating_sub(filled);
+    Ok(filled)
 }
 
 /// A pipe's bytes, for a write to a file.

@@ -92,7 +92,7 @@ impl Cx<'_, '_, '_> {
         assert_eq!(done.expect("there is room").count, text.len())
     }
     /// From a place in the file.
-    fn into_the_pipe(
+    fn fills_the_pipe(
         &mut self,
         (file, at): (&Node, u64),
         len: usize,
@@ -170,16 +170,16 @@ fn a_file_goes_into_a_pipe() {
         cx.fills(&file, &text);
         let pipe = cx.pipe(16);
         // It may wait, and doesn't, because something has gone in.
-        went(&cx.into_the_pipe((&file, 0), LONG, &pipe, WAITS), FULL);
+        went(&cx.fills_the_pipe((&file, 0), LONG, &pipe, WAITS), FULL);
         assert_eq!(pipe.by.held(), Pages(16), "the pipe's pages");
-        has_to_wait(&cx.into_the_pipe((&file, 0), 1, &pipe, MUSTNT));
-        has_to_wait(&cx.into_the_pipe((&file, LONG as u64), 1, &pipe, MUSTNT));
+        has_to_wait(&cx.fills_the_pipe((&file, 0), 1, &pipe, MUSTNT));
+        has_to_wait(&cx.fills_the_pipe((&file, LONG as u64), 1, &pipe, MUSTNT));
         assert!(cx.reads(&pipe, LONG) == text[..FULL], "what is in the pipe");
 
         // Each page of it is a part of one of the file's.
         let first = PAGE - 100;
         let most = FULL - 100;
-        went(&cx.into_the_pipe((&file, 100), LONG, &pipe, MUSTNT), most);
+        went(&cx.fills_the_pipe((&file, 100), LONG, &pipe, MUSTNT), most);
         assert!(cx.reads(&pipe, first) == text[100..PAGE], "the first page");
         assert!(
             cx.reads(&pipe, LONG) == text[PAGE..FULL],
@@ -187,13 +187,13 @@ fn a_file_goes_into_a_pipe() {
         );
         // To the end of the file, and behind it.
         let last = LONG as u64 - 5;
-        went(&cx.into_the_pipe((&file, last), 99, &pipe, MUSTNT), 5);
+        went(&cx.fills_the_pipe((&file, last), 99, &pipe, MUSTNT), 5);
         went(
-            &cx.into_the_pipe((&file, LONG as u64), 99, &pipe, MUSTNT),
+            &cx.fills_the_pipe((&file, LONG as u64), 99, &pipe, MUSTNT),
             0,
         );
         assert!(cx.reads(&pipe, 99) == text[LONG - 5..], "the end");
-        let folder = cx.into_the_pipe((&root, 0), 9, &pipe, MUSTNT);
+        let folder = cx.fills_the_pipe((&root, 0), 9, &pipe, MUSTNT);
         let is_none = matches!(
             folder.end,
             PipedEnd::File(CopyEnd::Source(FileEnd::OtherKind))
@@ -202,7 +202,7 @@ fn a_file_goes_into_a_pipe() {
 
         pipe.reader.close(&mut cx.at.lend::<Drain>());
         for at in [0, LONG as u64] {
-            let gone = cx.into_the_pipe((&file, at), 9, &pipe, WAITS);
+            let gone = cx.fills_the_pipe((&file, at), 9, &pipe, WAITS);
             let hears = matches!(gone.end, PipedEnd::Pipe(End::NobodyReads));
             assert!(hears && gone.bytes == 0, "nobody reads: {gone:?}")
         }
@@ -233,7 +233,7 @@ fn a_pipe_goes_into_a_file() {
         assert_eq!(cx.when_written(&to), OLD, "nothing came");
 
         went(
-            &cx.into_the_pipe((&from, 0), 2 * PAGE, &pipe, MUSTNT),
+            &cx.fills_the_pipe((&from, 0), 2 * PAGE, &pipe, MUSTNT),
             PAGE + 5,
         );
         // Less than a page, and from one page of the pipe into two of the file.
@@ -342,7 +342,7 @@ fn somebody_is_faster_than_a_files_pages() {
                 }
             });
             // It mustn't wait. So nothing went, and a file's position stays.
-            has_to_wait(&cx.into_the_pipe((&file, 0), text.len(), pipe, MUSTNT));
+            has_to_wait(&cx.fills_the_pipe((&file, 0), text.len(), pipe, MUSTNT));
             assert_eq!(pipe.by.held(), Pages(2), "its pages have gone back");
             MEET.wait();
             MEET.wait();
@@ -353,7 +353,7 @@ fn somebody_is_faster_than_a_files_pages() {
                 MEET.wait();
             };
             let done = Fake::during(Place::FallsAsleep, sleeps, || {
-                cx.into_the_pipe((&file, 0), text.len(), pipe, WAITS)
+                cx.fills_the_pipe((&file, 0), text.len(), pipe, WAITS)
             });
             assert!(slept, "the pipe was full");
             *WHILE_READ.lock().expect("nobody panics") = None;

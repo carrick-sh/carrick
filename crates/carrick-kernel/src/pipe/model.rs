@@ -530,7 +530,14 @@ impl Pipe {
                 self.free += 1
             }
             let nothing = self.programs[who].done == 0;
-            return self.ends(who, if nothing { Err(No::TheTreeIsFull) } else { Ok(()) });
+            return self.ends(
+                who,
+                if nothing {
+                    Err(No::TheTreeIsFull)
+                } else {
+                    Ok(())
+                },
+            );
         }
         self.reads(
             who,

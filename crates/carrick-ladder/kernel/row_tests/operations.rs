@@ -18,7 +18,7 @@ use carrick_ladder::{
     toy::{EXIT, PASS, ToyRegs, map_pages},
 };
 use carrick_mem::{Goes, Space, Transfer, UserRange};
-use carrick_sync::{FamilyL, Killed, SizeL};
+use carrick_sync::{FamilyL, Killed, StreamL};
 use carrick_wire::Racy;
 
 /// Runs the row, if it's one of these.
@@ -402,7 +402,7 @@ impl Works {
     }
     fn keeps_the_pipe(&self, cx: &mut Cx<'_, Machine>, scene: &Scene) {
         let to = &mut Transfer::new(&cx.space, bytes_at(PAGE, 1));
-        let keeps = |at: &mut At<'_, SizeL>| {
+        let keeps = |at: &mut At<'_, StreamL>| {
             IS_KEPT.store(true, Release);
             turn().wait_prompt(at, &cx.me, KEEPER);
             None
@@ -414,7 +414,7 @@ impl Works {
     /// It fills the pipe before it keeps the turn, and nobody sees that until it lets go.
     fn keeps_the_pipe_full(&self, cx: &mut Cx<'_, Machine>, scene: &Scene) {
         let from = &mut Transfer::new(&cx.space, bytes_at(0, 2 * PAGE));
-        let keeps = |at: &mut At<'_, SizeL>| {
+        let keeps = |at: &mut At<'_, StreamL>| {
             IS_KEPT.store(true, Release);
             turn().wait_prompt(at, &cx.me, KEEPER);
             None
@@ -520,11 +520,11 @@ impl Works {
         self.has_a_write_in_the_middle(cx, &scene, who);
         scene.closes_writes(&mut cx.at.lend());
         finishes::<Machine>(&mut cx.at.lend());
-        let is_closed = scene.reader.look(&mut cx.at).others_gone;
+        let is_closed = scene.reader.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(!is_closed, "the end comes before the last bytes");
         gives_turn(cx, KEEPER);
         hears(cx, &scene, &[done(1, 1)]);
-        let is_closed = scene.reader.look(&mut cx.at).others_gone;
+        let is_closed = scene.reader.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(is_closed, "the last handle has gone, and the side is open");
         assert_eq!(takes(cx, &scene, 2), 1, "the byte came before the end");
         cx.end_thread(WELL)
@@ -596,7 +596,7 @@ impl Works {
             !all.has_a_row(&mut cx.at),
             "a row stays, and its side has gone"
         );
-        let is_closed = scene.writer.look(&mut cx.at).others_gone;
+        let is_closed = scene.writer.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(is_closed, "an operation keeps the side open");
         let late = (3, &scene, Slow::No);
         let late = self.begins(cx, &all, &scene.reads, late, bytes_at(UNTOUCHED, 1));
@@ -633,11 +633,14 @@ impl Works {
         process.end(&mut cx.at, Kill::Asked);
         let end = process.closed(&mut cx.at, &cx.me, Until::default());
         assert_eq!(end.expect("nobody ends it"), KILLED, "how the child ended");
-        let is_closed = scene.reader.look(&mut cx.at).others_gone;
+        let is_closed = scene.reader.look(&mut cx.at).others == pipe::Others::Gone;
         assert!(!is_closed, "the end comes before the last bytes");
         gives_turn(cx, KEEPER);
         hears(cx, &scene, &[done(1, 1)]);
-        assert!(scene.reader.look(&mut cx.at).others_gone, "both have gone");
+        assert!(
+            scene.reader.look(&mut cx.at).others == pipe::Others::Gone,
+            "both have gone"
+        );
         assert_eq!(takes(cx, &scene, 2), 1, "the byte came before the end");
         cx.end_thread(WELL)
     }
@@ -844,7 +847,7 @@ fn takes(cx: &mut Cx<'_, Machine>, scene: &Scene, most: usize) -> usize {
 /// The same, to that place. It waits until something is there.
 fn takes_to(cx: &mut Cx<'_, Machine>, scene: &Scene, to: UserRange) -> usize {
     let to = &mut Transfer::new(&cx.space, to);
-    let forever = |_: &mut At<'_, SizeL>| Some(Until::default());
+    let forever = |_: &mut At<'_, StreamL>| Some(Until::default());
     let reader = &scene.reader;
     let Moved { bytes, end } = reader.read(&mut cx.at, &cx.me, to, Begins::New, forever);
     assert!(matches!(end, pipe::End::Done), "{end:?}");
