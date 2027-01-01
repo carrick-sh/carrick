@@ -123,6 +123,14 @@ And these (`clonefileshare`, `futexshare`, `futexsharedalias`, `futexwakecount`,
 - **The numbers themselves are printed** by `seekholemap`, `memfdsharedcoherence` and `mmapprivatefiletrack`, in pages and bytes.
 - **More is asked:** `protnonesyscall` and `roreadwrite` also read from a file, and look whether the page and the file are untouched. `tmpfileatime` also reads the file, and that does change the time. `unicodenorm` makes both files. `unlinkatbindmount` removes a folder as a file, and a file as a folder. `pipeextra` also looks at a packet that doesn't fit. `writeseek` also opens the file a second time.
 
+The last ones of slice 6.4 (`clonefilesexec`, `hostreadunmap`, `ltpcheckpoint`, `ltpcheckpointexec`, `memflagmatrix`, `siglongjmpaltstack`) live in `../std-slice6-files-4.x86_64.tar.xz` and `../std-slice6-files-4.aarch64.tar.xz`. Besides the same changes:
+
+- **`clonefilesexec` says what it has seen with its exit code,** and not through a pipe that nobody could see the end of.
+- **`hostreadunmap` runs 50 rounds, not four seconds.** In each, the buffer has been taken away at least once since the round began. It no longer prints whether a write got through: that is luck.
+- **`ltpcheckpoint` and `ltpcheckpointexec` look whether the other one sleeps** before they wake it, so one wake is enough.
+- **`memflagmatrix` is a table now.** It prints the error of each call. It asks `mprotect` directly, because the C library makes an odd address even. A child of a child also looks at a page that was mapped where the first child had none.
+- **`siglongjmpaltstack` jumps in a function that does nothing else,** because a variable of Rust may have any value after such a jump.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
