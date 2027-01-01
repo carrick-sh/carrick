@@ -500,7 +500,8 @@ fn workflow_pack_lines_are_checked() {
     assert!(check_pack_wiring(good).is_ok());
 
     let no_matrix = good.replace("part: [core, ladder]", "part: [core]");
-    check_pack_wiring(&no_matrix).expect_err("single-part matrix must be refused");
+    check_pack_wiring(&no_matrix)
+        .expect_err("workflow without pack wiring must be refused (single-part matrix)");
 
     let list_only = good.replace(
         "- run: scripts/mistakes.sh\n",
