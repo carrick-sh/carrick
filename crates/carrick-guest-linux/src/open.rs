@@ -13,7 +13,7 @@ use crate::{
     names,
     node::{NodeEnd, Place},
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, find, find_there, may, path_of, place_of,
+        Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of, place_of,
         walk_end, way_to, what_is,
     },
 };
@@ -128,18 +128,7 @@ where
         numbers,
         |cx, [fd]| {
             number = Some(fd);
-            let found = find(cx, me, folder, &path, last(how))?;
-            let file = match makes(cx, me, &found, how, rights)? {
-                Some(Made::New(new)) => new_file(new, how, flags),
-                Some(Made::There(there)) => {
-                    let found = Found {
-                        there: Some(there),
-                        ..found
-                    };
-                    empties(cx, me, opened(found, how, flags)?, how)?
-                }
-                None => empties(cx, me, opened(found, how, flags)?, how)?,
-            };
+            let file = finds_or_makes(cx, me, (folder, &path), how, (flags, rights))?;
             if wrong!(ATextIsMadeAtOpen)
                 && let What::File(place, Reads::Text(state)) = file.what()
             {
@@ -160,6 +149,23 @@ where
     got?;
     Ok(must(number, "it has a number, or it isn't open"))
 }
+/// The file that the path leads to, or a new one.
+#[inline(never)]
+fn finds_or_makes<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, path): (RelativeTo, &Path<S>),
+    how: How,
+    (flags, rights): (OpenFlags<C>, Rights),
+) -> Result<OpenFile<S>, Early> {
+    let mut found = find(cx, me, folder, path, last(how))?;
+    if makes(cx, me, &mut found, how, rights)? {
+        return Ok(new_file(found.there()?, how, flags));
+    }
+    let file = opened(found, how, flags)?;
+    empties(cx, me, &file, how)?;
+    Ok(file)
+}
 /// What becomes of the last name.
 fn last(how: How) -> Last {
     let follows = |follow| if follow { Last::Follow } else { Last::Itself };
@@ -171,32 +177,37 @@ fn last(how: How) -> Last {
         },
     }
 }
-/// Makes a file if there's none, and somebody has asked for one. In between another program may have made it, and then that one is opened, or it's EEXIST.
+/// Makes a file if there's none, and somebody has asked for one. In between another program may have made it, and then that one is found, or it's EEXIST.
+/// It says whether the file is new.
 #[inline(never)]
 fn makes<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    found: &Found<S>,
+    found: &mut Found<S>,
     how: How,
     rights: Rights,
-) -> Result<Option<Made<There<S>>>, Early> {
+) -> Result<bool, Early> {
     let How::File {
         make: Some(make), ..
     } = how
     else {
-        return Ok(None);
+        return Ok(false);
     };
-    let Some(free) = &found.free else {
-        return Ok(None);
+    let To::Free(free) = &found.to else {
+        return Ok(false);
     };
     if found.writable == Writable::No || !found.makes_files {
-        return Ok(None);
+        return Ok(false);
     }
-    let made = names::make_file(cx, me, free, rights)?;
-    if matches!((&made, make), (Made::There(_), Make::New)) {
-        return Err(Errno::EEXIST.into());
-    }
-    Ok(Some(made))
+    let (place, is_new) = match names::make_file(cx, me, free, rights)? {
+        Made::New(place) => (place, true),
+        Made::There(_) if matches!(make, Make::New) => return Err(Errno::EEXIST.into()),
+        Made::There(place) => (place, false),
+    };
+    let attr = place.attr(cx, me);
+    let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
+    found.to = To::There(There { place, attr });
+    Ok(is_new)
 }
 /// Whatever its rights say, who has made it has it open as they asked. Nobody asks for more than that it's a file.
 fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> OpenFile<S> {
@@ -217,16 +228,16 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
 fn empties<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    file: OpenFile<S>,
+    file: &OpenFile<S>,
     how: How,
-) -> Result<OpenFile<S>, Early> {
+) -> Result<(), Early> {
     if let (What::File(place, _), How::File { truncate: true, .. }) = (file.what(), how)
         && place.can().makes.files
         && !wrong!(AnEmptyFileStaysAsOld)
     {
         change::is_emptied(cx, me, place)?
     }
-    Ok(file)
+    Ok(())
 }
 /// The file that open(2) opens, once the walk has come to its end.
 fn opened<S: Sys, C: Cpu>(
@@ -234,7 +245,7 @@ fn opened<S: Sys, C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
-    let kind = found.there.as_ref().map(|there| there.attr.kind);
+    let kind = found.kind();
     // Nobody has written yet how a program makes a file without a name.
     if found.makes_files && matches!(how, How::Nameless { .. }) {
         return Err(Early::Unwritten);

@@ -129,12 +129,16 @@ impl<S: Sys> Free<S> {
         must(Name::new(&self.name).ok(), "the walk has asked for it")
     }
 }
+/// What has the last name of a path.
+pub(crate) enum To<S: Sys> {
+    There(There<S>),
+    /// Nothing has it, and somebody may want to [make](Last::Make) it.
+    Free(Free<S>),
+    Nothing,
+}
 /// Where a path leads. The folder is there, or nobody would have one of these.
 pub(crate) struct Found<S: Sys> {
-    /// What has the last name, if anything has.
-    pub(crate) there: Option<There<S>>,
-    /// If nothing has it, and somebody may want to [make](Last::Make) it.
-    pub(crate) free: Option<Free<S>>,
+    pub(crate) to: To<S>,
     /// Whether the target mount permits writes.
     pub(crate) writable: Writable,
     /// Whether files can be made in the last folder.
@@ -143,11 +147,21 @@ pub(crate) struct Found<S: Sys> {
     pub(crate) wants: Wants,
 }
 impl<S: Sys> Found<S> {
+    /// What kind of thing has the last name, if anything has.
+    pub(crate) fn kind(&self) -> Option<Kind> {
+        match &self.to {
+            To::There(there) => Some(there.attr.kind),
+            To::Free(_) | To::Nothing => None,
+        }
+    }
     /// For whoever wants what is there. ENOENT if nothing is, and ENOTDIR if there's a slash behind something else than a
     /// folder.
     pub(crate) fn there(self) -> Result<There<S>, Errno> {
-        what_is(self.there.as_ref().map(|there| there.attr.kind), self.wants)?;
-        self.there.ok_or(Errno::ENOENT)
+        what_is(self.kind(), self.wants)?;
+        match self.to {
+            To::There(there) => Ok(there),
+            To::Free(_) | To::Nothing => Err(Errno::ENOENT),
+        }
     }
 }
 pub(crate) fn what_is(there: Option<Kind>, wants: Wants) -> Result<Kind, Errno> {
@@ -309,7 +323,7 @@ pub(crate) fn walk<S: Sys>(
     path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, WalkEnd> {
-    walk_inner(by, mounts, from, path, last, None)
+    walk_inner(by, mounts, from, path.names(), last, None)
 }
 
 /// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
@@ -326,8 +340,8 @@ pub(crate) fn walk_way<S: Sys>(
 ) -> Result<Found<S>, WalkEnd> {
     let root = from.root.clone();
     let mut step = None;
-    let found = walk_inner(by, mounts, from, path, last, Some(&mut step))?;
-    if found.there.is_some()
+    let found = walk_inner(by, mounts, from, path.names(), last, Some(&mut step))?;
+    if found.kind().is_some()
         && let Some(step) = step
     {
         *exe = Some(build_way(by, mounts, root, step)?);
@@ -430,29 +444,43 @@ pub(crate) fn find_name<'p, S: Sys>(
     let from = begin(cx, me, to, path)?;
     let mounts = me.process.paths.mounts(&mut cx.at);
     let by = &mut Steps::new(cx, me);
-    let walk = Walk::begins(by, (&mounts, from), before, Last::Follow, None);
-    let found = walk.and_then(|walk| walk.ends(by));
-    let There { place, attr } = found.map_err(|why| walk_end(cx, me, why))?.there()?;
-    if attr.kind != Kind::Folder {
-        return Err(Errno::ENOTDIR.into());
-    }
-    may(Who::Root, &attr, Wanted::RUN)?;
+    let folder = find_folder(by, &mounts, from, before);
     Ok(ToAName {
-        folder: place,
+        folder: folder.map_err(|why| walk_end(cx, me, why))?,
         name,
         wants,
     })
 }
+/// A folder in which somebody may look for a name.
+///
+/// Bare: the beginning of a path.
+#[inline(never)]
+fn find_folder<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
+    before: &[u8],
+) -> Result<Place<S>, WalkEnd> {
+    let found = walk_inner(by, mounts, from, before, Last::Follow, None)?;
+    let there = found.there()?;
+    if there.attr.kind != Kind::Folder {
+        return Err(Errno::ENOTDIR.into());
+    }
+    may(Who::Root, &there.attr, Wanted::RUN)?;
+    Ok(there.place)
+}
 
+/// Bare: a path, or its beginning.
+#[inline(never)]
 fn walk_inner<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
     from: Location<S>,
-    path: &Path<S>,
+    path: &[u8],
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    Walk::begins(by, (mounts, from), path.names(), last, step)?.ends(by)
+    Walk::begins(by, (mounts, from), path, last, step)?.ends(by)
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -467,8 +495,6 @@ struct Walk<'p, 'm, S: Sys> {
     /// What is left to go: the path, and on top of it a text for each link that isn't done yet. Each has a name left.
     texts: Array<Left<'p, S>, S>,
     last: Last,
-    /// The last name, if nothing has it and somebody wants to make it.
-    free: Option<Bytes<S>>,
     /// How many have been followed.
     ///
     /// Bare: a count of links.
@@ -493,41 +519,38 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             folder
         };
         let attr = place.attr_by(by)?;
-        let mut walk = Walk {
+        let mut texts = Array::new();
+        by.with(|at, _| goes_by(&mut texts, at, Words::Path(path)))?;
+        Ok(Walk {
             mounts,
             root,
             here: There { place, attr },
-            texts: Array::new(),
+            texts,
             last,
-            free: None,
             links: 0,
             wants: Wants::Anything,
             step,
-        };
-        by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
-        Ok(walk)
+        })
     }
     /// Goes all of it.
     #[inline(never)]
     fn ends(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
-        let there = match self.goes_on(by)? {
-            End::Here => {
-                (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
-                true
-            }
-            End::Nothing => false,
-        };
+        let end = self.goes_on(by)?;
+        if matches!(end, End::Here) {
+            (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
+        }
         let writable = self.mounts.writable(&self.here.place);
         let makes_files = self.here.place.can().makes.files;
-        let (there, free) = if there {
-            (Some(self.here), None)
-        } else {
-            let folder = self.here.place;
-            (None, self.free.map(|name| Free { folder, name }))
+        let to = match end {
+            End::Here => To::There(self.here),
+            End::Free(name) => To::Free(Free {
+                folder: self.here.place,
+                name,
+            }),
+            End::Nothing => To::Nothing,
         };
         Ok(Found {
-            there,
-            free,
+            to,
             writable,
             makes_files,
             wants: self.wants,
@@ -596,20 +619,34 @@ impl<'p, S: Sys> Left<'p, S> {
     }
 }
 /// What a walk has come to. Where that is, it knows itself: [`Walk::here`] is large, and each copy would lie on a small stack.
-enum One {
+enum One<S: Sys> {
     Name,
     Link,
-    End(End),
+    End(End<S>),
 }
-enum End {
+enum End<S: Sys> {
     /// The way ends here.
     Here,
     /// Its last name isn't in the folder here.
     Nothing,
+    /// The same, and somebody wants to make that one.
+    Free(Bytes<S>),
+}
+/// One more text, if it has a name.
+fn goes_by<'p, S: Sys>(
+    texts: &mut Array<Left<'p, S>, S>,
+    at: &mut At<'_, Top>,
+    text: Words<'p, S>,
+) -> Result<(), WalkEnd> {
+    if let Some(left) = Left::of(text) {
+        texts.reserve(at, 1)?;
+        must(texts.push(left).ok(), "there is room for it")
+    }
+    Ok(())
 }
 impl<'p, S: Sys> Walk<'p, '_, S> {
     /// Until no name is left, or a last one that isn't there.
-    fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End, WalkEnd> {
+    fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End<S>, WalkEnd> {
         loop {
             let cost = match self.one_name(by)? {
                 One::End(end) => return Ok(end),
@@ -624,15 +661,8 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             }
         }
     }
-    fn goes_by(&mut self, at: &mut At<'_, Top>, text: Words<'p, S>) -> Result<(), WalkEnd> {
-        if let Some(left) = Left::of(text) {
-            self.texts.reserve(at, 1)?;
-            must(self.texts.push(left).ok(), "there is room for it")
-        }
-        Ok(())
-    }
     /// One name, or the end if none is left.
-    fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One, WalkEnd> {
+    fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One<S>, WalkEnd> {
         let Some(text) = self.texts.last() else {
             return Ok(One::End(End::Here));
         };
@@ -661,11 +691,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
                     if !is_last {
                         return Err(Errno::ENOENT.into());
                     }
-                    if makes {
-                        self.free = Some(by.with(|at, _| Bytes::new(at, name.bytes()))?)
-                    }
+                    let end = self.comes_to_nothing(by, name);
                     self.passes(behind);
-                    return Ok(One::End(End::Nothing));
+                    return end;
                 }
                 if is_last && let Some(slot) = self.step.as_deref_mut() {
                     record_last_step(by, slot, &self.here.place, name)?;
@@ -679,8 +707,16 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             None => Ok(One::Name),
         }
     }
+    /// Nothing has the last name.
+    #[inline(never)]
+    fn comes_to_nothing(&self, by: &mut impl Loader<S>, name: Name<'_>) -> Result<One<S>, WalkEnd> {
+        Ok(One::End(match self.last {
+            Last::Make { .. } => End::Free(by.with(|at, _| Bytes::new(at, name.bytes()))?),
+            Last::Follow | Last::Itself => End::Nothing,
+        }))
+    }
     /// The name before led there.
-    fn comes_to(&mut self, by: &mut impl Loader<S>, place: Place<S>) -> Result<One, WalkEnd> {
+    fn comes_to(&mut self, by: &mut impl Loader<S>, place: Place<S>) -> Result<One<S>, WalkEnd> {
         let attr = place.attr_by(by)?;
         let goes_on = !self.texts.is_empty() || self.wants == Wants::AFolder;
         if attr.kind == Kind::Link && (goes_on || self.last.follows()) {
@@ -706,7 +742,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         }
     }
     /// A link's own folder is where its way begins, unless that begins with a slash.
-    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<One, WalkEnd> {
+    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<One<S>, WalkEnd> {
         self.links = self.links.saturating_add(1);
         let one_more = u32::from(wrong!(FortyOneLinks));
         if self.links > MOST_LINKS.saturating_add(one_more) {
@@ -742,7 +778,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             self.here.attr = root.attr_by(by)?;
             self.here.place = root
         }
-        by.with(|at, _| self.goes_by(at, Words::Link(way)))?;
+        by.with(|at, _| goes_by(&mut self.texts, at, Words::Link(way)))?;
         Ok(One::Link)
     }
 }

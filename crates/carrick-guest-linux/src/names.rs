@@ -10,9 +10,7 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     node::{NodeStays, Place},
-    paths::{
-        Free, LastName, There, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end,
-    },
+    paths::{Free, LastName, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end},
 };
 use carrick_files::{
     Attr, Kind, Made, Name, New, NewKind, NewTimes, OwnerBytes, Refused, Seen, Stamps, Writable,
@@ -122,13 +120,9 @@ pub(crate) fn make_file<S: Sys>(
     me: &LinuxThread<S>,
     free: &Free<S>,
     rights: Rights,
-) -> Result<Made<There<S>>, Early> {
+) -> Result<Made<Place<S>>, Early> {
     let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
-    let made = make(cx, me, (&free.folder, free.name()), (NewKind::File, mode))?;
-    let (Made::New(place) | Made::There(place)) = &made;
-    let attr = place.attr(cx, me);
-    let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
-    Ok(made.map(|place| There { place, attr }))
+    make(cx, me, (&free.folder, free.name()), (NewKind::File, mode))
 }
 
 arguments! {
@@ -187,8 +181,7 @@ fn made_nowhere<S: Sys>(
     if writable && makes && !mounts.is_mounted_on(folder, name) {
         return Ok(());
     }
-    let there = mounts.lookup_by(&mut Steps::new(cx, me), folder, name);
-    if there.map_err(|why| walk_end(cx, me, why.into()))?.is_some() {
+    if is_there(cx, me, (folder, name))? {
         return Err(Errno::EEXIST.into());
     }
     Err(if writable {
@@ -263,6 +256,30 @@ fn remove<S: Sys>(
     if mounts.is_mounted_on(&folder, name) && !wrong!(AMountsNameCanGo) {
         return Err(never(Errno::EBUSY));
     }
+    let mut why = None;
+    match goes(cx, me, (&folder, name), (what, wants), &mut why) {
+        Ok(()) => Ok(()),
+        // Nothing of `/proc` can go, and what isn't there is ENOENT there too.
+        Err(NodeStays::Because(carrick_files::ChangeEnd::ReadOnly)) => {
+            Err(if is_there(cx, me, (&folder, name))? {
+                Errno::EPERM
+            } else {
+                Errno::ENOENT
+            }
+            .into())
+        }
+        Err(stays) => Err(stays.into_early(why)),
+    }
+}
+/// The tree takes the name away, if the look finds nothing against it.
+#[inline(never)]
+fn goes<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, name): (&Place<S>, Name<'_>),
+    (what, wants): (Removes, Wants),
+    why: &mut Option<Errno>,
+) -> Result<(), NodeStays> {
     let now = cx.kernel().now().wall;
     let stamps = Stamps {
         folder: written_at(now),
@@ -271,24 +288,22 @@ fn remove<S: Sys>(
             ..NewTimes::default()
         },
     };
-    let mut why = None;
-    let gone = {
-        let look = &mut looks(&mut why, |Seen { folder, node, .. }| {
-            may_change(folder)?;
-            node.map_or(Ok(()), |node| may_go(node.attr.kind, what, wants))
-        });
-        folder.remove(cx, me, (name, stamps), look)
-    };
-    match gone {
-        Ok(()) => Ok(()),
-        // Nothing of `/proc` can go, and what isn't there is ENOENT there too.
-        Err(NodeStays::Because(carrick_files::ChangeEnd::ReadOnly)) => {
-            let there = mounts.lookup_by(&mut Steps::new(cx, me), &folder, name);
-            let there = there.map_err(|why| walk_end(cx, me, why.into()))?;
-            Err(there.map_or(Errno::ENOENT, |_| Errno::EPERM).into())
-        }
-        Err(stays) => Err(stays.into_early(why)),
-    }
+    let look = &mut looks(why, |Seen { folder, node, .. }| {
+        may_change(folder)?;
+        node.map_or(Ok(()), |node| may_go(node.attr.kind, what, wants))
+    });
+    folder.remove(cx, me, (name, stamps), look)
+}
+/// Whether anything has this name for the process, a mount included.
+#[inline(never)]
+fn is_there<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, name): (&Place<S>, Name<'_>),
+) -> Result<bool, Early> {
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    let there = mounts.lookup_by(&mut Steps::new(cx, me), folder, name);
+    Ok(there.map_err(|why| walk_end(cx, me, why.into()))?.is_some())
 }
 /// Each of the two calls takes only its own kind, and that comes before a folder that isn't empty. A slash behind the name of a file is ENOTDIR.
 fn may_go(there: Kind, what: Removes, wants: Wants) -> Result<(), Errno> {
