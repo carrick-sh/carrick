@@ -39,6 +39,8 @@ pub const PROGRAM: Program = Program::manual(
             )),
             ..facts("stress_files", &plays("/plays", "alone"))
         },
+        // `disk` lets Linux 7.0 off, which may leave a page behind a cut. Carrick never may. So once it can play this, `tests/stress.rs` has to play
+        // `F7` on the root without that word.
         Facts {
             container: Some(Container::WithARootToWrite(
                 "it plays the same in a folder on its root",
