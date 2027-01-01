@@ -24,7 +24,7 @@ use super::{Direction, Face, Faces, OneLife, Phase, Shows, Waits, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, Left, Of, Pieces, Ring, Stops, Turn, WouldWait},
+    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Turn, WouldWait},
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
@@ -100,20 +100,37 @@ impl<S: Sys> Ways<S> {
         room: Pages,
         by: [By<'_, S>; 2],
     ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
-        let [first, second] = by;
-        let half =
-            |at: &mut At<'_, H>, by: &By<'_, S>| Half::new(at, room, Pieces::Any, by.bytes.clone());
-        let way = Way {
-            halves: Each(half(at, &first)?, half(at, &second)?),
-            faces: Each(client.clone(), self.faces.connected(at)?),
-            _shares: [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF)),
-        };
-        let way = Ref::new(at, &self.ways, way)?;
+        let way = self.a_way(at, client, room, by)?;
         let end = |at: &mut At<'_, H>, nth| {
             let way = way.clone();
             Ref::new(at, &self.ends, Connected { way, nth })
         };
         Ok([end(at, Nth::First)?, end(at, Nth::Second)?])
+    }
+    /// It's large, so it's made where it stays. And a function of its own, so that whoever connects has the room on the stack back (STACK).
+    #[inline(never)]
+    fn a_way<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        client: &OneLife<S>,
+        room: Pages,
+        [first, second]: [By<'_, S>; 2],
+    ) -> Result<Ref<Way<S>>, TakeError> {
+        let list = |at: &mut At<'_, H>, by: &By<'_, S>| {
+            ItsList::new(at, room, Pieces::Any, by.bytes.clone())
+        };
+        let lists = [list(at, &first)?, list(at, &second)?];
+        let faces = Each(client.clone(), self.faces.connected(at)?);
+        let shares = [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF));
+        let way = move || {
+            let [first, second] = lists;
+            Way {
+                halves: Each(first.half(), second.half()),
+                faces,
+                _shares: shares,
+            }
+        };
+        Ref::made(at, &self.ways, way, |_| {})
     }
 }
 
