@@ -651,10 +651,10 @@ fn ioctl_one<S: Sys>(
         Err(why) => Err(why),
     };
     let file = not_a_place(open.get(at, fd)?)?;
-    let what = what.map_err(|why| match file.what() {
-        What::Device(device, _) => device.unknown_control(),
-        _ => why,
-    });
+    let what = match (what, file.what()) {
+        (Err(_), What::Device(device, _)) => Err(device.unknown_control()),
+        (what, _) => what,
+    };
     match what? {
         IoctlFile::Nonblocking => Ok(IoctlOne::Nonblocking(file)),
         IoctlFile::Ready => Ok(IoctlOne::Ready(file)),

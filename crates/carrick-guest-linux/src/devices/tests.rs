@@ -16,7 +16,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Packer, Special, TreePath};
 use carrick_linux_abi::{Device, Errno, Features, Gid, Mode, Uid, x86_64::*};
-use carrick_wire::{Cursor, WallTime};
+use carrick_wire::{Cursor, WallTime, bytes_of};
 use std::vec::Vec;
 
 const ALL: [&str; 5] = [
@@ -240,11 +240,11 @@ fn each_answers_as_on_linux() {
                 let at = (at - DATA) as usize;
                 texts.0[at..][..bytes.len()].copy_from_slice(bytes)
             };
-            put(ASKED, &FD.to_le_bytes());
-            put(ASKED + 4, &0x145u16.to_le_bytes());
+            put(ASKED, bytes_of(&FD));
+            put(ASKED + 4, bytes_of(&0x145u16));
             for (n, (to, len)) in (0..).zip([(TO, 4u64), (TO + 100, 8)]) {
-                put(pieces + n * 16, &u64::from(to).to_le_bytes());
-                put(pieces + n * 16 + 8, &len.to_le_bytes());
+                put(pieces + n * 16, bytes_of(&u64::from(to)));
+                put(pieces + n * 16 + 8, bytes_of(&len));
             }
             // Something is there that is no zero.
             texts.0.resize((TO - DATA) as usize + 64, 7);
@@ -258,7 +258,7 @@ fn each_answers_as_on_linux() {
             }
             let (bytes, found) = said.split_at(64);
             let want = if path == "/dev/random" { 0x41 } else { 0x145 };
-            assert_eq!(found, u16::to_le_bytes(want), "{path}: what poll finds");
+            assert_eq!(found, bytes_of::<u16>(&want), "{path}: what poll finds");
             let is = |byte| bytes.iter().all(|one| *one == byte);
             match path {
                 "/dev/null" => assert!(is(7), "{path} writes nothing"),
