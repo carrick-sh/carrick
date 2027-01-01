@@ -205,4 +205,12 @@ carrick_wire::mistakes! {
     AWritersNoteStays => [
         "carrick-files a_file_is_kept::many::a_writer_goes_and_it_runs" says "nobody writes to it any more, and it can't run",
         "carrick-files a_file_is_kept::ships::a_writer_goes_and_it_runs" says "nobody writes to it any more, and it can't run"];
+    /// A cut asks whether it may before it has its turn, and then once more.
+    ACutLooksBeforeItsTurn => [
+        "carrick-files a_first_write::many::two_cuts" says "how often a look runs",
+        "carrick-files a_first_write::ships::two_cuts" says "how often a look runs"];
+    /// A read goes from the image's bytes to the file's own between two pages.
+    AReaderLooksForEachPage => [
+        "carrick-files a_first_write::many::a_reader_beside_a_cut" says "a reader gets half of a file",
+        "carrick-files a_first_write::ships::a_reader_beside_a_cut" says "a reader gets half of a file"];
 }
