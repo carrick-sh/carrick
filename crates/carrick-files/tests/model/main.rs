@@ -4,12 +4,14 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | names of a tree in memory: a rename beside another one, a look, a list and a remove (#5439, plan 2) | `trees.rs` |
-//! | a container's root, a tree in memory over an image, before its code (#5819, plan of 6.6): who keeps a file, and who may not | `a_file_is_kept.rs`, and the sketch in `layers.rs` |
-//! | folders of the image that go, come again and move, whoever works in one that goes, and lists | `a_folder_over_another.rs`, and the same sketch |
+//! | a container's root, a layer over an image (#5819, plan of 6.6): who keeps a file, and who may not | `a_file_is_kept.rs` |
+//! | folders of the image that go, come again and move, whoever works in one that goes, and lists | `a_folder_over_another.rs` |
 //! | the first write to a file of the image, and cuts | `a_first_write.rs` |
 //!
-//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter. So is `kept.rs` for the first three
-//! scenarios of `a_file_is_kept.rs`. The sketch goes as the code comes.
+//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter.
+//!
+//! **Of a container's root, what is built runs as it is:** `over.rs` comes in by its path too, and `real.rs` puts it over a small image. That's for making,
+//! removing, lists, and who keeps a file. Writes, rights and renames still run in the sketch in `layers.rs`, which goes as the code comes.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 

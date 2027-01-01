@@ -212,7 +212,7 @@ pub struct SeenNode<'a> {
     /// be sure of a length looks in [`Tree::cut`].
     pub attr: &'a Attr,
     /// By which entry it's meant: the one with the name, or the one by which it was opened. `None` for a root, for a file that has no name or only now
-    /// gets one, and in a tree that nobody can change.
+    /// gets one, for one that was only looked up in a layer, and in a tree that nobody can change.
     pub entry: Option<EntryNr>,
     /// In a tree that nobody can change it's `Yes` for each folder. Nobody can remove one there, so it doesn't count them.
     pub names: HasNames,
