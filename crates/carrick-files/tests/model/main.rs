@@ -8,7 +8,8 @@
 //! | folders of the image that go, come again and move, whoever works in one that goes, and lists | `a_folder_over_another.rs`, and the same sketch |
 //! | the first write to a file of the image, and cuts | `a_first_write.rs` |
 //!
-//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter.
+//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter. So is `kept.rs` for the first three
+//! scenarios of `a_file_is_kept.rs`. The sketch goes as the code comes.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 
@@ -27,6 +28,9 @@ use instead::wrong;
 mod a_file_is_kept;
 mod a_first_write;
 mod a_folder_over_another;
+#[path = "../../src/kept.rs"]
+#[expect(dead_code, reason = "the layer around it uses the rest")]
+mod kept;
 mod layers;
 mod machine;
 #[path = "../../src/names.rs"]

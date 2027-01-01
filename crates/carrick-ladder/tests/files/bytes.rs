@@ -1,7 +1,7 @@
 //! What is in the files of a tree in memory. How one file's bytes, pages and turn go is in the kernel's `file_tests`. Here it's what the tree adds: names,
 //! times, its limit, and whose memory it is.
 use super::{
-    Cx, Node, in_the_kernel,
+    Cx, Node, Through, in_the_kernel,
     memory::{NO_LIMIT, grows_for},
     range,
 };
@@ -354,7 +354,11 @@ fn whoever_is_later_brings_a_later_time() {
             drain: own_errands,
         };
         Fake::run(setup, |cpu, at, me| {
-            let cx = &mut Cx { at, me };
+            let cx = &mut Cx {
+                at,
+                me,
+                through: Through::Nothing,
+            };
             for later in [Later::Writes, Later::Cuts] {
                 if cpu.0 == 0 {
                     let root = cx.tree();
