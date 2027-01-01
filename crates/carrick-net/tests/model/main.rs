@@ -1,0 +1,29 @@
+//! The rules of the network that only a few orders break. Each scenario takes all orders of what it lets meet, or those with a few forced switches: its
+//! line says which. The CPUs and the scheduler are those of the core's models: [`carrick_kernel::model`].
+//!
+//! | Meeting | Where |
+//! |---|---|
+//! | ports: two binds, a search, a listen, a close, and a connect that still looks (`NETWORK.md`, section 10) | `who_has_the_port.rs` |
+//!
+//! **It runs the library's own code:** `ports.rs` is compiled in here by its path.
+//!
+//! `src/mistakes.rs` says what each scenario must notice.
+
+mod instead {
+    /// As in `carrick_wire`, but the mistakes are in the library's own list.
+    macro_rules! wrong {
+        ($name:ident) => {
+            carrick_wire::planted()
+                == carrick_wire::mistake_number(concat!("carrick_net::", stringify!($name)))
+        };
+    }
+    pub(crate) use wrong;
+}
+use instead::wrong;
+
+#[path = "../../src/ports.rs"]
+#[expect(dead_code, reason = "no scenario needs all of it")]
+mod ports;
+mod who_has_the_port;
+// What that file takes from its crate.
+use carrick_net::{End, Family, Host, Ours, Port, PortRange};
