@@ -149,18 +149,23 @@ fn long_message_with_descriptor() {
     ));
     let [a, b] = pair(0);
     let [pr, pw] = pipe();
+    let answer_pipe = Pipe::new();
 
     let child = fork();
     if child == 0 {
         close_all(&[a, pr]);
+        let writer = answer_pipe.writer();
         // SAFETY: `base..base + BIG_LEN` is a readable anonymous mapping.
         let big = unsafe { core::slice::from_raw_parts(base as *const u8, BIG_LEN) };
-        let _ = send_one_fd(b, big, pw as i32);
+        let sent = send_one_fd(b, big, pw as i32);
+        writer.give(sent);
+        writer.close();
         close_all(&[pw, b]);
         exit(0)
     }
 
     close_all(&[b, pw]);
+    let reader = answer_pipe.reader();
     let mut buf = [0u8; 4096];
     let mut reads = 0u64;
     let mut total = 0usize;
@@ -183,7 +188,10 @@ fn long_message_with_descriptor() {
         reads += 1;
     }
     close_all(&[a]);
+    let sent = reader.take();
+    reader.close();
     ended(child, 0);
+    say(b"  sendmsg rc ", sent);
     say(b"  first read got fd ", first_fds);
     say(b"  later reads got fds ", later_fds);
     say(b"  more than one read ", (reads > 1) as i64);

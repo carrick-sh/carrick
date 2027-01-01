@@ -1,0 +1,15 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::old(
+    "std-slice6-files-6",
+    "splicepipe",
+    &[Facts {
+        due: Due::With(Slice(6)),
+        after: After::ends(
+            &[exits(0), exits(101), ABORTS],
+            "without memory it says so and ends, and else it prints what happened",
+        ),
+        may_miss: &[PIPE2],
+        ..Facts::of(Case::plain("splicepipe"))
+    }],
+);

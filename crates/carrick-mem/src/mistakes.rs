@@ -42,6 +42,10 @@ carrick_wire::mistakes! {
     AMemoryEndsInsideOfACut => ["carrick-ladder rows::a_memory_ends_after_the_cut" says "the memory ends inside of the cut"];
     /// Two write at the end of a file. Both look where that is, and only then does one wait for the other.
     TheEndIsFoundBeforeTheTurn => ["carrick-ladder rows::two_at_the_end_lose_nothing" says "the second one goes behind the first"];
+    /// A write says that it ended where it began. So whoever goes on from there writes over it.
+    AWriteEndsWhereItBegan => ["carrick-ladder rows::two_write_with_one_position" says "a line goes behind the one before"];
+    /// A file is written from one that ends before it was to, and the write says that all of it came.
+    AShortSourceCountsAsWhole => ["carrick-ladder rows::a_file_is_written_from_a_file" says "how much a copy has"];
     /// A file is longer before the bytes are in, and somebody reads zeros that nobody has written.
     TheLengthComesBeforeTheBytes => ["carrick-ladder rows::bytes_come_before_the_length" says "how long it is while they come"];
     /// Somebody is killed in the middle of a long write, and goes on to its last byte.

@@ -375,6 +375,7 @@ mod tests {
     fn away_from_github_nobody_gets_a_program_to_start() {
         const NAME: &str = "directly::tests::away_from_github_nobody_gets_a_program_to_start";
         const WHERE: &str = "CARRICK_WHERE";
+        const LEFT_OUT: &str = "what `hello` says";
         let linux = || programs::all().filter(|spec| spec.kind == programs::ProgramKind::Linux);
         let starts = |spec| programs::starts_here(spec, TargetArch::X86_64);
         match env::var(WHERE).as_deref() {
@@ -384,6 +385,8 @@ mod tests {
                     let name = spec.name;
                     assert!(starts(spec).is_err(), "somebody may start {name} here");
                 }
+                let why = starts(programs::named("hello")).expect_err("nobody starts it here");
+                why.says_so(LEFT_OUT);
             }
             // Nobody starts what this gives out.
             Ok(_) => {
@@ -391,6 +394,10 @@ mod tests {
                 assert_eq!(may("hello").is_ok(), cfg!(target_os = "linux"));
                 assert!(may("kills").is_err(), "it signals number 1");
                 assert!(may("takes").is_err(), "it takes all the memory there is");
+                // Its case is called `clone3-rights`.
+                assert!(may("clone3").is_err(), "a case's name hides its program");
+                // One that only says something else here is no danger to anybody.
+                assert_eq!(may("orphaned_group").is_ok(), cfg!(target_os = "linux"));
                 assert!(may("any_calls").is_err(), "it makes calls of any kind");
             }
             Err(_) => {
@@ -413,6 +420,9 @@ mod tests {
                     let all = String::from_utf8_lossy(&all).replace('\n', "\n    ");
                     assert!(said.status.success(), "{place}: {all}");
                     assert!(all.contains("1 passed"), "nobody asked {place}: {all}");
+                    let says_so = all.contains(&format!("NOT CHECKED: {LEFT_OUT}, because only"));
+                    let is_left_out = place != "on GitHub";
+                    assert_eq!(says_so, is_left_out, "nobody hears what is left out: {all}");
                 }
             }
         }
