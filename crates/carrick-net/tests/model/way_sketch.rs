@@ -21,8 +21,8 @@
 //! In between, a writer at the other end may still put bytes in. It shows them in a hold of the first face too, and finds there that nobody is here. So
 //! nobody will ever read them, and it says "broken" at its own face. Of the two, whoever comes second to that face sees what the first one left.
 //!
-//! On Windows the close of the last handle also [sends the calls away](Does::Close). They leave as if there were nothing for them, and the last of them ends the
-//! connection by the same two steps. So there is only one way out, and no call has to know whether others are in there.
+//! On Windows the close of the last handle also [sends the calls away](Does::Close). Each says at its face that the socket breaks off, and then leaves. The last
+//! of them ends the connection by the same two steps. So there is only one way out, and no call has to know whether others are in there.
 use std::collections::HashSet;
 
 /// A direction has room for so many bytes, and room shows once so many are free.
@@ -57,6 +57,8 @@ enum Shape {
     TheOtherEndHearsFirst,
     /// A writer that finds its reader gone says so only of what it sends. Until the closer comes to its second hold, a read there still hears "nothing yet".
     AWriterBreaksOnlyItsOwn,
+    /// Whoever is sent away by a close says nothing of that.
+    WhoeverIsSentAwayLeavesInSilence,
 }
 /// What an end has heard of a direction. The first thing stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -393,7 +395,7 @@ impl Way {
                 if half.turn == Some(who) {
                     half.turn = None
                 }
-                return self.after_the_turn(who);
+                return self.after_the_turn(who, shape);
             }
             Step::Leaves => {
                 let face = &mut self.faces[end];
@@ -512,7 +514,7 @@ impl Way {
         }
     }
     /// The call is over, or it sleeps.
-    fn after_the_turn(&mut self, who: usize) {
+    fn after_the_turn(&mut self, who: usize, shape: Shape) {
         let program = &self.programs[who];
         let (done, does) = (program.done, program.todo[0]);
         let seen = program.seen.expect("it has looked");
@@ -538,11 +540,15 @@ impl Way {
         };
         let closed = seen.ends_waits.then_some(Said::Closed);
         let mustnt = matches!(does, ReadNow(_) | WriteNow(_)).then_some(Said::WouldWait);
-        let said = match over.or(closed).or(mustnt) {
+        let said = match over.or(mustnt).or(closed) {
             _ if done >= all => Some(Said::Moved(done)),
             Some(_) if done > 0 => Some(Said::Moved(done)),
             said => said,
         };
+        if said == Some(Said::Closed) && shape != Shape::WhoeverIsSentAwayLeavesInSilence {
+            let end = self.programs[who].end;
+            self.faces[end].breaks_off = true
+        }
         match said {
             Some(said) => self.says(who, said),
             None => self.programs[who].step = Step::Sleeps,
@@ -739,7 +745,10 @@ fn a_close_beside_a_read(ends_waits: bool) -> HashSet<(Said, Said)> {
     assert_eq!(wrong(&start, Shape::Ours), None);
     let (ends, _) = ends(&start, Shape::Ours);
     let said = ends.iter().map(|(programs, _)| {
-        assert_eq!(programs[2].0[0], Said::Moved(1), "the byte has gone in");
+        let wrote = programs[2].0[0];
+        // If the reader has been sent away before, the connection is broken already.
+        let was_late = ends_waits && wrote == Said::IsBroken;
+        assert!(was_late || wrote == Said::Moved(1), "{wrote:?}");
         (programs[0].0[0], programs[2].0[1])
     });
     said.collect()
@@ -778,6 +787,7 @@ fn other_shapes_are_found_out() {
         Shape::ABreakOffIsItsOwn,
         Shape::TheOtherEndHearsFirst,
         Shape::AWriterBreaksOnlyItsOwn,
+        Shape::WhoeverIsSentAwayLeavesInSilence,
     ] {
         let found = (starts(0).into_iter().chain(starts(MOST)))
             .find_map(|(name, start)| wrong(&start, shape).map(|why| (name, why)));
