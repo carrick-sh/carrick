@@ -337,6 +337,8 @@ impl Tree<Fake> for Shelf {
     ) -> Result<Bytes<Fake>, FileEnd> {
         Err(FileEnd::OtherKind)
     }
+    /// Its bytes are there.
+    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(
         &self,
         at: &mut At<'_, SizeL>,

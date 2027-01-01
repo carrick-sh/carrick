@@ -719,8 +719,10 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ///
     /// That may take long, and it happens on this CPU. So nobody has a lock here, not even a file's position, and [`read`](Self::read) doesn't do it.
     ///
+    /// Nobody may leave it out, or a tree over another one could lose it in silence.
+    ///
     /// Bare: a place in the file, and a count of bytes.
-    fn wanted_soon(&self, _at: &mut At<'_, Top>, _of: &Which, _from: u64, _len: usize) {}
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize);
     /// As many bytes from there on as `to` has left. Fewer only at the end of the file.
     ///
     /// Bare: a place in the file, and a count of bytes.
