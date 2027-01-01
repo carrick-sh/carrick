@@ -191,15 +191,32 @@ fn found_or_new<S: Sys, C: Cpu>(
     if makes(cx, me, &mut found, how, rights)? {
         return Ok((new_file(found.there()?, how, flags), IsNew::Yes));
     }
-    let file = match opened(found, how, flags)? {
-        AtTheEnd::Open(file) => file,
-        AtTheEnd::Pipe(place, access) => {
-            let named = named_pipe(cx, me, place, (access, flags))?;
-            let (now, kept) = remembered(flags);
-            OpenFile::opened(What::Named(named), access, now, kept)
-        }
-    };
+    let file = what_is_there(cx, me, found, how, flags)?;
     Ok((file, IsNew::No))
+}
+#[inline(never)]
+fn what_is_there<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    found: Found<S>,
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
+    match opened(found, how, flags)? {
+        AtTheEnd::Open(file) => Ok(file),
+        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags)),
+    }
+}
+#[inline(never)]
+fn new_end<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: Place<S>,
+    (access, flags): (Access, OpenFlags<C>),
+) -> Result<OpenFile<S>, Early> {
+    let named = named_pipe(cx, me, place, (access, flags))?;
+    let (now, kept) = remembered(flags);
+    Ok(OpenFile::opened(What::Named(named), access, now, kept))
 }
 /// Before anything in it changes, and after all else that can be wrong: nobody runs it.
 ///
@@ -304,9 +321,12 @@ fn empties<S: Sys>(
     Ok(())
 }
 /// What open(2) finds there.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "whoever calls `opened` takes it apart at once, and most are files"
+#[cfg_attr(
+    carrick_planted,
+    expect(
+        clippy::large_enum_variant,
+        reason = "whoever calls `opened` takes it apart at once, and only a planted build keeps an `Attr` in it"
+    )
 )]
 enum AtTheEnd<S: Sys> {
     Open(OpenFile<S>),
@@ -330,7 +350,6 @@ fn opened<S: Sys, C: Cpu>(
     let there = found.there()?;
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let begin = Next(Position::START);
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.place), Access::Neither),
         How::File { access, .. } => {
@@ -342,20 +361,8 @@ fn opened<S: Sys, C: Cpu>(
             };
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
-                Kind::File => {
-                    if there.place.data() == Data::AsAText {
-                        What::File(
-                            there.place,
-                            Reads::Text(Mutex::new(TextState {
-                                shown: carrick_files::Shown::new(),
-                                pos: begin,
-                            })),
-                        )
-                    } else {
-                        What::File(there.place, Reads::InPlace(Locked::new(begin)))
-                    }
-                }
-                Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
+                Kind::File => what_a_file_is(there.place),
+                Kind::Folder => What::Folder(there.place, Mutex::new(Next(Position::START))),
                 Kind::Special
                     if there.attr.owner.read::<Owner>().mode.kind() == Some(FileKind::Pipe) =>
                 {
@@ -373,6 +380,19 @@ fn opened<S: Sys, C: Cpu>(
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
     Ok(AtTheEnd::Open(open))
+}
+#[inline(never)]
+fn what_a_file_is<S: Sys>(place: Place<S>) -> What<S> {
+    let begin = Next(Position::START);
+    let reads = if place.data() == Data::AsAText {
+        Reads::Text(Mutex::new(TextState {
+            shown: carrick_files::Shown::new(),
+            pos: begin,
+        }))
+    } else {
+        Reads::InPlace(Locked::new(begin))
+    };
+    What::File(place, reads)
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.

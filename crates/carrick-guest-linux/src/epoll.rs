@@ -356,6 +356,18 @@ where
         None => None,
     };
     let behind = behind?;
+    changes(cx, me, of, (&file, fd), (change, asked), behind)
+}
+/// The change itself, once nothing else can be wrong.
+#[inline(never)]
+fn changes<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    of: &Ref<Lookout<Sets, S>>,
+    (file, fd): (&OpenFile<S>, Fd),
+    (change, asked): (EpollChange, Option<(EpollAsks, Word)>),
+    behind: Behind<S>,
+) -> Result<(), Early> {
     let by = if change == EpollChange::Add {
         Some(file.watchers().or_new(&mut cx.at, &me.process.linux.sets)?)
     } else {
