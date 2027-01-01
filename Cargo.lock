@@ -276,6 +276,7 @@ dependencies = [
  "carrick-look",
  "carrick-machine",
  "carrick-mem",
+ "carrick-net",
  "carrick-oci",
  "carrick-pack",
  "carrick-soft",
@@ -353,6 +354,14 @@ dependencies = [
 [[package]]
 name = "carrick-net"
 version = "0.0.0"
+dependencies = [
+ "carrick-kernel",
+ "carrick-mem",
+ "carrick-model",
+ "carrick-sync",
+ "carrick-wire",
+ "loom",
+]
 
 [[package]]
 name = "carrick-oci"
