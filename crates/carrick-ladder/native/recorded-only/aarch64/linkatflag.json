@@ -1,0 +1,43 @@
+{
+  "program": "linkatflag",
+  "arch": "aarch64",
+  "program_sha256": "4027e9be099fa306c14760b393d3a2be440e29d65f555f7f0ae9d936bfb5e848",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 204,
+  "stdout_sha256": "58b33ad17ab338556b2847ca88001f9233f0f03712089258075b3227df0382e9",
+  "stdout": "follow=link to the target\ndefault=link to the symlink\ndefault_of_a_file=link to the target\nnofollow_einval=errno 22\nbogus_einval=errno 22\nempty_path=link to the target\nempty_path_without_the_flag=errno 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3ef21330ae15af6f4e4edee155ce0242ac1b76dc6b2b5d1a44c917bda7aceb5f",
+    "noticed": [
+      35,
+      36,
+      37,
+      56,
+      57,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

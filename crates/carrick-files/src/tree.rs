@@ -210,6 +210,21 @@ pub struct SeenNode<'a> {
     /// `None` only if the tree [says so](Can::notes).
     pub notes: Option<&'a mut Notes>,
 }
+impl<'a> SeenNode<'a> {
+    /// One that nobody can change or take away.
+    pub(crate) fn that_stays(attr: &'a Attr, notes: Option<&'a mut Notes>) -> Self {
+        SeenNode {
+            attr,
+            entry: None,
+            names: match attr.kind {
+                Kind::Folder => HasNames::Yes,
+                Kind::File | Kind::Link | Kind::Special => HasNames::No,
+            },
+            mapped: Mapped::No,
+            notes,
+        }
+    }
+}
 /// What is there now. Nobody comes between the look and the change.
 pub struct Seen<'a> {
     /// The folder. `None` for a root, and where a tree doesn't know it for what is open: a file may have names in several.
@@ -594,17 +609,7 @@ fn sees_what_stays<S: Sys>(
     look: &mut Look<'_>,
 ) -> Result<(), ChangeEnd> {
     let attr = tree.attr(at, by, which, until)?;
-    let node = SeenNode {
-        attr: &attr,
-        entry: None,
-        names: match attr.kind {
-            Kind::Folder => HasNames::Yes,
-            Kind::File | Kind::Link | Kind::Special => HasNames::No,
-        },
-        mapped: Mapped::No,
-        notes: None,
-    };
-    let node = Some(node);
+    let node = Some(SeenNode::that_stays(&attr, None));
     // A look runs in a hold, so that it takes no lock there that it couldn't take elsewhere. Nobody else has this one.
     let hold = Locked::<Alone, TreeL, S>::new(Alone);
     let seen = Seen {

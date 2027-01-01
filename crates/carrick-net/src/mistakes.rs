@@ -28,6 +28,56 @@ carrick_wire::mistakes! {
     AListenerKeepsItsOldRules => ["carrick-ladder a_listener_has_rules_of_its_own" says "a claim beside a listener"];
     /// A program has all ports, and its container seems to use no memory for that.
     AClaimCountsForNobody => ["carrick-ladder each_claim_counts_for_its_container" says "claims count"];
+    /// A program closes its end, and something is unread there. The other one hears a clean end, and never that its bytes are lost.
+    ACloseDoesntLook => ["carrick-ladder each_way_to_end_says_the_right_word" says "then the break",
+        "carrick-net ways::many::a_close_beside_a_write" says "a byte that nobody can read",
+        "carrick-net ways::ships::a_close_beside_a_write" says "a byte that nobody can read"];
+    /// A program writes, and the other end has gone. It can go on with that until the connection is full, and then sleeps for ever.
+    AWriterDoesntSeeThatTheReaderHasGone => [
+        "carrick-ladder each_way_to_end_says_the_right_word" says "nobody can read it",
+        "carrick-net ways::many::a_close_beside_a_write" says "a byte that nobody can read",
+        "carrick-net ways::ships::a_close_beside_a_write" says "a byte that nobody can read"];
+    /// A connection breaks. Whoever reads hears of it, and whoever writes doesn't.
+    ABreakReachesOneDirection => ["carrick-ladder each_way_to_end_says_the_right_word" says "nobody can read it",
+        "carrick-net ways::many::a_writer_sleeps_beside_a_close" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_writer_sleeps_beside_a_close" says "a thread sleeps for ever"];
+    /// The other end has sent all, and then breaks off. Whoever has read the end already hears "broken" from the next read.
+    ABreakTakesThePlaceOfAnEnd => ["carrick-ladder each_way_to_end_says_the_right_word" says "nobody can read it"];
+    /// The other end has sent some bytes and then closed. Whoever reads hears of the end, and never gets them.
+    TheEndHidesTheBytes => ["carrick-ladder each_way_to_end_says_the_right_word" says "before the break",
+        "carrick-net ways::many::a_reader_beside_the_last_byte" says "the end came before the last byte",
+        "carrick-net ways::ships::a_reader_beside_the_last_byte" says "the end came before the last byte"];
+    /// Bytes come, and more watch than one hold looks at. The others never hear of them.
+    OnlyTheFirstReadersHear => ["carrick-net ways::many::two_watch_for_bytes" says "a thread sleeps for ever",
+        "carrick-net ways::ships::two_watch_for_bytes" says "a thread sleeps for ever"];
+    /// A full connection has room again, and only the first of those who watch for that hear of it.
+    OnlyTheFirstWritersHear => ["carrick-net ways::many::two_watch_for_room" says "a thread sleeps for ever",
+        "carrick-net ways::ships::two_watch_for_room" says "a thread sleeps for ever"];
+    /// A thread sleeps in a read, and another one ends the reading there. Nobody tells the first one.
+    AnEndedReadingLeavesItsSleepers => ["carrick-net ways::many::an_ended_reading_beside_a_reader" says "a thread sleeps for ever",
+        "carrick-net ways::ships::an_ended_reading_beside_a_reader" says "a thread sleeps for ever"];
+    /// The number of a socket closes, on a system where that ends the waits. A thread that waits for room there sleeps on.
+    AClosedNumberLeavesItsWriters => ["carrick-net ways::many::a_close_that_ends_a_full_write" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_close_that_ends_a_full_write" says "a thread sleeps for ever"];
+    /// A program writes a lot, and somebody reads as fast. Its thread never comes back from that call, also if it should end.
+    AWriterNeverPauses => ["carrick-ladder a_long_write_pauses_if_it_may_wait" says "it may wait, so it pauses"];
+    /// A program writes a lot and mustn't wait. It hears that it would have to, although there is room.
+    WhoeverMustntWaitPausesToo => ["carrick-ladder a_long_write_pauses_if_it_may_wait" says "there is room for all of it"];
+    /// One thread ends the sending as another one writes. The other end hears of the end, and then bytes come.
+    AnEndTakesNoTurn => ["carrick-net ways::many::a_write_beside_an_end" says "a byte comes after the end",
+        "carrick-net ways::ships::a_write_beside_an_end" says "a byte comes after the end"];
+    /// A program ends its sending, and the other end hears of it first and breaks off. A writer here hears "broken", and its own end had come before that.
+    TheOtherEndHearsFirst => ["carrick-net ways::many::a_break_beside_an_end" says "its own end came first",
+        "carrick-net ways::ships::a_break_beside_an_end" says "its own end came first"];
+    /// A close ends the waits, and somebody waited. The other end hears a clean end, as if nothing had been under way.
+    WhoeverIsSentAwayLeavesInSilence => [
+        "carrick-ladder each_way_to_end_says_the_right_word" says "somebody waited as it closed",
+        "carrick-net ways::many::a_close_that_ends_the_waits" says "somebody was sent away",
+        "carrick-net ways::ships::a_close_that_ends_the_waits" says "somebody was sent away"];
+    /// The number of a socket closes, on a system where that ends the waits. A thread that reads there sleeps on.
+    AClosedNumberLeavesItsSleepers => [
+        "carrick-net ways::many::a_close_that_ends_the_waits" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_close_that_ends_the_waits" says "a thread sleeps for ever"];
     // From here on they are in the sketch of a listener: `tests/model/listeners.rs`.
     /// A server accepts, and a client that waited for room goes on waiting.
     AnAcceptLetsNobodyIn => [

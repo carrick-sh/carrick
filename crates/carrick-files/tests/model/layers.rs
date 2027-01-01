@@ -631,8 +631,10 @@ impl<N: Called, S: Sys> Layer<N, S> {
                     let is_new = new.is_none() || wrong!(ARefusedOneTakesTheRecordAlong);
                     let record = known.record.clone();
                     if let Err(why) = known.note.lets(what) {
-                        // Nobody else knows a record that came just now.
-                        if is_new && !wrong!(ARefusedOneLeavesItsRecord) {
+                        // Nobody else knows a record that came just now. An older one may have what somebody has written.
+                        let goes =
+                            is_new || wrong!(ARefusedOneTakesWhatWasWritten) && known.users == 0;
+                        if goes && !wrong!(ARefusedOneLeavesItsRecord) {
                             trash.takes((all.files.take(&nr), record))
                         }
                         return Err(why);
@@ -642,55 +644,26 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 Some(State::Has(_) | State::Gone) | None => Err(No::NotThere),
             }
         };
-        let change = |all: &mut All<N, S>, nr: FileNr, how: fn(&mut Known<S>, Use)| {
-            if let Some(State::Has(known)) = all.files.get_mut(&nr) {
-                how(known, what)
-            }
-        };
-        let counts: fn(&mut Known<S>, Use) = |known, _| known.users += 1;
-        let notes: fn(&mut Known<S>, Use) = |known, what| known.note.begins(what);
-        let later = if wrong!(TheUserCountsInALaterHold) {
-            Some(counts)
-        } else if wrong!(TheNoteComesInALaterHold) {
-            Some(notes)
-        } else {
-            None
-        };
         let its = self.all.with(at, |all, _| {
             let its = looks(all)?;
-            if !wrong!(TheUserCountsInALaterHold) {
-                change(all, its.0, counts)
-            }
-            if !wrong!(TheNoteComesInALaterHold) {
-                change(all, its.0, notes)
+            if let Some(State::Has(known)) = all.files.get_mut(&its.0) {
+                known.users += 1;
+                known.note.begins(what)
             }
             Ok::<_, No>(its)
         })?;
-        if let Some(how) = later {
-            self.all.with(at, |all, _| change(all, its.0, how))
-        }
         assert!(keeper.file.set(its).is_ok(), "it keeps one file");
         Ok(keeper)
     }
     fn lets_go(&self, at: &mut At<'_, Drain>, nr: FileNr, what: Use) {
         let mut trash = Trash::default();
-        let goes = |all: &mut All<N, S>| {
+        self.all.with(at, |all, _| {
             let Some(State::Has(known)) = all.files.get_mut(&nr) else {
                 unreachable!("somebody keeps it, and nobody finds its record")
             };
             known.note.ends(what);
             known.users -= 1;
-            known.users == 0 && !(known.changed && known.has_a_name)
-        };
-        if wrong!(TheLastUserTakesTwoHolds) {
-            if self.all.with(at, |all, _| goes(all)) {
-                self.all
-                    .with(at, |all, _| all.ends(&self.image, &mut trash, nr))
-            }
-            return;
-        }
-        self.all.with(at, |all, _| {
-            if goes(all) {
+            if known.users == 0 && !(known.changed && known.has_a_name) {
                 all.ends(&self.image, &mut trash, nr)
             }
         })
@@ -842,7 +815,12 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 if there == file {
                     return Ok(Ok(()));
                 }
-                let is_full = its_kind == Kind::Folder && all.has_names(&self.image, there);
+                let is_full = its_kind == Kind::Folder
+                    && if wrong!(ARenameCountsOnlyTheLayersNames) {
+                        all.folders.get(&there).is_some_and(|its| its.own > 0)
+                    } else {
+                        all.has_names(&self.image, there)
+                    };
                 if is_full && !wrong!(AFullFolderIsReplaced) {
                     return Err(No::HasNames);
                 }
@@ -880,7 +858,9 @@ impl<N: Called, S: Sys> Layer<N, S> {
                 })
             }
             Some(State::Has(_) | State::Gone) | None => {
-                all.is_there(&self.image, folder)?;
+                if !wrong!(TheWayUpDoesntAskTheFolder) {
+                    all.is_there(&self.image, folder)?
+                }
                 Ok(all.above(&self.image, folder))
             }
         })

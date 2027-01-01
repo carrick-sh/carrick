@@ -29,14 +29,15 @@ wrong() {
 }
 
 git rev-parse --verify "$base" >/dev/null 2>&1 || wrong "unknown base commit or ref: $base"
+merge_base=$(git merge-base "$base" HEAD 2>/dev/null) || wrong "no common ancestor with $base"
 
 branch=$(git symbolic-ref --short HEAD 2>/dev/null || echo "detached")
 
-# Collect changed files against BASE (committed + unstaged + staged + untracked) in the format
-# `scripts/tier.sh` expects: one path per line, renames as `old<TAB>new`.
+# Collect changed files against BASE's merge-base (committed + unstaged + staged + untracked)
+# in the format `scripts/tier.sh` expects: one path per line, renames as `old<TAB>new`.
 files_list=$(
     {
-        git diff --name-status "$base" | awk -F '\t' '
+        git diff --name-status "$merge_base" | awk -F '\t' '
             substr($1, 1, 1) == "R" || substr($1, 1, 1) == "C" { print $2 "\t" $3; next }
             NF >= 2 { print $2 }
         '
