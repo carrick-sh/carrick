@@ -12,19 +12,20 @@
 use crate::{
     family::{Birth, Family, ProcCommError, ProcNamed, ProcStat, ProcStatus, ProcSyscall},
     linux::LinuxThread,
+    listed::{Known, Listed},
     node::TextAsker,
     regs::StoppedInACall,
 };
 use carrick_files::{
-    AsTree, Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf,
-    Named, Node, OwnerBytes, Portion, RowNr, Times, Tree, TreeId, WallTime,
+    AsTree, Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MAX_TEXT_LEN, MadeUp, Mark, More, Name,
+    NameBuf, Named, Node, OwnerBytes, Portion, RowNr, Times, Tree, TreeId, WallTime,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Device, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid};
-use carrick_mem::{Array, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{At, ChangeL, Drain};
-use carrick_wire::{must, wrong};
-use core::ffi::CStr;
+use carrick_mem::{Array, Bytes, Pooled, Ref, Sys, as_dyn};
+use carrick_sync::{At, ChangeL, Drain, Level, Locked, ObjectL};
+use carrick_wire::{check, must, wrong};
+use core::{ffi::CStr, marker::PhantomData};
 
 /// Synthetic tree id for `/proc` nodes (distinct from packed image trees `1..=8192`).
 const PROC_TREE: TreeId = TreeId::new(0x1_0000);
@@ -45,6 +46,11 @@ const ROW_PID_STATUS: RowNr = RowNr::new(10);
 const ROW_TID_STATUS: RowNr = RowNr::new(11);
 const ROW_PID_COMM: RowNr = RowNr::new(12);
 const ROW_TID_COMM: RowNr = RowNr::new(13);
+const ROW_MOUNTS: RowNr = RowNr::new(14);
+const ROW_PID_MOUNTS: RowNr = RowNr::new(15);
+const ROW_TID_MOUNTS: RowNr = RowNr::new(16);
+const ROW_PID_MOUNTINFO: RowNr = RowNr::new(17);
+const ROW_TID_MOUNTINFO: RowNr = RowNr::new(18);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcRow {
@@ -62,6 +68,11 @@ enum ProcRow {
     TidSyscall,
     TidStatus,
     TidComm,
+    Mounts,
+    PidMounts,
+    TidMounts,
+    PidMountinfo,
+    TidMountinfo,
 }
 impl ProcRow {
     fn from_nr(nr: RowNr) -> Option<ProcRow> {
@@ -80,6 +91,11 @@ impl ProcRow {
             ROW_TID_SYSCALL => Some(ProcRow::TidSyscall),
             ROW_TID_STATUS => Some(ProcRow::TidStatus),
             ROW_TID_COMM => Some(ProcRow::TidComm),
+            ROW_MOUNTS => Some(ProcRow::Mounts),
+            ROW_PID_MOUNTS => Some(ProcRow::PidMounts),
+            ROW_TID_MOUNTS => Some(ProcRow::TidMounts),
+            ROW_PID_MOUNTINFO => Some(ProcRow::PidMountinfo),
+            ROW_TID_MOUNTINFO => Some(ProcRow::TidMountinfo),
             _ => None,
         }
     }
@@ -114,8 +130,10 @@ struct Row<S: Sys> {
     is: Is<S>,
 }
 
-fn rows<S: Sys>() -> &'static [Row<S>] {
-    &[
+/// All of them. It's a constant, so that nobody ever has the whole table on a kernel stack.
+struct Table<S: Sys>(PhantomData<S>);
+impl<S: Sys> Table<S> {
+    const ALL: &'static [Row<S>] = &[
         Row {
             name: c"",
             above: None,
@@ -200,7 +218,40 @@ fn rows<S: Sys>() -> &'static [Row<S>] {
             rights: Mode(0o100_644),
             is: Is::File(write_comm_row),
         },
-    ]
+        Row {
+            name: c"mounts",
+            above: Some(ROW_ROOT),
+            rights: Mode(0o120_777),
+            is: Is::Link(write_mounts_link),
+        },
+        Row {
+            name: c"mounts",
+            above: Some(ROW_PID),
+            rights: Mode(0o100_444),
+            is: Is::File(write_mounts_row),
+        },
+        Row {
+            name: c"mounts",
+            above: Some(ROW_TID),
+            rights: Mode(0o100_444),
+            is: Is::File(write_mounts_row),
+        },
+        Row {
+            name: c"mountinfo",
+            above: Some(ROW_PID),
+            rights: Mode(0o100_444),
+            is: Is::File(write_mountinfo_row),
+        },
+        Row {
+            name: c"mountinfo",
+            above: Some(ROW_TID),
+            rights: Mode(0o100_444),
+            is: Is::File(write_mountinfo_row),
+        },
+    ];
+}
+fn rows<S: Sys>() -> &'static [Row<S>] {
+    Table::ALL
 }
 
 /// Finds a static named child row of `parent_row` in [`rows`].
@@ -229,6 +280,7 @@ pub(crate) struct Proc<S: Sys> {
     family: Ref<Family<S>>,
     /// As on this CPU.
     stopped: StoppedInACall,
+    mounted: Locked<Known<S>, ObjectL, S>,
 }
 impl<S: Sys> Pooled for Proc<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -239,7 +291,17 @@ impl<S: Sys> Proc<S> {
             tree: PROC_TREE,
             family,
             stopped,
+            mounted: Locked::new(Known(None)),
         }
+    }
+    /// What is mounted in the container. It's said once, before a program can ask.
+    pub(crate) fn lists<H: Level>(&self, at: &mut At<'_, H>, all: Listed<S>) {
+        let before = self.mounted.with(at, |mounted, _| mounted.0.replace(all));
+        check(before.is_none(), "a container's mounts never change")
+    }
+    fn listed(&self, at: &mut At<'_, Drain>) -> Listed<S> {
+        let all = self.mounted.with(at, |mounted, _| mounted.0.clone());
+        must(all, "the first thread has listed them")
     }
     /// Root node of this `/proc` mount.
     pub(crate) fn root_node(this: Ref<AsTree<Proc<S>>>) -> Node<S> {
@@ -277,7 +339,10 @@ impl<S: Sys> Proc<S> {
     fn check_row(&self, at: &mut At<'_, Drain>, key: Key, asks: Asks) -> Result<(), FileEnd> {
         let row = ProcRow::from_nr(key.row).ok_or(FileEnd::Gone)?;
         match (row, asks) {
-            (ProcRow::Root | ProcRow::SelfLink, Asks::Stands | Asks::Named | Asks::Used) => Ok(()),
+            (
+                ProcRow::Root | ProcRow::SelfLink | ProcRow::Mounts,
+                Asks::Stands | Asks::Named | Asks::Used,
+            ) => Ok(()),
             (
                 ProcRow::Pid
                 | ProcRow::PidStat
@@ -285,6 +350,8 @@ impl<S: Sys> Proc<S> {
                 | ProcRow::PidExe
                 | ProcRow::PidStatus
                 | ProcRow::PidComm
+                | ProcRow::PidMounts
+                | ProcRow::PidMountinfo
                 | ProcRow::Task,
                 Asks::Stands | Asks::Named | Asks::Used,
             ) => {
@@ -305,7 +372,12 @@ impl<S: Sys> Proc<S> {
             }
             (ProcRow::Tid, Asks::Used)
             | (
-                ProcRow::TidStat | ProcRow::TidSyscall | ProcRow::TidStatus | ProcRow::TidComm,
+                ProcRow::TidStat
+                | ProcRow::TidSyscall
+                | ProcRow::TidStatus
+                | ProcRow::TidComm
+                | ProcRow::TidMounts
+                | ProcRow::TidMountinfo,
                 Asks::Stands | Asks::Named | Asks::Used,
             ) => {
                 self.check_outer_for_mistake(at, key)?;
@@ -338,7 +410,8 @@ fn file_nr(key: Key) -> u64 {
     let mix_named = |named: Named| {
         let use_nr = match key.row {
             ROW_TASK => wrong!(TaskFileNrUsesNumber),
-            ROW_TID | ROW_TID_STAT | ROW_TID_SYSCALL | ROW_TID_STATUS | ROW_TID_COMM => {
+            ROW_TID | ROW_TID_STAT | ROW_TID_SYSCALL | ROW_TID_STATUS | ROW_TID_COMM
+            | ROW_TID_MOUNTS | ROW_TID_MOUNTINFO => {
                 wrong!(TaskTidFileNrUsesNumber)
             }
             _ => false,
@@ -640,12 +713,27 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             Is::Folder | Is::Threads | Is::Processes => Err(FileEnd::OtherKind),
         }
     }
+    fn text_limit(&self, key: Key) -> usize {
+        match key.row {
+            ROW_PID_MOUNTS | ROW_TID_MOUNTS | ROW_PID_MOUNTINFO | ROW_TID_MOUNTINFO
+                if !wrong!(AListOfMountsIsShort) =>
+            {
+                Bytes::<S>::MOST
+            }
+            _ => MAX_TEXT_LEN,
+        }
+    }
     fn write_limit(&self, key: Key) -> Option<usize> {
         let row = ProcRow::from_nr(key.row)?;
         match row {
             ProcRow::PidComm | ProcRow::TidComm => Some(ThreadName::LONGEST),
             ProcRow::Root
             | ProcRow::SelfLink
+            | ProcRow::Mounts
+            | ProcRow::PidMounts
+            | ProcRow::TidMounts
+            | ProcRow::PidMountinfo
+            | ProcRow::TidMountinfo
             | ProcRow::Pid
             | ProcRow::PidStat
             | ProcRow::PidSyscall
@@ -689,6 +777,11 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             }
             ProcRow::Root
             | ProcRow::SelfLink
+            | ProcRow::Mounts
+            | ProcRow::PidMounts
+            | ProcRow::TidMounts
+            | ProcRow::PidMountinfo
+            | ProcRow::TidMountinfo
             | ProcRow::Pid
             | ProcRow::PidStat
             | ProcRow::PidSyscall
@@ -725,6 +818,43 @@ fn write_self_link<S: Sys>(
     let mut tmp = [0u8; 16];
     let s = format_u32(pid, &mut tmp);
     push_bytes(at, to, s)
+}
+
+/// Bare: generated symlink target bytes.
+fn write_mounts_link<S: Sys>(
+    _proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    _by: &Asker<'_, S>,
+    _key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    push_bytes(at, to, b"self/mounts")
+}
+/// Every process of the container has the same mounts: `unshare` and `setns` can't change that yet.
+///
+/// Bare: generated `/proc/<pid>/mounts` bytes.
+fn write_mounts_row<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    _by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    proc.check_entity(&mut at.lend(), Proc::<S>::target_of(key)?)?;
+    let all = proc.listed(&mut at.lend());
+    push_bytes(at, to, &all.mounts)
+}
+/// Bare: generated `/proc/<pid>/mountinfo` bytes.
+fn write_mountinfo_row<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    _by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    proc.check_entity(&mut at.lend(), Proc::<S>::target_of(key)?)?;
+    let all = proc.listed(&mut at.lend());
+    push_bytes(at, to, &all.info)
 }
 
 /// Bare: generated `/proc/<pid>/exe` symlink target bytes.
@@ -1128,7 +1258,7 @@ fn parse_pid(bytes: &[u8]) -> Option<Pid> {
 /// Formats `n` in base 10 into `tmp` and returns the formatted slice.
 ///
 /// Bare: unsigned integer formatted as ASCII digits.
-fn format_u32(mut n: u32, tmp: &mut [u8; 16]) -> &[u8] {
+pub(crate) fn format_u32(mut n: u32, tmp: &mut [u8; 16]) -> &[u8] {
     let mut pos = tmp.len();
     loop {
         pos = pos.saturating_sub(1);
@@ -1146,7 +1276,7 @@ fn format_u32(mut n: u32, tmp: &mut [u8; 16]) -> &[u8] {
 /// Formats `n` in base 10 into `tmp` and returns the formatted slice.
 ///
 /// Bare: unsigned 64-bit integer formatted as ASCII digits.
-fn format_u64(mut n: u64, tmp: &mut [u8; 24]) -> &[u8] {
+pub(crate) fn format_u64(mut n: u64, tmp: &mut [u8; 24]) -> &[u8] {
     let mut pos = tmp.len();
     loop {
         pos = pos.saturating_sub(1);
