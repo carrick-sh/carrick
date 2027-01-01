@@ -29,6 +29,7 @@
 //! | somebody waits until a process has used so much CPU time, beside CPUs that look, ring, begin and end a turn (`SLICE5.md` 5.8 b) | `bells.rs` |
 //! | a process that begins empty inside a container, beside a kill of its maker or of itself, and the container's end (#5219) | `inside.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
+//! | a file in memory gets shorter, beside programs that have it mapped, before its code (#5439) | `cuts.rs` |
 //! | a memory that ends with all that have it, beside a child that joins it, an `execve` out of it, and threads that were killed long ago (#4980) | `ends.rs` |
 //! | more are due at a CPU's clock than one hold lets go (#5400) | `rests.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
@@ -80,6 +81,8 @@ mod bells;
 mod by_key;
 #[cfg(test)]
 mod clock_page;
+#[cfg(test)]
+mod cuts;
 #[cfg(test)]
 mod ends;
 #[cfg(test)]

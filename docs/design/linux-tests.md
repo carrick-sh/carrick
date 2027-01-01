@@ -12,10 +12,10 @@ The old carrick has 564 small programs in `conformance-probes/`. Each tries one 
 | **3** | Programs from an image: `execve`, and files that nobody can change | 25 |
 | **4** | Threads, futexes and clocks | 32 |
 | **5** | Signals, job control, timers, `poll` and `epoll` | 122 |
-| **6** | Files that a program can change | 109 |
+| **6** | Files that a program can change | 103 |
 | **7** | Terminals, Unix sockets, and installing packages | 63 |
 | **8** | The network | 30 |
-| **later** | Nothing that a slice brings is enough | 143 |
+| **later** | Nothing that a slice brings is enough | 149 |
 
 Slice 1 only writes and exits, and every one of these programs does more than that before its `main` begins.
 
@@ -54,9 +54,9 @@ cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 
 `abortdeath`, `alarmretval`, `blockingpipewrite`, `brkbeyondbreak` (arm64 only), `bsd_signal_xlate`, `childrusage`, `childsubreaper`, `clone3exithandled`, `clone3pidfdsig`, `clone3signalflight`, `cloneexithandled`, `cloneexitsig`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollexclusive`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `eventfdsignalmatrix`, `execsig`, `execvereset`, `faultaddr`, `forkchildkernelcow`, `forkcowwaitoutput`, `forkexecstorm`, `forkprotectexec`, `forksigwalk`, `forksleepfork`, `futexcheckpointexit`, `futexforkrequeue`, `futexforkwakegroups`, `futexwaiterstates`, `itimer`, `itimerprofidle`, `killchld`, `killfault`, `killgroup`, `killreap`, `killrt`, `killtarget`, `maskfork`, `mprotectexec`, `mremapshrink`, `mtforkcorrupt`, `mtsigrelease`, `nanosleeprem`, `nativebrk` (arm64 only), `nxwritableimage` (arm64 only), `pauseeintr`, `pauseinterrupt2`, `pendingunblock`, `pidnsinitsig`, `pidnswait`, `pipelargewrite`, `pollevent`, `ppollunblock`, `preemptsigstorm`, `procladder`, `procladder_mt`, `proclife`, `procselfstatleader`, `procsignalmask`, `procsignalmulti`, `procstat`, `procstatstate`, `ringclockchild`, `roprotect`, `rtsigqueueinfo`, `rtsigqueueinfoxthread`, `rtsigtimedwaitsiginfo`, `saresethand`, `schedaffinitysibling`, `schedaffinitythreads`, `selectnfds`, `selecttimeout`, `selfraise`, `setpgidparentgroup`, `shmnestedfork`, `sigactionresetinfo`, `sigbadstack`, `sigchld`, `siginfo`, `signalexit`, `signalfd4`, `signalfdread`, `signalcalls`, `sigpairrace`, `sigpipewrite`, `sigqueueusr1`, `sigreenter`, `sigstopjobcontrol`, `sigsuspendxthread`, `sigtimedwaitintr`, `sigunblockpending`, `sigwaitalarm`, `sigwaitblock`, `sigwaitmatrix`, `sigwaitthread`, `tgsigqueue`, `threadstatstate`, `timeclock`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `waitidcputime`, `waitidspec`, `waitrestart`, `waitsiblingsigchld`, `windowcoherence` (change it first), `xprocsigign`, `xsignal`, `xthreadsig`
 
-## Programs that slice 6 must pass (109)
+## Programs that slice 6 must pass (103)
 
-`aliassize`, `archiveflagmatrix`, `chmodfollowsymlink`, `clonefilesexec`, `clonefileshare`, `cluster10errno`, `copyrangeflags`, `coredumpbit`, `dentrycache` (change it first), `dirops`, `dirrenamecache`, `fallocatebig`, `fchmoddir`, `fdio`, `fdstat`, `fgetflcreate`, `fifoepolleof`, `fifoforkeof`, `fifonode`, `fifoopenmatrix`, `fileaccessmode`, `flocklock`, `forkfault`, `forkfiletable`, `forkreadexitcow`, `forkshared`, `fsescapeguard`, `fsetfl`, `fsmeta`, `fstatatflags`, `futexghost`, `futexpingpong`, `futexshare`, `futexsharedalias`, `futexsharedto`, `futexwakecount`, `hostreadunmap`, `iovecedge`, `lchownsymlink`, `legacyfs`, `linkatflag`, `ltpcheckpoint`, `ltpcheckpointexec`, `lutimesym`, `lxattr`, `mem`, `memfdcreate`, `memfdsealmatrix`, `memfdsharedcoherence`, `memflagmatrix`, `memmap`, `mincoreedge`, `mkdirsetgid`, `mknoddevnode`, `mmapdevzero`, `mmapexecshared`, `mmapfile`, `mmapfileforkwriteback`, `mmapfileshare_mt`, `mmapmunmap`, `mmapprivatefiletrack`, `mmapprivfile`, `mremapfixedshared`, `mremapmove`, `mremapsharedshrink`, `msyncalign`, `namei_escape`, `nativeprefixwrite` (change it first), `oappendroundtrip`, `odirectory`, `opathfd`, `openat2valid`, `openbrokensymlinkcreate`, `openeloop`, `openexcldir`, `otmpfileforkexec`, `overlaysymlink`, `patherrno`, `pathflagmatrix` (change it first), `pathnonutf8`, `pipeextra`, `preadspecial`, `preadv2flags`, `preadvwronly`, `protnonesyscall`, `readpasteof`, `readwronly`, `renameexchange`, `roreadwrite`, `seekholedata`, `seekholemap`, `sendfilebadf`, `shmlinkat`, `siglongjmpaltstack`, `splicepipe`, `splicepipeempty`, `statfdino`, `symlinkfollow`, `symlinkmknod`, `syncfilerange`, `telemetrymap`, `tmpfileatime`, `tmpfilewrite`, `unicodenorm`, `unlinkatbindmount`, `vfs_mount_rw`, `vmsplicepipe`, `writeseek`, `zerolenio`
+`aliassize`, `archiveflagmatrix`, `chmodfollowsymlink`, `clonefilesexec`, `clonefileshare`, `cluster10errno`, `copyrangeflags`, `coredumpbit`, `dentrycache` (change it first), `dirops`, `dirrenamecache`, `fallocatebig`, `fchmoddir`, `fdio`, `fdstat`, `fgetflcreate`, `fifoepolleof`, `fifoforkeof`, `fifonode`, `fifoopenmatrix`, `fileaccessmode`, `flocklock`, `forkfault`, `forkfiletable`, `forkreadexitcow`, `forkshared`, `fsescapeguard`, `fsetfl`, `fsmeta`, `fstatatflags`, `futexghost`, `futexpingpong`, `futexshare`, `futexsharedalias`, `futexsharedto`, `futexwakecount`, `hostreadunmap`, `iovecedge`, `lchownsymlink`, `legacyfs`, `linkatflag`, `ltpcheckpoint`, `ltpcheckpointexec`, `lutimesym`, `lxattr`, `mem`, `memfdcreate`, `memfdsharedcoherence`, `memflagmatrix`, `memmap`, `mincoreedge`, `mkdirsetgid`, `mknoddevnode`, `mmapdevzero`, `mmapexecshared`, `mmapfile`, `mmapfileforkwriteback`, `mmapfileshare_mt`, `mmapmunmap`, `mmapprivatefiletrack`, `mmapprivfile`, `mremapfixedshared`, `mremapmove`, `mremapsharedshrink`, `msyncalign`, `namei_escape`, `nativeprefixwrite` (change it first), `oappendroundtrip`, `odirectory`, `opathfd`, `openbrokensymlinkcreate`, `openeloop`, `openexcldir`, `otmpfileforkexec`, `overlaysymlink`, `patherrno`, `pathflagmatrix` (change it first), `pathnonutf8`, `pipeextra`, `preadspecial`, `preadvwronly`, `protnonesyscall`, `readpasteof`, `readwronly`, `roreadwrite`, `seekholedata`, `seekholemap`, `sendfilebadf`, `shmlinkat`, `siglongjmpaltstack`, `splicepipe`, `statfdino`, `symlinkfollow`, `symlinkmknod`, `syncfilerange`, `telemetrymap`, `tmpfileatime`, `tmpfilewrite`, `unicodenorm`, `unlinkatbindmount`, `vfs_mount_rw`, `writeseek`, `zerolenio`
 
 ## Programs that slice 7 must pass (63)
 
@@ -146,7 +146,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `adjtimexmodel` | later | `adjtimex`, `clock_adjtime` | — | yes, exit [0] | — | — | keep | — |
 | `adjtimexstate` | later | `adjtimex`, `clock_adjtime` | — | yes, exit [0] | — | — | keep | — |
 | `alarmretval` | 5 | `setitimer` | — | yes, exit [0] | — | — | keep | Brought in by #5738 (`alarmretval`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`). |
-| `aliassize` | 6 | `close`, `ftruncate`, `msync`, `open`, `pread64` | — | yes, exit [0] | — | — | keep | — |
+| `aliassize` | 6 | `close`, `ftruncate`, `msync`, `open`, `pread64` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`aliassize`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `altstacktid` | 4 | `clone`, `futex` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `archiveflagmatrix` | 6 | `close`, `fchmodat2`, `fcntl`, `fgetxattr`, `flistxattr`, `fremovexattr`, `fsetxattr`, `fstat`, `fstatfs`, `getdents64`, `getpid`, `linkat`, `lseek`, `lsetxattr`, `lstat`, `mkdir`, `mknod`, `mknodat`, `open`, `openat`, `statfs`, `symlink`, `unlinkat`, `utimensat` | — | yes, exit [0] | — | — | keep | — |
 | `bigallocfree` | 2 | — | — | yes, exit [0] | — | — | keep | — |
@@ -188,12 +188,12 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `clonebasic` | 4 | `clone`, `wait4` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `clone` in `crates/carrick-ladder/programs`. |
 | `cloneexithandled` | 5 | `clone`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5716 (`cloneexithandled`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `cloneexitsig` | 5 | `clone`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `clonefilesexec` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `clonefileshare` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `clonefilesexec` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`clonefilesexec`, `std-slice6-files-4`, `Due::With(Slice(6))`). |
+| `clonefileshare` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`clonefileshare`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `clonefsumask` | 4 | `clone`, `fork`, `futex`, `gettid`, `umask`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `clonestack` | 2 | `clone`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `closedstdio` | 3 | `close`, `dup`, `fcntl`, `fstat`, `ioctl`, `lseek`, `open`, `read` | `/dev/null` | yes, exit [0] | — | — | keep | — |
-| `cluster10errno` | 6 | `close`, `fadvise64`, `fcntl`, `fdatasync`, `ftruncate`, `getpid`, `open`, `pidfd_open`, `pipe` | `/dev/null` | yes, exit [0] | — | — | keep | — |
+| `cluster10errno` | 6 | `close`, `fadvise64`, `fcntl`, `fdatasync`, `ftruncate`, `getpid`, `open`, `pidfd_open`, `pipe` | `/dev/null` | yes, exit [0] | — | — | keep | Brought in by #5843 (`cluster10errno`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `connrefused` | 8 | `bind`, `close`, `connect`, `fcntl`, `getsockname`, `getsockopt`, `select`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `container_gate` | later | `close`, `fcntl`, `fork`, `fstat`, `getdents64`, `getpid`, `kill`, `open`, `pause`, `pipe`, `prctl`, `read`, `stat`, `uname`, `wait4` | `/proc`, `/proc/<pid>/comm`, `/proc/<pid>/status` | yes, exit [7] | — | PID 1, /gate bind mount, CLI args (<role> <mode>), peer container | change | Exits 7 (alpha) repeatably as PID 1 standalone (getpid=1, hostname=carrick), but fails checks because it expects a shared /gate bind mount, distinct hostname, role/mode arguments, and a peer container. |
 | `copyrangeflags` | 6 | `close`, `copy_file_range`, `getpid`, `lseek`, `mkdir`, `open`, `pread64`, `setitimer`, `unlink` | — | yes, exit [0] | — | — | keep | — |
@@ -250,10 +250,10 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `exitgroupthreads` | 4 | `clock_nanosleep`, `clone`, `fork`, `gettid`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `exitstatus127` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `expectcontinue` | 8 | `accept4`, `bind`, `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `connect`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `futex`, `getsockname`, `gettid`, `listen`, `read`, `setsockopt`, `socket` | — | yes, exit [0] | — | network, multi-thread | keep | — |
-| `fallocatebig` | 6 | `close`, `fallocate`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
+| `fallocatebig` | 6 | `close`, `fallocate`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fallocatebig`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fanotifyondir` | later | `chdir`, `close`, `fanotify_init`, `gettid`, `mkdir`, `open`, `rmdir`, `symlink`, `tkill`, `unlink` | — | yes, exit [-11] | — | — | change | Calls fanotify_init(2), which needs CAP_SYS_ADMIN, which root in a container doesn't have, and fails with EPERM (errno 1); as PID 1, panic=abort suppresses SIGABRT, falls through to SIGSEGV (-11), and loops under strace until the 20 s limit. |
 | `faultaddr` | 5 | — | — | yes, exit [0] | — | — | keep | — |
-| `fchmoddir` | 6 | `close`, `fchmod`, `fstat`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
+| `fchmoddir` | 6 | `close`, `fchmod`, `fstat`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fchmoddir`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fcntlgetlk` | 7 | `close`, `fcntl`, `mkdir`, `open`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `fcntllease` | later | `close`, `fcntl`, `open` | — | yes, exit [0] | — | — | keep | Requires fcntl(F_SETLEASE/F_GETLEASE) file leases, which are outside slices 2-7's fd/pipe and record-lock scope. |
 | `fcntllock` | 7 | `clock_gettime`, `close`, `dup`, `fcntl`, `fork`, `ftruncate`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -262,17 +262,17 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `fcntlpipesz` | later | `close`, `fcntl`, `open`, `pipe`, `setuid` | — | yes, exit [0] | — | — | keep | Tests pipe sizes (slice 2) and setuid (slice 7), but also requires fcntl(F_NOTIFY) directory notification, which is later. |
 | `fcntlstdio` | 2 | `fcntl` | — | yes, exit [0] | — | — | keep | — |
 | `fdceiling` | later | `clock_gettime`, `clone`, `close`, `close_range`, `fcntl`, `fork`, `fstat`, `kill`, `nanosleep`, `open`, `pipe`, `pipe2`, `prctl`, `prlimit64`, `read`, `rt_sigreturn`, `setitimer`, `wait4` | `/dev/null` | yes, exit [0] | — | — | keep | — |
-| `fdio` | 6 | `close`, `dup`, `fcntl`, `fstat`, `ftruncate`, `lseek`, `open`, `pipe`, `pread64`, `pwrite64`, `read`, `readv`, `writev` | — | yes, exit [0] | — | — | keep | — |
+| `fdio` | 6 | `close`, `dup`, `fcntl`, `fstat`, `ftruncate`, `lseek`, `open`, `pipe`, `pread64`, `pwrite64`, `read`, `readv`, `writev` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fdio`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fdsemantics` | 7 | `clock_nanosleep`, `close`, `fcntl`, `fork`, `fstat`, `ftruncate`, `getpid`, `memfd_create`, `open`, `pidfd_open`, `pipe`, `read`, `restart_syscall`, `setitimer`, `wait4`, `waitid` | `/proc/<pid>/fd/<n>` | yes, exit [0] | — | — | keep | Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, which pairs with memfd_create in slice 6, and opens /proc/self/fd/<n> (slice 7). |
-| `fdstat` | 6 | `close`, `fstat`, `fsync`, `open`, `stat`, `statx`, `unlink`, `utimensat` | — | yes, exit [0] | — | — | keep | — |
+| `fdstat` | 6 | `close`, `fstat`, `fsync`, `open`, `stat`, `statx`, `unlink`, `utimensat` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fdstat`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fdstatus` | 7 | `close`, `fcntl`, `pipe2`, `socketpair` | — | yes, exit [0] | — | — | keep | — |
 | `fexecveprobe` | 7 | `access`, `chdir`, `close`, `execveat`, `fork`, `fstat`, `getcwd`, `getegid`, `geteuid`, `getgid`, `getpid`, `getppid`, `getrandom`, `getuid`, `newfstatat`, `open`, `openat`, `pread64`, `prlimit64`, `read`, `rseq`, `set_robust_list`, `wait4` | `/proc/<pid>/exe` | yes, exit [0] | — | — | keep | — |
-| `fgetflcreate` | 6 | `close`, `fcntl`, `open`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `fgetflcreate` | 6 | `close`, `fcntl`, `open`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fgetflcreate`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fifoepolleof` | 6 | `close`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `mknod`, `open`, `read`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `fifoforkeof` | 6 | `close`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fork`, `mknod`, `open`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `fifonode` | 6 | `close`, `mkdir`, `mknod`, `open`, `read`, `select`, `stat`, `umask`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `fifoopenmatrix` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fcntl`, `fork`, `kill`, `mkdir`, `mknod`, `open`, `pipe`, `read`, `rt_sigreturn`, `setitimer`, `umask`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `fileaccessmode` | 6 | `close`, `fcntl`, `fork`, `open`, `pread64`, `pwrite64`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `fileaccessmode` | 6 | `close`, `fcntl`, `fork`, `open`, `pread64`, `pwrite64`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fileaccessmode`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `flocklock` | 6 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `flock`, `futex`, `gettid`, `open`, `pipe`, `read`, `unlink` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `forkaltstack` | 2 | `close`, `fork`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `forkchildkernelcow` | 5 | `clock_gettime`, `fork`, `gettid`, `pipe`, `read`, `rt_sigreturn`, `tkill`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -280,42 +280,42 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `forkcowwaitoutput` | 5 | `close`, `fork`, `nanosleep`, `pipe`, `read`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | Asks `wait4` for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27. |
 | `forkexecpthread` | 4 | `clone`, `fork`, `futex`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `forkexecstorm` | 5 | `access`, `clock_gettime`, `clone`, `close`, `fork`, `fstat`, `futex`, `getpgid`, `getpid`, `gettid`, `kill`, `nanosleep`, `newfstatat`, `openat`, `pipe`, `prctl`, `pread64`, `prlimit64`, `read`, `restart_syscall`, `rseq`, `set_robust_list`, `setpgid`, `wait4`, `waitid` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `forkfault` | 6 | `fork`, `ftruncate`, `open`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `forkfiletable` | 6 | `clock_gettime`, `close`, `dup2`, `fcntl`, `fork`, `lseek`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `forkfault` | 6 | `fork`, `ftruncate`, `open`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`forkfault`, `std-slice6-files`, `Due::With(Slice(6))`). |
+| `forkfiletable` | 6 | `clock_gettime`, `close`, `dup2`, `fcntl`, `fork`, `lseek`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`forkfiletable`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `forkfpreclaim` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `fork`, `futex`, `gettid`, `sched_yield`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `forkfpregs` | 2 | — | — | doesn't build | — | aarch64 | change | Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64. |
 | `forkheapalloc` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `forkhighva` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `forkprotectexec` | 5 | `fork`, `prlimit64`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `forkreadexitcow` | 6 | `close`, `fork`, `lseek`, `open`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `forkreadexitcow` | 6 | `close`, `fork`, `lseek`, `open`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`forkreadexitcow`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `forkserial` | 3 | `clock_gettime`, `fork`, `sched_yield`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `forkshared` | 6 | `clock_gettime`, `fork`, `ftruncate`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `forkshared` | 6 | `clock_gettime`, `fork`, `ftruncate`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`forkshared`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `forksigwalk` | 5 | `fork`, `getppid`, `kill`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5767 (`forksigwalk`, `std-slice5-more`, `Due::AlreadyIn(Slice(5))`). |
 | `forksleepfork` | 5 | `clone`, `fork`, `nanosleep`, `setitimer`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `forksnapshot` | 2 | `close`, `fork`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `forksplicestage` | 7 | `clock_gettime`, `close`, `fork`, `pipe`, `pipe2`, `read`, `socketpair`, `splice`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `forkstackstorm` | 4 | `clock_gettime`, `clone`, `fork`, `futex`, `gettid`, `sched_yield`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `fsescapeguard` | 6 | `open`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
-| `fsetfl` | 6 | `close`, `fcntl`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
+| `fsetfl` | 6 | `close`, `fcntl`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fsetfl`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fsmeta` | 6 | `access`, `chdir`, `chmod`, `close`, `fcntl`, `getcwd`, `lstat`, `mkdir`, `open`, `readlink`, `rename`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
-| `fstatatflags` | 6 | `close`, `mkdir`, `newfstatat`, `open`, `stat` | — | yes, exit [0] | — | — | keep | — |
+| `fstatatflags` | 6 | `close`, `mkdir`, `newfstatat`, `open`, `stat` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`fstatatflags`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `fsx` | 7 | `chdir`, `close`, `faccessat2`, `fadvise64`, `fallocate`, `fdatasync`, `fstat`, `fstatfs`, `fsync`, `getcwd`, `getxattr`, `listxattr`, `mknod`, `mknodat`, `open`, `readlinkat`, `removexattr`, `setxattr`, `stat`, `statfs`, `sync`, `syncfs`, `utimensat` | `/proc/<pid>/exe` | yes, exit [0] | — | — | keep | — |
 | `futexcheckpointexit` | 5 | `close`, `fork`, `futex`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `rt_sigreturn`, `rt_sigsuspend`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5631 (`futexcheckpointexit`, `crates/carrick-ladder/programs/futexcheckpointexit.rs`, `Due::AlreadyIn(Slice(5))`). |
 | `futexdeadline` | 4 | `clock_gettime`, `futex` | — | yes, exit [0] | — | — | keep | — |
 | `futexextra` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `futexforkrequeue` | 5 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `futex`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5767 (`futexforkrequeue`, `std-slice5-more`, `Due::AlreadyIn(Slice(5))`). |
 | `futexforkwakegroups` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `getdents64`, `getpid`, `open`, `read`, `wait4` | `/proc/<pid>/stat`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | Brought in by #5716 (`futexforkwakegroups`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
-| `futexghost` | 6 | `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `futexghost` | 6 | `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`futexghost`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `futexpilock` | later | `futex`, `gettid` | — | yes, exit [0] | — | — | keep | Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for. |
-| `futexpingpong` | 6 | `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `futexpingpong` | 6 | `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`futexpingpong`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `futexprivatewakeexact` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `futexrealtime` | 4 | `clock_gettime`, `futex` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | — |
 | `futexrequeue` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
-| `futexshare` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `futexsharedalias` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `pipe`, `read`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `futexsharedto` | 6 | `clock_gettime`, `ftruncate`, `futex`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
+| `futexshare` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`futexshare`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `futexsharedalias` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `pipe`, `read`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`futexsharedalias`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `futexsharedto` | 6 | `clock_gettime`, `ftruncate`, `futex`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`futexsharedto`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `futexwaiterstates` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getpid`, `gettid`, `open`, `read` | `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | Brought in by #5716 (`futexwaiterstates`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
-| `futexwakecount` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `futexwakecount` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`futexwakecount`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `futexwakeexact` | 4 | `fork`, `futex`, `nanosleep`, `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `getrandomflags` | 2 | `getrandom` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `getrandom` in `crates/carrick-ladder/programs`. |
 | `getrandomvdso` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
@@ -323,7 +323,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `getrandomvdsoloop` | later | — | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | No slice in DESIGN.md 7 builds a vDSO; on x86-64 looks for an arm64 name and reports absent. |
 | `getsocknameval` | 8 | `close`, `getpeername`, `getsockname`, `socket`, `socketpair` | — | yes, exit [0] | — | network | keep | — |
 | `host_gateway_client` | later | `gettid`, `tkill` | — | yes, exit [-11] | — | host gateway DNS/route, host harness | change | Aborts (-11 as PID 1) standalone because it needs the runtime's bridge host-gateway DNS/route and a host-side listener. |
-| `hostreadunmap` | 6 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fork`, `futex`, `gettid`, `lseek`, `open`, `pread64`, `pwritev`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `hostreadunmap` | 6 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fork`, `futex`, `gettid`, `lseek`, `open`, `pread64`, `pwritev`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | Brought in by #5856 (`hostreadunmap`, `std-slice6-files-4`, `Due::With(Slice(6))`). |
 | `hugepage` | 3 | `madvise` | — | yes, exit [0] | — | — | keep | — |
 | `icmp` | 8 | `socket` | — | yes, exit [0] | — | network | keep | — |
 | `inotifymatrix` | later | `close`, `fcntl`, `fstat`, `getdents64`, `getpid`, `inotify_add_watch`, `inotify_init1`, `inotify_rm_watch`, `ioctl`, `lstat`, `mkdir`, `open`, `openat`, `read`, `setitimer`, `unlink`, `unlinkat` | — | yes, exit [0] | — | — | keep | — |
@@ -338,7 +338,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `iouring` | later | `bind`, `close`, `fork`, `io_uring_enter`, `io_uring_setup`, `listen`, `mkdir`, `nanosleep`, `open`, `socket`, `socketpair`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `iouringenterflag` | later | `close`, `io_uring_enter`, `io_uring_setup` | — | yes, exit [0] | — | — | keep | — |
 | `iouringsqpoll` | later | `close`, `io_uring_setup` | — | yes, exit [0] | — | — | keep | — |
-| `iovecedge` | 6 | `close`, `mkdir`, `open`, `unlink`, `writev` | — | yes, exit [0] | — | — | keep | — |
+| `iovecedge` | 6 | `close`, `mkdir`, `open`, `unlink`, `writev` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`iovecedge`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `ipv6recvhoplimit` | 8 | `bind`, `close`, `getsockname`, `recvmsg`, `sendto`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `ipv6sendhoplimit` | 8 | `bind`, `close`, `getsockname`, `recvmsg`, `sendmsg`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `itimer` | 5 | `clock_gettime`, `fork`, `getitimer`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5743 (`itimer`, `std-slice5-itimer`, `Due::AlreadyIn(Slice(5))`). |
@@ -360,8 +360,8 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `linkstat` | 7 | `close`, `eventfd2`, `fstat`, `lstat`, `open`, `pipe`, `readlinkat`, `socketpair`, `stat`, `statx`, `symlinkat`, `unlink` | `/proc/<pid>/exe` | yes, exit [0] | — | — | keep | — |
 | `linuxsysinfo` | 3 | `sysinfo` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `sysinfo` in `crates/carrick-ladder/programs`. |
 | `loopbacksubnet` | 8 | `accept`, `bind`, `close`, `connect`, `getsockname`, `listen`, `recvfrom`, `sendto`, `socket` | — | yes, exit [0] | — | network | keep | — |
-| `ltpcheckpoint` | 6 | `access`, `chmod`, `clock_gettime`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | `/dev/shm`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
-| `ltpcheckpointexec` | 6 | `chmod`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
+| `ltpcheckpoint` | 6 | `access`, `chmod`, `clock_gettime`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | `/dev/shm`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | Brought in by #5856 (`ltpcheckpoint`, `std-slice6-files-4`, `Due::With(Slice(6))`). |
+| `ltpcheckpointexec` | 6 | `chmod`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `open`, `unlink`, `wait4` | `/dev/shm/<name>` | yes, exit [0] | — | — | keep | Brought in by #5856 (`ltpcheckpointexec`, `std-slice6-files-4`, `Due::With(Slice(6))`). |
 | `lutimesym` | 6 | `close`, `lstat`, `open`, `stat`, `symlink`, `unlink`, `utimensat` | — | yes, exit [0] | — | — | keep | — |
 | `lxattr` | 6 | `close`, `lgetxattr`, `llistxattr`, `lremovexattr`, `lsetxattr`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
 | `mailboxregs` | 2 | — | — | yes, exit [0] | — | aarch64 | keep | Arm64 code read: no-op on x86-64 (skipped_non_aarch64=true); on arm64 checks x1-x30 and sp across raw getppid svc #0 (slice 2). |
@@ -371,27 +371,27 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `maskfork` | 5 | `close`, `fork`, `pipe`, `read`, `rt_sigpending`, `tkill`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `mcastjoingroup` | 8 | `close`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `mem` | 6 | `close`, `ftruncate`, `madvise`, `mlock`, `mremap`, `msync`, `munlock`, `open` | — | yes, exit [0] | — | — | keep | — |
-| `memfdcreate` | 6 | `close`, `memfd_create` | — | yes, exit [0] | — | — | keep | — |
-| `memfdsealmatrix` | 6 | `close`, `dup`, `fcntl`, `ftruncate`, `memfd_create`, `pread64`, `pwrite64`, `setitimer` | — | yes, exit [0] | — | — | keep | Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6. |
+| `memfdcreate` | 6 | `close`, `memfd_create` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`memfdcreate`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `memfdsealmatrix` | later | `close`, `dup`, `fcntl`, `ftruncate`, `memfd_create`, `pread64`, `pwrite64`, `setitimer` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): memfd sealing (F_ADD_SEALS/F_GET_SEALS) is deferred (#5825). |
 | `memfdsecret` | later | `close`, `fcntl`, `fstat`, `ftruncate`, `lseek`, `memfd_secret`, `open`, `read`, `readlink` | `/proc/<pid>/fd/<n>`, `/proc/<pid>/mem` | yes, exit [0] | — | — | keep | — |
-| `memfdsharedcoherence` | 6 | `close`, `dup`, `fork`, `ftruncate`, `memfd_create`, `msync`, `pread64`, `pwrite64`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `memflagmatrix` | 6 | `clock_gettime`, `close`, `fork`, `madvise`, `mincore`, `mremap`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `memmap` | 6 | `close`, `ftruncate`, `mremap`, `msync`, `open`, `pread64`, `pwrite64` | — | yes, exit [0] | — | — | keep | — |
-| `mincoreedge` | 6 | `mincore` | — | yes, exit [0] | — | — | keep | — |
-| `mkdirsetgid` | 6 | `chmod`, `chown`, `mkdir`, `rmdir`, `stat` | — | yes, exit [0] | — | — | keep | — |
+| `memfdsharedcoherence` | 6 | `close`, `dup`, `fork`, `ftruncate`, `memfd_create`, `msync`, `pread64`, `pwrite64`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`memfdsharedcoherence`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `memflagmatrix` | 6 | `clock_gettime`, `close`, `fork`, `madvise`, `mincore`, `mremap`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`memflagmatrix`, `std-slice6-files-4`, `Due::With(Slice(6))`). |
+| `memmap` | 6 | `close`, `ftruncate`, `mremap`, `msync`, `open`, `pread64`, `pwrite64` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`memmap`, `std-slice6-files`, `Due::With(Slice(6))`). |
+| `mincoreedge` | 6 | `mincore` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mincoreedge`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `mkdirsetgid` | 6 | `chmod`, `chown`, `mkdir`, `rmdir`, `stat` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mkdirsetgid`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `mknoddevnode` | 6 | `mkdir`, `mknod`, `stat` | — | yes, exit [0] | — | — | keep | — |
 | `mlock2` | 7 | `close`, `fcntl`, `fstat`, `mincore`, `mlock2`, `munlock`, `open`, `read` | `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
 | `mmapanonreuse` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmapcage` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmapcluster` | 7 | `close`, `fcntl`, `fork`, `fstat`, `ftruncate`, `mkdir`, `open`, `pipe2`, `read`, `rt_sigreturn`, `wait4` | `/proc/<pid>/maps`, `/proc/<pid>/pagemap` | yes, exit [0] | — | — | change | One line asks whether /proc/self/pagemap opens, and no slice brings that file. The rest needs /proc/self/maps (slice 7). |
-| `mmapdevzero` | 6 | `close`, `open` | `/dev/zero` | yes, exit [0] | — | — | keep | — |
-| `mmapexecshared` | 6 | `close`, `open` | — | yes, exit [0] | — | — | keep | — |
-| `mmapfile` | 6 | `ftruncate`, `mkdir`, `msync`, `open` | — | yes, exit [0] | — | — | keep | — |
-| `mmapfileforkwriteback` | 6 | `close`, `fork`, `ftruncate`, `mkdir`, `open`, `pread64`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `mmapfileshare_mt` | 6 | `clone`, `futex`, `gettid`, `mkdir`, `open`, `pwrite64` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `mmapmunmap` | 6 | `close`, `ftruncate`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
-| `mmapprivatefiletrack` | 6 | `close`, `fcntl`, `ftruncate`, `getpid`, `memfd_create`, `open`, `pread64`, `pwrite64`, `setitimer`, `unlink` | — | yes, exit [0] | — | — | keep | — |
-| `mmapprivfile` | 6 | `close`, `fork`, `ftruncate`, `mkdir`, `open`, `pread64`, `pwrite64`, `rt_sigreturn`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `mmapdevzero` | 6 | `close`, `open` | `/dev/zero` | yes, exit [0] | — | — | keep | Brought in by #5855 (`mmapdevzero`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `mmapexecshared` | 6 | `close`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mmapexecshared`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `mmapfile` | 6 | `ftruncate`, `mkdir`, `msync`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`mmapfile`, `std-slice6-files`, `Due::With(Slice(6))`). |
+| `mmapfileforkwriteback` | 6 | `close`, `fork`, `ftruncate`, `mkdir`, `open`, `pread64`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mmapfileforkwriteback`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `mmapfileshare_mt` | 6 | `clone`, `futex`, `gettid`, `mkdir`, `open`, `pwrite64` | — | yes, exit [0] | — | multi-thread | keep | Brought in by #5856 (`mmapfileshare_mt`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `mmapmunmap` | 6 | `close`, `ftruncate`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mmapmunmap`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `mmapprivatefiletrack` | 6 | `close`, `fcntl`, `ftruncate`, `getpid`, `memfd_create`, `open`, `pread64`, `pwrite64`, `setitimer`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`mmapprivatefiletrack`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `mmapprivfile` | 6 | `close`, `fork`, `ftruncate`, `mkdir`, `open`, `pread64`, `pwrite64`, `rt_sigreturn`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`mmapprivfile`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `mmaprecl` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmapreuse` | 2 | — | — | yes, exit [0] | — | — | keep | — |
 | `mmaptrimprotect` | 3 | `fork`, `madvise`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -403,14 +403,14 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `mqnotifycrossproc` | later | `clock_gettime`, `clone`, `close`, `fork`, `geteuid`, `getpgid`, `getpid`, `getuid`, `kill`, `mq_notify`, `mq_open`, `mq_unlink`, `nanosleep`, `pipe2`, `read`, `recvfrom`, `restart_syscall`, `rt_sigtimedwait`, `setpgid`, `setresuid`, `socket`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `mqueue` | later | `clock_gettime`, `close`, `mq_getsetattr`, `mq_open`, `mq_timedreceive`, `mq_timedsend`, `mq_unlink` | — | yes, exit [0] | — | — | keep | — |
 | `mqueueworkerprogress` | later | `clock_gettime`, `clone`, `close`, `futex`, `getpid`, `gettid`, `mq_open`, `mq_timedreceive`, `mq_timedsend`, `mq_unlink`, `sched_yield` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `mremapfixedshared` | 6 | `close`, `ftruncate`, `mremap`, `msync`, `open`, `pread64`, `pwrite64`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `mremapfixedshared` | 6 | `close`, `ftruncate`, `mremap`, `msync`, `open`, `pread64`, `pwrite64`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mremapfixedshared`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `mremapgrow` | 3 | `mremap` | — | yes, exit [0] | — | — | keep | — |
-| `mremapmove` | 6 | `mincore`, `mremap` | — | yes, exit [0] | — | — | keep | — |
-| `mremapsharedshrink` | 6 | `close`, `mremap`, `open` | — | yes, exit [0] | — | — | keep | — |
+| `mremapmove` | 6 | `mincore`, `mremap` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mremapmove`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `mremapsharedshrink` | 6 | `close`, `mremap`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`mremapsharedshrink`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `mremapshrink` | 5 | `fork`, `mremap`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `msgctlstat` | later | `msgctl`, `msgget` | — | yes, exit [0] | — | — | keep | — |
 | `msgoverflow` | later | `msgctl`, `msgget`, `msgsnd` | — | yes, exit [0] | — | — | keep | — |
-| `msyncalign` | 6 | `msync` | — | yes, exit [0] | — | — | keep | — |
+| `msyncalign` | 6 | `msync` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`msyncalign`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `mtforkcorrupt` | 5 | `clone`, `fork`, `futex`, `nanosleep`, `pipe`, `setitimer`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `mtidlesleep` | 4 | `clone`, `gettid`, `nanosleep` | — | yes, exit [-999] | — | multi-thread | change | Uses dual-thread nanosleep (slice 4) for 20 s to witness old-carrick HVF MT VM lease rebuilds, exceeding the 10 s runner timeout. |
 | `mtsigrelease` | 5 | `clone`, `fork`, `gettid`, `kill`, `nanosleep`, `pause`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | — |
@@ -433,23 +433,23 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `nofiledefault` | 2 | `prlimit64` | — | yes, exit [0] | — | — | keep | — |
 | `nsfsioctl` | later | `access`, `close`, `fork`, `fstat`, `ioctl`, `lstat`, `open`, `pipe`, `read`, `readlink`, `wait4` | `/proc/<pid>/ns/<name>` | yes, exit [0] | — | — | keep | Uses NS_GET_* ioctls on /proc/self/ns/*; namespace calls (unshare/setns) are in later. |
 | `nxwritableimage` | 5 | — | — | yes, exit [0] | — | aarch64 | keep | Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5). |
-| `oappendroundtrip` | 6 | `close`, `fcntl`, `lseek`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | — |
-| `odirectory` | 6 | `close`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
+| `oappendroundtrip` | 6 | `close`, `fcntl`, `lseek`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`oappendroundtrip`, `std-slice6-files`, `Due::With(Slice(6))`). |
+| `odirectory` | 6 | `close`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`odirectory`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `oomscoreadj` | later | `access`, `clock_gettime`, `close`, `fcntl`, `fork`, `fstat`, `kill`, `lseek`, `open`, `pause`, `pipe`, `read`, `wait4` | `/proc/<pid>/oom_score_adj` | yes, exit [0] | — | — | keep | — |
 | `opathfd` | 6 | `close`, `fchmod`, `fchown`, `fgetxattr`, `fstat`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | — |
 | `openat2resolve` | 7 | `close`, `mkdir`, `open`, `openat2`, `symlink`, `unlink` | `/proc/<pid>/fd/<n>`, `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
-| `openat2valid` | 6 | `close`, `openat2` | — | yes, exit [0] | — | — | keep | — |
+| `openat2valid` | later | `close`, `openat2` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): openat2 is deferred (#5824). |
 | `openbrokensymlinkcreate` | 6 | `close`, `lstat`, `mkdir`, `open`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `openeloop` | 6 | `open`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `openempty` | 3 | `close`, `open`, `openat` | `/dev/null` | yes, exit [0] | — | — | keep | — |
-| `openexcldir` | 6 | `mkdir`, `open`, `rmdir` | — | yes, exit [0] | — | — | keep | — |
-| `otmpfileforkexec` | 6 | `close`, `fork`, `lseek`, `open`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `openexcldir` | 6 | `mkdir`, `open`, `rmdir` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`openexcldir`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `otmpfileforkexec` | 6 | `close`, `fork`, `lseek`, `open`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`otmpfileforkexec`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `overlaysymlink` | 6 | `access`, `close`, `fork`, `fstat`, `getcwd`, `getegid`, `geteuid`, `getgid`, `getpid`, `getppid`, `getrandom`, `getuid`, `lstat`, `mkdir`, `newfstatat`, `open`, `openat`, `pread64`, `prlimit64`, `read`, `rmdir`, `rseq`, `set_robust_list`, `stat`, `symlink`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `packetv3state` | later | `bind`, `close`, `dup`, `getsockopt`, `ioctl`, `sendto`, `setsockopt`, `socket` | — | yes, exit [0] | — | — | keep | Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query. |
 | `pagetablegrow` | 2 | — | — | yes, exit [0] | — | — | keep | — |
-| `patherrno` | 6 | `mkdirat`, `newfstatat` | — | yes, exit [0] | — | — | keep | — |
+| `patherrno` | 6 | `mkdirat`, `newfstatat` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`patherrno`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `pathflagmatrix` | 6 | `close`, `faccessat2`, `fchownat`, `fstat`, `getpid`, `lstat`, `mkdir`, `newfstatat`, `open`, `openat2`, `renameat2`, `rt_sigreturn`, `stat`, `statx`, `symlink`, `unlink`, `unlinkat`, `utimensat` | — | yes, exit [-11] | — | — | change | Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown (its Statx struct is 240 bytes, 16 bytes short of Linux's 256-byte struct statx); strace hits the 20 s limit on the repeated SIGSEGV as PID 1. |
-| `pathnonutf8` | 6 | `access`, `close`, `fstat`, `getdents64`, `open`, `read`, `stat`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `pathnonutf8` | 6 | `access`, `close`, `fstat`, `getdents64`, `open`, `read`, `stat`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`pathnonutf8`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `pauseeintr` | 5 | `pause`, `rt_sigpending`, `rt_sigreturn`, `rt_sigsuspend`, `setitimer`, `tkill` | — | yes, exit [0] | — | — | keep | Covered on main on x86-64 (`pause` is x86-64 only) by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cuts-pause` (`cuts.rs`). |
 | `pauseinterrupt2` | 5 | `clock_gettime`, `clock_nanosleep`, `close`, `fcntl`, `fork`, `fstat`, `kill`, `open`, `pause`, `read`, `restart_syscall`, `rt_sigreturn`, `setitimer`, `wait4` | `/proc/<pid>/stat` | yes, exit [0] | — | — | keep | Covered on main on x86-64 (`pause` is x86-64 only) by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cuts-pause` (`cuts.rs`). |
 | `pendingunblock` | 5 | `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
@@ -490,7 +490,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `pidnswait` | 5 | `fork`, `kill`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `pidtaskdomain` | later | `access`, `close`, `fcntl`, `fork`, `fstat`, `getdents64`, `getpid`, `getppid`, `gettid`, `open`, `pipe`, `read`, `readlink`, `stat`, `wait4` | `/proc`, `/proc/<pid>`, `/proc/<pid>/oom_score_adj`, `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
 | `pipeblockedge` | later | `close`, `fanotify_init`, `fanotify_mark`, `fcntl`, `fork`, `getpid`, `inotify_add_watch`, `inotify_init1`, `lseek`, `mkdir`, `nanosleep`, `open`, `pipe`, `preadv2`, `pwritev2`, `read`, `rmdir`, `setitimer`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `pipeextra` | 6 | `close`, `fcntl`, `ioctl`, `pipe`, `pipe2`, `pread64`, `pwrite64`, `read`, `rt_sigreturn` | — | yes, exit [0] | — | — | keep | — |
+| `pipeextra` | 6 | `close`, `fcntl`, `ioctl`, `pipe`, `pipe2`, `pread64`, `pwrite64`, `read`, `rt_sigreturn` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`pipeextra`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `pipelargewrite` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fork`, `futex`, `gettid`, `mremap`, `pipe`, `read`, `wait4`, `writev` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `pipemass` | 8 | `close`, `open`, `pipe`, `prlimit64`, `read`, `socket`, `unlink` | — | yes, exit [0] | — | network | keep | Highest call is AF_INET socket (slice 8); strace hit the 20 s limit tracing the bulk pipe and socket run. |
 | `pipeszcrossend` | 2 | `close`, `fcntl`, `pipe` | — | yes, exit [0] | — | — | keep | — |
@@ -503,9 +503,9 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `prctldumpable` | 3 | `prctl` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `prctl` in `crates/carrick-ladder/programs`. |
 | `prctlerrors` | later | `capget`, `capset`, `prctl` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_SECCOMP/PR_CAPBSET_DROP/PR_CAP_AMBIENT), which are already later. |
 | `prctlnnp` | later | `prctl` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later. |
-| `preadspecial` | 6 | `close`, `open`, `pipe`, `pread64`, `readv` | — | yes, exit [0] | — | — | keep | — |
-| `preadv2flags` | 6 | `close`, `open`, `preadv2`, `unlink` | — | yes, exit [0] | — | — | keep | — |
-| `preadvwronly` | 6 | `close`, `mkdir`, `open`, `preadv` | — | yes, exit [0] | — | — | keep | — |
+| `preadspecial` | 6 | `close`, `open`, `pipe`, `pread64`, `readv` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`preadspecial`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `preadv2flags` | later | `close`, `open`, `preadv2`, `unlink` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): preadv2/pwritev2 flags are deferred (#5823). |
+| `preadvwronly` | 6 | `close`, `mkdir`, `open`, `preadv` | — | yes, exit [0] | — | — | keep | Brought in by #5843 (`preadvwronly`, `std-slice6-files`, `Due::With(Slice(6))`). |
 | `preemptsigstorm` | 5 | `clock_gettime`, `clone`, `close`, `futex`, `getpid`, `gettid`, `nanosleep`, `openat`, `restart_syscall`, `rt_sigreturn`, `sched_yield`, `setitimer`, `tgkill` | `/dev/null` | yes, exit [0] | — | multi-thread | keep | — |
 | `probeinit` | 3 | `access` | — | yes, exit [0] | — | — | leave | A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none. |
 | `procconfigloop` | later | `open` | `/proc/config.gz` | yes, exit [0] | — | — | keep | — |
@@ -530,7 +530,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `procstatstate` | 5 | `clock_gettime`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `open`, `read`, `wait4` | `/proc/<pid>/stat` | yes, exit [0] | — | — | keep | — |
 | `procstatussig` | 7 | `close`, `fcntl`, `fstat`, `lseek`, `open`, `read` | `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
 | `proctaskchild` | 7 | `clone`, `close`, `fcntl`, `fork`, `fstat`, `getdents64`, `getpid`, `gettid`, `nanosleep`, `open`, `pipe`, `read`, `wait4` | `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/status` | yes, exit [0] | — | multi-thread | keep | — |
-| `protnonesyscall` | 6 | `open`, `read` | `/dev/zero` | yes, exit [0] | — | — | keep | — |
+| `protnonesyscall` | 6 | `open`, `read` | `/dev/zero` | yes, exit [0] | — | — | keep | Brought in by #5856 (`protnonesyscall`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `pselecteintr` | 7 | `rt_sigreturn`, `select`, `setitimer`, `socketpair` | — | yes, exit [0] | — | — | keep | — |
 | `ptraceattach` | later | `fork`, `getpid`, `prctl`, `ptrace`, `wait4` | — | yes, exit [0] | — | — | keep | Uses ptrace, which no slice brings. It passes, because root in a container has no CAP_SYS_PTRACE. |
 | `ptraceinvaliderrno` | later | `fork`, `kill`, `nanosleep`, `ptrace`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -549,12 +549,12 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `ptyisig` | 7 | `close`, `fork`, `getpgid`, `ioctl`, `open`, `pipe`, `read`, `rt_sigreturn`, `setsid`, `wait4` | `/dev/ptmx`, `/dev/pts/<n>` | yes, exit [0] | — | — | keep | — |
 | `ptyjobcontrol` | 7 | `clock_gettime`, `close`, `dup2`, `fcntl`, `fork`, `getpid`, `ioctl`, `kill`, `open`, `pidfd_open`, `pipe2`, `prctl`, `read`, `restart_syscall`, `setitimer`, `setpgid`, `setsid`, `wait4`, `waitid` | `/dev/ptmx`, `/dev/pts/<n>` | yes, exit [0] | — | — | keep | — |
 | `ptypair` | 7 | `close`, `ioctl`, `open`, `read` | `/dev/ptmx`, `/dev/pts/<n>` | yes, exit [0] | — | — | keep | — |
-| `readpasteof` | 6 | `close`, `lseek`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | — |
-| `readwronly` | 6 | `close`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | — |
+| `readpasteof` | 6 | `close`, `lseek`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`readpasteof`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `readwronly` | 6 | `close`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`readwronly`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
 | `recursionguard` | 3 | `fork`, `mremap`, `prlimit64`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `recverrqueue` | 8 | `close`, `recvfrom`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `recvmsgtrunc` | 7 | `close`, `recvmsg`, `sendto`, `socketpair` | — | yes, exit [0] | — | — | keep | — |
-| `renameexchange` | 6 | `close`, `mkdir`, `open`, `read`, `renameat2` | — | yes, exit [0] | — | — | keep | — |
+| `renameexchange` | later | `close`, `mkdir`, `open`, `read`, `renameat2` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): RENAME_EXCHANGE is deferred (#5826). |
 | `reparenttoinit` | 4 | `clock_gettime`, `close`, `fork`, `getppid`, `nanosleep`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `ringclockchild` | 5 | `clock_gettime`, `fork`, `gettimeofday`, `setitimer`, `times`, `wait4` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | Highest calls are setitimer and times (slice 5); gettimeofday pairs with clock_gettime in slice 3. |
 | `rlimitasdata` | 3 | `fork`, `mremap`, `prlimit64`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -564,7 +564,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `rlimitroundtrip` | 2 | `prlimit64` | — | yes, exit [0] | — | — | keep | — |
 | `robustlist` | 2 | `get_robust_list`, `set_robust_list` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `robust_list` in `crates/carrick-ladder/programs`. |
 | `roprotect` | 5 | `rt_sigreturn` | — | yes, exit [0] | — | — | keep | — |
-| `roreadwrite` | 6 | `open`, `read` | `/dev/zero` | yes, exit [0] | — | — | keep | — |
+| `roreadwrite` | 6 | `open`, `read` | `/dev/zero` | yes, exit [0] | — | — | keep | Brought in by #5856 (`roreadwrite`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `rosharedbus` | 3 | `close`, `fork`, `open`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `rtsigqueueinfo` | 5 | `clock_gettime`, `getpid`, `rt_sigqueueinfo`, `rt_sigreturn` | — | yes, exit [0] | — | — | keep | Covered on main by `rt_sigqueueinfo` and `rt_sigqueueinfo-queue` (`rt_sigqueueinfo.rs`). |
 | `rtsigqueueinfoxthread` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid`, `rt_sigqueueinfo`, `rt_sigreturn` | — | yes, exit [0] | — | multi-thread | keep | Covered on main by `rt_sigqueueinfo` (`rt_sigqueueinfo.rs`, second thread tells its own process) and `told_with_signals` (`told_with_signals.rs`, `rt_sigqueueinfo` to a non-leader tid). |
@@ -579,8 +579,8 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `scmrightsfds` | 7 | `close`, `lseek`, `open`, `read`, `recvmsg`, `sendmsg`, `socketpair`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `seccompenforce` | later | `fork`, `getpid`, `prctl`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `seccompexec` | later | `close`, `fork`, `getppid`, `pipe`, `prctl`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_SECCOMP) and PR_SET_NO_NEW_PRIVS, which are already later. |
-| `seekholedata` | 6 | `open`, `unlink` | — | yes, exit [0] | — | — | keep | — |
-| `seekholemap` | 6 | `close`, `fsync`, `ftruncate`, `lseek`, `mkdir`, `open`, `pipe`, `pwrite64`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `seekholedata` | 6 | `open`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`seekholedata`, `std-slice6-files-2`, `Due::With(Slice(6))`). |
+| `seekholemap` | 6 | `close`, `fsync`, `ftruncate`, `lseek`, `mkdir`, `open`, `pipe`, `pwrite64`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`seekholemap`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `selectnfds` | 5 | `pselect6` | — | yes, exit [0] | — | — | keep | Covered on main by `select` and `select-old` (`select.rs`). |
 | `selecttimeout` | 5 | `clock_gettime`, `close`, `pipe`, `pselect6`, `rt_sigpending`, `rt_sigreturn`, `select`, `setitimer` | — | yes, exit [0] | — | — | keep | Covered on main by `select`, `select-old`, and `select-signals` (`select.rs`). |
 | `selfhostnameresolve` | 3 | `close`, `fcntl`, `open`, `read`, `uname` | — | yes, exit [0] | — | — | keep | — |
@@ -605,7 +605,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `sigbadstack` | 5 | `fork`, `tkill`, `wait4` | — | yes, exit [0] | — | — | keep | Covered on main by `sigframe` (`sigframe.rs`) and `sigaltstack-handler` (`sigaltstack.rs`). |
 | `sigchld` | 5 | `clock_gettime`, `fork`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `siginfo` | 5 | `getpid`, `getuid`, `kill`, `rt_sigreturn` | — | yes, exit [0] | — | — | keep | — |
-| `siglongjmpaltstack` | 6 | `clock_gettime`, `close`, `fork`, `ftruncate`, `open`, `pipe`, `rt_sigreturn`, `setitimer`, `tkill`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `siglongjmpaltstack` | 6 | `clock_gettime`, `close`, `fork`, `ftruncate`, `open`, `pipe`, `rt_sigreturn`, `setitimer`, `tkill`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`siglongjmpaltstack`, `std-slice6-files-4`, `Due::With(Slice(6))`). |
 | `signalexit` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `signalfd4` | 5 | `close`, `fcntl`, `signalfd4` | — | yes, exit [0] | — | — | keep | — |
 | `signalfdread` | 5 | `close`, `read`, `signalfd4`, `tkill` | — | yes, exit [0] | — | — | keep | — |
@@ -632,7 +632,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `splicematrix` | 7 | `close`, `fcntl`, `getpid`, `lseek`, `open`, `pipe2`, `read`, `socketpair`, `splice`, `tee`, `unlink`, `vmsplice` | — | yes, exit [0] | — | — | keep | — |
 | `splicenetpoll` | 8 | `accept4`, `bind`, `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `connect`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `futex`, `getsockname`, `gettid`, `listen`, `pipe2`, `read`, `setsockopt`, `socket`, `splice` | — | yes, exit [0] | — | network, multi-thread | keep | — |
 | `splicepipe` | 6 | `close`, `lseek`, `open`, `pipe`, `read`, `splice` | — | yes, exit [0] | — | — | keep | — |
-| `splicepipeempty` | 6 | `close`, `fork`, `nanosleep`, `open`, `pipe`, `pread64`, `splice`, `vmsplice`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `splicepipeempty` | later | `close`, `fork`, `nanosleep`, `open`, `pipe`, `pread64`, `splice`, `vmsplice`, `wait4` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): splice empty-pipe edge cases are deferred (#5822). |
 | `spliceunixpoll` | 8 | `accept4`, `bind`, `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `connect`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `futex`, `getpid`, `getsockname`, `gettid`, `listen`, `pipe2`, `read`, `setsockopt`, `socket`, `splice`, `unlink` | — | yes, exit [0] | — | network, multi-thread | keep | — |
 | `stackgrowmain` | 4 | `clone`, `futex`, `gettid`, `prlimit64` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `statfdino` | 6 | `close`, `fstat`, `fsync`, `lstat`, `mkdir`, `open`, `rmdir`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
@@ -650,7 +650,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `sysvsem` | later | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `gettid`, `kill`, `nanosleep`, `open`, `pipe`, `read`, `restart_syscall`, `rt_sigreturn`, `semctl`, `semget`, `semop`, `semtimedop`, `setuid`, `wait4` | `/proc/<pid>/stat`, `/proc/sysvipc/sem` | yes, exit [0] | — | multi-thread | keep | — |
 | `sysvsemstat` | later | `getegid`, `geteuid`, `semctl`, `semget` | — | no, exit [0]: sem_nsems | — | — | change | output varies across 20 isolated runs: ["sem_nsems"] |
 | `sysvshm` | later | `fork`, `remap_file_pages`, `rt_sigreturn`, `shmat`, `shmctl`, `shmdt`, `shmget`, `wait4` | — | yes, exit [0] | — | — | keep | Uses shmget/shmat/shmdt/shmctl (already later) alongside remap_file_pages. |
-| `telemetrymap` | 6 | `clone`, `fstat`, `futex`, `gettid`, `mkdir`, `open`, `pread64`, `pwrite64` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `telemetrymap` | 6 | `clone`, `fstat`, `futex`, `gettid`, `mkdir`, `open`, `pread64`, `pwrite64` | — | yes, exit [0] | — | multi-thread | keep | Brought in by #5856 (`telemetrymap`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `termiosbits` | 7 | `close`, `ioctl`, `open` | `/dev/ptmx`, `/dev/pts/<n>` | yes, exit [0] | — | — | keep | — |
 | `termiosflow` | 7 | `close`, `ioctl`, `open`, `pipe` | `/dev/ptmx`, `/dev/pts/<n>` | yes, exit [0] | — | — | keep | — |
 | `tgsigqueue` | 5 | `clock_gettime`, `getpid`, `gettid`, `rt_sigreturn`, `rt_tgsigqueueinfo` | — | yes, exit [0] | — | — | keep | Covered on main by `rt_sigqueueinfo` and `rt_sigqueueinfo-queue` (`rt_sigqueueinfo.rs`). |
@@ -666,8 +666,8 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `timeschildren` | 5 | `clock_gettime`, `fork`, `getpid`, `getrusage`, `times`, `wait4` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | Highest call is times (slice 5) alongside getrusage (slice 4) and fork/wait4 (slice 2); strace hit the 20 s limit tracing its child CPU loop. |
 | `tlbibroadcast` | 5 | `clone`, `futex` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `tlsswitch` | 4 | — | — | doesn't build | — | aarch64 | change | AArch64-only probe spawning threads (slice 4) and reading TPIDR_EL0 via mrs; build fails on x86-64. |
-| `tmpfileatime` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getdents64`, `gettid`, `lseek`, `memfd_create`, `mkdir`, `open`, `read`, `rmdir`, `stat`, `unlink`, `utimensat` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `tmpfilewrite` | 6 | `clone`, `close`, `futex`, `gettid`, `lseek`, `open`, `read` | — | yes, exit [0] | — | multi-thread | keep | — |
+| `tmpfileatime` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getdents64`, `gettid`, `lseek`, `memfd_create`, `mkdir`, `open`, `read`, `rmdir`, `stat`, `unlink`, `utimensat` | — | yes, exit [0] | — | multi-thread | keep | Brought in by #5856 (`tmpfileatime`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `tmpfilewrite` | 6 | `clone`, `close`, `futex`, `gettid`, `lseek`, `open`, `read` | — | yes, exit [0] | — | multi-thread | keep | Brought in by #5856 (`tmpfilewrite`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `traceexecstop` | later | `fork`, `kill`, `nanosleep`, `ptrace`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `tty0state` | later | `dup`, `ioctl`, `open` | `/dev/tty0` | yes, exit [0] | — | — | keep | Opens /dev/tty0, the console of a machine, which no slice brings. ioctl(-1, 0xbeef1ead, 0) only checks for EBADF. |
 | `ttyencoding` | 7 | `close`, `ioctl`, `open`, `pipe` | `/dev/ptmx`, `/dev/pts/<n>` | yes, exit [0] | — | — | keep | — |
@@ -677,8 +677,8 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `udplitesock` | 8 | `bind`, `close`, `getsockname`, `recvfrom`, `sendto`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `udpreuseaddr` | 8 | `bind`, `close`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `uffdpolicy` | later | `userfaultfd` | — | yes, exit [0] | — | — | keep | — |
-| `unicodenorm` | 6 | `close`, `fcntl`, `getdents64`, `lstat`, `mkdir`, `open`, `rmdir`, `stat`, `umask`, `unlink` | — | yes, exit [0] | — | — | keep | — |
-| `unlinkatbindmount` | 6 | `access`, `close`, `mkdir`, `open`, `unlink`, `unlinkat` | `/dev/shm`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
+| `unicodenorm` | 6 | `close`, `fcntl`, `getdents64`, `lstat`, `mkdir`, `open`, `rmdir`, `stat`, `umask`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`unicodenorm`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
+| `unlinkatbindmount` | 6 | `access`, `close`, `mkdir`, `open`, `unlink`, `unlinkat` | `/dev/shm`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | Brought in by #5856 (`unlinkatbindmount`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `usernsisolation` | later | `close`, `fcntl`, `fork`, `fstat`, `open`, `read`, `unshare`, `wait4` | `/proc/<pid>/gid_map`, `/proc/<pid>/setgroups`, `/proc/<pid>/uid_map` | yes, exit [0] | — | — | keep | — |
 | `usernsmap` | later | `close`, `fcntl`, `fstat`, `open`, `read` | `/proc/<pid>/gid_map`, `/proc/<pid>/setgroups`, `/proc/<pid>/status`, `/proc/<pid>/uid_map` | yes, exit [0] | — | — | keep | — |
 | `usernswrite` | later | `close`, `fcntl`, `fstat`, `open`, `read` | `/proc/<pid>/gid_map`, `/proc/<pid>/uid_map` | yes, exit [0] | — | — | keep | — |
@@ -688,7 +688,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `vforkpid` | 5 | `clone`, `getpid`, `kill`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `vforkvmshare` | 4 | `clone`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `vfs_mount_rw` | 6 | `close`, `fcntl`, `fstat`, `getdents64`, `link`, `lseek`, `open`, `read`, `rename`, `unlink` | `/dev`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
-| `vmsplicepipe` | 6 | `close`, `pipe`, `read`, `vmsplice` | — | yes, exit [0] | — | — | keep | — |
+| `vmsplicepipe` | later | `close`, `pipe`, `read`, `vmsplice` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): vmsplice is deferred (#5822). |
 | `waitexitstorm` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `waitidcputime` | 5 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | Asks for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27. |
 | `waitidsiuid` | 7 | `clock_gettime`, `close`, `fork`, `geteuid`, `getuid`, `pipe2`, `read`, `setresuid`, `waitid` | — | yes, exit [0] | — | — | keep | — |
@@ -697,9 +697,9 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `waitrestart` | 5 | `close`, `fork`, `pipe`, `read`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | Covered on main by `cut_short` (`cut_short.rs`) and `handler_helps` (`handler_helps.rs`). |
 | `waitsiblingsigchld` | 5 | `fork`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5631 (`waitsiblingsigchld`, `crates/carrick-ladder/programs/waitsiblingsigchld.rs`, `Due::AlreadyIn(Slice(5))`). |
 | `windowcoherence` | 5 | — | — | doesn't build | — | — | change | Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc. |
-| `writeseek` | 6 | `close`, `fstat`, `getpid`, `lseek`, `open`, `prlimit64`, `read`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `writeseek` | 6 | `close`, `fstat`, `getpid`, `lseek`, `open`, `prlimit64`, `read`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5856 (`writeseek`, `std-slice6-files-3`, `Due::With(Slice(6))`). |
 | `writevpartial` | 7 | `close`, `fcntl`, `socketpair`, `writev` | — | yes, exit [0] | — | — | keep | — |
 | `xprocsigign` | 5 | `clock_nanosleep`, `fork`, `getpid`, `kill`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `xsignal` | 5 | `close`, `fork`, `getppid`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Covered on main by `who_sent` (`who_sent.rs`, child sends `SIGUSR1` to parent) and `cuts-masks` (`cuts.rs`). |
 | `xthreadsig` | 5 | `clone`, `futex`, `nanosleep`, `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `zerolenio` | 6 | `close`, `mkdir`, `open`, `pread64`, `pwrite64`, `pwritev`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `zerolenio` | 6 | `close`, `mkdir`, `open`, `pread64`, `pwrite64`, `pwritev`, `unlink` | — | yes, exit [0] | — | — | keep | Brought in by #5855 (`zerolenio`, `std-slice6-files-2`, `Due::With(Slice(6))`). |

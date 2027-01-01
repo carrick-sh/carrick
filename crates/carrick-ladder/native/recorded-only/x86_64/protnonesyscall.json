@@ -1,0 +1,42 @@
+{
+  "program": "protnonesyscall",
+  "arch": "x86_64",
+  "program_sha256": "f1a923a52434647382edb39e136ff88e895ab513cf3a3b6b696a70d29ddb90f5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 102,
+  "stdout_sha256": "1831ae3bd0a7a870a6f7e0ac7ea2ba464c32b22618e9e0b0f8cf2a141afb9e92",
+  "stdout": "read_zeros_efault=true\nread_file_efault=true\nwrite_efault=true\nuntouched=true\nafter_it=[0, 0]\nfile=32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b244603f4d19a5fc3235e23299e642d63cce5796303577cb4eaabe36af8191f9",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

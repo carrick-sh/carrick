@@ -1,0 +1,48 @@
+{
+  "program": "futexshare",
+  "arch": "aarch64",
+  "program_sha256": "00341f94ffb0fb9ce3e231b5510d1026216b50a9595778253ba0aabbc4a80de5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 21,
+  "stdout_sha256": "4356ccd4f58ccdf5c0bda6a242630ff7a12ea5e1a26bbcc36d05f926ce453358",
+  "stdout": "woken=1\nchild=exit:0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cd539288ed7dfe56d175357ea3fb482018fe530d2db9318c2850db27684f1df8",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      134,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ],
+    "sometimes": [
+      124
+    ]
+  }
+}

@@ -416,6 +416,8 @@ carrick_wire::mistakes! {
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
     /// A pull request with a missing record starts all the big jobs anyway.
     AMissingRecordStartsEverything => ["carrick-ladder a_missing_record_stops_the_run" says "a missing record must fail"];
+    /// `scripts/stumble.sh` goes on even when less than 20 GiB of disk space is free.
+    AStumbleWithoutRoomGoesOn => ["carrick-ladder low_disk_space_stops_the_run" says "must stop below 20 GiB free"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
     /// A case that still misses a call stumbles too, and no record says what is right for it there.
@@ -857,6 +859,15 @@ carrick_wire::mistakes! {
     /// The root of every case can be written, and a program that asks what a root says on which nobody may write hears something else.
     EverybodyMayWriteTheRoot => ["carrick-ladder directly::tests::who_writes_its_root_has_a_container_in_each_form"
         says "hello may not write"];
+    /// A case's tree in memory has no limit, so a program could fill the machine, and what it asks about a full one never comes.
+    AMountHasNoLimit => ["carrick-ladder directly::tests::who_has_mounts_has_a_container_in_each_form"
+        says "what Docker gets for mount_edges"];
+    /// On a machine that runs programs without a container, a case with trees in memory has none either.
+    TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
+        says "mount_edges has no container"];
+    /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
+    EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
+        says "gets [\"--tmpfs=/tmp\"]"];
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
         says "as a child it has a parent that is process 1"] only_on "x86_64";
@@ -866,6 +877,8 @@ carrick_wire::mistakes! {
         "carrick-ladder the_core_names_no_linux" says "names no crate of Linux's any more"];
     /// The runner and the image store stand on Linux, and the core gets their files too.
     WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
+    /// Somebody asks for a tree by its type, and only questions by name are looked for.
+    ATypeIsNoQuestion => ["carrick-ladder trees::tests::each_question_is_seen" says "what this asks"];
     /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
     /// The kernel gets a second feature, which only tests switch on.
