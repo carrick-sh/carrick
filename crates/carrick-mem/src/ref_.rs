@@ -10,7 +10,7 @@ use crate::{
     live::{Ends, Links, List, Live, Real, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, Platform};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -161,19 +161,34 @@ impl<T: ?Sized> Ref<T> {
         // SAFETY: nobody uses `this` any more, or drops it.
         unsafe { Self::one_less(&mut this) }
     }
+    /// Drops it. If that was the last one, the object doesn't end at the next drain point, but once the running thread
+    /// [finishes](carrick_sync::finishes) what it has let go: before its call goes back, or before it sleeps for long. For whoever has something
+    /// that others wait for, and no idea how long this end takes.
+    pub(crate) fn ends_later<P: Platform>(this: Self) {
+        let mut this = ManuallyDrop::new(this);
+        if Self::counts_one_less(&mut this) {
+            // SAFETY: the errand is the first field, and that was the last count. It's on no list, and the object is there until it has run.
+            unsafe { P::drain_list(|list| list.push_rest(this.0.cast())) }
+        }
+    }
     /// # Safety
     /// Nobody uses this `Ref` afterwards, or drops it.
     unsafe fn one_less(this: &mut Self) -> bool {
+        let was_last = Self::counts_one_less(this);
+        if was_last {
+            // SAFETY: the errand is the first field, and that was the last count.
+            unsafe { (this.inner().pool.bury)(this.0.cast()) }
+        }
+        was_last
+    }
+    /// Says whether that was the last one. Then this has the object alone, and sees to its end.
+    fn counts_one_less(this: &mut Self) -> bool {
         let inner = this.inner();
         // Whoever ends it sees all that the others did with it before they let go.
         let order = order!(Release, ARefGoesInSilence);
         let was_last = inner.count.fetch_sub(1, order) == 1;
-        if was_last {
-            if !wrong!(TheLastRefLooksAtNothing) {
-                fence(Acquire);
-            }
-            // SAFETY: the errand is the first field, and that was the last count.
-            unsafe { (inner.pool.bury)(this.0.cast()) }
+        if was_last && !wrong!(TheLastRefLooksAtNothing) {
+            fence(Acquire);
         }
         was_last
     }

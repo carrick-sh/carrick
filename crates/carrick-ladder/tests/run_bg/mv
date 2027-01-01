@@ -1,0 +1,10 @@
+#!/bin/sh
+if [ "${RUN_BG_HOLD_MV:-0}" = "1" ]; then
+    case "$1" in
+    */lock)
+        echo held > "$RUN_BG_MV_ENTERED"
+        while [ ! -f "$RUN_BG_MV_RELEASE" ]; do /bin/sleep 0.05; done
+        ;;
+    esac
+fi
+exec /bin/mv "$@"

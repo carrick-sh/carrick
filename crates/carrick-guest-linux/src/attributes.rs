@@ -10,7 +10,7 @@ use crate::{
     paths::{Last, Who, find, find_there, may_with, path_of},
 };
 use carrick_arch::Arch;
-use carrick_files::{Attr, FileId, Kind, OwnerBytes, Writable};
+use carrick_files::{Attr, FileId, Kind, OwnerBytes, TreeId, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind, Inode, Links,
@@ -21,6 +21,8 @@ use carrick_wire::wrong;
 
 /// Trees count from 1, and the null device and all pipes are on devices of their own, with small numbers.
 const BEFORE_THE_TREES: u64 = 0x100;
+/// So many numbers are there for trees in memory.
+const ALL_IN_MEMORY: u64 = 0xd_0000;
 /// How much a program had best read at once. It's also what every folder has as its size.
 const PAGE: u32 = 4096;
 
@@ -55,8 +57,12 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
         changed: file.times.changed.into(),
     })
 }
-fn kind_at<S: Sys>(me: &LinuxThread<S>, place: &NodePlace<S>) -> FileSystemKind {
-    me.process.paths.mounts().kind_of(place)
+fn kind_at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &NodePlace<S>,
+) -> FileSystemKind {
+    me.process.paths.mounts(&mut cx.at).kind_of(place).is
 }
 /// Each tree is a device of its own, and all that is in it is on that one.
 pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
@@ -64,6 +70,12 @@ pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
         1
     } else {
         tree.get()
+    };
+    // A program sees 20 bits. Those of trees in memory come round some day, and never to the numbers of an image or of `/proc`. No
+    // test makes so many trees.
+    let tree = match tree.checked_sub(TreeId::IN_MEMORY) {
+        Some(nr) => TreeId::IN_MEMORY.saturating_add(nr % ALL_IN_MEMORY),
+        None => tree,
     };
     Device::unnamed(tree.saturating_add(BEFORE_THE_TREES))
 }
@@ -115,7 +127,7 @@ fn at<S: Sys>(
     match path {
         Some(path) => {
             let there = find_there(cx, me, to, &path, last)?;
-            info_of(&there.attr, kind_at(me, &there.place)).map_err(Early::from)
+            info_of(&there.attr, kind_at(cx, me, &there.place)).map_err(Early::from)
         }
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
@@ -143,7 +155,7 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
         Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
         Err(NoInfo::Of(node)) => {
             let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-            info_of(&attr, kind_at(me, node)).map_err(Early::from)
+            info_of(&attr, kind_at(cx, me, node)).map_err(Early::from)
         }
     }
 }
@@ -155,7 +167,7 @@ fn now<S: Sys>(
     let attr = file.attr(cx, me);
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
-    info_of(&attr, kind_at(me, file)).map_err(Early::from)
+    info_of(&attr, kind_at(cx, me, file)).map_err(Early::from)
 }
 
 arguments! {
@@ -320,7 +332,7 @@ fn itself_mode_and_writable<S: Sys>(
                 Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
                 Err(NoInfo::Of(node)) => {
                     let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-                    let writable = me.process.paths.mounts().writable(node);
+                    let writable = me.process.paths.mounts(&mut cx.at).writable(node);
                     Ok((mode_of(&attr)?, writable))
                 }
             }
@@ -329,7 +341,7 @@ fn itself_mode_and_writable<S: Sys>(
         RelativeTo::WorkingFolder => {
             let place = me.process.paths.now(&mut cx.at);
             let mode = now(cx, me, &place.folder)?.mode;
-            let writable = me.process.paths.mounts().writable(&place.folder);
+            let writable = me.process.paths.mounts(&mut cx.at).writable(&place.folder);
             Ok((mode, writable))
         }
     }

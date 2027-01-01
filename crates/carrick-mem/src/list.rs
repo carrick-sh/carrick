@@ -5,7 +5,7 @@
 )]
 use crate::{
     Counted, NoMemory, PageRef, Sys,
-    counts::Names,
+    counts::{InAList, Names},
     frames::{ListCount, Marked, bury_list},
     space::Settled,
 };
@@ -407,6 +407,8 @@ pub(crate) struct Turn<'a, S: Sys> {
     pub(crate) others: Others<'a, S>,
     /// Some entry of this space may allow a write in this block, to a page that isn't everybody's.
     pub(crate) is_open: &'a mut bool,
+    /// What the block's list names, and how many entries of files there are beside it.
+    pub(crate) names: &'a mut InAList,
 }
 impl<S: Sys> Turn<'_, S> {
     /// What a program may do with this page of it now. On the exclusive path `Tables` always asks here, whatever rights
