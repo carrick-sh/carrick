@@ -86,4 +86,89 @@ carrick_wire::mistakes! {
     AFolderEndsInsideAnother => ["carrick-files trees::many::a_tree_ends_in_parts" says "how many folders go in one part"];
     /// No hash comes before the bytes of a name. So a look-up in a large folder compares twenty long names, or more.
     NamesAreOrderedByTheirBytes => ["carrick-ladder no_change_of_a_name_is_a_long_hold" says "too many steps in one hold: a folder"];
+    // From here on they are in the sketches of a container's root: `tests/model/layers.rs`, and `a_first_write.rs` beside it.
+    /// The last user says that they go, and takes the record out in the next hold. Meanwhile somebody else has opened the file.
+    TheLastUserTakesTwoHolds => [
+        "carrick-files a_file_is_kept::many::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",
+        "carrick-files a_file_is_kept::ships::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record"];
+    /// Whoever opens a file puts its record in, and counts as its user in the next hold. Meanwhile the last user goes, and takes it out.
+    TheUserCountsInALaterHold => [
+        "carrick-files a_file_is_kept::many::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record",
+        "carrick-files a_file_is_kept::ships::a_last_user_beside_the_next_one" says "somebody keeps it, and nobody finds its record"];
+    /// Whoever starts a program looks whether somebody writes to it, and says in the next hold that it runs.
+    TheNoteComesInALaterHold => [
+        "carrick-files a_file_is_kept::many::it_runs_or_it_is_written" says "it runs, and somebody writes to it",
+        "carrick-files a_file_is_kept::ships::it_runs_or_it_is_written" says "it runs, and somebody writes to it"];
+    /// Somebody opens a pipe that has a name, and waits. Then its rights change, or its name, and whoever comes finds another record.
+    AChangeMakesAnotherRecord => [
+        "carrick-files a_file_is_kept::many::somebody_waits_and_its_rights_change" says "who waits and who comes have two records",
+        "carrick-files a_file_is_kept::ships::somebody_waits_and_its_rights_change" says "who waits and who comes have two records",
+        "carrick-files a_file_is_kept::many::somebody_waits_and_it_gets_another_name" says "who waits and who comes have two records",
+        "carrick-files a_file_is_kept::ships::somebody_waits_and_it_gets_another_name" says "who waits and who comes have two records"];
+    /// A file of the image goes, and only its folder says so. Whoever has looked it up before finds what the image has.
+    OnlyTheNameIsGone => [
+        "carrick-files a_file_is_kept::many::a_look_up_beside_a_write_and_a_remove" says "it has gone, and somebody finds it",
+        "carrick-files a_file_is_kept::ships::a_look_up_beside_a_write_and_a_remove" says "it has gone, and somebody finds it",
+        "carrick-files a_file_is_kept::many::somebody_waits_and_its_name_goes" says "it has gone, and somebody finds it",
+        "carrick-files a_file_is_kept::ships::somebody_waits_and_its_name_goes" says "it has gone, and somebody finds it"];
+    /// Whoever writes to a file of the image doesn't say that it has changed. It goes with its last user.
+    AWriterSaysNothing => [
+        "carrick-files a_file_is_kept::many::a_write_beside_a_last_user" says "what was written is lost",
+        "carrick-files a_file_is_kept::ships::a_write_beside_a_last_user" says "what was written is lost"];
+    /// Somebody looks whether a folder is empty, and it goes in the next hold. Meanwhile somebody has made a file in it.
+    ItWasEmptyBefore => [
+        "carrick-files a_folder_over_another::many::a_folder_goes_beside_a_make" says "a folder goes, and somebody has put a name into it",
+        "carrick-files a_folder_over_another::ships::a_folder_goes_beside_a_make" says "a folder goes, and somebody has put a name into it"];
+    /// A folder of the image has gone, and still takes a name. The image has it, so it seems to be there.
+    AGoneFolderTakesAName => [
+        "carrick-files a_folder_over_another::many::a_folder_goes_beside_a_make" says "a folder has gone, and has a name in it",
+        "carrick-files a_folder_over_another::ships::a_folder_goes_beside_a_make" says "a folder has gone, and has a name in it"];
+    /// A folder of the image goes and is made again, and has the number that it had.
+    AFolderMadeAgainIsTheOldOne => [
+        "carrick-files a_folder_over_another::many::a_folder_is_made_again" says "what the image had is there again",
+        "carrick-files a_folder_over_another::ships::a_folder_is_made_again" says "what the image had is there again"];
+    /// A name that was gone is made again, and is in the list where the image has it. Whoever has passed that misses the file that has the name now.
+    ANameThatWasGoneGetsItsOldPlace => [
+        "carrick-files a_folder_over_another::many::a_list_beside_a_name_that_was_gone" says "a file is there all the time, and isn't in the list",
+        "carrick-files a_folder_over_another::ships::a_list_beside_a_name_that_was_gone" says "a file is there all the time, and isn't in the list"];
+    /// Another file gets a name of the image that is there. The name comes to the end of the list, and somebody finds it twice.
+    ATakenNameGetsANewPlace => [
+        "carrick-files a_folder_over_another::many::a_list_beside_a_name_that_is_taken" says "how often a name comes",
+        "carrick-files a_folder_over_another::ships::a_list_beside_a_name_that_is_taken" says "how often a name comes"];
+    /// Folders of the image move without the turn. Two move into each other at once.
+    ImageFoldersMoveWithoutATurn => [
+        "carrick-files a_folder_over_another::many::two_folders_of_the_image_move_into_each_other" says "a folder is below itself",
+        "carrick-files a_folder_over_another::ships::two_folders_of_the_image_move_into_each_other" says "a folder is below itself"];
+    /// Whoever climbs to the top takes a folder that the layer says nothing of for the top.
+    TheClimbStopsAtTheImage => [
+        "carrick-files a_folder_over_another::many::two_folders_of_the_image_move_into_each_other" says "a folder is below itself",
+        "carrick-files a_folder_over_another::ships::two_folders_of_the_image_move_into_each_other" says "a folder is below itself"];
+    /// A folder of the image has moved, and the way up goes to where the image has it.
+    TheWayUpIsTheImages => [
+        "carrick-files a_folder_over_another::many::a_folder_of_the_image_moves" says "`..` leads to where the image has it",
+        "carrick-files a_folder_over_another::ships::a_folder_of_the_image_moves" says "`..` leads to where the image has it",
+        "carrick-files a_folder_over_another::many::two_folders_of_the_image_move_into_each_other" says "a folder is below itself",
+        "carrick-files a_folder_over_another::ships::two_folders_of_the_image_move_into_each_other" says "a folder is below itself"];
+    /// Two want to write to a file of the image. The second one waits until the first has copied it, and then copies it again.
+    WhoeverHasWaitedCopiesAgain => [
+        "carrick-files a_first_write::many::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::ships::two_first_writers" says "one of the two is lost",
+        "carrick-files a_first_write::many::a_cut_beside_a_first_write" says "one of the two is lost",
+        "carrick-files a_first_write::ships::a_cut_beside_a_first_write" says "one of the two is lost"];
+    /// The copy is there for all before its pages are.
+    ACopyIsPutInTooEarly => [
+        "carrick-files a_first_write::many::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet",
+        "carrick-files a_first_write::ships::a_reader_beside_a_first_write" says "somebody reads what nobody has copied yet"];
+    /// Whoever copies is killed, and the room for the copy never comes back.
+    AKilledCopyKeepsItsRoom => [
+        "carrick-files a_first_write::many::whoever_copies_is_killed" says "how much room there is",
+        "carrick-files a_first_write::ships::whoever_copies_is_killed" says "how much room there is"];
+    /// A copy takes no room.
+    ACopyIsntCounted => [
+        "carrick-files a_first_write::many::no_room_for_the_copy" says "there is no room",
+        "carrick-files a_first_write::ships::no_room_for_the_copy" says "there is no room"];
+    /// Nobody copies, and a write goes to the image.
+    AWriteGoesIntoTheImage => [
+        "carrick-files a_first_write::many::two_first_writers" says "the image has changed",
+        "carrick-files a_first_write::ships::two_first_writers" says "the image has changed"];
 }

@@ -4,6 +4,9 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | names of a tree in memory: a rename beside another one, a look, a list and a remove, before their code (#5439, plan 2) | `trees.rs`, and the sketch in `names.rs` |
+//! | a container's root, a tree in memory over an image, before its code (#5819, plan of 6.6): who keeps a file | `a_file_is_kept.rs`, and the sketch in `layers.rs` |
+//! | folders of the image that go, come again and move | `a_folder_over_another.rs`, and the same sketch |
+//! | the first write to a file of the image | `a_first_write.rs` |
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 
@@ -15,5 +18,10 @@ macro_rules! wrong {
     };
 }
 
+mod a_file_is_kept;
+mod a_first_write;
+mod a_folder_over_another;
+mod layers;
+mod machine;
 mod names;
 mod trees;
