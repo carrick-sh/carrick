@@ -527,18 +527,21 @@ impl<S: Sys> Socket<S> {
             }
         })?;
         let there = accepted.who.from;
-        let socket = self.a_server(&mut cx.at, accepted, room)?;
+        let socket = self.a_server(cx, me, accepted, room)?;
         // Only now: nobody else gets the port while somebody still listens there.
         drop(listening);
         Ok((socket, ipv4(there)))
     }
     /// The socket of whoever has just come, with a port of its own. Without memory for it the connection is over.
+    ///
+    /// The socket comes first. Once it has the port, it also gives it back.
     fn a_server(
         &self,
-        at: &mut At<'_, Top>,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
         Accepted { end, who }: Accepted<S>,
         room: Room<Its<S>, S>,
-    ) -> Result<Ref<Self>, TakeError> {
+    ) -> Result<Ref<Self>, Early> {
         let (here, there) = (who.to, who.from);
         let ours = must(Ours::new(here.ip).ok(), "a client comes to one of ours");
         let options = if wrong!(AnAcceptedOneForgetsTheOption) {
@@ -547,18 +550,33 @@ impl<S: Sys> Socket<S> {
                 linger: Linger::OFF,
             }
         } else {
-            self.options_now(at)
+            self.options_now(&mut cx.at)
         };
         let (place, lets) = ((ours, here.port), options.lets());
-        let claim = Network::accepted(&self.belongs.network, at, place, lets, room);
-        let face = end.face().clone();
-        let is = Is::Connected {
-            end,
-            here,
-            there,
-            claim,
-        };
-        Self::with(at, self.belongs.clone(), face, options, is)
+        let (belongs, face) = (self.belongs.clone(), end.face().clone());
+        #[cfg(carrick_planted)]
+        if wrong!(AnAcceptedOneHasItsPortFirst) {
+            let claim = Network::accepted(&self.belongs.network, &mut cx.at, place, lets, room);
+            let is = Is::Connected {
+                end,
+                here,
+                there,
+                claim,
+            };
+            return Ok(Self::with(&mut cx.at, belongs, face, options, is)?);
+        }
+        let nothing = Is::Free(Place::Nowhere);
+        let socket = Self::with(&mut cx.at, belongs, face, options, nothing)?;
+        socket.in_turn(cx, me, |is, at| {
+            let claim = Network::accepted(&self.belongs.network, at, place, lets, room);
+            *is = Is::Connected {
+                end,
+                here,
+                there,
+                claim,
+            }
+        })?;
+        Ok(socket)
     }
 
     // ---- who connects ----

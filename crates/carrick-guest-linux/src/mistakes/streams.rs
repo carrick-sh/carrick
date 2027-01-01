@@ -12,6 +12,9 @@ carrick_wire::mistakes! {
     AListenerSharesItsAddress => ["carrick-ladder cases_that_run_already_n_z" says "tcp_binds: not as on Linux"];
     /// A server that shares its address accepts a client. The new socket doesn't know of that, and a next server hears that the port is taken.
     AnAcceptedOneForgetsTheOption => ["carrick-ladder cases_that_run_already_n_z" says "tcp_binds: not as on Linux"];
+    /// An accept takes the port before there is memory for its socket. If there is none, nobody ever gives the port back.
+    AnAcceptedOneHasItsPortFirst => ["carrick-ladder memory_may_run_out_anywhere_since_slice_5"
+        says "a network has gone, and somebody has a port there"];
     /// A program binds a port and then says that it shares it. Nobody else gets in.
     TheOptionCountsOnlyBeforeTheBind => ["carrick-ladder cases_that_run_already_n_z" says "tcp_meets: not as on Linux"];
     /// A stream goes to 127.255.255.255, which is everybody, and somebody listens there.
