@@ -499,6 +499,25 @@ fn a_tree_has_no_more_files_than_it_may() {
     })
 }
 
+/// How much fits goes by the limit, and by how much the machine still has.
+#[test]
+fn a_limit_is_no_more_than_there_is() {
+    in_the_kernel("memory::a_limit_is_no_more_than_there_is", |cx| {
+        const SMALL: u64 = 1 << 16;
+        const HUGE: u64 = 1 << 40;
+        let [all, small, huge] = [None, Some(SMALL), Some(HUGE)].map(|bytes| {
+            let root = grows(cx, Limits { bytes, ..NO_LIMIT });
+            let root = root.expect("there is memory");
+            let by = Asker::nobody(cx.me);
+            let size = root.whole_tree(cx.at, &by, Until::default());
+            size.expect("it's there").free
+        });
+        assert!((SMALL..HUGE).contains(&all), "all memory: {all}");
+        assert_eq!(small, SMALL, "a small limit");
+        assert!(huge <= all, "a limit behind all memory: {huge} of {all}");
+    })
+}
+
 /// Names and folders take memory too. Whoever owns the tree pays for all of it, and gets all of it back.
 #[test]
 fn every_byte_is_counted() {
