@@ -144,6 +144,9 @@ pub struct Memory<S: Sys> {
     pub(crate) owners: Pool<Owners<S>>,
     all_owners: Live<S>,
     pub(crate) tallies: Pool<Tally<S>>,
+    pub(crate) rooms: Pool<crate::TreeRoom<S>>,
+    /// So many pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
+    pub(crate) in_files: S::U64,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
     /// How many [`Walk`](crate::Walk)s there are now: one or none.
@@ -180,6 +183,8 @@ impl<S: Sys> Memory<S> {
             owners: Pool::of_memory::<S>(|| &S::memory().all_owners),
             all_owners: Live(Locked::new(Ends::new())),
             tallies: Pool::new::<S>(),
+            rooms: Pool::new::<S>(),
+            in_files: S::U64::new(0),
             numbers: AtomicU64::new(0),
             walks: AtomicU64::new(0),
             images,

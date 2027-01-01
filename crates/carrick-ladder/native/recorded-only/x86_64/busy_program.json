@@ -1,0 +1,48 @@
+{
+  "program": "busy_program",
+  "arch": "x86_64",
+  "program_sha256": "e0742825c196b3e86fa1bcb6b17b11985388717a367e39972fe7aaaea6c34952",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1503,
+  "stdout_sha256": "ac163bef903d2640ffcae13d6bec5209b0b9b57a88ef2f2c349cb555613e05d1",
+  "stdout": "to start it:\n  while it's open to write -26\n  while it's only mapped, to write, and that is shared -26\n  after that 1\n  while it's open to read, and mapped for oneself 1\nwhile it runs:\n  it runs 1\n  O_WRONLY -26\n  O_RDWR -26\n  O_RDONLY and O_TRUNC -26\n  O_WRONLY and O_TRUNC -26\n  O_WRONLY and O_CREAT -26\n  O_WRONLY and O_CREAT and O_EXCL -17\n  O_WRONLY and O_DIRECTORY -20\n  O_PATH and O_WRONLY 1\n  O_RDONLY 1\n  truncate -26\n  access to write 0\n  another mode 0\n  a second time at once 1\n  a second name 0\n  to write by that -26\n  something else gets its name 0\n  to write to that 1\n  to write to the old one -26\n  the old one loses its last name 0\n  to write to this program itself -26\nwhen it's over:\n  it runs -26\n  it was killed, and nobody has waited 1\n  it has become another program: the old one 1\n  and the new one -26\n  only its forked child is left -26\na script:\n  it runs 1\n  to write to it 1\n  to write to its shell -26\nwhat is no program:\n  to start it while it's open to write -26\n  to start it -8\n  to write to it then 1\na file of memfd_create:\n  while whoever made it has it open 1\n  while somebody else may write too -26\n  while somebody has it open to read 1\nin /dev/shm, from which no program may run:\n  access to run it -13\n  access to run a folder there 0\n  to start it -13\n  to map it to run -1\n  to map it to read 1\n  and then to run -13\na file of O_TMPFILE:\n  while whoever made it has it open -26\n  while somebody else may write too -26\n  while somebody has it open to read 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "917ab4d29bff84ceb3a9411960d0a7c294fdd19bcdcd6b5b651738303716e622",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      10,
+      11,
+      56,
+      59,
+      61,
+      62,
+      76,
+      91,
+      247,
+      257,
+      263,
+      265,
+      268,
+      269,
+      292,
+      293,
+      316,
+      319
+    ],
+    "unnoticed": []
+  }
+}

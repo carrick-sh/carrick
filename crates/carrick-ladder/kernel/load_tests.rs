@@ -497,7 +497,14 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
     const PAGES: u64 = STACK / PAGE as u64;
     const NEEDS: u64 = PAGES + GUARD;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
-    let code = file(cx, CODE).object(&mut cx.at).expect("it's a file");
+    let code = file(cx, CODE)
+        .object(
+            &mut cx.at,
+            &carrick_files::Asker::nobody(&cx.me),
+            carrick_files::MayWrite::No,
+            carrick_sync::Until::default(),
+        )
+        .expect("it's a file");
     for _ in 0..cx.rounds() {
         // From the top down, with gaps that are just too small or just large enough.
         let mut parts = [memory(0, 0); 5];
@@ -583,7 +590,14 @@ fn run_out(cx: &mut Cx) {
         flags: SegmentFlags::READ,
         ..part
     };
-    let code = file(cx, CODE).object(&mut cx.at).expect("it's a file");
+    let code = file(cx, CODE)
+        .object(
+            &mut cx.at,
+            &carrick_files::Asker::nobody(&cx.me),
+            carrick_files::MayWrite::No,
+            carrick_sync::Until::default(),
+        )
+        .expect("it's a file");
     let load_with = |cx: &mut Cx, space: &Space, parts: &[Segment]| {
         let made = Made::new(CODE_AT, parts);
         let program = made.program();

@@ -467,7 +467,7 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
 | 45 | `ContainerL` | spin gate | the processes of a container | per container |
 | 50 | `MembersL` | spin gate | threads of a process | per process |
-| 53 | `TreeL` | spin | all names of a tree of files that can be written | per tree |
+| 53 | `TreeL` | spin | all names of a tree of files that can be written. It's apart from the kernel's one lock, as `ObjectL` is | per tree |
 | 55 | `WatchL` | spin | who watches something: an `epoll` set's list, an open file's watchers, and what a timer is set to | per set, file or timer |
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
 | 75 | `PagesL` | spin gate | pages of a memory object | per object |
@@ -537,7 +537,7 @@ impl Shootdown { pub fn run<H: MaySleep>(self, at: &mut At<H>); }
 
 - **`Page`**: one 4 KiB frame with a count and a dirty bit. `PageRef` owns one count.
 - **`PageMap`**: a radix tree from page index to `Slot { Absent, Busy, Present(PageRef) }`. `host.md` 3.5 gives the finer states of a file page. They live in the slot.
-- **`MemObject`**: over an image it only says which pages are meant. Shared memory has a list of its own pages, at `PagesL`, and a size. Slice 9 adds a host's file, whose pages are kept in the same way.
+- **`MemObject`**: over an image it only says which pages are meant. Shared memory has a list of its own pages, at `PagesL`, and a size. A file in the machine's memory has its length beside its pages, behind the same lock, and a turn at `SizeL` for whoever writes or cuts (`file.rs`). Nobody can map one yet. Each of its pages takes a place in its tree's `TreeRoom` before it takes a frame, and all files in memory together take at most 7/8 of the machine's memory. Slice 9 adds a host's file, whose pages are kept in the same way.
 - **`Front`**: the private pages of one space, by address. It has no lock, because it belongs to the list of mappings, and whoever changes a page has that alone (SLICE2.md, section 4, item 1). With one for each mapping, as this plan had it at first, whoever cuts or joins mappings would have to move pages.
 - **`Mapping`**: `{ range, prot, max_prot, kind, tag: u64 }`. The tag belongs to the process's personality. The kind is one of:
   - `Reserved`

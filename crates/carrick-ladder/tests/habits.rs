@@ -2,6 +2,7 @@
 //! clean tree. So `habits/examples.rs` has an example of every habit in `DESIGN.md` 3.1, and it is
 //! linted here with every set of flags in `scripts/lint.sh`. And a crate that is left out of the
 //! script has no findings either, so there is a table of who is linted where.
+use carrick_ladder::ready::LINT_PARTS;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -339,12 +340,13 @@ fn a_library_explains_its_names() {
     }
 }
 
-/// What is wrong with the `lint` job in `checks.yml`: both halves must run `scripts/lint.sh` unconditionally,
-/// and the only step `if:` in the job must be `matrix.mode == 'normal'` on the three normal-only guest checks (#5435 P2).
+/// What is wrong with the `lint` job in `checks.yml`: each part must run `scripts/lint.sh` unconditionally,
+/// and the only step `if:` in the job must be `matrix.part == 'normal'` on the three normal-only guest checks (#5435 P2).
 fn lint_job_lacks(job: &str) -> Vec<String> {
     let mut lacks = Vec::new();
-    if !job.contains("\n        mode: [normal, planted]\n") {
-        lacks.push("lint job lacks `mode: [normal, planted]`".to_owned());
+    let parts = format!("part: [{}]", LINT_PARTS.join(", "));
+    if !job.contains(&format!("\n        {parts}\n")) {
+        lacks.push(format!("lint job lacks `{parts}`"));
     }
     let Some((_, steps_text)) = job.split_once("\n    steps:\n") else {
         lacks.push("lint job lacks `steps:`".to_owned());
@@ -364,9 +366,9 @@ fn lint_job_lacks(job: &str) -> Vec<String> {
     }
     let lint_step = steps
         .iter()
-        .find(|step| step.contains(&"run: scripts/lint.sh ${{ matrix.mode }}"));
+        .find(|step| step.contains(&"run: scripts/lint.sh ${{ matrix.part }}"));
     match lint_step {
-        None => lacks.push("lint job lacks `scripts/lint.sh ${{ matrix.mode }}`".to_owned()),
+        None => lacks.push("lint job lacks `scripts/lint.sh ${{ matrix.part }}`".to_owned()),
         Some(step) => {
             if step
                 .iter()
@@ -381,7 +383,7 @@ fn lint_job_lacks(job: &str) -> Vec<String> {
     for step in &steps {
         for line in step {
             if let Some(cond) = line.strip_prefix("if:")
-                && cond.trim() != "matrix.mode == 'normal'"
+                && cond.trim() != "matrix.part == 'normal'"
             {
                 lacks.push(format!("unexpected `if:` in lint job: `{line}`"));
             }
@@ -394,34 +396,34 @@ fn lint_job_lacks(job: &str) -> Vec<String> {
     ] {
         let ok = steps
             .iter()
-            .any(|step| step.contains(&required) && step.contains(&"if: matrix.mode == 'normal'"));
+            .any(|step| step.contains(&required) && step.contains(&"if: matrix.part == 'normal'"));
         if !ok {
             lacks.push(format!(
-                "lint job lacks `{required}` under `if: matrix.mode == 'normal'`"
+                "lint job lacks `{required}` under `if: matrix.part == 'normal'`"
             ));
         }
     }
     lacks
 }
 
-/// Both halves of `lint.sh` must stay in CI, and together they must ask everything that `both` asks.
+/// Each part of `lint.sh` must stay in CI, and together they must ask everything that the script asks without one.
 #[test]
-fn both_halves_of_lint_run_in_ci_and_match_both() {
+fn all_parts_of_lint_run_in_ci_and_are_the_whole() {
     let checks = include_str!("../../../.github/workflows/checks.yml");
     let (_, job) = checks.split_once("\n  lint:\n").expect("the job `lint`");
     let job = job.split("\n\n").next().expect("its lines");
     assert_eq!(lint_job_lacks(job), [""; 0]);
     // Every wrong `if:` from #5435's review must be noticed.
     let typo_bare = job.replacen(
-        "- if: matrix.mode == 'normal'\n        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
-        "- if: matrix.mode == 'norma'\n        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
+        "- if: matrix.part == 'normal'\n        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
+        "- if: matrix.part == 'norma'\n        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
         1,
     );
     assert_ne!(typo_bare, job);
     assert!(!lint_job_lacks(&typo_bare).is_empty(), "typo on bare build");
     let wrong_guest = job.replacen(
-        "- if: matrix.mode == 'normal'\n        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
-        "- if: matrix.mode == 'both'\n        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
+        "- if: matrix.part == 'normal'\n        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
+        "- if: matrix.part == 'both'\n        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
         1,
     );
     assert_ne!(wrong_guest, job);
@@ -430,19 +432,21 @@ fn both_halves_of_lint_run_in_ci_and_match_both() {
         "wrong if on guest check"
     );
     let guarded_lint = job.replacen(
-        "- run: scripts/lint.sh ${{ matrix.mode }}",
-        "- if: matrix.mode == 'normal'\n        run: scripts/lint.sh ${{ matrix.mode }}",
+        "- run: scripts/lint.sh ${{ matrix.part }}",
+        "- if: matrix.part == 'normal'\n        run: scripts/lint.sh ${{ matrix.part }}",
         1,
     );
     assert_ne!(guarded_lint, job);
     assert!(!lint_job_lacks(&guarded_lint).is_empty(), "if on lint.sh");
 
-    let (normal_ok, normal) = script_with(Some("normal"), 0);
-    assert!(normal_ok.success(), "{normal_ok}");
-    let (planted_ok, planted) = script_with(Some("planted"), 0);
-    assert!(planted_ok.success(), "{planted_ok}");
-    let (both_ok, mut both) = script_with(Some("both"), 0);
-    assert!(both_ok.success(), "{both_ok}");
+    let asks = |part| {
+        let (done, lines) = script_with(part, 0);
+        assert!(done.success(), "{part:?}: {done}");
+        assert!(!lines.is_empty(), "{part:?} asks for nothing");
+        lines
+    };
+    let mut combined = LINT_PARTS.map(|part| asks(Some(part))).concat();
+    let mut whole = asks(None);
     let (bogus_ok, bogus) = script_with(Some("bogus"), 0);
     assert!(
         !bogus_ok.success(),
@@ -452,13 +456,9 @@ fn both_halves_of_lint_run_in_ci_and_match_both() {
         bogus.is_empty(),
         "an unknown mode must run no cargo commands: {bogus:?}"
     );
-    let mut combined = [normal, planted].concat();
     combined.sort();
-    both.sort();
-    assert_eq!(
-        combined, both,
-        "`normal` + `planted` must ask the exact same commands as `both`"
-    );
+    whole.sort();
+    assert_eq!(combined, whole, "the parts aren't the whole");
 }
 
 /// A crate that doesn't ask for the workspace's lints gets none of them, and looks clean. What others

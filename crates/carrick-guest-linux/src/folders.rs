@@ -265,7 +265,7 @@ fn copied<S: Sys, W: AtWait<S>>(
     let end = match end {
         Ok(ListedEnd::Done) => End::NoMore,
         Ok(ListedEnd::More(next)) => {
-            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.0)) {
+            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.get())) {
                 copy.behind = behind;
             }
             End::GoesOn
@@ -378,7 +378,7 @@ fn entries<S: Sys, W: AtWait<S>>(
             return Ok(ListedEnd::Break(end));
         }
     }
-    let after = Mark(from.get().saturating_sub(OWN));
+    let after = Mark::new(from.get().saturating_sub(OWN)).unwrap_or(Mark::LAST);
     #[cfg(carrick_planted)]
     if wrong!(AWaitUnderThePosition) {
         at.with_wait(|tok, current, _, _| {
@@ -391,9 +391,9 @@ fn entries<S: Sys, W: AtWait<S>>(
             nr,
             kind,
             owner,
-            mark: Mark(mark),
+            mark,
         } = one;
-        let behind = Position::new(OWN).and_then(|own| own.behind(mark));
+        let behind = Position::new(OWN).and_then(|own| own.behind(mark.get()));
         let entry =
             kind_of(kind, &owner).and_then(|kind| Entry::new(nr, kind, name.bytes(), behind));
         match entry {

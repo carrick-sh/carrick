@@ -1,0 +1,36 @@
+{
+  "program": "removed_folders",
+  "arch": "x86_64",
+  "program_sha256": "02ada533d173856f74f43f88b1e929643b8b24bf45c1c9f58cb4a5315e882df4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 737,
+  "stdout_sha256": "66b2a91542ff68d18b5b017041d0508edeff0675d4dbcdae5232420c23e0fd8e",
+  "stdout": "the folder has gone:\n  open . 1\n  its links 0\n  a list of it -2\n  getcwd -2\n  a folder in it -2\n  a file in it -2\n  what isn't there -2\n  rmdir of . -22\n  rmdir of it by its old name -2\n  .. is the folder above 1\n  a folder beside it 0\n  and that is there 1\nthe one above has gone too:\n  open .. 1\n  its links 0\n  a folder beside the first -2\n  ../.. is the next one 1\n  a folder there 0\nand the next one:\n  open ../.. 1\n  ../../.. is the tree's root 1\n  chdir to .. 0\n  getcwd there -2\n  chdir to .. again 0\n  and again 0\n  getcwd there 1\n  and that is the tree's root 1\nthe folder above has moved:\n  .. is where it is now 1\n  and ../.. is the one above that 1\nthe name is there again:\n  that is this folder 0\n  a folder in this one -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5da99a0f3ca380d0d5a3c90363b253e625558be4990bfcdc9cad4efcba00c763",
+    "noticed": [
+      1,
+      3,
+      79,
+      80,
+      217,
+      257,
+      258,
+      262,
+      263,
+      316
+    ],
+    "unnoticed": []
+  }
+}

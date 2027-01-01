@@ -30,7 +30,7 @@ impl<S: Sys> Drop for OneOf<S> {
 /// False if there are `most` already. Two CPUs never get the last one both.
 ///
 /// Bare: a count of whatever they are.
-fn takes_one<S: Sys>(ones: &S::U64, most: usize) -> bool {
+pub(crate) fn takes_one<S: Sys>(ones: &S::U64, most: usize) -> bool {
     let mut now = ones.load(Relaxed);
     while index(now) < most {
         if wrong!(TwoGetTheLastOne) {
@@ -274,6 +274,12 @@ impl<S: Sys> Purse<S> {
             bytes,
             has_a_limit: true,
         })
+    }
+    /// So many of those that have a limit.
+    ///
+    /// Bare: a count of whatever they are.
+    pub fn many(&self) -> u64 {
+        self.many.load(Relaxed)
     }
     /// The same for something that something else limits.
     ///
