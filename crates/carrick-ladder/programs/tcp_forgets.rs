@@ -270,23 +270,55 @@ fn sleepers() {
 #[derive(Clone, Copy)]
 enum First {
     Reads,
+    ReadsAndThenAsks,
     Writes,
     AsksForTheError,
 }
-/// Three ends that are alike, and a program that begins with another call at each.
+/// Four ends that are alike, and a program that does its calls in another order at each. `poll` says after each call what is left to hear.
 #[track_caller]
 fn each_first(words: &[u8], makes: impl Fn() -> Tcp) {
     title(words);
-    for first in [First::Reads, First::Writes, First::AsksForTheError] {
+    let orders = [
+        First::Reads,
+        First::ReadsAndThenAsks,
+        First::Writes,
+        First::AsksForTheError,
+    ];
+    for first in orders {
         let it = makes();
         say(b"  poll ", it.signs());
-        let reads = |it: Tcp| say(b"    read ", it.takes());
-        let writes = |it: Tcp| say(b"    write ", it.sends(b"a"));
-        let asks = |it: Tcp| say(b"    SO_ERROR ", it.error());
+        let and_poll = |words: &[u8], answer: i64| {
+            say(words, answer);
+            say(b"      poll ", it.signs())
+        };
+        let reads = || and_poll(b"    read ", it.takes());
+        let writes = || and_poll(b"    write ", it.sends(b"a"));
+        let asks = || and_poll(b"    SO_ERROR ", it.error());
         match first {
-            First::Reads => [reads, reads, writes, asks].map(|does| does(it)),
-            First::Writes => [writes, asks, reads, reads].map(|does| does(it)),
-            First::AsksForTheError => [asks, writes, reads, reads].map(|does| does(it)),
+            First::Reads => {
+                reads();
+                reads();
+                writes();
+                asks()
+            }
+            First::ReadsAndThenAsks => {
+                reads();
+                asks();
+                reads();
+                writes()
+            }
+            First::Writes => {
+                writes();
+                asks();
+                reads();
+                reads()
+            }
+            First::AsksForTheError => {
+                asks();
+                writes();
+                reads();
+                reads()
+            }
         };
         it.close()
     }
