@@ -91,7 +91,7 @@ pub(crate) fn mode_of(file: &Attr) -> Result<Mode, Errno> {
     let kind = kind_of(file.kind, &file.owner).ok_or(Errno::EIO)?;
     Ok(file.owner.read::<Owner>().mode.of_a(kind))
 }
-/// What an image says about the kind counts more than what its owner's bytes say, but for a device or a named pipe: only those say
+/// What an image says about the kind counts more than what its owner's bytes say, but for a device, a named pipe or a socket: only those say
 /// which. `None` if they name anything else, and then the image is damaged.
 pub(crate) fn kind_of(kind: Kind, owner: &OwnerBytes) -> Option<FileKind> {
     match kind {
@@ -101,7 +101,7 @@ pub(crate) fn kind_of(kind: Kind, owner: &OwnerBytes) -> Option<FileKind> {
         Kind::Special => {
             let kind = owner.read::<Owner>().mode.kind()?;
             let is_special = match kind {
-                FileKind::Pipe | FileKind::Characters | FileKind::Blocks => true,
+                FileKind::Pipe | FileKind::Characters | FileKind::Blocks | FileKind::Socket => true,
                 FileKind::Folder | FileKind::File | FileKind::Link => false,
             };
             (is_special || wrong!(ADeviceMayBeAFolder)).then_some(kind)
