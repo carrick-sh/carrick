@@ -1,0 +1,44 @@
+{
+  "program": "shmlinkat",
+  "arch": "aarch64",
+  "program_sha256": "2b676e957c59ecacfd7d9600ba1e4e8c98feb5c911ddcc68dde50352b173e18d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 51,
+  "stdout_sha256": "612e8659cf54e60d7e08f97a60bfdf6c53e924013a313b740abad83540c66fa7",
+  "stdout": "first_enoent=true\nsame=true links=1\nread_back=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "13d5319796471a613470c2e134ced36b02930ec3bd2e77dcc21cc7ba97050a4f",
+    "noticed": [
+      35,
+      37,
+      56,
+      57,
+      63,
+      64,
+      73,
+      79,
+      80,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

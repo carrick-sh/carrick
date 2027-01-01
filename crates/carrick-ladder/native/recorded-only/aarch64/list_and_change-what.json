@@ -1,0 +1,38 @@
+{
+  "program": "list_and_change",
+  "arch": "aarch64",
+  "program_sha256": "9fa76d8efc2af3ca6f8b07418453dac328250f05f92c03fb47f4e65f46cd5c01",
+  "args": [
+    "what"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 142,
+  "stdout_sha256": "fd875dbc99667d23a5353ae71c59020d9017228a8ece5d49b10b8d236bc046a0",
+  "stdout": "each name that comes is renamed:\n  new names that it shows 0\na file is made, and one goes:\n  made after the open 1\n  removed before it came 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "557d8fc774c0ab180ae5f6bca093ecfcccc2783a73bc35854bd9748da97ef121",
+    "noticed": [
+      34,
+      35,
+      49,
+      56,
+      57,
+      61,
+      62,
+      64,
+      276
+    ],
+    "unnoticed": []
+  }
+}

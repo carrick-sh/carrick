@@ -7,7 +7,7 @@ use carrick_mem::{
     AccessError, Array, Counted, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt,
     WriteEnd, Written,
 };
-use carrick_sync::{Alert, Alerts, At, Ended, SizeL, Until};
+use carrick_sync::{Alert, Alerts, At, Current, Ended, Mutex, PagesL, PositionL, SizeL, Until};
 use carrick_wire::{Count, Racy};
 use core::{
     array,
@@ -42,6 +42,8 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_cut_keeps_the_turn" => a_cut_keeps_the_turn(cx),
         "a_wait_for_the_turn_ends" => a_wait_for_the_turn_ends(cx),
         "two_at_the_end_lose_nothing" => two_at_the_end_lose_nothing(cx),
+        "two_write_with_one_position" => two_write_with_one_position(cx),
+        "a_file_is_written_from_a_file" => alone(cx, a_file_is_written_from_a_file),
         _ => return false,
     }
     true
@@ -61,7 +63,7 @@ pub fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Writ
     let mut left = bytes;
     let to = (to, ANY, bytes.len());
     file.write(
-        &mut cx.at,
+        &mut cx.at.lend(),
         &cx.me,
         to,
         Until::default(),
@@ -76,27 +78,39 @@ pub fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Writ
 /// Fills `to` from there on. Says how much came.
 pub fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
     let (wanted, mut done) = (to.len(), 0);
-    let read = file.read(&mut cx.at, &cx.me, from, wanted, &mut |_, _, piece| {
-        let len = match &piece {
-            Piece::Bytes(bytes) => bytes.len(),
-            Piece::Zeros(zeros) => zeros.len(),
-        };
-        let to = &mut to[done..done + len];
-        match piece {
-            Piece::Bytes(bytes) => bytes.copy_to(to),
-            Piece::Zeros(zeros) => to.copy_from_slice(zeros),
-        }
-        done += len;
-        Ok(())
-    });
+    let read = file.read(
+        &mut cx.at.lend(),
+        &cx.me,
+        from,
+        wanted,
+        &mut |_, _, piece| {
+            let len = match &piece {
+                Piece::Bytes(bytes) => bytes.len(),
+                Piece::Zeros(zeros) => zeros.len(),
+            };
+            let to = &mut to[done..done + len];
+            match piece {
+                Piece::Bytes(bytes) => bytes.copy_to(to),
+                Piece::Zeros(zeros) => to.copy_from_slice(zeros),
+            }
+            done += len;
+            Ok(())
+        },
+    );
     let read = read.expect("nobody kills it");
     assert_eq!(read, done, "it gives what it says");
     done
 }
 pub fn cut(cx: &mut Cx, file: &File, to: u64) {
-    let cut = file.cut(&mut cx.at, &cx.me, to, Until::default(), |_, _| {
-        Ok::<_, ()>(())
-    });
+    let look = |_: &mut At<'_, PagesL>, _| Ok::<_, ()>(());
+    let cut = file.cut(
+        &mut cx.at.lend(),
+        &cx.me,
+        to,
+        Until::default(),
+        look,
+        |_| (),
+    );
     cut.expect("nobody refuses")
 }
 /// Says that so many bytes came, and brings none.
@@ -152,7 +166,7 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                 let mut done = 0;
                 let to = (to, ANY, some);
                 let end = file.write(
-                    &mut cx.at,
+                    &mut cx.at.lend(),
                     &cx.me,
                     to,
                     Until::default(),
@@ -190,7 +204,7 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                 let refuses = cx.below(4) == 0;
                 let (from, to) = (len, if cx.below(5) == 0 { 0 } else { place });
                 let end = file.cut(
-                    &mut cx.at,
+                    &mut cx.at.lend(),
                     &cx.me,
                     BEGINS + to as u64,
                     Until::default(),
@@ -203,6 +217,7 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                         assert_eq!(cut.to, BEGINS + to as u64, "how long it will be");
                         if refuses { Err(()) } else { Ok(()) }
                     },
+                    |_| assert!(!refuses, "what comes after a cut comes after a no too"),
                 );
                 match end {
                     Ok(()) => {
@@ -322,9 +337,16 @@ fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {
     }
     let again = write(cx, &one, WriteAt::Place(5), b"again").expect("its page is there");
     assert_eq!(again.count, 5);
-    let end = (one.cut(&mut cx.at, &cx.me, u64::MAX, Until::default(), |_, _| {
-        Err::<(), _>("it's asked")
-    }))
+    let look = |_: &mut At<'_, PagesL>, _| Err::<(), _>("it's asked");
+    let never = |_: &mut At<'_, SizeL>| unreachable!("it isn't cut");
+    let end = (one.cut(
+        &mut cx.at.lend(),
+        &cx.me,
+        u64::MAX,
+        Until::default(),
+        look,
+        never,
+    ))
     .expect_err("no file is so long");
     assert!(matches!(end, CutEnd::TooLarge), "so long: {end:?}");
     // Longer takes no room. The pages come when somebody writes there.
@@ -348,7 +370,13 @@ fn all_files_leave_some_memory(cx: &mut Cx) {
     for (file, share) in [(&files[0], all.0 / 2), (&files[1], all.0)] {
         let len = share * PAGE;
         let to = (WriteAt::Place(0), ANY, len);
-        let written = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut nothing);
+        let written = file.write(
+            &mut cx.at.lend(),
+            &cx.me,
+            to,
+            Until::default(),
+            &mut nothing,
+        );
         in_both += written.expect("there is some room").count / PAGE
     }
     let free = OneEach::memory().frames.all().0 - in_both;
@@ -464,7 +492,13 @@ fn where_a_file_ends(cx: &mut Cx) {
     let file = file(cx, &room, None);
     let until = |cx: &mut Cx, to, most, len| {
         let to = (to, most, len);
-        file.write(&mut cx.at, &cx.me, to, Until::default(), &mut nothing)
+        file.write(
+            &mut cx.at.lend(),
+            &cx.me,
+            to,
+            Until::default(),
+            &mut nothing,
+        )
     };
     let written = until(cx, WriteAt::End, 10, 100).expect("some of it");
     assert_eq!(written, Written { end: 10, count: 10 }, "up to the limit");
@@ -503,7 +537,7 @@ fn bytes_come_before_the_length(cx: &mut Cx) {
     for len in [10, PAGE, 3 * PAGE] {
         let to = (WriteAt::End, ANY, len);
         let written = file.write(
-            &mut cx.at,
+            &mut cx.at.lend(),
             &cx.me,
             to,
             Until::default(),
@@ -525,7 +559,7 @@ fn a_kill_ends_a_long_write(cx: &mut Cx) {
     let mut pages = 0;
     let to = (WriteAt::End, ANY, 100 * PAGE);
     let written = file.write(
-        &mut cx.at,
+        &mut cx.at.lend(),
         &cx.me,
         to,
         Until::default(),
@@ -555,17 +589,29 @@ fn a_long_read_gives_way_and_ends(cx: &mut Cx) {
         false
     };
     let all = OneEach::during_if(Place::Pauses, &mut one_more, || {
-        file.read(&mut cx.at, &cx.me, 0, PAGES * PAGE, &mut |_, _, _| Ok(()))
+        file.read(
+            &mut cx.at.lend(),
+            &cx.me,
+            0,
+            PAGES * PAGE,
+            &mut |_, _, _| Ok(()),
+        )
     });
     assert_eq!(all.expect("they are zeros"), PAGES * PAGE);
     assert_eq!(pauses, 3, "how often it gives way");
-    let read = file.read(&mut cx.at, &cx.me, 0, PAGES * PAGE, &mut |at, me, _| {
-        pages += 1;
-        if pages == AT {
-            me.word().kill(at)
-        }
-        Ok(())
-    });
+    let read = file.read(
+        &mut cx.at.lend(),
+        &cx.me,
+        0,
+        PAGES * PAGE,
+        &mut |at, me, _| {
+            pages += 1;
+            if pages == AT {
+                me.word().kill(at)
+            }
+            Ok(())
+        },
+    );
     assert_eq!(pages - AT, 0, "pages read after a kill");
     assert_eq!(read.expect("some were read"), AT * PAGE, "how much it read")
 }
@@ -597,7 +643,13 @@ fn a_long_cut_in_a_block_takes_all(cx: &mut Cx) {
     let room = room(cx, None);
     let file = file(cx, &room, None);
     let to = (WriteAt::End, ANY, PAGES * PAGE);
-    let written = file.write(&mut cx.at, &cx.me, to, Until::default(), &mut nothing);
+    let written = file.write(
+        &mut cx.at.lend(),
+        &cx.me,
+        to,
+        Until::default(),
+        &mut nothing,
+    );
     assert_eq!(written.expect("there is room").count, PAGES * PAGE);
     cut(cx, &file, (STAY * PAGE + 1) as u64);
     let stay = Pages(STAY + 1);
@@ -608,7 +660,7 @@ fn a_long_cut_in_a_block_takes_all(cx: &mut Cx) {
 }
 
 /// Two CPUs have one file.
-fn with_one_file(cx: &mut Cx, body: impl FnOnce(&mut Cx, &File)) {
+pub fn with_one_file(cx: &mut Cx, body: impl FnOnce(&mut Cx, &File)) {
     static FILE: AtomicPtr<File> = AtomicPtr::new(null_mut());
     let room = room(cx, None);
     let made = (cx.cpu.0 == 0).then(|| file(cx, &room, None));
@@ -677,11 +729,16 @@ fn a_wait_for_the_turn_ends(cx: &mut Cx) {
         for round in 0..rounds {
             if let Some(has) = &mut stays {
                 let to = (WriteAt::Place(0), ANY, 1);
-                let written =
-                    file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
+                let written = file.write(
+                    &mut cx.at.lend(),
+                    &cx.me,
+                    to,
+                    Until::default(),
+                    &mut |_, _, to| {
                         has.stay();
                         (to.len(), Ok(()))
-                    });
+                    },
+                );
                 written.expect("there is room");
             } else if let Some(has) = &mut comes {
                 has.wait();
@@ -690,13 +747,20 @@ fn a_wait_for_the_turn_ends(cx: &mut Cx) {
                 let waits = || {
                     if round % 2 == 0 {
                         let to = (WriteAt::End, ANY, 9);
-                        let end = file.write(&mut cx.at, &cx.me, to, until, &mut nothing);
+                        let end = file.write(&mut cx.at.lend(), &cx.me, to, until, &mut nothing);
                         match end {
                             Err(WriteEnd::Ended(why)) => why,
                             other => panic!("a write has no turn: {other:?}"),
                         }
                     } else {
-                        let end = file.cut(&mut cx.at, &cx.me, 9, until, |_, _| Ok::<_, ()>(()));
+                        let end = file.cut(
+                            &mut cx.at.lend(),
+                            &cx.me,
+                            9,
+                            until,
+                            |_, _| Ok::<_, ()>(()),
+                            |_| (),
+                        );
                         match end {
                             Err(CutEnd::Ended(why)) => why,
                             other => panic!("a cut has no turn: {other:?}"),
@@ -730,15 +794,20 @@ fn two_at_the_end_lose_nothing(cx: &mut Cx) {
             if let Some(both) = &mut stays {
                 let to = (WriteAt::End, ANY, LINE);
                 let mut done = 0;
-                let written =
-                    file.write(&mut cx.at, &cx.me, to, Until::default(), &mut |_, _, to| {
+                let written = file.write(
+                    &mut cx.at.lend(),
+                    &cx.me,
+                    to,
+                    Until::default(),
+                    &mut |_, _, to| {
                         if done == 0 {
                             both.stay()
                         }
                         to.copy_from(&line[done..done + to.len()]);
                         done += to.len();
                         (to.len(), Ok(()))
-                    });
+                    },
+                );
                 written.expect("there is room");
             } else if let Some(both) = &mut comes {
                 both.wait();
@@ -761,4 +830,120 @@ fn two_at_the_end_lose_nothing(cx: &mut Cx) {
             }
         }
     })
+}
+
+/// Two threads write lines with one descriptor: each has its position from before the file's turn until after it. So every line is there, and the
+/// position ends behind the last one.
+fn two_write_with_one_position(cx: &mut Cx) {
+    static BOTH: Meeting = Meeting::new("two write with one position");
+    type Position = Mutex<u64, PositionL, OneEach>;
+    static POSITION: AtomicPtr<Position> = AtomicPtr::new(null_mut());
+    const LINE: usize = 24;
+    let (rounds, cpu) = (cx.rounds(), cx.cpu.0 as usize);
+    let mine = Mutex::new(0);
+    if cpu == 0 {
+        POSITION.store(from_ref(&mine).cast_mut(), Release)
+    }
+    with_one_file(cx, |cx, file| {
+        // SAFETY: the first CPU has brought it before both met, and keeps it until they have met for the last time.
+        let position = unsafe { POSITION.load(Acquire).as_ref() };
+        let position = position.expect("the first one has brought it");
+        let mut stays = (cpu == 0).then(|| BOTH.stays(rounds));
+        let mut comes = (cpu == 1).then(|| BOTH.comes(rounds));
+        for round in 0..rounds as usize {
+            let line = [(2 * round + cpu) as u8 | 1 << 7; LINE];
+            let mut writes = |place: &mut u64, at: &mut At<'_, PositionL>| {
+                let to = (WriteAt::Place(*place), ANY, LINE);
+                let mut done = 0;
+                let from = &mut |_: &mut At<'_, SizeL>, _: &Current<'_, OneEach>, to: &Racy<'_>| {
+                    if let (0, Some(both)) = (done, &mut stays) {
+                        both.stay()
+                    }
+                    to.copy_from(&line[done..done + to.len()]);
+                    done += to.len();
+                    (to.len(), Ok(()))
+                };
+                let written = file.write(at, &cx.me, to, Until::default(), from);
+                *place = written.expect("there is room").end;
+                *place
+            };
+            let until = Until::default();
+            let place = if let Some(both) = &mut comes {
+                both.wait();
+                OneEach::during(Place::HasToWait, &mut || both.come(), || {
+                    position.with(&mut cx.at, &cx.me, until, &mut writes)
+                })
+            } else {
+                position.with(&mut cx.at, &cx.me, until, &mut writes)
+            };
+            let want = ((2 * round + cpu + 1) * LINE) as u64;
+            assert_eq!(
+                place.expect("nobody is killed"),
+                want,
+                "a line goes behind the one before"
+            );
+            cx.meet();
+            cx.round_done()
+        }
+        if cpu == 0 {
+            for nr in 0..2 * rounds as usize {
+                let mut line = [0; LINE];
+                let got = read(cx, file, (nr * LINE) as u64, &mut line);
+                assert_eq!(got, LINE, "how many lines there are");
+                same(&line, &[nr as u8 | 1 << 7; LINE])
+            }
+        }
+    })
+}
+
+/// A file gets its bytes from another one's read, in its own turn. And from its own: a read takes no turn, so it finds what this very write has
+/// brought a page before.
+fn a_file_is_written_from_a_file(cx: &mut Cx) {
+    const PART: usize = 300;
+    const LEN: usize = 29 * PART;
+    let part = |nr: usize| array::from_fn::<u8, PART, _>(|n| ((nr % 29 * PART + n) % 251) as u8);
+    let room = room(cx, None);
+    let (from, to) = (file(cx, &room, None), file(cx, &room, None));
+    for nr in 0..29 {
+        write(cx, &from, WriteAt::End, &part(nr)).expect("there is room");
+    }
+    let mut copies = |from: &File, to: &File, len: usize| {
+        let mut place = 0;
+        let to_write = (WriteAt::End, ANY, len);
+        let until = Until::default();
+        let gives = &mut |at: &mut At<'_, SizeL>, me: &Current<'_, OneEach>, to: &Racy<'_>| {
+            let mut done = 0;
+            let read = from.read(at, me, place, to.len(), &mut |_, _, piece| {
+                let (to, len) = match &piece {
+                    Piece::Bytes(bytes) => (to.part(done, bytes.len()), bytes.len()),
+                    Piece::Zeros(zeros) => (to.part(done, zeros.len()), zeros.len()),
+                };
+                let to = to.expect("a read gives no more than somebody wants");
+                match piece {
+                    Piece::Bytes(bytes) => bytes.move_to(&to),
+                    Piece::Zeros(zeros) => to.copy_from(zeros),
+                }
+                done += len;
+                Ok(())
+            });
+            place += done as u64;
+            (done, read.map(drop))
+        };
+        let written = to.write(&mut cx.at.lend(), &cx.me, to_write, until, gives);
+        written.expect("there is room").count
+    };
+    // More than there is: then the source's end ends it.
+    assert_eq!(copies(&from, &to, 3 * LEN), LEN, "how much a copy has");
+    // Its own end comes no nearer, so what was wanted ends it.
+    assert_eq!(
+        copies(&to, &to, 3 * LEN),
+        3 * LEN,
+        "a file grows by its own bytes"
+    );
+    for nr in 0..4 * 29 {
+        let mut there = [0; PART];
+        let got = read(cx, &to, (nr * PART) as u64, &mut there);
+        assert_eq!(got, PART, "how long four copies are");
+        same(&there, &part(nr))
+    }
 }

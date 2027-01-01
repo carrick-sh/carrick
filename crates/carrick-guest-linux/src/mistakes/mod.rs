@@ -7,12 +7,14 @@ mod chain;
 mod clock;
 mod counter;
 mod descriptors;
+mod devices;
 mod door;
 mod epoll;
 mod eventfd;
 mod exec;
 mod family;
 mod farewell;
+mod file_locks;
 mod file_systems;
 mod files;
 mod folders;
@@ -54,12 +56,14 @@ carrick_wire::mistakes_of!(
     clock,
     counter,
     descriptors,
+    devices,
     door,
     epoll,
     eventfd,
     exec,
     family,
     farewell,
+    file_locks,
     file_systems,
     files,
     folders,

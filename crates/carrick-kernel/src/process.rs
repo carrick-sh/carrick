@@ -9,8 +9,8 @@ use crate::{
 };
 use carrick_arch::{KernelStack, Pages};
 use carrick_mem::{
-    Bytes, Held, Map, Owner, Owners, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant,
-    gives_soon,
+    Bytes, Held, Map, MostThreads, OneThread, Owner, Owners, Pooled, Ref, Space, StillHas, Sys,
+    TakeError, Tally, Vacant, gives_soon,
 };
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Goal, Killed, Level, Locked, MembersL, Meter,
@@ -22,7 +22,7 @@ use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, m
 use carrick_sync::Prompt;
 #[cfg(carrick_planted)]
 use core::hint::spin_loop;
-use core::{convert::Infallible, mem::ManuallyDrop};
+use core::{convert::Infallible, mem::ManuallyDrop, ops::Deref};
 
 /// The core's own number for a process: that of its first thread, which nobody gets twice. It stays the process's when that thread
 /// has gone. A program never sees it.
@@ -120,6 +120,7 @@ impl<S: Sys> Process<S> {
             members: Gate::new(Members {
                 phase: Phase::Open,
                 load,
+                counts: None,
                 all: Map::new(),
                 stacks: Held::nothing(container.tally().clone()),
                 stay: 0,
@@ -168,12 +169,13 @@ impl<S: Sys> Process<S> {
         self.members.with(at, |members, at| members.end(at, end))
     }
     /// Its first thread, before anybody can run it. Only the kernel's own list has had the process until now, and nobody
-    /// ends one from there.
+    /// ends one from there. `counts` is the process's own place in the container.
     pub(crate) fn gets(
         &self,
         at: &mut At<'_, ContainerL>,
         place: PlaceOfOne<S>,
         thread: &Ref<Thread<S>>,
+        counts: OneThread<S>,
     ) {
         // Nobody takes the space away in between: only a thread of the process does that, and it has none yet.
         let space = must(self.space.with(at, |now, _| now.space.clone()), HAS_A_SPACE);
@@ -191,7 +193,8 @@ impl<S: Sys> Process<S> {
                 members.phase == Phase::Open,
                 "a process has ended before it had a thread",
             );
-            members.add(place, thread)
+            members.counts = Some(counts);
+            members.add(place, thread, None)
         })
     }
     /// Another thread, which `maker` has made. It is in here from now on, and will run. The space already counts this process as one
@@ -202,7 +205,7 @@ impl<S: Sys> Process<S> {
     pub(crate) fn joins<H: Spin>(
         &self,
         at: &mut At<'_, H>,
-        place: PlaceOfOne<S>,
+        (place, counts): (PlaceOfOne<S>, OneThread<S>),
         maker: &Thread<S>,
         thread: &Ref<Thread<S>>,
     ) -> Result<(), Killed> {
@@ -210,7 +213,7 @@ impl<S: Sys> Process<S> {
             if !wrong!(AThreadJoinsAnEnd) {
                 members.goes_on_with(at, maker)?
             }
-            members.add(place, thread);
+            members.add(place, thread, Some(counts));
             // In here, so that whoever finds it finds a thread that has begun.
             Thread::start(thread, at);
             Ok(())
@@ -260,7 +263,7 @@ impl<S: Sys> Process<S> {
     /// The very last thing that a thread does in its process. It has let go of the memory, and its CPU has too.
     ///
     /// Exactly one of them hears that it is the last. It needn't be the one that was the last to say that it [goes](Self::goes).
-    pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId, who: Retires) -> Goes {
+    pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId, who: Retires) -> Goes<S> {
         // Another thread may close the process right after this, and this one's stack is still on its way.
         if !wrong!(OnlyTheLastOneSaysThatItGives) {
             gives_soon::<S>()
@@ -438,7 +441,14 @@ impl<S: Sys> Process<S> {
         has_one && !self.container.has(at, self.id)
     }
     /// The last thread has retired, and the process has ended like this. The thread touches nothing of the process afterwards.
-    pub(crate) fn last_out(&self, mut at: At<'_, Top>, thread: &Thread<S>, end: End) {
+    ///
+    /// `counts` is its place in the container. Its role decides how long that stays.
+    pub(crate) fn last_out(
+        &self,
+        mut at: At<'_, Top>,
+        thread: &Thread<S>,
+        (end, counts): (End, Option<OneThread<S>>),
+    ) {
         // The container knows the process by the number of its first thread, and this may be another.
         let number = if wrong!(TheFirstNumberGoesWithItsThread) {
             ProcessId::of(thread.id())
@@ -487,6 +497,7 @@ impl<S: Sys> Process<S> {
             at,
             of: self,
             kernel: thread.kernel(),
+            counts,
         };
         let is_skipped = wrong!(AKilledChildSkipsItsRolesEnd)
             && self.members.with(&mut last.at, |members, _| {
@@ -495,6 +506,8 @@ impl<S: Sys> Process<S> {
         if !is_skipped {
             self.role.ending(&mut last, end)
         }
+        // Unless the role has it.
+        drop(last.place());
         loop {
             if !wrong!(ClosedBesideErrands) {
                 drain_quietly::<S>(&mut last.at.lend())
@@ -733,7 +746,7 @@ impl<S: Sys> Kernel<S> {
         let kind = self.kinds.find(personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
-        let container = self.one_more_container(at)?;
+        let container = self.one_more_container(at, what.most_threads)?;
         let begun = self.begins_in(at, &container, process, thread, what.payload);
         if begun.is_err() {
             // Whoever ends the machine may have found it already, and waits until it's empty.
@@ -750,6 +763,10 @@ impl<S: Sys> Kernel<S> {
         thread: Ref<dyn ThreadRole<S>>,
         payload: Ref<Bytes<S>>,
     ) -> Result<Ref<Process<S>>, StartError> {
+        let counts = must(
+            container.one_more_thread(),
+            "a new container has room for one",
+        );
         let space = Space::new_for(at, container.tally())?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
@@ -761,7 +778,8 @@ impl<S: Sys> Kernel<S> {
             None,
             Pages(0),
         );
-        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(payload, None))?;
+        let begin = Begin::Load(payload, None);
+        let (thread, places) = self.begins_with(at, (process, counts), thread, begin)?;
         container.begin(at, places, &thread)?;
         let program = must(thread.program.as_ref(), "a launch's thread has a program");
         Ok(program.process.clone())
@@ -770,25 +788,34 @@ impl<S: Sys> Kernel<S> {
     pub(crate) fn one_more_container(
         &'static self,
         at: &mut At<'_, Top>,
+        most_threads: Option<MostThreads>,
     ) -> Result<Ref<Container<S>>, TakeError> {
         let tally = Tally::new(at)?;
-        Ref::new(at, self.containers, Container::new(tally))
+        Ref::new(at, self.containers, Container::new(tally, most_threads))
     }
     /// The one way in for every new process: it gets its first thread here, and the places where others will find both. Until
     /// [`Census::add`](crate::container::Census::add) has them, nobody can see it. To give it up, drop both.
     pub(crate) fn begins_with(
         &'static self,
         at: &mut At<'_, Top>,
-        process: Process<S>,
+        (process, counts): (Process<S>, OneThread<S>),
         role: Ref<dyn ThreadRole<S>>,
         begin: Begin<S>,
     ) -> Result<(Ref<Thread<S>>, Places<S>), TakeError> {
         let id = process.id().first_thread();
-        let program = Program {
-            process: Ref::new(at, self.processes, process)?,
-            role: Role::Runs(role),
+        let process = match Ref::new(at, self.processes, process) {
+            Ok(process) => process,
+            Err(why) => {
+                if wrong!(AFailedProcessStaysCounted) {
+                    #[expect(clippy::mem_forget, reason = "that's the mistake")]
+                    core::mem::forget(counts)
+                }
+                return Err(why);
+            }
         };
-        let places = Places::new(at)?;
+        let role = Role::Runs(role);
+        let program = Program { process, role };
+        let places = Places::new(at, counts)?;
         let thread = self.new_thread(at, id, Some(program), begin)?;
         Ok((thread, places))
     }
@@ -893,8 +920,10 @@ pub(crate) struct Members<S: Sys> {
     phase: Phase,
     /// How the load went, once it's over.
     load: Option<Result<(), StartError>>,
+    /// The process's own place in the container, from its first thread until its last one has gone. Then its role gets it.
+    counts: Option<OneThread<S>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
-    all: Map<ThreadId, Ref<Thread<S>>, S>,
+    all: Map<ThreadId, Member<S>, S>,
     /// The stacks of all those, and so of the hidden one too.
     stacks: Held<S>,
     /// So many of them haven't said yet that they go. The hidden one isn't among them, or a program that has one would never end by itself.
@@ -914,8 +943,22 @@ pub(crate) struct Members<S: Sys> {
     /// The memory has heard that this process has to go.
     has_to_go: bool,
 }
+/// A thread in the list of its process.
+pub(crate) struct Member<S: Sys> {
+    thread: Ref<Thread<S>>,
+    /// Its place in the container. The process counts for its first thread, and nobody counts a hidden one.
+    ///
+    /// It isn't in the thread's record, because somebody may have that long after the thread has gone.
+    counts: Option<OneThread<S>>,
+}
+impl<S: Sys> Deref for Member<S> {
+    type Target = Ref<Thread<S>>;
+    fn deref(&self) -> &Ref<Thread<S>> {
+        &self.thread
+    }
+}
 /// Room for one more thread in the list of its process.
-pub(crate) type PlaceOfOne<S> = Vacant<ThreadId, Ref<Thread<S>>, S>;
+pub(crate) type PlaceOfOne<S> = Vacant<ThreadId, Member<S>, S>;
 /// Which kind of thread retires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Retires {
@@ -924,11 +967,10 @@ pub(crate) enum Retires {
     Hidden,
 }
 /// Whether whoever has retired was the last one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Goes {
+pub(crate) enum Goes<S: Sys> {
     Others,
-    /// It was, and the process has ended like this.
-    Last(End),
+    /// It was, and the process has ended like this. What comes along is the process's place in the container.
+    Last(End, Option<OneThread<S>>),
 }
 impl<S: Sys> Members<S> {
     /// Nobody has ended the process.
@@ -945,33 +987,46 @@ impl<S: Sys> Members<S> {
         let first = self.all.starting_at(&ThreadId::NONE);
         first.is_some_and(|(first, _)| *first == me) && self.all.starting_at(&me.next()).is_none()
     }
-    fn add(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>) {
+    fn add(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>, counts: Option<OneThread<S>>) {
         self.stay += 1;
-        self.has_one_more(place, thread)
+        self.has_one_more(place, thread, counts)
     }
     fn adds_the_hidden_one(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>) {
         if wrong!(TheThreadIsAmongThoseThatStay) {
             self.stay += 1
         }
         self.hidden = Some(thread.id());
-        self.has_one_more(place, thread)
+        #[cfg_attr(not(carrick_planted), expect(unused_mut, reason = "for a mistake"))]
+        let mut counts = None;
+        #[cfg(carrick_planted)]
+        if wrong!(AHiddenThreadCounts)
+            && let Some(program) = &thread.program
+        {
+            counts = program.process.container.one_more_thread()
+        }
+        self.has_one_more(place, thread, counts)
     }
     fn hidden(&self) -> Option<&Ref<Thread<S>>> {
         let its = self.all.get(&self.hidden?);
-        Some(must(
-            its,
-            "LEAVE: a process names a hidden thread that has gone",
-        ))
+        let its = must(its, "LEAVE: a process names a hidden thread that has gone");
+        Some(&its.thread)
     }
-    fn has_one_more(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>) {
+    fn has_one_more(
+        &mut self,
+        place: PlaceOfOne<S>,
+        thread: &Ref<Thread<S>>,
+        counts: Option<OneThread<S>>,
+    ) {
         self.stacks.more(Pages(KernelStack::PAGES));
-        let twice = self.all.insert(place, thread.id(), thread.clone());
+        let (id, thread) = (thread.id(), thread.clone());
+        let twice = self.all.insert(place, id, Member { thread, counts });
         check(twice.is_none(), "two threads have the same number")
     }
     /// The one that runs here just now, if it's one of these.
     fn caller(&self) -> Option<&Ref<Thread<S>>> {
         let (_, any) = self.all.starting_at(&ThreadId::NONE)?;
-        self.all.get(&any.runs_here()?)
+        let its = self.all.get(&any.runs_here()?)?;
+        Some(&its.thread)
     }
     /// The only way to an end, for a kill as for a program's own exit. The first one wins. Says how many threads have heard of it now.
     ///
@@ -985,7 +1040,9 @@ impl<S: Sys> Members<S> {
         }
         // It was left out before.
         let alone = match self.phase {
-            Phase::Narrowing(one) if !wrong!(TheLoneOneIsForgotten) => self.all.get(&one),
+            Phase::Narrowing(one) if !wrong!(TheLoneOneIsForgotten) => {
+                self.all.get(&one).map(|its| &its.thread)
+            }
             Phase::Narrowing(_) | Phase::Open | Phase::Ending(_) | Phase::Closed(_) => None,
         };
         if first || wrong!(TheSecondEndWins) && !matches!(self.phase, Phase::Closed(_)) {
@@ -993,7 +1050,10 @@ impl<S: Sys> Members<S> {
             self.phase = Phase::Ending(own.unwrap_or(end))
         }
         let caller = self.caller();
-        let any = || self.all.starting_at(&ThreadId::NONE).map(|(_, any)| any);
+        let any = || {
+            let any = self.all.starting_at(&ThreadId::NONE);
+            any.map(|(_, any)| &any.thread)
+        };
         if end.how == How::OutOfMemory
             && let Some(thread) = caller.or_else(any)
         {
@@ -1117,15 +1177,25 @@ impl<S: Sys> Members<S> {
         at: &mut At<'_, MembersL>,
         me: ThreadId,
         who: Retires,
-    ) -> (Ref<Thread<S>>, Goes) {
+    ) -> (Ref<Thread<S>>, Goes<S>) {
         if who == Retires::Hidden && !wrong!(TheOldPlaceStays) {
             self.hidden = None
         }
         let was_alone = self.has_only(me);
-        let its = must(
+        let Member {
+            thread: its,
+            counts,
+        } = must(
             self.all.remove(&me),
             "LEAVE: a thread leaves a process that it isn't in",
         );
+        // One step. The process has the container and that has the count, so this is never the last to have it.
+        if wrong!(AnEndedThreadStaysCounted) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            core::mem::forget(counts)
+        } else {
+            drop(counts)
+        }
         if !wrong!(AStackCountsForEver) {
             self.stacks.fewer(Pages(KernelStack::PAGES))
         }
@@ -1140,7 +1210,12 @@ impl<S: Sys> Members<S> {
         {
             self.phase = Phase::Ending(own)
         }
-        (its, Goes::Last(self.ending()))
+        let counts = if wrong!(AProcessCountsWithItsRecord) {
+            None
+        } else {
+            self.counts.take()
+        };
+        (its, Goes::Last(self.ending(), counts))
     }
     /// For its last thread.
     fn ending(&self) -> End {
@@ -1168,6 +1243,12 @@ impl<S: Sys> Members<S> {
             self.phase = Phase::Open;
             if !wrong!(AReopenedOneIsNeverTold) {
                 self.told = ThreadId::NONE
+            }
+            // If it wasn't the first thread, it's the process from now on, and that has a place.
+            if let Some(its) = self.all.get_mut(&me)
+                && !wrong!(AnExecCountsTwice)
+            {
+                drop(its.counts.take())
             }
         }
     }
@@ -1461,11 +1542,17 @@ pub struct LastOut<'a, S: Sys> {
     at: At<'a, Top>,
     of: &'a Process<S>,
     kernel: &'static Kernel<S>,
+    counts: Option<OneThread<S>>,
 }
 impl<S: Sys> LastOut<'_, S> {
     /// Good for any spinlock.
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
+    }
+    /// The place that the process has in its container. It counts until whoever takes it here drops it, so a personality whose ended processes
+    /// still count keeps it as long as they do. `None` if somebody has taken it before.
+    pub fn place(&mut self) -> Option<OneThread<S>> {
+        self.counts.take()
     }
     /// All that the process has used. What this thread still does after it counts for nobody, and the process's clock shows this from now on.
     pub fn spent(&mut self) -> Spent {

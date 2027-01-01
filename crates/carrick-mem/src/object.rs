@@ -226,7 +226,11 @@ impl<S: Sys> MemObject<S> {
         };
         match image.has_more_behind(*file, nr) {
             None => Below::Image(from),
-            Some(len) => Below::Damaged(Copied { from, len }),
+            Some(len) => Below::Damaged(Copied {
+                from,
+                len,
+                writes: Writes::Nobody,
+            }),
         }
     }
 }
@@ -400,10 +404,29 @@ pub(crate) struct Copied {
     pub from: Frame,
     /// Bare: a count of bytes, at most a page.
     pub len: usize,
+    pub writes: Writes,
+}
+/// Whether somebody may write to a page while another one copies it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writes {
+    Nobody,
+    /// It's a file's own. The copy has some of the old bytes then, and some of the new ones, but each word is whole: as if its program had read them
+    /// one word after the other.
+    Others,
 }
 impl Copied {
     pub(crate) fn all_of(from: Frame) -> Copied {
-        Copied { from, len: PAGE }
+        Copied {
+            from,
+            len: PAGE,
+            writes: Writes::Nobody,
+        }
+    }
+    pub(crate) fn of_a_file(from: Frame) -> Copied {
+        Copied {
+            writes: Writes::Others,
+            ..Copied::all_of(from)
+        }
     }
 }
 /// What a program finds in a page of a mapping, as long as its space has none of its own there.
@@ -503,18 +526,28 @@ impl<S: Sys> Mapped<S> {
         let is_private = matches!(self, Mapped::Private(_));
         self.source()
             .is_some_and(|source| match &source.object.back {
-                Back::Zeros { .. } | Back::File(_) => is_private,
-                Back::Image { .. } | Back::Kernels(_) => false,
+                Back::Zeros { .. } => is_private,
+                Back::Image { .. } | Back::File(_) | Back::Kernels(_) => false,
             })
     }
-    /// The file in memory that it shows to all, and its first page there. Those pages stand only in page tables.
+    /// The file in memory that it shows, and its first page there. Those pages stand only in page tables, and only the [copies](Self::has_copies)
+    /// of a private mapping stand in a list.
     pub(crate) fn file(&self) -> Option<(&Data<S>, PageNr)> {
-        match self {
-            Mapped::Shared(Source { object, first, .. }) => match &object.back {
-                Back::File(data) => Some((data, *first)),
-                Back::Image { .. } | Back::Zeros { .. } | Back::Kernels(_) => None,
-            },
-            Mapped::Reserved | Mapped::Private(_) => None,
+        let Source { object, first, .. } = self.source()?;
+        match &object.back {
+            Back::File(data) => Some((data, *first)),
+            Back::Image { .. } | Back::Zeros { .. } | Back::Kernels(_) => None,
+        }
+    }
+    /// It's private, and of a file in memory. Whoever writes there gets a copy of the page, and a cut of the file takes that away too.
+    pub(crate) fn has_copies(&self) -> bool {
+        matches!(self, Mapped::Private(_)) && self.file().is_some()
+    }
+    /// What an entry of the file's own page allows here, if the mapping has these rights. In a private one nobody writes to it.
+    pub(crate) fn of_the_files(&self, rights: Rights) -> Rights {
+        Rights {
+            write: rights.write && (!self.has_copies() || wrong!(ACopyIsNeverMade)),
+            ..rights
         }
     }
     fn source(&self) -> Option<&Source<S>> {
