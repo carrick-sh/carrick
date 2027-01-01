@@ -1,15 +1,31 @@
 #!/bin/sh
 # Stand-in for `cargo` used by `tests/before_push.rs`.
 set -eu
+planted=""
 case " ${RUSTFLAGS-} " in
-*" carrick_planted "*) echo "cargo [planted] $*" >> "$ROOM/calls" ;;
-*) echo "cargo $*" >> "$ROOM/calls" ;;
+*" carrick_planted "*)
+    planted="yes"
+    tag="planted"
+    case " ${RUSTFLAGS-} " in
+    *"target-feature=+lse"*) tag="$tag,+lse" ;;
+    esac
+    if [ -n "${CARGO_TARGET_DIR-}" ]; then
+        tag="$tag,dir=${CARGO_TARGET_DIR}"
+    fi
+    echo "cargo [$tag] $*" >> "$ROOM/calls"
+    ;;
+*)
+    echo "cargo $*" >> "$ROOM/calls"
+    ;;
 esac
 case "${1-}" in
 fmt)
     [ "${FAKE_FMT_FAIL-}" != "1" ]
     ;;
 clippy)
+    if [ -z "$planted" ] && [ "${FAKE_CLIPPY_PLAIN_FAIL-}" = "1" ]; then
+        exit 1
+    fi
     [ "${FAKE_CLIPPY_FAIL-}" != "1" ]
     ;;
 test)
@@ -28,6 +44,9 @@ run)
             printf '%s\n' "$FAKE_MISTAKES_LIST"
         fi
         [ "${FAKE_MISTAKES_LIST_FAIL-}" != "1" ]
+        ;;
+    *" --bin mistakes -- check "*)
+        [ "${FAKE_MISTAKES_CHECK_FAIL-}" != "1" ]
         ;;
     *" --bin mistakes "*)
         [ "${FAKE_MISTAKES_FAIL-}" != "1" ]
