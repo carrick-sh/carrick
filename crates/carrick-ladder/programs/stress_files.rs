@@ -410,9 +410,9 @@ mod f1 {
         }
     }
 
-    /// Each name is made, removed or renamed once. So none of them may come twice. `is_made` changes them all after the list has begun and
+    /// Each name is made, removed or renamed once. So none of them may come twice. With `is_sure` they change after the list has begun and
     /// before it ends.
-    pub fn list_beside_changes(chance: &mut Chance, is_made: bool) {
+    pub fn list_beside_changes(chance: &mut Chance, is_sure: bool) {
         for (which, letter) in LETTERS.into_iter().enumerate() {
             // Neither the new ones nor the new names.
             if [0, 1, 3].contains(&which) {
@@ -427,7 +427,7 @@ mod f1 {
             table().line(0, 2);
             pauses[0].wait();
             let shown = Shown::read(folder, || {
-                if is_made {
+                if is_sure {
                     table().line(1, 2);
                     table().line(2, 2)
                 }
@@ -448,7 +448,7 @@ mod f1 {
         });
         let changes = child(|| {
             table().line(0, 2);
-            if is_made {
+            if is_sure {
                 table().line(1, 2)
             }
             pauses[1].wait();
@@ -458,11 +458,11 @@ mod f1 {
                 close(new_file(comes.path()));
                 let renamed = rename(old.path(), AT_FDCWD, new.path());
                 says(renamed, 0, b"a rename says ");
-                if !is_made {
+                if !is_sure {
                     pauses[2].wait()
                 }
             }
-            if is_made {
+            if is_sure {
                 table().line(2, 2)
             }
         });
