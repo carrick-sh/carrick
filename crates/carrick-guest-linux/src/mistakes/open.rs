@@ -1,5 +1,7 @@
 //! What can go wrong in `open.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// Somebody has opened a pipe with a name, and there is no memory for the open file. Its end stays open, and whoever comes to write finds a reader.
+    AFileWithoutRoomStaysOpen => ["carrick-guest-linux open::tests::an_open_without_memory_leaves_no_end" says "nobody has it open, and its pipe is still there"];
     /// A program can open a folder to write into it.
     AFolderCanBeWritten => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "folder, set 0b00000000, access 1"];
     /// A program that asks how a file is open doesn't hear that each `write` goes to the disk.

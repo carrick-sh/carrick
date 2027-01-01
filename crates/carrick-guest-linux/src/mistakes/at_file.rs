@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// Whoever comes later puts a note of their own in the place of the one that is there. So one of them writes to the file, and the other one runs it.
     ASecondNoteTakesThePlace => ["carrick-guest-linux at_files::ships::one_writes_and_one_runs" says "NOTE: a file goes, and somebody still uses it"];
+    /// Two open a new pipe with a name at once, and each puts a pipe of their own there. So each waits at its own.
+    ASecondPipeTakesThePlace => ["carrick-guest-linux fifos::ships::two_open_at_once" says "a thread sleeps for ever"];
     /// A look reads the number and then stores it. Whoever has given one back in between is still counted, and nobody runs the file again.
     ALookStoresWhatItHasRead => ["carrick-guest-linux at_files::ships::one_writer_goes_beside_another" says "NOTE:"];
     /// A file was open to write, and never runs again.

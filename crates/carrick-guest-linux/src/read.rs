@@ -316,6 +316,7 @@ pub(crate) fn pread64<S: Sys>(
     | What::Output(_)
     | What::Reading(_)
     | What::Writing(_)
+    | What::Named(_)
     | What::Counter(_)
     | What::Signals(_) = open.what()
     {
@@ -342,6 +343,7 @@ pub(crate) fn pread64<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
@@ -441,9 +443,12 @@ pub(crate) fn lseek<S: Sys>(
         What::Device(..) | What::Counter(_) | What::Signals(_) => Ok(Position::START),
         // Nobody has asked Linux yet.
         What::Timer(_) => Err(Early::Unwritten),
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
-            Err(Errno::ESPIPE.into())
-        }
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Named(_)
+        | What::Place(_) => Err(Errno::ESPIPE.into()),
         What::Set(_) => Err(Early::Unwritten),
         // ESPIPE on Linux 6.12, and there is no record of it yet.
         What::Somebody(_) => Err(Early::Unwritten),

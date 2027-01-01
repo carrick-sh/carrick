@@ -15,7 +15,7 @@ use super::{
     news::Watches,
     node::{Place, Shown},
     pidfd::Somebody,
-    pipe::{PipeId, Reading, Writing},
+    pipe::{Named, PipeId, Reading, Writing},
     signal, tests_beside, wrong,
 };
 use carrick_kernel::{Found, Look, Stream};
@@ -23,7 +23,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
-use carrick_mem::{Apart, Array, Map, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Apart, Array, Map, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, Mutex, ObjectL, PositionL, State,
     Top, Until,
@@ -62,6 +62,8 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// fifo(7): a pipe with a name. One open file may have both of its ends.
+    Named(Named<S>),
     /// eventfd(2).
     Counter(Ref<Counter<S>>),
     /// timerfd_create(2). A clock has the timer too, and may still call as the file goes.
@@ -136,6 +138,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
+            What::Named(named) => named.close(at),
             What::Set(set) => set.close(at),
         }
     }
@@ -143,6 +146,23 @@ impl<S: Sys> Pooled for OpenFile<S> {
 impl<S: Sys> OpenFile<S> {
     pub(crate) fn new(what: What<S>, access: Access) -> OpenFile<S> {
         OpenFile::opened(what, access, FileFlags::default(), Kept::default())
+    }
+    /// The first descriptor can have it now. Without memory it goes here as it would at its end, because others may know of it already: whoever waits
+    /// for the other end of its pipe.
+    pub(crate) fn is_open(
+        self,
+        at: &mut At<'_, Top>,
+        all: &'static Pool<OpenFile<S>>,
+    ) -> Result<Ref<OpenFile<S>>, TakeError> {
+        let mut file = Some(self);
+        let take = || must(file.take(), "it's made once");
+        let made = Ref::made(at, all, take, |_| ());
+        if let Some(mut file) = file
+            && !wrong!(AFileWithoutRoomStaysOpen)
+        {
+            file.last(&mut at.lend())
+        }
+        made
     }
     /// By its path.
     pub(crate) fn opened(
@@ -220,6 +240,7 @@ impl<S: Sys> OpenFile<S> {
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
+            What::Named(named) => return Err(NoInfo::Of(named.place())),
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
@@ -249,8 +270,9 @@ impl<S: Sys> OpenFile<S> {
             What::Place(_) => PollEvent::NVAL.into(),
             What::Input(from) => found_in(from.look_for_bytes(at)),
             What::Output(to) => found_at(to.look(at)),
-            What::Reading(end) => end.look(at),
-            What::Writing(end) => end.look(at),
+            What::Reading(end) => end.takes().look(at),
+            What::Writing(end) => end.puts().look(at),
+            What::Named(named) => named.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
             What::Set(set) => set.look(at),
             What::Somebody(one) => one.look(at),

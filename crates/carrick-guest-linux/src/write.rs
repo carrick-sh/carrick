@@ -9,7 +9,7 @@ use crate::{
     descriptors::{OpenFile, What},
     devices, eventfd,
     linux::{Early, LinuxThread},
-    pieces_of,
+    pieces_of, pipe,
     signal::{self, Cut, NotYet, waits},
 };
 use carrick_arch::PAGE;
@@ -78,6 +78,7 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::File(..)
         | What::Folder(..)
@@ -169,6 +170,37 @@ fn to_write<S: Sys>(
         Err(Errno::EBADF)
     }
 }
+/// Bare: a count of bytes.
+fn put_into_a_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    end: pipe::Puts<'_, S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    #[cfg(carrick_planted)]
+    if wrong!(AByteTakesFourMore) {
+        cx.turns_for_nothing(4)
+    }
+    let until = |at: &mut At<'_, _>| file.waits(at);
+    let writer = signal::Writer::new(cx, me);
+    let nobody = |at: &mut At<'_, _>| writer.finds_nobody(at);
+    // Once something has gone in, a signal doesn't end this without a result.
+    waits(cx, me, Cut::Restarts, |cx| {
+        let mut done = 0;
+        loop {
+            let rest = behind(buffers.clone(), done);
+            let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
+            match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until, nobody) {
+                Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
+                Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
+                Ok(None) => signal::breathe(cx, me)?,
+                Err(why) => return Err(why.early(cx, me)),
+            }
+        }
+    })
+}
 /// One buffer behind the other, and `len` bytes in all.
 ///
 /// Bare: a count of bytes.
@@ -182,28 +214,10 @@ fn send_all<S: Sys>(
     let to = match file.what() {
         What::Device(device, _) => return devices::write(cx, me, *device, len, buffers),
         What::Output(to) => to,
-        What::Writing(end) => {
-            #[cfg(carrick_planted)]
-            if wrong!(AByteTakesFourMore) {
-                cx.turns_for_nothing(4)
-            }
-            let until = |at: &mut At<'_, _>| file.waits(at);
-            let writer = signal::Writer::new(cx, me);
-            let nobody = |at: &mut At<'_, _>| writer.finds_nobody(at);
-            // Once something has gone in, a signal doesn't end this without a result.
-            return waits(cx, me, Cut::Restarts, |cx| {
-                let mut done = 0;
-                loop {
-                    let rest = behind(buffers.clone(), done);
-                    let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
-                    match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until, nobody) {
-                        Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
-                        Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
-                        Ok(None) => signal::breathe(cx, me)?,
-                        Err(why) => return Err(why.early(cx, me)),
-                    }
-                }
-            });
+        What::Writing(end) => return put_into_a_pipe(cx, me, file, end.puts(), len, buffers),
+        What::Named(named) => {
+            let end = named.puts().ok_or(Errno::EBADF)?;
+            return put_into_a_pipe(cx, me, file, end, len, buffers);
         }
         What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
             return Err(Errno::EINVAL.into());

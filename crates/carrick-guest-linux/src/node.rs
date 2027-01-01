@@ -5,8 +5,9 @@
 //! waiting on the host.
 use crate::{
     at_file::{AtAFile, AtFiles, Running, Writes, at_a_file},
+    fifo::Fifo,
     launch::no_file,
-    linux::{Early, LinuxThread},
+    linux::{Early, Linux, LinuxThread},
     load::{Loader, Steps},
     paths::WalkEnd,
     signal::{self, AtWait},
@@ -616,6 +617,19 @@ impl<S: Sys> Node<S> {
         Ok(Some(
             by.with(|at, _| Ref::new(at, &at_files.running, running))?,
         ))
+    }
+    /// Where a pipe with a name keeps its pipe, and the file, which whoever has it open keeps too. `None` where nobody can leave a note.
+    pub(crate) fn pipe(
+        &self,
+        by: &mut impl Loader<S>,
+        linux: &'static Linux<S>,
+    ) -> Result<Option<(Ref<Fifo<S>>, Node<S>)>, WalkEnd> {
+        let note = self.is_used(by, &linux.at_files.notes, |note| Ok(note.clone()))?;
+        let Some((note, file)) = note else {
+            return Ok(None);
+        };
+        let pipe = by.with(|at, _| note.pipe(at, &linux.fifos))?;
+        Ok(Some((pipe, Node(file))))
     }
     /// It's counted in the hold in which the tree shows the file, and whoever counts has the file that the tree keeps for them.
     #[inline(never)]

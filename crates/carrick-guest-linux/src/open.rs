@@ -9,6 +9,7 @@ use crate::{
     change,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
+    fifo::{Fifo, OpenEnd, OpensTo},
     files,
     linux::{Early, LinuxThread},
     load::Steps,
@@ -18,6 +19,8 @@ use crate::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
     },
+    pipe::Named,
+    signal::{self, Cut, NotYet},
 };
 use carrick_arch::Arch;
 use carrick_files::{Data, FileEnd, Kind, Made, Writable};
@@ -26,7 +29,7 @@ use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
     Owner, Position, RelativeTo, Rights,
 };
-use carrick_mem::{Ref, Sys, Transfer, UserRange};
+use carrick_mem::{Sys, Transfer, UserRange};
 use carrick_sync::{Locked, Mutex};
 use carrick_wire::{Count, must, wrong};
 
@@ -141,7 +144,7 @@ where
                         .map_err(|why| why.into_early(Errno::EINVAL))
                 })??;
             }
-            let file = Ref::new(&mut cx.at, &linux.files, file)?;
+            let file = file.is_open(&mut cx.at, &linux.files)?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
     );
@@ -188,7 +191,15 @@ fn found_or_new<S: Sys, C: Cpu>(
     if makes(cx, me, &mut found, how, rights)? {
         return Ok((new_file(found.there()?, how, flags), IsNew::Yes));
     }
-    Ok((opened(found, how, flags)?, IsNew::No))
+    let file = match opened(found, how, flags)? {
+        AtTheEnd::Open(file) => file,
+        AtTheEnd::Pipe(place, access) => {
+            let named = named_pipe(cx, me, place, (access, flags))?;
+            let (now, kept) = remembered(flags);
+            OpenFile::opened(What::Named(named), access, now, kept)
+        }
+    };
+    Ok((file, IsNew::No))
 }
 /// Before anything in it changes, and after all else that can be wrong: nobody runs it.
 #[inline(never)]
@@ -289,13 +300,19 @@ fn empties<S: Sys>(
     }
     Ok(())
 }
+/// What open(2) finds there.
+enum AtTheEnd<S: Sys> {
+    Open(OpenFile<S>),
+    /// A pipe with a name. It's open once somebody has the other end: [`named_pipe`].
+    Pipe(Place<S>, Access),
+}
 /// The file that open(2) opens, once the walk has come to its end.
 #[inline(never)]
 fn opened<S: Sys, C: Cpu>(
     found: Found<S>,
     how: How,
     flags: OpenFlags<C>,
-) -> Result<OpenFile<S>, Early> {
+) -> Result<AtTheEnd<S>, Early> {
     let kind = found.kind();
     // Nobody has written yet how a program makes a file without a name.
     if found.makes_files && matches!(how, How::Nameless { .. }) {
@@ -332,6 +349,11 @@ fn opened<S: Sys, C: Cpu>(
                     }
                 }
                 Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
+                Kind::Special
+                    if there.attr.owner.read::<Owner>().mode.kind() == Some(FileKind::Pipe) =>
+                {
+                    return Ok(AtTheEnd::Pipe(there.place, access));
+                }
                 Kind::Special => special(there, devices, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
             };
@@ -343,7 +365,7 @@ fn opened<S: Sys, C: Cpu>(
     let open = OpenFile::opened(what, access, now, kept);
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
-    Ok(open)
+    Ok(AtTheEnd::Open(open))
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
@@ -395,7 +417,7 @@ fn at_the_end<C: Cpu>(
         Kind::File | Kind::Folder | Kind::Special => Ok(kind),
     }
 }
-/// `/dev/null` in an image is the same as everybody's, and so are its like. Nobody has written another device yet, or a named pipe. "No such
+/// `/dev/null` in an image is the same as everybody's, and so are its like. Nobody has written another device yet. "No such
 /// device" (ENXIO) is what open(2) has for that, but Docker has a few more, so it's counted.
 fn special<S: Sys, C: Cpu>(
     There { place, attr }: There<S>,
@@ -420,6 +442,48 @@ fn special<S: Sys, C: Cpu>(
         return Err(Errno::EINVAL.into());
     }
     Ok(What::Device(device, Some(place)))
+}
+/// It's in the walk's own order: all that can be wrong comes first, and then it waits for somebody at the other end.
+#[inline(never)]
+fn named_pipe<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: Place<S>,
+    (access, flags): (Access, OpenFlags<C>),
+) -> Result<Named<S>, Early> {
+    let to = match access {
+        Access::Read => OpensTo::Read,
+        Access::Write => OpensTo::Write,
+        Access::Both => OpensTo::ReadAndWrite,
+        // Nobody has asked Linux yet.
+        Access::Neither => return Err(Early::Unwritten),
+    };
+    // A pipe of packets.
+    if flags.has(OpenFlag::DIRECT) {
+        return Err(Early::Unwritten);
+    }
+    let linux = me.process.linux;
+    let pipe = place.node().pipe(&mut Steps::new(cx, me), linux);
+    let pipe = pipe.map_err(|why| walk_end(cx, me, why))?;
+    // An image without a layer. Nobody can write a name there, and no image has come with such a pipe yet.
+    let (pipe, file) = pipe.ok_or(Early::Unwritten)?;
+    let by = cx.process().container().tally().clone();
+    let new = linux.pipes.with_a_name(&by);
+    let may_wait = !flags.has(OpenFlag::NONBLOCK) || wrong!(AnOpenAlwaysWaits);
+    let opened = signal::waits(cx, me, Cut::Restarts, |cx| {
+        let until = may_wait.then(signal::until_a_signal);
+        Ok(Fifo::opens(&pipe, &mut cx.at, &cx.me, to, &new, until)?)
+    })?;
+    Ok(Named::new(place, opened, file))
+}
+impl From<OpenEnd> for NotYet {
+    fn from(why: OpenEnd) -> NotYet {
+        match why {
+            OpenEnd::NobodyReads => Errno::ENXIO.into(),
+            OpenEnd::Ended(why) => why.into(),
+            OpenEnd::Take(why) => Early::from(why).into(),
+        }
+    }
 }
 /// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
 /// call, nobody ever hears of again.
@@ -606,6 +670,7 @@ fn itself<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)

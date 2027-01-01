@@ -135,6 +135,7 @@ impl<S: Sys> Fifo<S> {
         });
     }
     /// Whether nobody has it open. Only for a check.
+    #[cfg(test)]
     pub(crate) fn is_unused<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.now.with(at, |now, _| matches!(now, Now::Unused))
     }
@@ -209,7 +210,9 @@ impl<S: Sys> Opened<S> {
             Ends::Reads(end) => end.close(at),
             Ends::Writes(end) => end.close(at),
             Ends::Both(reads, writes) => {
-                reads.close(at);
+                if !wrong!(BothEndsCloseOnlyOne) {
+                    reads.close(at)
+                }
                 writes.close(at)
             }
         }

@@ -649,6 +649,7 @@ impl<S: Sys> Wanted<S> {
             | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
+            | What::Named(_)
             | What::Counter(_)
             | What::Timer(_)
             | What::Set(_)

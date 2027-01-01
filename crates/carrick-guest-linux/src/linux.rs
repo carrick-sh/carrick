@@ -10,6 +10,7 @@ use crate::{
     epoll::{self, Sets},
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
+    fifo::Fifos,
     files,
     futex::Futexes,
     launch, memory,
@@ -47,6 +48,7 @@ pub struct Linux<S: Sys> {
     stands: Pool<paths::Stand<S>>,
     pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) fifos: Fifos<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
     pub(crate) news: Pool<News<S>>,
@@ -110,6 +112,7 @@ impl<S: Sys> Linux<S> {
             stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            fifos: Fifos::default(),
             news: Pool::new::<S>(),
         }
     }
