@@ -1,10 +1,11 @@
 //! The tests of `kernel/memory.rs`. Each runs on every CPU at once. `tests/fake_memory.rs` runs them on
 //! the fake CPU too.
 use crate::cx::Cx;
-use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
+use carrick_arch::{Arch, Frame, KernelStack, PAGE, Pages, UserVa};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
-    Array, Bytes, Counted, Map, Memory, Pool, Pooled, Ref, Space, Sys, TakeError, Vacant, as_dyn,
+    Array, Bytes, Counted, Map, Memory, Pool, Pooled, Ref, Space, Sys, TakeError, TreeRoom, Vacant,
+    as_dyn,
 };
 use carrick_sync::{At, Drain, Keep, Law, Level, Locked, ObjectL};
 use carrick_wire::{Count, image::Soon};
@@ -44,6 +45,8 @@ pub fn check(cx: &mut Cx) {
     if cx.cpu.0 == 0 {
         // SAFETY: all the others wait for this one.
         assert_eq!(unsafe { memory().check(&mut cx.at.lend()) }, Ok(()));
+        let taken = TreeRoom::<OneEach>::taken_of_all();
+        assert_eq!(taken, Pages(0), "room of files that have gone")
     }
     cx.meet()
 }

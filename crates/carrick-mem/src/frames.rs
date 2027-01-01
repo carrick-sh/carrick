@@ -145,7 +145,7 @@ pub struct Memory<S: Sys> {
     all_owners: Live<S>,
     pub(crate) tallies: Pool<Tally<S>>,
     pub(crate) rooms: Pool<crate::TreeRoom<S>>,
-    /// So many pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
+    /// So many pages and lists of pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
     pub(crate) in_files: S::U64,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
