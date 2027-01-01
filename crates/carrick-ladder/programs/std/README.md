@@ -116,6 +116,13 @@ The next ones (`futexghost`, `futexpingpong`, `futexsharedto`, `memfdcreate`, `m
 - **Nothing is printed between a page's end and the look at where it was.** To print may take memory, and it can come to just that place.
 - **More is asked:** `mmapexecshared` also takes a file that never had a name, because Docker's `/dev/shm` lets nobody run what is in it. `mmapmunmap` and the three `mremap…` look at whether the old place is really nobody's. `patherrno` asks for the longest name and the longest path that are fine, and for a stroke behind a file's name. `odirectory` asks about links. `seekholedata` says where the hole is. `mkdirsetgid` also makes a file. `msyncalign` and `mincoreedge` ask about more wrong arguments.
 
+And these (`clonefileshare`, `futexshare`, `futexsharedalias`, `futexwakecount`, `memfdsharedcoherence`, `mmapfileshare_mt`, `mmapprivatefiletrack`, `otmpfileforkexec`, `pathnonutf8`, `pipeextra`, `protnonesyscall`, `roreadwrite`, `seekholemap`, `telemetrymap`, `tmpfileatime`, `tmpfilewrite`, `unicodenorm`, `unlinkatbindmount`, `writeseek`) live in `../std-slice6-files-3.x86_64.tar.xz` and `../std-slice6-files-3.aarch64.tar.xz`. Besides the same changes:
+
+- **Nobody is woken by luck.** `futexshare`, `futexsharedalias` and `futexwakecount` slept for a while and then hoped that everybody was asleep. Now they look (`src/slice5/sleeps.rs`), so the count of the woken is exact. The child in `futexshare` maps the file at an address of its own.
+- **Threads and children wait for each other, not for a time.** `mmapfileshare_mt` and `telemetrymap` have barriers, and `clonefileshare` reads from pipes.
+- **The numbers themselves are printed** by `seekholemap`, `memfdsharedcoherence` and `mmapprivatefiletrack`, in pages and bytes.
+- **More is asked:** `protnonesyscall` and `roreadwrite` also read from a file, and look whether the page and the file are untouched. `tmpfileatime` also reads the file, and that does change the time. `unicodenorm` makes both files. `unlinkatbindmount` removes a folder as a file, and a file as a folder. `pipeextra` also looks at a packet that doesn't fit. `writeseek` also opens the file a second time.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
