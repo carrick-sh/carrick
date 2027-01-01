@@ -11,6 +11,7 @@ use crate::{
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     fifo::Fifos,
+    file_locks::AllLocks,
     files,
     futex::Futexes,
     launch, memory,
@@ -49,12 +50,20 @@ pub struct Linux<S: Sys> {
     pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
     pub(crate) fifos: Fifos<S>,
+    /// What flock(2) has locked.
+    pub(crate) locks: &'static AllLocks<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
     pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
     pub(crate) counters: Counters<S>,
+}
+/// What has a place of its own.
+struct Kept<S: Sys> {
+    families: &'static Families<S>,
+    trees: &'static Trees<S>,
+    locks: &'static AllLocks<S>,
 }
 impl<S: Sys> Linux<S> {
     /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
@@ -77,12 +86,12 @@ impl<S: Sys> Linux<S> {
         S::memory().keep(at, Families::new(kinds.rests()))
     }
     #[inline(never)]
-    fn keeps(
-        kinds: &Kinds<S>,
-        at: &mut At<'_, Top>,
-    ) -> Result<(&'static Families<S>, &'static Trees<S>), TakeError> {
-        let families = Self::keeps_families(kinds, at)?;
-        Ok((families, Self::keeps_trees(kinds, at)?))
+    fn keeps(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Kept<S>, TakeError> {
+        Ok(Kept {
+            families: Self::keeps_families(kinds, at)?,
+            trees: Self::keeps_trees(kinds, at)?,
+            locks: S::memory().keep(at, AllLocks::new(kinds.rests()))?,
+        })
     }
     #[inline(never)]
     fn keeps_trees(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<&'static Trees<S>, TakeError> {
@@ -95,7 +104,11 @@ impl<S: Sys> Linux<S> {
         bells: Pool<Bell<S>>,
         sets: Lookouts<Sets, S>,
         counters: Counters<S>,
-        (families, trees): (&'static Families<S>, &'static Trees<S>),
+        Kept {
+            families,
+            trees,
+            locks,
+        }: Kept<S>,
     ) -> Self {
         Linux {
             bells,
@@ -104,6 +117,7 @@ impl<S: Sys> Linux<S> {
             counters,
             families,
             trees,
+            locks,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),

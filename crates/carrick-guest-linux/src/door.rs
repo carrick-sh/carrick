@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
+    attributes, change, clock, epoll, eventfd, exec, file_systems, files, flock, folders, futex,
     linux::{Early, LinuxThread},
     machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
     signalfd, sleep, sockets, start, timers, turns, usage, users, write,
@@ -124,7 +124,8 @@ where
         | Call::Readlink
         | Call::Readlinkat
         | Call::Lseek
-        | Call::Pread64 => to_a_file(cx, me, call, passed),
+        | Call::Pread64
+        | Call::Flock => to_a_file(cx, me, call, passed),
         Call::Creat
         | Call::Mkdir
         | Call::Mkdirat
@@ -338,6 +339,7 @@ where
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),
         Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
         Call::Pread64 => passed.to(|args| read::pread64(cx, me, args)),
+        Call::Flock => passed.to(|args| flock::flock(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

@@ -3,14 +3,17 @@
 //! **It runs the library's own `file_locks.rs`,** compiled in here by its path. Whoever has a lock writes that down beside it, and everybody
 //! who comes looks whether the others may be there.
 use super::{
+    at_file::AtAFile,
     machine::{beside, join_all, nothing_is_left, runs, start_with},
     platform::{Loom, World, top, whole},
     wrong,
 };
 use carrick_kernel::{drain_here, shown::Rests};
-use carrick_mem::Ref;
+use carrick_linux_abi::LockKind as Kind;
+use carrick_mem::{Pool, Ref};
 use carrick_sync::{Ended, Until};
-use locks::{AllLocks, Asked, Kind, Lock, Locks};
+pub(crate) use locks::{AllLocks, Locks};
+use locks::{Asked, Lock};
 use std::{boxed::Box, cell::Cell, rc::Rc};
 
 #[path = "../../src/file_locks.rs"]
@@ -23,6 +26,7 @@ carrick_kernel::scenarios! {
     a_file_is_closed_beside_one_who_waits = a_file_is_closed_beside_one_who_waits::<SHIPS>, Some(2);
     a_thread_waits_beside_its_own_file = a_thread_waits_beside_its_own_file::<SHIPS>, Some(3);
     one_who_waits_is_killed = one_who_waits_is_killed::<SHIPS>, Some(2);
+    two_lock_it_first = two_lock_it_first::<SHIPS>, Some(3);
     from_alone_to_shared = from_alone_to_shared::<SHIPS>, Some(3);
 }
 
@@ -64,6 +68,14 @@ impl<const SHIPS: bool> File<SHIPS> {
             locks,
             world,
             inside: Rc::default(),
+        }
+    }
+    /// The same file, as somebody finds it who comes by its note.
+    fn by(&self, note: &AtAFile<Loom<SHIPS>>) -> Self {
+        let locks = note.locks(&mut top(), self.from);
+        File {
+            locks: locks.expect("there is memory"),
+            ..self.clone()
         }
     }
     fn open(&self) -> Open<SHIPS> {
@@ -210,6 +222,22 @@ fn one_who_waits_is_killed<const SHIPS: bool>() {
     it.world.word[1].kill(&mut top());
     open.lets_go(&mut top());
     drop(open);
+    it.ends()
+}
+/// Nobody has locked the file yet, and two open files do it at once. They find the same locks.
+fn two_lock_it_first<const SHIPS: bool>() {
+    let it = File::<SHIPS>::new();
+    let notes: &'static Pool<_> = Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+    let note = Ref::new(&mut top(), notes, AtAFile::new()).expect("there is memory");
+    let other = note.clone();
+    it.beside(1, move |it| {
+        let it = it.by(&other);
+        it.uses(1, &it.open(), Kind::Alone)
+    });
+    let file = it.by(&note);
+    file.uses(MAIN, &file.open(), Kind::Alone);
+    drop((file, note));
+    drains::<SHIPS>();
     it.ends()
 }
 /// Whoever is alone goes on with a shared one. Somebody else who waited for that goes in beside it.

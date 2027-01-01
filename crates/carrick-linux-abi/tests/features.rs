@@ -108,6 +108,7 @@ fn each_call_is_its_features() {
     let has_a_place = [
         Call::Socket,
         Call::Getpeername,
+        Call::Flock,
         Call::EpollCreate,
         Call::EpollWait,
         Call::EpollCtl,

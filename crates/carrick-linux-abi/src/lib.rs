@@ -40,6 +40,7 @@ pub mod frame;
 mod futex;
 mod gives;
 mod itimer;
+mod lock;
 mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
@@ -102,6 +103,7 @@ pub use futex::{
 };
 pub use gives::Gives;
 pub use itimer::{AlarmIn, AlarmLeft, Interval, IntervalTimer, ItimerVal};
+pub use lock::{LockAsks, LockKind};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,

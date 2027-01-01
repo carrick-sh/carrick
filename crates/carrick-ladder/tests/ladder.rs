@@ -757,6 +757,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
         Call::Getdents64 | Call::Fadvise64 => false,
+        // Nobody else has a file of its, so it never waits for a lock.
+        Call::Flock => false,
         // It could have one for itself, and `poll` without a time waits there for ever: nobody ends it but itself.
         Call::PidfdOpen => true,
         // So none of its descriptors stands for a process.

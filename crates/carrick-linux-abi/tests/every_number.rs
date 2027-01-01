@@ -110,7 +110,7 @@ mod libcs {
             SYS_GETCPU SYS_getcpu, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo, SYS_GETRUSAGE SYS_getrusage,
             SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_GETGROUPS SYS_getgroups,
-            SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
+            SYS_FLOCK SYS_flock, SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
             SYS_RT_SIGTIMEDWAIT SYS_rt_sigtimedwait, SYS_RT_SIGQUEUEINFO SYS_rt_sigqueueinfo,
             SYS_RT_TGSIGQUEUEINFO SYS_rt_tgsigqueueinfo, SYS_PSELECT6 SYS_pselect6, SYS_EVENTFD2 SYS_eventfd2,
             SYS_EPOLL_CREATE1 SYS_epoll_create1, SYS_EPOLL_CTL SYS_epoll_ctl, SYS_EPOLL_PWAIT SYS_epoll_pwait,

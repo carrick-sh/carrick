@@ -6,6 +6,7 @@
 use crate::{
     at_file::{AtAFile, AtFiles, Running, Writes, at_a_file},
     fifo::Fifo,
+    file_locks::Locks,
     launch::no_file,
     linux::{Early, Linux, LinuxThread},
     load::{Loader, Steps},
@@ -48,6 +49,7 @@ impl<S: Sys> Clone for Node<S> {
 }
 /// The pipe of one with a name, and its file.
 type PipeAt<S> = (Ref<Fifo<S>>, Node<S>);
+type LocksAt<S> = (Ref<Locks<S>>, Node<S>);
 impl<S: Sys> Node<S> {
     /// Makes what a mount needs there: a folder, or a device in `/dev`. Only the launch does that, and nobody else can be in the tree yet.
     pub(crate) fn make_for_a_mount(
@@ -632,6 +634,19 @@ impl<S: Sys> Node<S> {
         };
         let pipe = by.with(|at, _| note.pipe(at, &linux.fifos))?;
         Ok(Some((pipe, Node(file))))
+    }
+    /// Where a file keeps its locks, and the file, which whoever has one keeps too. `None` where nobody can leave a note.
+    pub(crate) fn locks(
+        &self,
+        by: &mut impl Loader<S>,
+        linux: &'static Linux<S>,
+    ) -> Result<Option<LocksAt<S>>, WalkEnd> {
+        let note = self.is_used(by, &linux.at_files.notes, |note| Ok(note.clone()))?;
+        let Some((note, file)) = note else {
+            return Ok(None);
+        };
+        let locks = by.with(|at, _| note.locks(at, linux.locks))?;
+        Ok(Some((locks, Node(file))))
     }
     /// It's counted in the hold in which the tree shows the file, and whoever counts has the file that the tree keeps for them.
     #[inline(never)]

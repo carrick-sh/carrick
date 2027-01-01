@@ -182,4 +182,6 @@ carrick_wire::mistakes! {
     /// A fork that breaks off in the middle forgets to release its copy slot.
     BrokenCopyKeepsCopySlot => ["carrick-guest-linux descriptors::tests::failed_copy_releases_its_slot"
         says "slot leaked after breaks_off"];
+    /// Nobody writes down what an open file has locked. So its lock goes with the call.
+    ALockGoesWithItsCall => ["carrick-ladder cases_that_run_already_a_m" says "file_locks"];
 }

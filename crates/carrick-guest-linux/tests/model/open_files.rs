@@ -19,7 +19,7 @@ use std::{boxed::Box, cell::Cell};
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
 use super::{at_file, bells::bell, counters::counter, news};
-use around::{devices, epoll, node, pidfd, pipe, signal};
+use around::{devices, epoll, flock, node, pidfd, pipe, signal};
 #[cfg(carrick_planted)]
 use node::Attr;
 
@@ -47,6 +47,17 @@ mod around {
         }
         impl<S: Sys> Watchers<S> {
             pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
+        }
+    }
+    pub(super) mod flock {
+        use carrick_mem::Sys;
+        use std::marker::PhantomData;
+        /// Nobody locks a file here.
+        pub(in super::super) struct ItsLock<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Clone for ItsLock<S> {
+            fn clone(&self) -> Self {
+                ItsLock(PhantomData)
+            }
         }
     }
     pub(super) mod devices {

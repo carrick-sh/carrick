@@ -209,16 +209,16 @@ impl Takes {
             "WaitsFor" => &[Choice, Whom],
             "ToGroup" => &[Whom, Whom],
             "Wanted" | "ArchPrctl" | "ClockId" | "SleepTime" | "CloneFlags" | "CloseRangeFlags"
-            | "Dup3Flags" | "ExitCode" | "AccessFlags" | "FileAdvice" | "FileCommand"
-            | "FutexOperation" | "GetrandomFlags" | "WhoseUsage" | "Control" | "Whence"
-            | "Advice" | "MapRights" | "MapFlags" | "NewRights" | "MoveFlags" | "StatFlags"
-            | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource" | "RseqAsks"
-            | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily" | "SocketKind"
-            | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions"
-            | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
-            | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
-            | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "NewUser"
-            | "NewGroup" => &[Choice],
+            | "Dup3Flags" | "LockAsks" | "ExitCode" | "AccessFlags" | "FileAdvice"
+            | "FileCommand" | "FutexOperation" | "GetrandomFlags" | "WhoseUsage" | "Control"
+            | "Whence" | "Advice" | "MapRights" | "MapFlags" | "NewRights" | "MoveFlags"
+            | "StatFlags" | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource"
+            | "RseqAsks" | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily"
+            | "SocketKind" | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions"
+            | "WaitidOptions" | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags"
+            | "PidfdSignalFlags" | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags"
+            | "TimerFdTime" | "Rights" | "Removes" | "KindAndRights" | "NewDevice"
+            | "ChangeFlags" | "NewUser" | "NewGroup" => &[Choice],
             _ => return None,
         })
     }
