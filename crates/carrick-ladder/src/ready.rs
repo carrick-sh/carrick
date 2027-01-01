@@ -1163,11 +1163,13 @@ mod tests {
     fn github_checks_skipped_is_no_green() {
         let dir = Folder::new("ready-gh-skipped").expect("dir");
         let head = Commit("c".repeat(40));
-        let all_skipped = "1\tdocuments\tcompleted\tskipped\n\
-                           2\tlint (normal)\tcompleted\tskipped\n\
-                           3\tlint (planted-x86-mac)\tcompleted\tskipped\n\
-                           4\tlimits\tcompleted\tskipped\n";
-        let gh = stand_in_gh(&dir, &head, all_skipped, 0);
+        // No lint is missing here, so it's only the skipping that can be wrong.
+        let all_skipped = all_lints_and(
+            "1\tdocuments\tcompleted\tsuccess\n\
+             4\tlimits\tcompleted\tsuccess\n",
+        )
+        .replace("success", "skipped");
+        let gh = stand_in_gh(&dir, &head, &all_skipped, 0);
         let got = github_checks_with(&gh, &dir, &head);
         assert!(
             matches!(got, GitHubChecks::NotYet(_)),
