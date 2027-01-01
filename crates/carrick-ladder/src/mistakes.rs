@@ -416,6 +416,8 @@ carrick_wire::mistakes! {
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
     /// A pull request with a missing record starts all the big jobs anyway.
     AMissingRecordStartsEverything => ["carrick-ladder a_missing_record_stops_the_run" says "a missing record must fail"];
+    /// `scripts/stumble.sh` goes on even when less than 20 GiB of disk space is free.
+    AStumbleWithoutRoomGoesOn => ["carrick-ladder low_disk_space_stops_the_run" says "must stop below 20 GiB free"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
     /// A case that still misses a call stumbles too, and no record says what is right for it there.
