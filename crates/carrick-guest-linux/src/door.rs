@@ -509,7 +509,8 @@ fn is_off<S: Sys>(me: &LinuxThread<S>, feature: Feature) -> bool {
 }
 impl Passed {
     /// Whatever has to be asked of every call before anybody reads an argument is asked here.
-    #[inline]
+    // Every call stands on the door's frame. If the compiler put some of them into it, their room would be there beneath each other one too.
+    #[inline(never)]
     fn to<A: Arguments, T: Into<Answer>>(
         &self,
         call: impl FnOnce(A) -> Result<T, Early>,
