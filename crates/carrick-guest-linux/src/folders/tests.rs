@@ -1146,7 +1146,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
         Trouble, run,
     };
     use carrick_ladder::fake_cpu::FakeCpu;
-    use carrick_linux_abi::{LINUX, Position};
+    use carrick_linux_abi::{FileSystemKind, LINUX, Position};
     use carrick_mem::{Bytes, ImageBytes, Pool, Pooled, Ref};
     use carrick_sync::{Alerts, At, Drain, Top};
     use carrick_wire::{PersonalityName, StartError};
@@ -1225,7 +1225,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                     Name::new(b"sub").expect("sub"),
                     None,
                     outer_root,
-                    Writable::No,
+                    (Writable::No, FileSystemKind::Image),
                 )
                 .expect("mount on /a/sub");
             let sub = mounts

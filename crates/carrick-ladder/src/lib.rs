@@ -91,6 +91,8 @@ pub mod take;
 #[cfg(not(target_os = "none"))]
 pub mod times;
 #[cfg(not(target_os = "none"))]
+pub mod trees;
+#[cfg(not(target_os = "none"))]
 pub mod under_miri;
 #[cfg(not(target_os = "none"))]
 pub mod yardstick;
