@@ -361,18 +361,25 @@ Traced with `bpftrace` in Docker, with `nginx:1.27` on Linux 6.12 on x86-64: sta
 
 ### What we do with a descriptor on its way
 
-**The file belongs to the bytes that it came with.** It stands beside them in that half of the way, at their place, and keeps the open file as a table would. The turn of the half guards both. So a read finds bytes and files in one step, and nobody sees half of a message.
+**The file belongs to the bytes that it came with.** It stands in a short list beside that half of the way, with its place in the stream, and keeps the open file as a table would. The list has a short lock of its own. The turn of the half can't guard it, because an end that goes can't sleep, and so can't take a turn.
 
-1. **Somebody takes it:** it goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
-2. **The reader's end goes:** everything unread goes with it, and each file closes as if a program had closed it, in portions.
-3. **The writer's end goes:** nothing changes for what is on its way.
+1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again.
+2. **Somebody reads:** in their turn they take out what belongs to the bytes that they read. It goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
+3. **The reader's end goes:** it says so at its face first, and then takes the files out, a few at a time. The thread that runs finishes that, as for a listener's clients.
+4. **The writer's end goes:** nothing changes for what is on its way.
 
-**A ring is never let in.** An end that lies in its own pair, or two that lie in each other's, would keep each other for ever. Linux looks for such rings and clears them away. We don't build that for nginx. Two rules, looked at in one hold when a message is sent, keep every ring out:
+The sender and a reader's end that goes meet at the same face, so whoever comes second sees what the other one has left. It's the same argument as for bytes (section 6). Files are taken out in a hold, and closed after it.
+
+**A ring is never let in.** An end that lies in its own pair, or two that lie in each other's, would keep each other for ever. Linux looks for such rings and clears them away. We don't build that for nginx. Two rules keep every ring out:
 
 - An end that has other ends on their way to it can't be sent.
-- Nobody can send an end to one that is on its way itself. That includes an end through its own pair.
+- Nobody can send an end to one that is on its way itself. So nobody can send an end to itself.
 
-So ends never lie more than one deep, and a ring would need two. Every other kind of file holds no files, and may always be sent. Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, so it goes into `docs/linux.md` with N5b. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
+So ends never lie more than one deep, and a ring would need two. Every other kind of file holds no files, and may always be sent.
+
+**One number at each end is enough for both rules.** An end is free, or so many are on their way to it, or it is on its way itself, so many times. It is never two of these at once. Whoever sends first says at the receiving end "one more is on its way to you", and then at each end in the message "you are on your way". Each is a short hold of that end alone. If one of them can't, those before it take back what they said. So no lock sees two pairs. Of two sends at once that would make a ring at most one gets through, and sometimes none.
+
+Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, so it goes into `docs/linux.md` with N5b. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
 
 ### What is the core's, and what is Linux's
 
@@ -380,6 +387,6 @@ The core's half of a way learns one thing: something may stand beside its bytes,
 
 ### To settle before the code
 
-1. **Which one lock sees both rules?** They concern two pairs at once. A lock of its own for "what is on its way", taken only for messages with ends in them, is the first idea. It gets a model first: two sends that would make a ring together, a send beside a close, and a read beside both.
+1. **The model comes first:** two sends that would make a ring together, a send beside a reader's end that goes, and a read beside both.
 2. **Who waits if a file's close has to ask the host?** It should be the same as at the end of a program.
-3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once.
+3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once. Also: a message that is longer than the room goes in over several turns. Does a read end after all of it, or after the part that came with the descriptor?
