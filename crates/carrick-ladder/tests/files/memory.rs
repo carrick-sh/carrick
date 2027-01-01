@@ -156,6 +156,26 @@ fn names_come_and_go() {
         let above = cx.parent(&dir);
         assert!(above.is_ok_and(|it| it.same(&root)), "where it was");
         assert!(cx.called(&dir).is_err(), "it has no name any more");
+
+        // The way up goes on, whatever else has been removed meanwhile.
+        let one = cx.folder(&root, "one");
+        let two = cx.folder(&one, "two");
+        let three = cx.folder(&two, "three");
+        cx.removes(&two, Some("three")).expect("it's empty");
+        cx.removes(&one, Some("two")).expect("it's empty");
+        let up = cx.parent(&three);
+        let up = up.expect("the way up from one that was in one that has gone too");
+        assert!(up.same(&two), "the folder above, which has gone");
+        assert_eq!(cx.attr(&up).expect("somebody has it").links, 0);
+        let up = cx.parent(&up).expect("that one is there");
+        assert!(up.same(&one), "two up");
+        cx.removes(&root, Some("one")).expect("it's empty");
+        drop((one, two, up));
+        let mut up = three;
+        for _ in 0..3 {
+            up = cx.parent(&up).expect("only the last one keeps them all")
+        }
+        assert!(up.same(&root), "all the way up");
         assert!(cx.names(&root).is_empty(), "nothing is left");
     })
 }

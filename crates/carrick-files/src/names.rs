@@ -60,11 +60,11 @@ pub enum Aim<'a, N: Called> {
 pub struct File<S: Sys> {
     pub nr: FileNr,
     pub kind: Kind,
-    kept: Locked<Kept, ObjectL, S>,
+    kept: Locked<Kept<S>, ObjectL, S>,
     /// It counts for its tree and its container until it goes.
     _share: Option<Share<S>>,
 }
-struct Kept {
+struct Kept<S: Sys> {
     times: Times,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     links: u32,
@@ -73,13 +73,14 @@ struct Kept {
     owners: [OwnerBytes; 2],
     /// Only a look has them, in the tree's own hold.
     notes: Notes,
-    /// For a folder that has been removed: where it was.
-    was_in: Option<FileNr>,
+    /// For a folder that has been removed: where it was. On Linux `..` goes on there, also if that one has been removed since. So this keeps it, and
+    /// that one in turn keeps the one above it.
+    was_in: Option<Opened<S>>,
 }
-impl Law for Kept {
+impl<S: Sys> Law for Kept<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl Kept {
+impl<S: Sys> Kept<S> {
     fn owner(&mut self, whose: Whose) -> &mut OwnerBytes {
         let [first, second] = &mut self.owners;
         match whose {
@@ -137,7 +138,7 @@ impl<S: Sys> File<S> {
             owner: *kept.owner(whose),
         })
     }
-    fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept)) {
+    fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
         self.kept.with(at, |kept, _| f(kept))
     }
     /// One name less or one more, or for a folder one folder in it.
@@ -368,11 +369,14 @@ impl<N: Called, S: Sys> All<N, S> {
             Kind::Folder if !wrong!(ARemovedFolderTakesAName) => self.folders.remove(&file.nr),
             Kind::File | Kind::Folder | Kind::Link | Kind::Special => None,
         };
+        let above = folder
+            .as_ref()
+            .and_then(|folder| self.folders.get(&folder.above))
+            .filter(|_| !wrong!(ARemovedFolderForgetsWhereItWas))
+            .map(|above| above.itself.clone());
         file.changes(at, |kept| {
             kept.stamp(stamp);
-            if !wrong!(ARemovedFolderForgetsWhereItWas) {
-                kept.was_in = folder.as_ref().map(|folder| folder.above)
-            }
+            kept.was_in = above;
             kept.links = match file.kind {
                 Kind::Folder => 0,
                 Kind::File | Kind::Link | Kind::Special => kept.links.saturating_sub(1),
@@ -904,14 +908,16 @@ impl<N: Called, S: Sys> Names<N, S> {
             Ok(Some(last))
         })
     }
-    /// The folder that this one is in, also if that was before it was removed. The root's is the root. `None` if that one has gone too.
+    /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. The root's is the root.
     pub fn parent<H: Level>(&self, at: &mut At<'_, H>, of: &File<S>) -> Option<Opened<S>> {
-        self.all.with(at, |all, at| {
-            let above = match all.folders.get(&of.nr) {
-                Some(folder) => folder.above,
-                None => of.kept.with(at, |kept, _| kept.was_in)?,
-            };
-            Some(all.folders.get(&above)?.itself.clone())
+        self.all.with(at, |all, at| match all.folders.get(&of.nr) {
+            Some(folder) => Some(all.folders.get(&folder.above)?.itself.clone()),
+            None => of
+                .kept
+                .with(at, |kept, _| kept.was_in.clone())
+                .filter(|above| {
+                    all.folders.get(&above.file.nr).is_some() || !wrong!(TheWayUpEndsAtTheNextGap)
+                }),
         })
     }
     /// The same with the name that it has there. `None` if it has none.

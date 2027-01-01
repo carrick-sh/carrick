@@ -88,6 +88,8 @@ carrick_wire::mistakes! {
     AFullFolderIsNotLookedAt => ["carrick-ladder memory::a_look_comes_before_the_folder_is_full" says "a look sees that it's full"];
     /// A program stands in a folder that somebody has removed. It can't go up any more.
     ARemovedFolderForgetsWhereItWas => ["carrick-ladder memory::names_come_and_go" says "where it was"];
+    /// The folder above the one where a program stands has been removed too, and now it can't go up. On Linux it can.
+    TheWayUpEndsAtTheNextGap => ["carrick-ladder memory::names_come_and_go" says "the way up from one that was in one that has gone too"];
     /// A folder has moved, and the way up from it is still the old one.
     AFolderIsStillWhereItWas => ["carrick-ladder memory::a_rename_takes_all_along" says "where it is now"];
     /// Two personalities have one place for the owner's bytes of a file.
