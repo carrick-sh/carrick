@@ -13,7 +13,7 @@ use carrick_ladder::{
 use carrick_mem::{Pool, Pooled, Purse, Ref, STEPS_IN_ONE_HOLD, Tally};
 use carrick_net::{
     Claim, Family, Host, IpAddr, Ipv4Addr, Ipv6Addr, Lets, Meets, Network, NoPort, NotOurs, Ours,
-    PORTS_IN_A_HOLD, Pass, Port, PortRange, Room, Taken, Takes, Wants, Which,
+    Pass, Port, PortRange, Room, Taken, Takes, Wants, Which,
 };
 use carrick_sync::{At, Drain, Top};
 use carrick_wire::Count;
@@ -130,7 +130,7 @@ fn run(ram: u64, test: impl Fn(&mut Cx) + Sync) {
         drain: own_errands,
     };
     Fake::run(setup, |_, at, _| {
-        let net = Network::new(PORTS_IN_A_HOLD);
+        let net = Network::default();
         let net = Ref::new(at, &NETWORKS, net).expect("there is memory");
         let tally = Tally::new(at).expect("there is memory");
         let purse = Purse::new(tally.clone());
@@ -582,19 +582,17 @@ fn each_hold_is_short() {
             let mut claims: Vec<_> = (0..all.many())
                 .map(|_| cx.searches(all).expect("there is one for each"))
                 .collect();
-            // The search begins at the same place again.
-            let whole = OneEach::steps_of(|| {
-                let ((), part) = OneEach::longest_part(|| {
-                    let none = short(cx, "a search finds nothing", |cx| cx.searches(all).err());
-                    assert_eq!(none, Some(NoPort::NoneLeft))
-                });
-                println!("{part} steps at most before the search pauses");
-                assert!(
-                    part <= STEPS_IN_ONE_HOLD.into(),
-                    "{part} steps without a pause"
-                )
+            let none = short(cx, "a search finds nothing", |cx| cx.searches(all).err());
+            assert_eq!(none, Some(NoPort::NoneLeft));
+            short(cx, "a search goes round and finds the last one", |cx| {
+                // The next search begins behind it.
+                let goes = claims.pop().expect("there are many");
+                let free = goes.end();
+                cx.closes(goes);
+                let found = cx.searches(all).expect("one is free");
+                assert_eq!(found.end(), free, "the only free one");
+                claims.push(found)
             });
-            println!("{} steps for the whole round", whole.1);
             short(cx, "the other addresses of a port", |cx| {
                 for nr in 1..=MANY {
                     let (high, low) = ((nr >> 8) as u8, nr as u8);

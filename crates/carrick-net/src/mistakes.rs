@@ -26,8 +26,6 @@ carrick_wire::mistakes! {
     APortStaysInTheTable => ["carrick-ladder nothing_is_left_behind" says "a port that nobody has is taken"];
     /// A server listens and wants the port for itself from now on, and others still get it, as before it listened.
     AListenerKeepsItsOldRules => ["carrick-ladder a_listener_has_rules_of_its_own" says "a claim beside a listener"];
-    /// Nearly all ports are taken. Everybody in the network waits while somebody looks for a free one.
-    ASearchNeverPauses => ["carrick-ladder each_hold_is_short" says "too many steps in one hold: a search finds nothing"];
     /// A program has all ports, and its container seems to use no memory for that.
     AClaimCountsForNobody => ["carrick-ladder each_claim_counts_for_its_container" says "claims count"];
 }

@@ -1,4 +1,4 @@
-//! One network, and what several CPUs do with its ports at once. A search looks at one port in a hold here, so something can come between any two.
+//! One network, and what several CPUs do with its ports at once.
 //!
 //! Each has its memory before the CPUs begin. Otherwise most of the orders would be those of the heap.
 use super::ports::{Claim, Lets, Network, NoPort, Room, Taken, Wants, Which};
@@ -73,7 +73,7 @@ impl<const SHIPS: bool> Here<SHIPS> {
         let at = &mut top();
         let tally = Tally::new(at).expect("there is memory");
         let purse = Ref::new(at, pool::<_, SHIPS>(), Purse::new(tally));
-        let net = Ref::new(at, pool::<_, SHIPS>(), Network::new(1));
+        let net = Ref::new(at, pool::<_, SHIPS>(), Network::default());
         let here = Here {
             net: net.expect("there is memory"),
             purse: purse.expect("there is memory"),

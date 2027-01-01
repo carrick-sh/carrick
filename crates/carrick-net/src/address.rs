@@ -1,4 +1,5 @@
 //! Addresses and ports. An address is one type with two kinds, IPv4 and IPv6.
+use carrick_wire::InARow;
 pub use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZeroU16;
 
@@ -16,6 +17,12 @@ impl Port {
     /// Bare: as above.
     pub const fn nr(self) -> u16 {
         self.0.get()
+    }
+}
+
+impl InARow for Port {
+    fn after(self) -> Option<Port> {
+        self.0.checked_add(1).map(Port)
     }
 }
 
@@ -51,8 +58,8 @@ impl PortRange {
     }
     /// The next one, and after the last the first again.
     pub fn after(self, port: Port) -> Port {
-        let next = port.0.checked_add(1).map(Port);
-        next.filter(|next| self.has(*next)).unwrap_or(self.first)
+        let next = InARow::after(port).filter(|next| self.has(*next));
+        next.unwrap_or(self.first)
     }
 }
 

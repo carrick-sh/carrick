@@ -13,10 +13,10 @@
 //!
 //! **All memory comes before the hold,** as a [`Room`], and what a hold takes out is dropped after it.
 //!
-//! The model in `tests/model` runs this file, with a few ports in a hold.
+//! The model in `tests/model` runs this file.
 use super::{End, Family, Host, Ours, Port, PortRange, wrong};
-use carrick_mem::{Map, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
-use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, MaySleep, ObjectL};
+use carrick_mem::{Map, Pooled, Purse, Ref, Row, Share, Sys, TakeError, Vacant};
+use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, ObjectL};
 use carrick_wire::{check, must};
 
 /// How two claims at one port can meet. If none of these is so, they have nothing to do with each other.
@@ -305,7 +305,7 @@ impl<L, S: Sys> AtPort<L, S> {
         its.both.of_mut(asks).counts(lets, change)
     }
 }
-type PortRoom<L, S> = Vacant<Port, AtPort<L, S>, S>;
+type PortRoom<L, S> = Vacant<Port, AtPort<L, S>, S, Row<Port>>;
 type HostRoom<L, S> = Vacant<Host, AtHost<L>, S>;
 /// What one claim may need in the table, and what counts for it. It comes before the hold.
 pub struct Room<L: Listens, S: Sys> {
@@ -338,18 +338,14 @@ impl<L: Listens, S: Sys> Room<L, S> {
 }
 
 struct Table<L, S: Sys> {
-    ports: Map<Port, AtPort<L, S>, S>,
-    /// Where the next search begins, if that is in its range.
+    /// It knows its rows of taken ports, so a search is one way down.
+    ports: Map<Port, AtPort<L, S>, S, Row<Port>>,
+    /// Where the next search begins, if that is in its range. It is behind the port that the last one has found. So a port that was closed just now
+    /// isn't given out at once, and whoever still connects there finds nobody, and no stranger.
     next: Option<Port>,
 }
 impl<L, S: Sys> Law for Table<L, S> {
     fn settle<K: Level>(&mut self, _: &mut At<'_, K>) {}
-}
-/// How far a search has come.
-enum Search {
-    Found(Port),
-    GoesOnAt(Port),
-    Over,
 }
 /// What has left the table. Whoever took it out drops it after the hold.
 struct Gone<L: Listens, S: Sys> {
@@ -367,6 +363,18 @@ impl<L: Listens, S: Sys> Default for Gone<L, S> {
     }
 }
 impl<L: Listens, S: Sys> Table<L, S> {
+    /// From where the last search has ended to the end of the range, and then from its beginning.
+    fn next_free(&self, range: PortRange) -> Option<Port> {
+        let free = |from| {
+            let free = self.ports.lowest_free(from);
+            free.filter(|port| range.has(*port))
+        };
+        let behind = self.next.filter(|next| range.has(*next)).and_then(free);
+        if behind.is_some() || wrong!(ASearchStopsAtTheLastPort) && self.next.is_some() {
+            return behind;
+        }
+        free(range.first())
+    }
     /// One more claim, and nobody is asked.
     fn adds(&mut self, (host, port): (Host, Port), lets: &Lets, room: &mut Room<L, S>) {
         const ROOM: &str = "each claim brings its room";
@@ -419,8 +427,6 @@ enum Was {
 /// One network: each process in it has a reference, and each claim. So it goes after the last of them, and then nobody has a port.
 pub struct Network<L: Listens, S: Sys> {
     table: Locked<Table<L, S>, ObjectL, S>,
-    /// Bare: so many ports does a search look at in one hold.
-    portion: u32,
 }
 impl<L: Listens, S: Sys> Pooled for Network<L, S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
@@ -431,24 +437,21 @@ impl<L: Listens, S: Sys> Pooled for Network<L, S> {
         )
     }
 }
-/// How many ports a search looks at in one hold. `each_hold_is_short` counts the steps of that.
-pub const PORTS_IN_A_HOLD: u32 = 64;
-impl<L: Listens, S: Sys> Network<L, S> {
-    /// Nobody has a port. `portion` is [`PORTS_IN_A_HOLD`], and fewer in a model.
-    ///
-    /// Bare: a count of ports.
-    pub fn new(portion: u32) -> Self {
+impl<L: Listens, S: Sys> Default for Network<L, S> {
+    /// Nobody has a port.
+    fn default() -> Self {
         let table = Table {
             ports: Map::new(),
             next: None,
         };
         Network {
             table: Locked::new(table),
-            portion,
         }
     }
+}
+impl<L: Listens, S: Sys> Network<L, S> {
     /// What a `bind` does, and a connect that has no port yet.
-    pub fn claims<H: MaySleep>(
+    pub fn claims<H: Level>(
         this: &Ref<Self>,
         at: &mut At<'_, H>,
         wants: Wants,
@@ -470,55 +473,27 @@ impl<L: Listens, S: Sys> Network<L, S> {
         };
         Ok(Claim::new(this, (host, port), lets, room.share))
     }
-    /// Goes once through the range, from where the last search has ended. Whoever finds a port has it in the same hold.
-    fn finds<H: MaySleep>(
+    /// The next port that nobody has, from where the last search has ended. Whoever finds one has it in the same hold.
+    fn finds<H: Level>(
         &self,
         at: &mut At<'_, H>,
         (host, range): (Host, PortRange),
         lets: &Lets,
         room: &mut Room<L, S>,
     ) -> Result<Port, NoPort> {
-        let (mut left, mut from) = (range.many(), None);
-        loop {
-            let search = self.table.with(at, |table, _| {
-                let begins = from.or(table.next).filter(|port| range.has(*port));
-                let mut port = begins.unwrap_or(range.first());
-                if from.is_none() && wrong!(ASearchStopsAtTheLastPort) {
-                    left = PortRange::new(port, range.last()).map_or(left, PortRange::many)
-                }
-                let portion = if wrong!(ASearchNeverPauses) {
-                    u32::MAX
-                } else {
-                    self.portion
-                };
-                for _ in 0..portion {
-                    if left == 0 {
-                        return Search::Over;
-                    }
-                    left = left.saturating_sub(1);
-                    if table.ports.get(&port).is_none() {
-                        table.next = Some(range.after(port));
-                        if !wrong!(WhatASearchFindsIsTakenLater) {
-                            table.adds((host, port), lets, room)
-                        }
-                        return Search::Found(port);
-                    }
-                    port = range.after(port)
-                }
-                Search::GoesOnAt(port)
-            });
-            match search {
-                Search::Found(port) => {
-                    if wrong!(WhatASearchFindsIsTakenLater) {
-                        (self.table).with(at, |table, _| table.adds((host, port), lets, room))
-                    }
-                    return Ok(port);
-                }
-                Search::GoesOnAt(port) => from = Some(port),
-                Search::Over => return Err(NoPort::NoneLeft),
+        let found = self.table.with(at, |table, _| {
+            let port = table.next_free(range)?;
+            table.next = Some(range.after(port));
+            if !wrong!(WhatASearchFindsIsTakenLater) {
+                table.adds((host, port), lets, room)
             }
-            S::pauses(&mut at.lend())
+            Some(port)
+        });
+        let port = found.ok_or(NoPort::NoneLeft)?;
+        if wrong!(WhatASearchFindsIsTakenLater) {
+            (self.table).with(at, |table, _| table.adds((host, port), lets, room))
         }
+        Ok(port)
     }
     /// For a connection that an accept has just taken. Nobody is asked, because whoever listens there has let it in.
     pub fn accepted<H: Level>(
