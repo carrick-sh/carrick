@@ -5,7 +5,7 @@
 //! host answers it with a [`Command`] at the start of that buffer, and its payload right after. What
 //! became of a job goes the other way, in a [`Report`](crate::Request::Report).
 use crate::{End, How, PersonalityName, StartError, laid_out, low_half, numbered, record};
-use core::mem::offset_of;
+use core::{mem::offset_of, num::NonZeroU32};
 
 record! {
     /// A program that the host started. The host picks the number, and never uses one twice. It is all
@@ -45,6 +45,35 @@ numbered! {
     }
 }
 
+/// So many threads and processes may a container have together, and never none at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MostThreads(NonZeroU32);
+impl MostThreads {
+    /// Bare: a count of both.
+    pub const fn of(many: NonZeroU32) -> MostThreads {
+        MostThreads(many)
+    }
+    /// Bare: a count of both.
+    pub const fn count(self) -> u32 {
+        self.0.get()
+    }
+}
+record! {
+    /// [`MostThreads`] on its way to the kernel. 0 is no limit.
+    pub struct ThreadsWord(u32);
+}
+impl ThreadsWord {
+    pub const NO_LIMIT: ThreadsWord = ThreadsWord(0);
+    pub fn limit(self) -> Option<MostThreads> {
+        NonZeroU32::new(self.0).map(MostThreads)
+    }
+}
+impl From<Option<MostThreads>> for ThreadsWord {
+    fn from(most: Option<MostThreads>) -> ThreadsWord {
+        most.map_or(Self::NO_LIMIT, |most| ThreadsWord(most.count()))
+    }
+}
+
 record! {
     /// The start of the buffer. Everything after `job` is for a launch, and zero otherwise. `Stop` has
     /// no job either.
@@ -64,14 +93,18 @@ record! {
         /// before the host sends this, and stays for as long as the machine.
         pub image: u64,
         pub image_len: u64,
+        pub most_threads: ThreadsWord,
+        /// Always 0.
+        pub _spare: u32,
     }
 }
 const _: () = {
-    laid_out(size_of::<Command>() == 56);
+    laid_out(size_of::<Command>() == 64);
     laid_out(offset_of!(Command, verb) == 0 && offset_of!(Command, job) == 4);
     laid_out(offset_of!(Command, personality) == 8);
     laid_out(offset_of!(Command, stdio) == 24 && offset_of!(Command, payload) == 36);
     laid_out(offset_of!(Command, image) == 40 && offset_of!(Command, image_len) == 48);
+    laid_out(offset_of!(Command, most_threads) == 56);
 };
 
 /// What became of a job.

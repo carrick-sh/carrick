@@ -36,7 +36,9 @@ pub use carrick_wire::{End, How};
 pub mod gather;
 
 use crate::images;
+use carrick::MostThreads;
 use carrick_wire::wrong;
+use core::num::NonZeroU32;
 
 /// One program, and each way in which we run it.
 #[derive(Clone, Copy, Debug)]
@@ -275,6 +277,10 @@ impl Tasks {
             "a container may have at least one thread and at most 100"
         );
         Tasks(most)
+    }
+    /// What carrick gets for it.
+    pub fn most(self) -> Option<MostThreads> {
+        NonZeroU32::new(self.0).map(MostThreads::of)
     }
     /// What `docker create` gets for it.
     pub fn option(self) -> String {

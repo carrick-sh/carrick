@@ -14,7 +14,7 @@ use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Command, Doing, Gpa, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError,
-    Verb, bytes_of, check, index, low_half, must, stumbling, wrong,
+    ThreadsWord, Verb, bytes_of, check, index, low_half, must, stumbling, wrong,
 };
 use core::{ptr::NonNull, sync::atomic::AtomicU64};
 
@@ -150,6 +150,8 @@ fn read<S: Sys>(
         payload: 0,
         image: 0,
         image_len: 0,
+        most_threads: ThreadsWord::NO_LIMIT,
+        _spare: 0,
     };
     let says_more = bytes_of(&command) != bytes_of(&needed);
     check(!says_more || wrong!(SaysTooMuchAndPasses), SENSELESS);
@@ -214,8 +216,11 @@ fn try_to_launch<S: Sys>(
         payload,
         stdio: stdio.clone(),
         image,
-        // The host has no word for it yet.
-        most_threads: None,
+        most_threads: if wrong!(TheLimitIsForgotten) {
+            None
+        } else {
+            command.most_threads.limit()
+        },
     };
     kernel.launch(at, command.personality, what)
 }

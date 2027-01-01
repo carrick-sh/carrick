@@ -4,7 +4,7 @@
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Counts, LaunchSpec, Machine, Running, Stdin, Stdio, System};
+use carrick::{Counts, LaunchSpec, Machine, MostThreads, Running, Stdin, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
     early::{Early, SLICES},
@@ -26,6 +26,7 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write},
     iter,
+    num::NonZeroU32,
     os::fd::{AsRawFd, FromRawFd},
     ptr, str,
     sync::{
@@ -1034,6 +1035,31 @@ fn a_handler_needs_no_neighbours() {
     })
 }
 
+/// Two containers in one machine, each with a limit of its own: `docker run --pids-limit`. `task_limit` fills its container up to what it has been told,
+/// and says what Linux says for any limit.
+#[test]
+fn a_container_has_as_many_as_its_starter_says() {
+    alone(|| {
+        let machine = machine(2, 64 << 20);
+        let limited = |most: u32| {
+            let most_threads = NonZeroU32::new(most).map(MostThreads::of);
+            let launch = launch(programs::named("task_limit"), &[&most.to_string()]);
+            let launch = LaunchSpec {
+                most_threads,
+                ..launch
+            };
+            machine.run(launch).expect("a launch")
+        };
+        let both = [13, 31].map(limited);
+        let (_, _, linux) = early("task_limit");
+        for (running, most) in both.into_iter().zip([13, 31]) {
+            let output = running.wait_with_output().expect("it runs");
+            let said = String::from_utf8(output.stdout.bytes).expect("words");
+            assert_eq!(Some(said), linux.stdout, "how many it has made, of {most}")
+        }
+        stop(machine);
+    })
+}
 /// This case, with another input than its own.
 fn gets(case: &Case, stdin: Stdin) -> LaunchSpec {
     LaunchSpec {

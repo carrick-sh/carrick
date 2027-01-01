@@ -4,7 +4,9 @@
 //! `official`.
 
 use crate::{
+    directly::its_limit,
     early::{self, Early},
+    facts::Tasks,
     images::{self, Official},
     programs::{Case, Input, TargetArch, named},
     yardstick::{self, Entry},
@@ -59,6 +61,7 @@ impl ForCarrick {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
+            most_threads: its_limit(case).and_then(Tasks::most),
             ..crate::run::by_its_name(
                 carrick_linux::Features::default(),
                 self.image.clone(),
