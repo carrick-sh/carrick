@@ -496,7 +496,9 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         if entry == NO_ENTRY {
             return Ok(None);
         }
-        folder::<S>(of)?;
+        if wrong!(OnlyAFolderKnowsItsName) {
+            folder::<S>(of)?;
+        }
         let called = self.names.called(at, entry);
         let (above, name) = called.ok_or(FileEnd::Gone)?;
         Ok(Some((which(above), Bytes::new(at, &name.bytes.bytes)?)))

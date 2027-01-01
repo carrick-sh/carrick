@@ -227,6 +227,9 @@ impl<S: Sys> LinuxThread<S> {
             rseq,
         };
         let process = Ref::new(at, &linux.processes, process)?;
+        if !wrong!(AChildIsNotCounted) {
+            process.paths.comes(at)
+        }
         Ok(linux.roles(at, process, thread)?)
     }
     /// Another thread of this process, which `family` is about. It has all that the process has. Whoever gives a part something that a
@@ -316,6 +319,29 @@ where
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
         Ok(Mounts::only_root(root))
     }
+    /// It has a place of its own on the stack only until it is in its object.
+    #[inline(never)]
+    fn first_process(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+        features: Features,
+    ) -> Result<Ref<LinuxProcess<S>>, StartError> {
+        let root = Self::root_of(what)?;
+        let member = self.families.first(at)?;
+        let process = LinuxProcess {
+            linux: self,
+            features,
+            family: process::OfProcess { member },
+            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            pipe: Default::default(),
+            paths: paths::OfProcess::new(at, &self.stands, root)?,
+            memory: Default::default(),
+        };
+        let process = Ref::new(at, &self.processes, process)?;
+        process.paths.comes(at);
+        Ok(process)
+    }
     fn admit_inner(
         &'static self,
         at: &mut At<'_, Top>,
@@ -327,19 +353,8 @@ where
         } else {
             payload.first().features
         };
-        let root = Self::root_of(what)?;
-        let member = self.families.first(at)?;
-        let process = LinuxProcess {
-            linux: self,
-            features,
-            family: process::OfProcess {
-                member: member.clone(),
-            },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
-            pipe: Default::default(),
-            paths: paths::OfProcess::new(at, &self.stands, root)?,
-            memory: Default::default(),
-        };
+        let process = self.first_process(at, what, features)?;
+        let member = process.family.member.clone();
         let family = process::OfThread::of_the_first(&process.family.member);
         let thread = |process| LinuxThread {
             process,
@@ -351,7 +366,6 @@ where
             about: about::OfThread::first(),
             rseq: rseq::OfThread::none(),
         };
-        let process = Ref::new(at, &self.processes, process)?;
         // Only now, because if the launch fails, the process's own last act takes it back.
         Member::begins(&process.family.member, at);
         Family::leak_for_planted(&member.family(), at);
@@ -389,6 +403,7 @@ where
         process.paths.sees(at, mounts);
         let family = process::OfThread::of_the_first(&process.family.member);
         let process = Ref::new(at, &self.processes, process)?;
+        process.paths.comes(at);
         let thread = LinuxThread {
             process,
             family,
@@ -577,7 +592,10 @@ pub(crate) struct LinuxProcess<S: Sys> {
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        Member::never_ran(&self.family.member, at)
+        Member::never_ran(&self.family.member, at);
+        if !wrong!(ARefusedChildKeepsItsFolder) {
+            self.paths.leaves(at)
+        }
     }
 }
 impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
@@ -586,19 +604,21 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             Status::try_from(end).ok(),
             "no Linux process ends like that",
         );
-        // Before anybody hears of the end, who may want the place at once. On Linux a child counts for as long as nobody has waited for it, and here
-        // it doesn't yet: that wants the place beside what is left of the child.
-        drop(last.place());
+        // It counts for as long as nobody has waited for it: what is left of it keeps the place.
+        let mut place = last.place();
+        if wrong!(AnEndedChildHasNoPlace) {
+            place = None
+        }
         let member = &self.family.member;
         let somebody_hears = member.has_a_parent(&mut last.at());
         // Before its files are closed, or somebody could hear of that and still find the list.
         member.about.has_ended(&mut last.at());
         // It may have had very many children, and they go a few at a time.
-        let leaves = |last: &mut LastOut<'_, S>| {
+        let mut leaves = |last: &mut LastOut<'_, S>| {
             let its = last.spent();
             member.has_used(&mut last.at(), its);
             S::after_the_last_count();
-            while !member.leaves(&mut last.at(), how) {
+            while !member.leaves_with(&mut last.at(), how, &mut place) {
                 if !wrong!(AParentsEndNeverPauses) {
                     last.pauses()
                 }
@@ -614,6 +634,9 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             if !wrong!(AnEndNeverPauses) {
                 last.pauses()
             }
+        }
+        if !wrong!(AnEndKeepsItsFolder) {
+            self.paths.leaves(&mut last.at())
         }
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.

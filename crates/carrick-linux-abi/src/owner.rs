@@ -45,15 +45,18 @@ pub enum FileKind {
     Blocks = 0o060_000,
     File = 0o100_000,
     Link = 0o120_000,
+    /// The name of a socket in a folder.
+    Socket = 0o140_000,
 }
 impl FileKind {
-    const ALL: [FileKind; 6] = [
+    const ALL: [FileKind; 7] = [
         FileKind::Pipe,
         FileKind::Characters,
         FileKind::Folder,
         FileKind::Blocks,
         FileKind::File,
         FileKind::Link,
+        FileKind::Socket,
     ];
     /// `d_type` in getdents64(2): the four bits of a mode that say its kind, by themselves.
     ///
@@ -66,6 +69,7 @@ impl FileKind {
             FileKind::Blocks => 6,
             FileKind::File => 8,
             FileKind::Link => 10,
+            FileKind::Socket => 12,
         }
     }
 }

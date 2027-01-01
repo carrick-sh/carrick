@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 13] = [
+pub const RUN: [Part; 15] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -147,7 +147,7 @@ pub const RUN: [Part; 13] = [
         ],
         libraries: &[],
     },
-    // Nearly all of it is one test, `cases_that_run_already`, and each program that begins to count makes that longer. It takes ten minutes.
+    // `slice3` without the second and third parts of `restarts_is_right` (#5935).
     Part {
         files: &[ladder("slice3")],
         long: &[],
@@ -207,6 +207,23 @@ pub const RUN: [Part; 13] = [
             },
         ],
         long: &[],
+        libraries: &[],
+    },
+    // Split out of `slice3` so no part reaches 60% of its 15-minute limit on slower machines (#5935).
+    Part {
+        files: &[],
+        long: &[
+            (ladder("slice3"), "cases_that_run_already_n_r"),
+            (ladder("slice3"), "restarts_is_right_second_17"),
+        ],
+        libraries: &[],
+    },
+    Part {
+        files: &[],
+        long: &[
+            (ladder("slice3"), "cases_that_run_already_s_z"),
+            (ladder("slice3"), "restarts_is_right_third_16"),
+        ],
         libraries: &[],
     },
 ];
@@ -392,6 +409,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("only_builds"),
     ladder("plant"),
     ladder("reasons"),
+    ladder("rebalance"),
     ladder("run_bg"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

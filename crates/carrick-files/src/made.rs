@@ -36,7 +36,7 @@ impl RowNr {
     }
 }
 
-/// Maximum total byte length of a generated file's text or link target from [`MadeUp::text`].
+/// Maximum total byte length of a generated file's text or link target from [`MadeUp::text`], if its tree says nothing else.
 pub const MAX_TEXT_LEN: usize = 4096;
 
 /// A tree-defined number paired with the monotonic birth that distinguishes a reused number
@@ -375,7 +375,7 @@ impl Default for Portion {
 /// All metadata and traversal methods take `At<'_, Drain>` (spinlocks allowed, no allocation,
 /// no sleeping). [`text`](Self::text) takes `At<'_, ChangeL>` (allocation and prompt locks
 /// allowed, never an endless wait for a program or the host) and produces at most
-/// [`MAX_TEXT_LEN`] bytes.
+/// [`text_limit`](Self::text_limit) bytes.
 pub trait MadeUp<S: Sys>: Any + Send + Sync {
     /// Stable file identifier for `key`.
     fn id(&self, key: Key) -> FileId;
@@ -428,6 +428,12 @@ pub trait MadeUp<S: Sys>: Any + Send + Sync {
         after: Mark,
         to: &mut Array<u8, S>,
     ) -> Result<More, FileEnd>;
+    /// How long the text of `key` may become.
+    ///
+    /// Bare: a count of bytes.
+    fn text_limit(&self, _key: Key) -> usize {
+        MAX_TEXT_LEN
+    }
     /// Maximum number of bytes a single [`write`](Self::write) to `key` reads from the caller's
     /// buffer, or `None` if `key` is read-only.
     ///
@@ -698,7 +704,7 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         of: &Which,
         to: &mut Array<u8, S>,
     ) -> Result<(), FileEnd> {
-        self.portions(at, by, of.key(), MAX_TEXT_LEN, to)
+        self.portions(at, by, of.key(), self.0.text_limit(of.key()), to)
     }
     fn write_limit(&self, of: &Which) -> Option<usize> {
         self.0.write_limit(of.key())

@@ -57,6 +57,8 @@ carrick_wire::mistakes! {
     // From here on they are in the names of a tree in memory: `names.rs`.
     /// A rename takes the name out of one folder in one hold, and puts it into the other in the next. Somebody who looks into both finds it nowhere.
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
+    /// Somebody asks what an open file is called by now, and only a folder ever knows that.
+    OnlyAFolderKnowsItsName => ["carrick-ladder memory::an_open_file_knows_its_name" says "a file knows what it's called"];
     /// Two folders move into each other at once. Neither is below the top any more.
     FoldersMoveWithoutATurn => ["carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself"];
     /// Whoever moves a folder is killed as they wait for the turn. They move it all the same, without the turn and without a climb.
@@ -162,6 +164,8 @@ carrick_wire::mistakes! {
     ARenameSetsNoTimes => ["carrick-ladder memory::a_change_of_a_name_sets_the_times" says "a rename over a file"];
     /// A folder needs a turn to move, and its personality is asked before that and again with it.
     ATurnIsLookedAtToo => ["carrick-ladder memory::a_look_comes_once" says "how often a personality is asked"];
+    /// The look says whose a new file is, and it stays what it was to be before. So in a folder that gives its group nothing has it.
+    ALookDecidesForNobody => ["carrick-ladder memory::a_look_knows_what_is_made" says "whose the look made it"];
     /// Somebody makes a file, and the look hears the number of the entry that came before this one.
     ALookHearsTheEntryBefore => ["carrick-ladder memory::a_look_knows_what_is_made" says "what the look heard"];
     /// Something is removed at a drain point, and the look sees the other personality's bytes.

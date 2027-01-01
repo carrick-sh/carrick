@@ -595,12 +595,15 @@ impl<S: Sys> ProcessRole<S> for Whole<S> {
     fn describe(&self, _: &mut StallReport) {}
 }
 
-/// A Linux program has a child, waits for it, and has another one. While that is there, it gets neither a third process nor a thread, and both times it
-/// hears EAGAIN: fork(2), pthread_create(3).
+/// A Linux program has room for one child. That ends, and until somebody has waited for it there is no room for another one *(record: `task_limit`)*. Then
+/// there is. While that one is there, the program gets neither a third process nor a thread, and both times it hears EAGAIN: fork(2), pthread_create(3).
+///
+/// With vfork(2) the first child has given its memory back before the program goes on. So whether it's still on its way out or has ended, it counts.
 #[test]
 fn a_linux_program_hears_that_it_has_too_many() {
     const FORK: u64 = 57;
     const CLONE: u64 = 56;
+    const VFORK: u64 = 58;
     const WAIT4: u64 = 61;
     const EXIT_GROUP: u64 = 231;
     /// `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND` and `CLONE_THREAD`.
@@ -609,7 +612,9 @@ fn a_linux_program_hears_that_it_has_too_many() {
     // A child finds itself here, and so does whoever hears another answer than it should.
     let mut steps = vec![Step::Call([EXIT_GROUP, 3, 0])];
     for (call, answer) in [
-        ([FORK, 0, 0], 2),
+        ([VFORK, 0, 0], 2),
+        ([FORK, 0, 0], again),
+        ([CLONE, A_THREAD, 0], again),
         ([WAIT4, 2, 0], 2),
         ([FORK, 0, 0], 3),
         ([FORK, 0, 0], again),

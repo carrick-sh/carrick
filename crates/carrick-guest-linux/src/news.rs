@@ -4,8 +4,9 @@
 //! signals. Whatever comes to the process or to one of its threads counts one up there, in the hold in which it begins to wait. So does a new set
 //! for a signalfd, at the gate of whoever sets it. Whoever sleeps there wants a higher count than the one before its look.
 //!
-//! **So there is one order for each look: the count, then the set, then the signals.** Whatever comes behind the count wakes the sleeper, and
-//! whatever came before it is there to be seen. A wake says only "look again": the signal may be for another thread, in no set, or gone.
+//! **So there is one order for each look: the count, then the set with the signals.** Whatever comes behind the count wakes the sleeper, and
+//! whatever came before it is there to be seen. The set is read in the hold that looks at the signals, so a read takes only what the set says when it
+//! takes it. A wake says only "look again": the signal may be for another thread, in no set, or gone.
 //!
 //! A signalfd is no mailbox. It has a set, and whoever reads there gets its own signals: signalfd(2). So a child that has inherited one sleeps at
 //! its own process's gate.
@@ -80,22 +81,14 @@ impl<S: Sys> News<S> {
     pub(crate) fn heard<H: Level>(&self, at: &mut At<'_, H>) -> Heard {
         self.heard.with(at, |now, _| now.0)
     }
-    /// One look of a call that may sleep behind it. `finds` looks at the signals of this set.
+    /// One look of a call that may sleep behind it. `finds` looks at the signals, and in the same hold at the set.
     pub(crate) fn looks<H: Level, T>(
         &self,
         at: &mut At<'_, H>,
-        watches: &Watches<S>,
-        finds: impl FnOnce(&mut At<'_, H>, SignalSet) -> T,
+        finds: impl FnOnce(&mut At<'_, H>) -> T,
     ) -> (T, Heard) {
-        #[cfg(carrick_planted)]
-        if wrong!(TheSetIsReadBeforeTheCount) {
-            let set = watches.set(at);
-            let before = self.heard(at);
-            return (finds(at, set), before);
-        }
         let before = self.heard(at);
-        let set = watches.set(at);
-        let found = finds(at, set);
+        let found = finds(at);
         if wrong!(TheCountIsReadBehindTheLook) {
             return (found, self.heard(at));
         }
