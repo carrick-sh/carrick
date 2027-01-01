@@ -214,6 +214,8 @@ fn try_to_launch<S: Sys>(
         payload,
         stdio: stdio.clone(),
         image,
+        // The host has no word for it yet.
+        most_threads: None,
     };
     kernel.launch(at, command.personality, what)
 }

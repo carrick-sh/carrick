@@ -386,6 +386,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("limits"),
     ladder("many_times"),
     ladder("long_calls"),
+    ladder("most_threads"),
     ladder("native"),
     // The job `only-builds-arm64` runs it there.
     ladder("only_builds"),

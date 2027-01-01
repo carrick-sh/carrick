@@ -111,6 +111,7 @@ pub fn fork(cx: &mut Cx, space: &Space) -> Ref<Space> {
     match space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too) {
         Ok(new) => new,
         Err(NoFork::NoMemory) => panic!("there is enough"),
+        Err(NoFork::TooMany) => unreachable!("there is no limit"),
         Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
     }
 }
