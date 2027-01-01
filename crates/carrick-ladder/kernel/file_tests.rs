@@ -1,15 +1,11 @@
-//! The tests of `kernel/memory.rs` about files whose bytes are in the machine's memory, before anybody can map one.
-use crate::{
-    cx::Cx,
-    shared_tests::alone,
-    space_tests::{Active, READ, map_at},
-};
+//! The tests of `kernel/memory.rs` about files whose bytes are in the machine's memory. Nobody has one mapped here: `mapped_file_tests.rs` has those.
+use crate::{cx::Cx, shared_tests::alone};
 use carrick_arch::{PAGE, Pages};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Array, CutEnd, MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Piece, Ref,
-    Source, Sys, Tally, TreeRoom, WriteAt, WriteEnd, Written,
+    AccessError, Array, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt, WriteEnd,
+    Written,
 };
 use carrick_sync::{At, SizeL, Until};
 use carrick_wire::{Count, Racy};
@@ -22,7 +18,7 @@ use core::{
     },
 };
 
-type File = Ref<MemObject<OneEach>>;
+pub type File = Ref<MemObject<OneEach>>;
 /// No limit but what any file has.
 const ANY: u64 = MemObject::<OneEach>::LONGEST;
 
@@ -31,7 +27,6 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     match test {
         "a_file_does_what_bytes_do" => alone(cx, a_file_does_what_bytes_do),
         "a_longer_file_shows_zeros" => alone(cx, a_longer_file_shows_zeros),
-        "nobody_maps_one_yet" => alone(cx, nobody_maps_one_yet),
         "a_full_tree_says_how_much_is_in" => alone(cx, a_full_tree_says_how_much_is_in),
         "all_files_leave_some_memory" => alone(cx, all_files_leave_some_memory),
         "where_a_file_ends" => alone(cx, where_a_file_ends),
@@ -44,14 +39,18 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
     }
     true
 }
-fn room(cx: &mut Cx, most: Option<Pages>) -> Ref<TreeRoom<OneEach>> {
+pub fn room(cx: &mut Cx, most: Option<Pages>) -> Ref<TreeRoom<OneEach>> {
     TreeRoom::new(&mut cx.at, most).expect("room for a tree")
 }
-fn file(cx: &mut Cx, room: &Ref<TreeRoom<OneEach>>, tally: Option<&Ref<Tally<OneEach>>>) -> File {
+pub fn file(
+    cx: &mut Cx,
+    room: &Ref<TreeRoom<OneEach>>,
+    tally: Option<&Ref<Tally<OneEach>>>,
+) -> File {
     MemObject::of_bytes(&mut cx.at, room.clone(), tally).expect("room for a file")
 }
 /// All of `bytes`. What it says is for whoever asks.
-fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Written, WriteEnd> {
+pub fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Written, WriteEnd> {
     let mut left = bytes;
     let to = (to, ANY, bytes.len());
     file.write(
@@ -68,7 +67,7 @@ fn write(cx: &mut Cx, file: &File, to: WriteAt, bytes: &[u8]) -> Result<Written,
     )
 }
 /// Fills `to` from there on. Says how much came.
-fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
+pub fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
     let (wanted, mut done) = (to.len(), 0);
     let read = file.read(&mut cx.at, &cx.me, from, wanted, &mut |_, _, piece| {
         let len = match &piece {
@@ -87,7 +86,7 @@ fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
     assert_eq!(read, done, "it gives what it says");
     done
 }
-fn cut(cx: &mut Cx, file: &File, to: u64) {
+pub fn cut(cx: &mut Cx, file: &File, to: u64) {
     let cut = file.cut(&mut cx.at, &cx.me, to, Until::default(), |_, _| {
         Ok::<_, ()>(())
     });
@@ -291,29 +290,6 @@ fn a_longer_file_shows_zeros(cx: &mut Cx) {
                 )
             }
         }
-    }
-}
-
-/// A cut can't take a page away from a program yet. So no program gets one.
-fn nobody_maps_one_yet(cx: &mut Cx) {
-    let room = room(cx, None);
-    let file = file(cx, &room, None);
-    let space = Active::own(cx);
-    for shared in [false, true] {
-        let source = Source {
-            object: file.clone(),
-            first: PageNr(0),
-            most: READ,
-        };
-        let what = if shared {
-            Mapped::Shared(source)
-        } else {
-            Mapped::Private(Some(source))
-        };
-        let (rights, mark) = (Some(READ), Mark::default());
-        let new = NewMapping { rights, mark, what };
-        let end = map_at(cx, &space, None, 1, new);
-        assert!(matches!(end, Err(MapError::Refused)), "{end:?}")
     }
 }
 

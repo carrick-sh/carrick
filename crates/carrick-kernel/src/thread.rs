@@ -948,6 +948,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                         }
                         self.has_trouble(Trouble::PastTheEnd { va, access, cause })
                     }
+                    Err(TouchError::NoRoom) => {
+                        self.has_trouble(Trouble::NoRoom { va, access, cause })
+                    }
                     Err(TouchError::Fault(why)) => {
                         if !wrong!(FaultEndsNobody) {
                             self.has_trouble(Trouble::Memory {
@@ -1215,7 +1218,9 @@ fn user_u32_in<S: Sys>(
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
-                    TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+                    TouchError::Fault(_) | TouchError::PastTheEnd | TouchError::NoRoom => {
+                        AccessError::Fault { done: 0 }
+                    }
                 })?;
                 Ok(None)
             },

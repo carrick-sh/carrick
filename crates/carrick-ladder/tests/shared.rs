@@ -1,5 +1,5 @@
 //! Pages that two spaces share, on this machine's real CPUs: `kernel/shared_tests.rs` says what each test does, and
-//! `kernel/object_tests.rs` for memory that they share on purpose, and `kernel/file_tests.rs` for files in memory.
+//! `kernel/object_tests.rs` for memory that they share on purpose, and `kernel/file_tests.rs` and `kernel/mapped_file_tests.rs` for files in memory.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -293,6 +293,46 @@ fn a_longer_file_shows_zeros() {
     passes("a_longer_file_shows_zeros", 200);
 }
 #[test]
-fn nobody_maps_one_yet() {
-    passes("nobody_maps_one_yet", 200);
+fn nobody_has_a_private_one_yet() {
+    passes("nobody_has_a_private_one_yet", 200);
+}
+#[test]
+fn a_mapping_ends_with_its_file() {
+    passes("a_mapping_ends_with_its_file", 200);
+}
+#[test]
+fn a_hole_needs_room() {
+    passes("a_hole_needs_room", 200);
+}
+#[test]
+fn a_cut_takes_pages_from_programs() {
+    passes("a_cut_takes_pages_from_programs", 10);
+}
+#[test]
+fn a_files_pages_move_and_fork() {
+    passes("a_files_pages_move_and_fork", 10);
+}
+#[test]
+fn a_write_of_nothing_leaves_nothing() {
+    passes("a_write_of_nothing_leaves_nothing", 200);
+}
+#[test]
+fn a_file_copies_from_itself() {
+    passes("a_file_copies_from_itself", 200);
+}
+#[test]
+fn a_cut_beside_another_cpu() {
+    passes("a_cut_beside_another_cpu", 200);
+}
+#[test]
+fn a_touch_beside_a_cut() {
+    passes("a_touch_beside_a_cut", 200);
+}
+#[test]
+fn the_last_mapping_keeps_its_file() {
+    passes("the_last_mapping_keeps_its_file", 100);
+}
+#[test]
+fn a_memory_ends_after_the_cut() {
+    passes("a_memory_ends_after_the_cut", 200);
 }

@@ -12,6 +12,22 @@ carrick_wire::mistakes! {
     ReadGoesToTheEndOfThePage => ["carrick-ladder rows::a_file_does_what_bytes_do" says "how long it is"];
     /// A file gets shorter and keeps the pages behind its end.
     ACutKeepsItsPages => ["carrick-ladder rows::a_file_does_what_bytes_do" says "how many pages it has"];
+    /// A file gets shorter, and programs that have it mapped still see what was behind its end.
+    ACutVisitsNobody => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
+    /// A program has a file mapped twice, close together, and a cut finds only the first place.
+    ACutSeesOneMappingInABlock => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
+    /// The entries of a file's pages go, and a CPU still uses them.
+    ACutDoesntFlush => ["carrick-ladder rows::a_cut_beside_another_cpu" says "a page that the file had before"];
+    /// A touch gets a page of a file, wherever the file ends.
+    ATouchDoesntAskForTheEnd => ["carrick-ladder rows::a_mapping_ends_with_its_file" says "behind the end"];
+    /// A write finds no byte to take, and the page that it brought stays behind the end.
+    AWriteOfNothingLeavesAPage => ["carrick-ladder rows::a_write_of_nothing_leaves_nothing" says "what it holds"];
+    /// The last mapping of a file goes, and with it the file, before every CPU has flushed.
+    AFileGoesBeforeTheFlush => ["carrick-ladder rows::the_last_mapping_keeps_its_file" says "something of it has come back"];
+    /// A program runs bytes of a file that its CPU has never seen as instructions.
+    AFilesCodeIsntPublished => ["carrick-ladder objects::a_files_code_runs" says "it runs other code"];
+    /// A cut is the last to keep a memory, and that ends while others wait for the file.
+    AMemoryEndsInsideOfACut => ["carrick-ladder rows::a_memory_ends_after_the_cut" says "the memory ends inside of the cut"];
     /// Two write at the end of a file. Both look where that is, and only then does one wait for the other.
     TheEndIsFoundBeforeTheTurn => ["carrick-ladder rows::two_at_the_end_lose_nothing" says "the second one goes behind the first"];
     /// A file is longer before the bytes are in, and somebody reads zeros that nobody has written.

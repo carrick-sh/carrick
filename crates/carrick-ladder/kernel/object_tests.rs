@@ -499,7 +499,9 @@ fn shared_memory_goes_elsewhere(cx: &mut Cx) {
             let is_right = match no {
                 Err(TouchError::Fault(_)) => page == 1,
                 Err(TouchError::PastTheEnd) => page != 1,
-                Ok(_) | Err(TouchError::Killed(_) | TouchError::NoMemory) => false,
+                Ok(_) | Err(TouchError::Killed(_) | TouchError::NoMemory | TouchError::NoRoom) => {
+                    false
+                }
             };
             assert!(is_right, "{why}")
         }

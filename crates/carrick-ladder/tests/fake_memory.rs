@@ -6,6 +6,8 @@ mod cx;
 mod file_tests;
 #[path = "fake_memory/forgets.rs"]
 mod forgets;
+#[path = "../kernel/mapped_file_tests.rs"]
+mod mapped_file_tests;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
 #[path = "fake_memory/most.rs"]
@@ -130,6 +132,7 @@ mod rows {
             move_tests::row,
             object_tests::row,
             file_tests::row,
+            mapped_file_tests::row,
             new_pages_tests::row,
         ];
         let known = rows.iter().any(|row| row(cx, name));
@@ -241,7 +244,17 @@ mod rows {
         a_read_beside_a_read: 50;
         a_file_does_what_bytes_do: 20;
         a_longer_file_shows_zeros: 2;
-        nobody_maps_one_yet: 5;
+        nobody_has_a_private_one_yet: 5;
+        a_mapping_ends_with_its_file: 10;
+        a_hole_needs_room: 10;
+        a_cut_takes_pages_from_programs: 2;
+        a_files_pages_move_and_fork: 2;
+        a_write_of_nothing_leaves_nothing: 5;
+        a_file_copies_from_itself: 10;
+        a_cut_beside_another_cpu: 20;
+        a_touch_beside_a_cut: 20;
+        the_last_mapping_keeps_its_file: 10;
+        a_memory_ends_after_the_cut: 20;
         a_full_tree_says_how_much_is_in: 20;
         all_files_leave_some_memory: 1;
         where_a_file_ends: 5;

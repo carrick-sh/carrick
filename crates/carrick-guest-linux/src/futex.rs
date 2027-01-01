@@ -539,7 +539,9 @@ fn repair<S: Sys>(cx: &mut Cx<'_, S>, at: UserVa, access: Access) -> Result<(), 
         let why = match why {
             TouchError::Killed(why) => AccessError::Killed(why),
             TouchError::NoMemory => AccessError::NoMemory,
-            TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+            TouchError::Fault(_) | TouchError::PastTheEnd | TouchError::NoRoom => {
+                AccessError::Fault { done: 0 }
+            }
         };
         crate::args::not_copied(cx, why)
     })?;

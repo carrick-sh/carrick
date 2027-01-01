@@ -37,6 +37,8 @@ pub(crate) struct Counts<U: AtomU64> {
     named: U,
     /// So many frames of shared memory are named by the lists. None of them ever comes beside others.
     shared: U,
+    /// So many entries name pages of files in memory, which are in no list.
+    files: U,
     /// So many frames are page tables, with the first one. Only whoever has the list alone makes one or takes one away.
     tables: U,
 }
@@ -48,6 +50,7 @@ impl<U: AtomU64> Counts<U> {
             most: U::new(0),
             named: U::new(0),
             shared: U::new(0),
+            files: U::new(0),
             tables: U::new(1),
         }
     }
@@ -56,9 +59,21 @@ impl<U: AtomU64> Counts<U> {
         self.named.store(named.own, Relaxed);
         self.shared.store(named.shared, Relaxed)
     }
-    /// The frames of shared memory that the space's lists name now.
+    /// The frames of shared memory that the space's lists name now, and those of files that have an entry.
     pub(crate) fn shared(&self) -> Pages {
-        there(self.shared.load(Relaxed))
+        let [listed, files] = [&self.shared, &self.files].map(|n| there(n.load(Relaxed)).0);
+        Pages(listed.saturating_add(files))
+    }
+    /// Only whoever has the list alone calls these two.
+    pub(crate) fn has_more_of_files(&self, Pages(n): Pages) {
+        if n != 0 {
+            self.files.add(n as u64, Relaxed);
+        }
+    }
+    pub(crate) fn has_fewer_of_files(&self, Pages(n): Pages) {
+        if n != 0 {
+            self.files.sub(n as u64, Relaxed);
+        }
     }
     /// All other frames that the space holds now: they come back once it has gone, but for those that others hold too.
     pub(crate) fn held(&self) -> Pages {
@@ -184,10 +199,15 @@ impl Named {
 /// What one list [names](Names), if somebody has counted them and none has come or gone since. Only whoever has the list alone
 /// writes a number. Whoever brings a page beside others makes it forget that.
 ///
-/// Both numbers are in one word: the upper half is for shared memory.
+/// Both numbers are in one word. Beside them is how many pages of files have an entry here. No list names those, and that number is always known.
 pub(crate) struct InAList(AtomicU32);
 impl InAList {
-    const NOBODY_KNOWS: u32 = u32::MAX;
+    /// Each number is at most 512, so it has 10 bits. The pages that are the list's own come first, then those of shared memory and those of files.
+    const ONE: u32 = (1 << InAList::BITS) - 1;
+    const BITS: u32 = 10;
+    const SHARED: u32 = InAList::BITS;
+    const FILES: u32 = 2 * InAList::BITS;
+    const NOBODY_KNOWS: u32 = 1 << 31;
     pub(crate) fn has(names: Names) -> InAList {
         let half = |Pages(n)| u16::try_from(n).ok();
         let both = half(names.shared).zip(half(names.own));
@@ -197,19 +217,45 @@ impl InAList {
         } else {
             shared
         };
-        InAList(AtomicU32::new(u32::from(shared) << 16 | u32::from(own)))
+        InAList(AtomicU32::new(
+            u32::from(shared) << InAList::SHARED | u32::from(own),
+        ))
     }
     pub(crate) fn known(&self) -> Option<Names> {
         let n = self.0.load(Relaxed);
-        (n != InAList::NOBODY_KNOWS).then_some(Names {
-            own: Pages((n & 0xffff) as usize),
-            shared: Pages((n >> 16) as usize),
+        (n & InAList::NOBODY_KNOWS == 0).then_some(Names {
+            own: Pages((n & InAList::ONE) as usize),
+            shared: Pages((n >> InAList::SHARED & InAList::ONE) as usize),
         })
     }
     pub(crate) fn forgets(&self) {
         if !wrong!(AListKnowsAnOldNumber) {
-            self.0.store(InAList::NOBODY_KNOWS, Relaxed)
+            self.0
+                .store(self.0.load(Relaxed) | InAList::NOBODY_KNOWS, Relaxed)
         }
+    }
+    /// The list names these from now on. The entries of files stay as they are.
+    pub(crate) fn now_has(&mut self, names: Names) {
+        let files = *self.0.get_mut() & InAList::ONE << InAList::FILES;
+        *self = InAList::has(names);
+        *self.0.get_mut() |= files
+    }
+    pub(crate) fn files(&self) -> Pages {
+        Pages((self.0.load(Relaxed) >> InAList::FILES & InAList::ONE) as usize)
+    }
+    pub(crate) fn more_files(&mut self, more: Pages) {
+        self.has_files(self.files().0.checked_add(more.0))
+    }
+    pub(crate) fn fewer_files(&mut self, gone: Pages) {
+        self.has_files(self.files().0.checked_sub(gone.0))
+    }
+    /// Bare: a count of pages, or none if it's less than nothing.
+    fn has_files(&mut self, files: Option<usize>) {
+        let files = files.and_then(|files| u32::try_from(files).ok());
+        let files = files.filter(|files| *files <= 512);
+        let files = must(files, "PAGE: a file's entry goes that never came");
+        let others = *self.0.get_mut() & !(InAList::ONE << InAList::FILES);
+        *self.0.get_mut() = others | files << InAList::FILES
     }
 }
 /// Bare: both parts of the count together, which are less than nothing for a moment if somebody looks while pages go.
