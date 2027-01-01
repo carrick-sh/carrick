@@ -1,0 +1,83 @@
+{
+  "program": "bin/sh",
+  "arch": "x86_64",
+  "args": [
+    "-c",
+    "set -eu\nmkdir -p /tmp/w && cd /tmp/w\ncat > l <<EOF\nb 2\na 1\nEOF\nsort l > s; cat s; cat l s | uniq -c | tee u | wc -l; echo x >> l; sed -i s/x/y/ l; tail -n 1 l\ncp l m; mv m n; ln n o; ln -s n p; ls -l | awk 'NR>1 {print $1,$2,$NF}'; find . -type f | sort; tar cf t.tar l s; tar tf t.tar; mkdir u2; tar xf t.tar -C u2; cmp l u2/l && echo same; gzip l; zcat l.gz; rm -r u2\nrm /etc/motd 2>/dev/null || true; echo me >> /etc/group; tail -n1 /etc/group; mv /etc/passwd /etc/p2; wc -l < /etc/p2; cd /; rm -rf /tmp/w; ls /tmp; (sleep 0; echo sub) & wait; echo \"$((1+2))\""
+  ],
+  "env": [
+    "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOSTNAME=carrick",
+    "HOME=/root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "7614c8f2396fd498e2343de059ce441cbf24850be25b4b7bd0d97716bbe964af",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 153,
+  "stdout_sha256": "fd8fd5fd6b4d53fec7eead4e4cb3d7b06b682b0a2d0af19e196b1b0abc4b9c50",
+  "stdout": "a 1\nb 2\n3\ny\n-rw-r--r-- 1 l\n-rw-r--r-- 2 n\n-rw-r--r-- 2 o\nlrwxrwxrwx 1 n\n-rw-r--r-- 1 s\n-rw-r--r-- 1 u\n./l\n./n\n./o\n./s\n./u\nl\ns\nsame\nb 2\na 1\ny\nme\n17\nsub\n3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ccc832d68ef713aee2e56e0f2fea068b1df1ce12bb2327441d6d601438122483",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      8,
+      9,
+      13,
+      14,
+      20,
+      22,
+      33,
+      57,
+      58,
+      59,
+      61,
+      72,
+      80,
+      82,
+      83,
+      84,
+      86,
+      87,
+      88,
+      89,
+      91,
+      102,
+      130,
+      158,
+      217
+    ],
+    "unnoticed": [
+      10,
+      11,
+      12,
+      16,
+      21,
+      35,
+      39,
+      40,
+      79,
+      90,
+      92,
+      93,
+      95,
+      110,
+      218,
+      280
+    ]
+  }
+}
