@@ -7,8 +7,8 @@ use carrick_kernel::{
     AllIdle, Finding, finishes,
     lookout::{Awaits, Entry, Kind, Sight},
     operations::{
-        APart, AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun, OpEnd, OpNr,
-        Operations, Pieces, PipeEnd, Side, Tried, Way, What, Why,
+        A_PROGRAM_MAY_HAVE, APart, AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun,
+        OpEnd, OpNr, Operations, Pieces, PipeEnd, Side, Tried, Way, What, Why,
     },
     pipe::{Begins, Moved, Pipes, Reader, Writer},
     shown::Rests,
@@ -29,7 +29,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 /// At so many sides may the programs of a container have operations here.
 const MOST_SIDES: usize = 10_001;
 /// As many operations as a program may have.
-const MOST: usize = Operations::<Fake>::MOST;
+const MOST: usize = A_PROGRAM_MAY_HAVE.things;
 /// So many pages has the program. Behind them is a hole.
 const PAGES: usize = 4;
 
@@ -290,7 +290,7 @@ fn an_operation_has_so_many_pieces() {
 #[test]
 fn a_programs_pieces_have_a_limit_too() {
     const MANY: usize = Pieces::<Fake>::MOST;
-    const LISTS: usize = Operations::<Fake>::MOST_PIECES.0 as usize / MANY;
+    const LISTS: usize = A_PROGRAM_MAY_HAVE.parts.0 as usize / MANY;
     once("a_programs_pieces_have_a_limit_too", 32 << 20, |program| {
         let (all, others) = (program.operations(), program.operations());
         let Reads { side, other } = program.reads();

@@ -355,15 +355,22 @@ impl<S: Sys> NewOperation<S> {
         self
     }
 }
+/// So many operations may a program have that nobody has told the end of, whatever they are at, and so many pieces may all of them have together. So
+/// whoever has as many operations as it may has one piece for each. Both are guesses, which the first user may change. Each of them is the kernel's
+/// memory, so there is an end to it.
+pub const A_PROGRAM_MAY_HAVE: Most = Most {
+    things: 65_536,
+    parts: Parts(65_536),
+};
 /// Nothing has begun, and nobody hears of an end.
 #[derive(Debug)]
 pub enum NotBegun {
     NoMemory,
-    /// The program has [as many](Operations::MOST) as it may.
+    /// The program has [as many](A_PROGRAM_MAY_HAVE) as it may.
     TooMany,
     /// See [`Pieces::MOST`].
     TooManyPieces,
-    /// All of the program's operations together would have [more pieces](Operations::MOST_PIECES) than they may.
+    /// All of the program's operations together would have [more pieces](A_PROGRAM_MAY_HAVE) than they may.
     TooManyPiecesTogether,
     /// The container's programs have operations at as many sides as they may: [`AllOperations::new`].
     TooManySides,
@@ -1148,13 +1155,6 @@ impl<S: Sys> Cx<'_, S> {
         Ok(its?)
     }
 }
-impl<S: Sys> Operations<S> {
-    /// So many operations may a program have that nobody has told the end of, whatever they are at. A guess, which the first user may change. Each of
-    /// them is the kernel's memory, so there is an end to it.
-    pub const MOST: usize = 65_536;
-    /// So many pieces may all of them have together. So whoever has as many operations as it may has one piece for each. A guess too.
-    pub const MOST_PIECES: Parts = Parts(65_536);
-}
 impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
     /// All that it needs, before anything has begun. It counts for `by`. Programs come here by [`Cx::operations`], and only a test without a
     /// process by itself.
@@ -1229,11 +1229,7 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
             bytes
         };
         let parts = u32::try_from(memory.all.len()).map_err(|_| NotBegun::TooManyPieces)?;
-        let most = Most {
-            things: Operations::<S>::MOST,
-            parts: Operations::<S>::MOST_PIECES,
-        };
-        let one = Purse::one_more_of(&self.purse, bytes, Parts(parts), most)?;
+        let one = Purse::one_more_of(&self.purse, bytes, Parts(parts), A_PROGRAM_MAY_HAVE)?;
         let memory = Ref::new(at, &self.from.pools.pieces, memory)?;
         let room = Vacant::new(at)?;
         let op = Operation {
