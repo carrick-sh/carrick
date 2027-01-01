@@ -10,7 +10,7 @@ mod shared_signals;
 mod shared_tcp;
 use shared::*;
 use shared_signals::*;
-use shared_tcp::{IN, OUT, PPOLL, RDHUP};
+use shared_tcp::{IN, OUT, PPOLL, RDHUP, SHUT_WR, SHUTDOWN};
 
 const SOCKETPAIR: u64 = number(53, 199);
 const IOCTL: u64 = number(16, 29);
@@ -174,10 +174,8 @@ fn async_sigio() {
     Action::heard(0).set(SIGIO);
     let [a, b] = pair();
     let one: i32 = 1;
-    say(
-        b"  FIONBIO ",
-        call(IOCTL, [a, FIONBIO, &raw const one as u64]),
-    );
+    let nonblock = call(IOCTL, [a, FIONBIO, &raw const one as u64]);
+    say(b"  FIONBIO ", nonblock);
     let pid = must(call(GETPID, []));
     say(b"  F_SETOWN ", call(FCNTL, [a, F_SETOWN, pid]));
     say(
@@ -199,10 +197,43 @@ fn async_sigio() {
     must(read_bytes(b, &mut buf));
     say_heard(b"  other reads ");
 
+    let chunk = [b'f'; 4096];
+    let mut filled = 0usize;
+    while nonblock == 0 {
+        let rc = write_bytes(a, &chunk);
+        if rc > 0 {
+            filled += rc as usize;
+        } else {
+            say(b"  fill hit ", rc);
+            break;
+        }
+    }
+    say_heard(b"  after fill ");
+
+    let mut drain = [0u8; 4096];
+    let mut left = filled;
+    while left > 0 {
+        let take = left.min(drain.len());
+        let rc = read_bytes(b, &mut drain[..take]);
+        if rc <= 0 {
+            break;
+        }
+        left -= rc as usize;
+    }
+    say_heard(b"  other drains full ");
+
     close(b);
     say_heard(b"  other closes ");
-
     close(a);
+
+    let [c, d] = pair();
+    must(call(IOCTL, [c, FIONBIO, &raw const one as u64]));
+    must(call(FCNTL, [c, F_SETOWN, pid]));
+    must(call(IOCTL, [c, FIOASYNC, &raw const one as u64]));
+    must(call(SHUTDOWN, [d, SHUT_WR]));
+    say_heard(b"  other shutdown SHUT_WR ");
+    close(d);
+    close(c);
 }
 
 fn main(start: Start) {
