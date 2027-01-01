@@ -239,6 +239,9 @@ pub struct Refused;
 pub type Look<'a> = dyn FnMut(&mut At<'_, TreeL>, Seen<'_>) -> Result<(), Refused> + 'a;
 /// As [`Look`].
 pub type LookAtMove<'a> = dyn FnMut(&mut At<'_, TreeL>, SeenMove<'_>) -> Result<(), Refused> + 'a;
+/// The look of [`Tree::change`], which also says what becomes of the attributes. **It makes the new ones from those that it sees.** So of two who change
+/// different parts of the owner's bytes at once, neither loses what the other one did.
+pub type LookAtChange<'a> = dyn FnMut(&mut At<'_, TreeL>, Seen<'_>) -> Result<Change, Refused> + 'a;
 /// As [`Look`], but it takes no lock at all.
 pub type LookAtCut<'a> = dyn FnMut(&mut At<'_, PagesL>, SeenCut) -> Result<(), Refused> + 'a;
 
@@ -359,11 +362,11 @@ pub struct Link<'a> {
     pub name: Name<'a>,
     pub stamps: Stamps,
 }
-/// What becomes of the attributes.
+/// What becomes of the attributes: what a [`LookAtChange`] gives back. What is `None` stays as it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Change {
     pub runnable: Option<bool>,
-    /// Of whoever [asks](Asker::whose).
+    /// Of whoever [asks](Asker::whose), all of them. What should stay is taken from what the look sees.
     pub owner: Option<OwnerBytes>,
     pub times: NewTimes,
 }
@@ -811,15 +814,14 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
-    /// Of the file itself, also if it has no name any more.
+    /// Changes the attributes of the file itself, also if it has no name any more. The look decides to what, in the hold in which they change.
     fn change(
         &self,
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
-        _change: Change,
         _until: Until,
-        _look: &mut Look<'_>,
+        _look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }

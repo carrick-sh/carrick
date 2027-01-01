@@ -1033,12 +1033,13 @@ fn writes(
     op: carrick_files::later::Op,
 ) -> Result<(), FileEnd> {
     use carrick_files::{
-        Change, ChangeEnd, IfThere, Keeps, MayGetAName, New, NewKind, NewNameless, NewTimes, Seen,
-        SeenCut, SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
+        ChangeEnd, IfThere, Keeps, MayGetAName, New, NewKind, NewNameless, NewTimes, Seen, SeenCut,
+        SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
     };
     let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
     let (stamps, times) = (Stamps::default(), NewTimes::default());
     let look = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody looks at an image");
+    let look_at_change = &mut |_: &mut At<'_, _>, _: Seen<'_>| panic!("nobody changes an image");
     let look_at_move = &mut |_: &mut At<'_, _>, _: SeenMove<'_>| panic!("nobody moves anything");
     let look_at_cut = &mut |_: &mut At<'_, _>, _: SeenCut| panic!("nobody cuts anything");
     let to = Target {
@@ -1075,7 +1076,7 @@ fn writes(
         Op::Remove => dir.remove(at, by, (None, stamps), until, look),
         Op::Rename => dir.rename(at, by, Some(name), to, until, look_at_move),
         Op::Link => file.link(at, by, to, until, look_at_move),
-        Op::Change => file.change(at, by, Change::default(), until, look),
+        Op::Change => file.change(at, by, until, look_at_change),
         Op::Write => {
             let mut from = Transfer::new(space, range(0, 0));
             let written = file.write(

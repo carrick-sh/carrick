@@ -4,11 +4,12 @@ use super::{WRITE, at as path, in_the_kernel, packed, range, root_of};
 use carrick_arch::{PAGE, Pages, UserVa, VaRange};
 use carrick_files::{
     Asker, Asks, Attr, Can, Change, ChangeEnd, Custody, Data, Each, EntryNr, FileEnd, FileId,
-    Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look, LookAtCut,
-    LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move, Name, New, NewKind,
-    NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused, Removes, RowNr, Seen,
-    SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes, TakesNotes, Target, Times,
-    Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look, LookAtChange,
+    LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move, Name, New,
+    NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused, Removes,
+    RowNr, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel, Takes, TakesNotes,
+    Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt, WriteEnd,
+    WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -571,15 +572,14 @@ impl Tree<Fake> for Shelf {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, Fake>,
         of: &Which,
-        change: Change,
         _: Until,
-        look: &mut Look<'_>,
+        look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         let it = self.record(of);
         self.names.with(at, |names, at| {
             let entry = place_of(names, What::Opened(of));
             let entry = entry.map(|place| names.entries[place].nr);
-            seen(at, (it, entry), by.whose, |at, node| {
+            let change = seen(at, (it, entry), by.whose, |at, node| {
                 let (folder, node) = (None, Some(node));
                 look(at, Seen { folder, node })
             })?;
@@ -929,12 +929,13 @@ fn what_is_kept_stays() {
             ..Asker::nobody(cx.me)
         };
         let theirs = OwnerBytes::of(&[7_u64, 8, 9]);
-        let change = Change {
-            owner: Some(theirs),
-            ..Change::default()
+        let change = &mut |_: &mut At<'_, TreeL>, _: Seen<'_>| {
+            Ok(Change {
+                owner: Some(theirs),
+                ..Change::default()
+            })
         };
-        kept.change(cx.at, second, change, until, &mut may)
-            .expect("it may");
+        kept.change(cx.at, second, until, change).expect("it may");
         for (whose, owner) in [(Whose::First, OwnerBytes::ZERO), (Whose::Second, theirs)] {
             let sees = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
                 let node = seen.node.expect("it's there");
@@ -961,7 +962,8 @@ fn what_is_kept_stays() {
         let again = kept.ask(cx.at, by, None, Keeps::File, until, looks);
         assert!(again.expect("somebody has it").same(&kept));
         assert!(seen, "a look at what has no name");
-        kept.change(cx.at, by, Change::default(), until, &mut may)
+        let nothing = &mut |_: &mut At<'_, TreeL>, _: Seen<'_>| Ok(Change::default());
+        kept.change(cx.at, by, until, nothing)
             .expect("somebody has it");
         // A file that has lost its last name gets none again.
         let end = kept.link(
@@ -1120,10 +1122,10 @@ fn attributes_change_as_the_look_allows() {
             assert_eq!(*seen.node.expect("it's open").attr, before);
             Err(Refused)
         };
-        let end = one.change(cx.at, by, change, until, refuses);
+        let end = one.change(cx.at, by, until, refuses);
         assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
         assert_eq!(one.attr(cx.at, by, until).expect("it's open"), before);
-        one.change(cx.at, by, change, until, &mut may)
+        one.change(cx.at, by, until, &mut |_, _| Ok(change))
             .expect("it's there");
         let after = Attr {
             runnable: true,
@@ -1135,6 +1137,33 @@ fn attributes_change_as_the_look_allows() {
         };
         let now = one.attr(cx.at, by, until).expect("it's open");
         assert_eq!(now, after, "that, and nothing else");
+    })
+}
+
+/// Each of two changes another part of the same bytes, as `chmod` and `chown` do. A look is all that
+/// they have to make the new ones from, so what one has changed is there for the next.
+#[test]
+fn two_who_change_other_parts_lose_nothing() {
+    in_the_kernel("shelf::two_who_change_other_parts_lose_nothing", |cx| {
+        let root = new_shelf(cx.at, 9111);
+        let one = new_file(cx, &root, b"one");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        let before = one.attr(cx.at, by, until).expect("it's open").owner;
+        assert_eq!(before, OwnerBytes::ZERO);
+        for part in [0, 2] {
+            let sets = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                let node = seen.node.expect("it's open");
+                let mut parts = node.attr.owner.read::<[u64; 3]>();
+                parts[part] = 7;
+                Ok(Change {
+                    owner: Some(OwnerBytes::of(&parts)),
+                    ..Change::default()
+                })
+            };
+            one.change(cx.at, by, until, sets).expect("it may");
+        }
+        let now = one.attr(cx.at, by, until).expect("it's open").owner;
+        assert_eq!(now, OwnerBytes::of(&[7_u64, 0, 7]), "both are there");
     })
 }
 
