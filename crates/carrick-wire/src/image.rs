@@ -15,7 +15,7 @@
 //! The file may be damaged, so nobody gets a number out of it unchecked. A [`Piece`] is inside the file, and only a check
 //! makes one.
 use crate::{
-    Gpa, Record, WallTime, bytes_of, check, filled, laid_out, numbered, record, wrong, x86,
+    Gpa, Record, WallTime, builds_if, bytes_of, filled, laid_out, numbered, record, wrong, x86,
 };
 use core::{fmt, mem::offset_of, num::NonZeroU32, ops::Range};
 
@@ -75,7 +75,7 @@ impl Soon {
         Some(Gpa(start)..Gpa(start.checked_add(Soon::LEN)?))
     }
 }
-const _: () = check(
+const _: () = builds_if(
     BLOCK.is_multiple_of(Soon::LEN) && Soon::MANY < x86::NEVER_BRINGS as usize,
     "no stretch lies in two images, and none has the number that means no",
 );
@@ -91,6 +91,12 @@ impl NodeNr {
     /// What programs see as the inode's number.
     pub fn get(self) -> u32 {
         self.0
+    }
+    /// The one that [`get`](NodeNr::get) has given. Any other number is none's, or another's: whoever looks it up in a table hears that.
+    ///
+    /// Bare: this makes it a number of its own again.
+    pub const fn of(nr: u32) -> NodeNr {
+        NodeNr(nr)
     }
 }
 impl NameNr {
@@ -222,12 +228,12 @@ impl OwnerBytes {
     pub const ZERO: OwnerBytes = OwnerBytes([0; 24]);
     /// It builds only if the record has exactly as many bytes.
     pub fn of<T: Record>(record: &T) -> OwnerBytes {
-        const { check(size_of::<T>() == size_of::<OwnerBytes>(), "24 bytes") };
+        const { builds_if(size_of::<T>() == size_of::<OwnerBytes>(), "24 bytes") };
         filled(|to| to.copy_from_slice(bytes_of(record)))
     }
     /// The other way.
     pub fn read<T: Record>(&self) -> T {
-        const { check(size_of::<T>() == size_of::<OwnerBytes>(), "24 bytes") };
+        const { builds_if(size_of::<T>() == size_of::<OwnerBytes>(), "24 bytes") };
         filled(|to| to.copy_from_slice(bytes_of(self)))
     }
 }

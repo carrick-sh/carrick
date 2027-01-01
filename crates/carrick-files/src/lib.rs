@@ -16,6 +16,7 @@ mod made;
 pub mod mistakes;
 mod mounts;
 mod node;
+mod tree;
 
 pub use carrick_wire::{
     WallTime,
@@ -24,3 +25,4 @@ pub use carrick_wire::{
 pub use made::*;
 pub use mounts::*;
 pub use node::*;
+pub use tree::*;

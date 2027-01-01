@@ -1208,7 +1208,7 @@ impl BlockNr {
         let va = UserVa::new((self.0 * SLOTS * PAGE) as u64);
         must(va, "a block is in the user half")
     }
-    fn next(self) -> BlockNr {
+    pub(crate) fn next(self) -> BlockNr {
         BlockNr(self.0 + 1)
     }
     /// All its addresses. The last one of the highest block is no user address.
@@ -4626,7 +4626,7 @@ impl<S: Sys> Mappings<'_, S> {
     ) -> Result<(), MapError> {
         let most = new.what.most();
         let rights = new.rights.filter(|_| most.is_some());
-        let cant_be = new.what.is_private_over_shared() && !wrong!(APrivateWriteIsEverybodys);
+        let cant_be = new.what.cant_be_yet() && !wrong!(APrivateWriteIsEverybodys);
         if cant_be || !within(rights, most) {
             return Err(MapError::Refused);
         }

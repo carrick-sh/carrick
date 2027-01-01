@@ -265,7 +265,7 @@ fn copied<S: Sys, W: AtWait<S>>(
     let end = match end {
         Ok(ListedEnd::Done) => End::NoMore,
         Ok(ListedEnd::More(next)) => {
-            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.0)) {
+            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.get())) {
                 copy.behind = behind;
             }
             End::GoesOn
@@ -352,7 +352,7 @@ fn entries<S: Sys, W: AtWait<S>>(
     me: &LinuxThread<S>,
     folder: &Place<S>,
     from: Position,
-    mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
+    mut each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
 ) -> Result<ListedEnd<End>, NodeEnd> {
     const OWN: u64 = 2;
     if from.get() < OWN {
@@ -365,17 +365,20 @@ fn entries<S: Sys, W: AtWait<S>>(
         if from == Position::START {
             let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
             let own = own.ok_or(NodeEnd::File(FileEnd::Damaged))?;
-            if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, own)) {
+            if let Break(end) =
+                at.with_wait(|tok, current, _, _| each(&mut tok.lend(), current, own))
+            {
                 return Ok(ListedEnd::Break(end));
             }
         }
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
-        if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, above)) {
+        if let Break(end) = at.with_wait(|tok, current, _, _| each(&mut tok.lend(), current, above))
+        {
             return Ok(ListedEnd::Break(end));
         }
     }
-    let after = Mark(from.get().saturating_sub(OWN));
+    let after = Mark::new(from.get().saturating_sub(OWN)).unwrap_or(Mark::LAST);
     #[cfg(carrick_planted)]
     if wrong!(AWaitUnderThePosition) {
         at.with_wait(|tok, current, _, _| {
@@ -388,9 +391,9 @@ fn entries<S: Sys, W: AtWait<S>>(
             nr,
             kind,
             owner,
-            mark: Mark(mark),
+            mark,
         } = one;
-        let behind = Position::new(OWN).and_then(|own| own.behind(mark));
+        let behind = Position::new(OWN).and_then(|own| own.behind(mark.get()));
         let entry =
             kind_of(kind, &owner).and_then(|kind| Entry::new(nr, kind, name.bytes(), behind));
         match entry {

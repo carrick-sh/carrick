@@ -25,6 +25,7 @@ pub(super) mod bell;
 carrick_kernel::scenarios! {
     a_ring_beside_a_reader = a_ring_beside_a_reader::<SHIPS>, None;
     a_ring_beside_a_poll = a_ring_beside_a_poll::<SHIPS>, None;
+    a_poll_before_the_ring = a_poll_before_the_ring::<SHIPS>, None;
     a_ring_beside_a_later_time = a_ring_beside_a_later_time::<SHIPS>, None;
     a_late_ring_beside_a_read = a_late_ring_beside_a_read::<SHIPS>, None;
     a_read_beside_the_next_setting = a_read_beside_the_next_setting::<SHIPS>, None;
@@ -73,6 +74,10 @@ impl<const SHIPS: bool> Timerfd<SHIPS> {
         let got = Bell::read(&self.bell, &mut top(), &me, kernel::<SHIPS>(), until);
         got.expect("nobody kills it").unwrap_or(TimerCount::NONE)
     }
+    /// What a poll asks.
+    fn has_come(&self) -> bool {
+        self.bell.has_come(&mut top(), kernel::<SHIPS>())
+    }
     /// How long it is until the next one.
     fn is_left(&self) -> Duration {
         self.bell.asks(&mut top(), kernel::<SHIPS>()).left
@@ -109,18 +114,37 @@ fn a_ring_beside_a_poll<const SHIPS: bool>() {
         beside::<SHIPS>(move || {
             has_the_second_clock();
             let me = poller.world.me(0);
-            if !poller.bell.has_come(&mut top()) {
+            if !poller.has_come() {
                 let watch = pin!(poller.bell.watch(&me));
                 let only = [watch.as_ref() as Pin<&dyn Watched<_>>];
                 let came = wait_any(&mut top(), &me, &only, Until::default());
                 assert!(matches!(came, Ok(0)), "nobody ends its wait: {came:?}")
             }
-            assert!(poller.bell.has_come(&mut top()), "what a poll has found");
+            assert!(poller.has_come(), "what a poll has found");
             drop(poller)
         });
         rings_at::<SHIPS>(5);
         join_all::<SHIPS>();
         assert_eq!(it.reads(1, None), TimerCount::ONCE, "a poll has taken it");
+        it.bell.close(&mut top().lend())
+    })
+}
+/// Its time has come, and its CPU's clock hasn't rung yet. A poll on another CPU finds it all the same, as a read would. The ring comes at any moment, and
+/// changes nothing.
+fn a_poll_before_the_ring<const SHIPS: bool>() {
+    Timerfd::<SHIPS>::with(|it| {
+        it.sets(5);
+        assert!(!it.has_come(), "it comes too early");
+        it_is(Ticks(5));
+        let poller = it.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            assert!(poller.has_come(), "a poll waits for the ring");
+            drop(poller)
+        });
+        rings_at::<SHIPS>(5);
+        join_all::<SHIPS>();
+        assert_eq!(it.reads(1, None), TimerCount::ONCE, "how often it has come");
         it.bell.close(&mut top().lend())
     })
 }

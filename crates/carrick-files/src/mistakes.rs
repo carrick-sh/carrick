@@ -52,6 +52,16 @@ carrick_wire::mistakes! {
     AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
     /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
     MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
+    /// A name from one tree goes into a folder of another, which has never heard of that file.
+    AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
+    /// A mark may be any number, so programs see a negative one, and a tree over another has no bit left.
+    AMarkTakesAllBits => ["carrick-ladder a_mark_has_two_bits_to_spare" says "nobody can have got it"];
+    /// Two names of one file are two files, so nobody knows that they are the same.
+    EachNameIsAFile => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "it's one file"];
+    /// A new name goes into the file that gets it, and not into the folder that was asked for.
+    AFileIsItsOwnFolder => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "NoFolder"];
+    /// A change of attributes is made from a look in a hold of its own. What somebody else has changed meanwhile is lost.
+    AChangeIsMadeFromAnEarlierLook => ["carrick-ladder shelf::two_who_change_other_parts_lose_nothing" says "both are there"];
     // From here on they are in the sketch of a tree in memory: `tests/model/names.rs`.
     /// A rename takes the name out of one folder in one hold, and puts it into the other in the next. Somebody who looks into both finds it nowhere.
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];

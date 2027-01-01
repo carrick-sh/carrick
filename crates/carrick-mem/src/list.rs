@@ -10,7 +10,7 @@ use crate::{
     space::Settled,
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages, Rights, VaRange};
-use carrick_wire::{check, laid_out, must, wrong};
+use carrick_wire::{Racy, check, laid_out, must, wrong};
 use core::{
     hint,
     marker::PhantomData,
@@ -309,6 +309,11 @@ impl<S: Sys> PageSlot<S> {
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
         self.word().frame()
+    }
+    /// All that is in its page. Whoever else has the page may write there at the same moment.
+    pub(crate) fn bytes(&self) -> Option<Racy<'_>> {
+        // SAFETY: the slot keeps the frame, and nobody makes a reference to what is in it.
+        (self.counted()).map(|frame| unsafe { Racy::new(S::A::window(frame), PAGE) })
     }
     /// Its frame of RAM, which is counted.
     pub(crate) fn counted(&self) -> Option<Frame> {
