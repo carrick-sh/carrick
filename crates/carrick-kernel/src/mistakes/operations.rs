@@ -44,6 +44,8 @@ carrick_wire::mistakes! {
     ARowOutlivesItsSide => [
         "carrick-kernel model::operations::many::two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
         "carrick-kernel model::operations::ships::two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
+        "carrick-kernel model::operations::many::a_call_behind_the_last_handle" says "a row stays, and its side has gone",
+        "carrick-kernel model::operations::ships::a_call_behind_the_last_handle" says "a row stays, and its side has gone",
         "carrick-ladder two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
         "carrick-ladder operations_come_and_go_2000_times" says "frames, pieces and stacks that are out"];
     /// Two operations are over at once. The hidden thread tells the first, and nobody asks for the second.
