@@ -9,8 +9,10 @@
 #![forbid(unsafe_code)]
 
 mod image;
+mod kept;
 #[cfg(carrick_planted)]
 pub mod later;
+mod layer;
 mod made;
 mod memory;
 #[cfg(carrick_planted)]
@@ -31,6 +33,7 @@ pub use carrick_wire::{
     WallTime,
     image::{BadImage, BadName, Name, OwnerBytes},
 };
+pub use layer::*;
 pub use made::*;
 pub use memory::*;
 pub use mounts::*;

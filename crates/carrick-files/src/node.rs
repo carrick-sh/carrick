@@ -271,6 +271,13 @@ impl<S: Sys> Node<S> {
             In::Tree(tree, which) => ask(&**tree, which),
         }
     }
+    /// For a tree that lies over this one, and asks it all the time.
+    pub(crate) fn its_tree(&self) -> (&dyn Tree<S>, Which) {
+        match &self.0 {
+            In::Image(image, nr) => (image, image::key(*nr)),
+            In::Tree(tree, which) => (&**tree, which.clone()),
+        }
+    }
     fn beside(&self, which: Which) -> Node<S> {
         Node(match &self.0 {
             In::Image(image, _) => In::Image(*image, image::nr(&which)),

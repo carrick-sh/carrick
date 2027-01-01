@@ -3,7 +3,7 @@
 //!
 //! Where two CPUs meet, the second one acts in the middle of the first one's call. So each meeting happens in every run.
 use super::{
-    Cx, Node, in_the_kernel,
+    Cx, Node, Through, in_the_kernel,
     memory::{NO_LIMIT, grows_for},
     shelf::{self, WHILE_READ},
 };
@@ -301,7 +301,16 @@ fn on_two(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>, CpuId) + Sync) {
             ram: 32 << 20,
             drain: own_errands,
         };
-        Fake::run(setup, |cpu, at, me| test(&mut Cx { at, me }, cpu));
+        Fake::run(setup, |cpu, at, me| {
+            test(
+                &mut Cx {
+                    at,
+                    me,
+                    through: Through::Nothing,
+                },
+                cpu,
+            )
+        });
     })
 }
 fn first_makes(cx: &mut Cx<'_, '_, '_>, cpu: CpuId, pages: usize) -> &'static Ends {
