@@ -28,11 +28,16 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_mapping_ends_with_its_file" => alone(cx, a_mapping_ends_with_its_file),
         "a_hole_needs_room" => alone(cx, a_hole_needs_room),
         "a_cut_takes_pages_from_programs" => alone(cx, a_cut_takes_pages_from_programs),
+        "a_cut_finds_a_file_behind_many_others" => alone(cx, a_cut_finds_a_file_behind_many_others),
+        "a_files_pages_count_while_they_are_there" => {
+            alone(cx, a_files_pages_count_while_they_are_there)
+        }
         "a_files_pages_move_and_fork" => alone(cx, a_files_pages_move_and_fork),
         "a_write_of_nothing_leaves_nothing" => alone(cx, a_write_of_nothing_leaves_nothing),
         "a_file_copies_from_itself" => alone(cx, a_file_copies_from_itself),
         "a_cut_beside_another_cpu" => a_cut_beside_another_cpu(cx),
         "a_touch_beside_a_cut" => a_touch_beside_a_cut(cx),
+        "a_touch_where_a_cut_has_been" => a_touch_where_a_cut_has_been(cx),
         "the_last_mapping_keeps_its_file" => the_last_mapping_keeps_its_file(cx),
         "a_memory_ends_after_the_cut" => a_memory_ends_after_the_cut(cx),
         _ => return false,
@@ -235,6 +240,65 @@ fn a_cut_takes_pages_from_programs(cx: &mut Cx) {
     assert_eq!(frames_out() - before, 0, "something stayed behind")
 }
 
+/// A program has so many mappings in front of the file's that a cut looks at them in several holds, and as many again in front of the file's second
+/// one. The cut finds both.
+fn a_cut_finds_a_file_behind_many_others(cx: &mut Cx) {
+    /// More than go in one hold.
+    const OTHERS: usize = 300;
+    const PLACES: [usize; 2] = [2 * OTHERS, 4 * OTHERS + 2];
+    let room = room(cx, None);
+    let file = file_of(cx, &room, 2);
+    let space = Active::own(cx);
+    for at in PLACES {
+        // A gap behind each, or they would be one mapping.
+        for n in 0..OTHERS {
+            let before = Some(place(at - 2 * (n + 1)));
+            map(cx, &space, before, 1, READ).expect("room");
+        }
+        show(cx, &space, range(place(at), 2), WRITE, file.clone());
+        for page in 0..2 {
+            write(cx, &space, place(at + page), 9).expect("it may be written");
+        }
+    }
+    cut(cx, &file, PAGE as u64);
+    for at in PLACES {
+        let found = [0, 1].map(|page| finds(cx, &space, place(at + page)));
+        assert_eq!(
+            found,
+            [Some(9), None],
+            "what a cut leaves behind many mappings"
+        )
+    }
+}
+
+/// A page of a file counts for a memory as long as it has an entry there. A cut takes it out of that number, and so does an unmap.
+fn a_files_pages_count_while_they_are_there(cx: &mut Cx) {
+    let room = room(cx, None);
+    let file = file_of(cx, &room, 10);
+    let space = Active::own(cx);
+    show(cx, &space, range(place(0), 10), WRITE, file.clone());
+    write(cx, &space, place(0), 1).expect("it may be written");
+    // The first page has brought the tables, and they stay until the last one goes.
+    let (holds, now) = (space.holds(), space.pages_now());
+    let has = |space: &Space| {
+        let more = [(space.holds(), holds), (space.pages_now(), now)];
+        more.map(|(now, then)| now.0 - then.0 + 1)
+    };
+    for page in 1..10 {
+        write(cx, &space, place(page), 1).expect("it may be written");
+    }
+    assert_eq!(has(&space), [10; 2], "how large the memory is");
+    cut(cx, &file, 4 * PAGE as u64);
+    assert_eq!(has(&space), [4; 2], "how large the memory is after a cut");
+    unmap(cx, &space, range(place(1), 2)).expect("nobody kills it");
+    assert_eq!(
+        has(&space),
+        [2; 2],
+        "how large the memory is after an unmap"
+    );
+    assert_eq!(room.taken(), Pages(4), "the file keeps them")
+}
+
 /// Its pages are at the new place after a move, in the middle of a block and as a whole one. A child finds them too. And rights that change are those of
 /// each page.
 fn a_files_pages_move_and_fork(cx: &mut Cx) {
@@ -292,7 +356,9 @@ fn a_write_of_nothing_leaves_nothing(cx: &mut Cx) {
         end.expect_err("there is no byte");
         cx.drain();
         let left = (file.len(&mut cx.at), room.taken(), frames_out() - before);
-        assert_eq!(left, (0, Pages(0), 0), "what it holds")
+        assert_eq!(left, (0, Pages(0), 0), "what it holds");
+        let takes = TreeRoom::<OneEach>::taken_of_all();
+        assert_eq!(takes, Pages(0), "the places that it takes")
     }
     // The same in a hole in front of the end, as on Linux. A page with bytes in it stays, and so does one that a program may have by now.
     file_tests::write(cx, &file, WriteAt::Place((3 * PAGE) as u64), &[7; 9])
@@ -409,6 +475,55 @@ fn a_touch_beside_a_cut(cx: &mut Cx) {
         }
         cx.meet();
         drop((oldest, made));
+        cx.drain();
+        cx.meet();
+        cx.round_done()
+    }
+}
+
+/// A cut has been at a memory, and is at another one. In the first one a program touches the page in front of the new end, which brings the pages
+/// beside it too. Those behind the end are still in the file by then, and go once the cut has been everywhere. So none of them may come.
+fn a_touch_where_a_cut_has_been(cx: &mut Cx) {
+    static CUT: Meeting = Meeting::new("a touch comes where a cut has been");
+    let rounds = cx.rounds();
+    let mut stays = (cx.cpu.0 == 0).then(|| CUT.stays(rounds));
+    let mut comes = (cx.cpu.0 == 1).then(|| CUT.comes(rounds));
+    for _ in 0..rounds {
+        let room = room(cx, None);
+        // The cut comes to the newest memory first. Nobody has touched anything there, so it flushes only the other one.
+        let made = (cx.cpu.0 == 0).then(|| {
+            let file = file_of(cx, &room, 3);
+            let [oldest, newest] = [(); 2].map(|()| {
+                let space = Active::own(cx).leave();
+                show(cx, &space, range(place(0), 3), WRITE, file.clone());
+                space
+            });
+            Active::with(cx, &oldest, |cx, space| {
+                for page in 0..3 {
+                    write(cx, space, place(page), 9).expect("it may be written");
+                }
+            });
+            (file, oldest, newest)
+        });
+        let newest = from_the_first(cx, made.as_ref().map(|(.., newest)| newest.clone()));
+        if let (Some(cuts), Some((file, ..))) = (&mut stays, &made) {
+            OneEach::during(Place::Counts(Count::Flush), &mut || cuts.stay(), || {
+                cut(cx, file, PAGE as u64)
+            })
+        } else if let Some(touches) = &mut comes {
+            touches.wait();
+            Active::with(cx, &newest, |cx, space| {
+                let found = [0, 1, 2].map(|page| finds(cx, space, place(page)));
+                assert_eq!(
+                    found,
+                    [Some(9), None, None],
+                    "behind the end where the cut has been"
+                )
+            });
+            touches.come()
+        }
+        cx.meet();
+        drop((newest, made));
         cx.drain();
         cx.meet();
         cx.round_done()

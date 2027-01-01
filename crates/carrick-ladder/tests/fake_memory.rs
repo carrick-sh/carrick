@@ -249,11 +249,14 @@ mod rows {
         a_mapping_ends_with_its_file: 10;
         a_hole_needs_room: 10;
         a_cut_takes_pages_from_programs: 2;
+        a_cut_finds_a_file_behind_many_others: 2;
+        a_files_pages_count_while_they_are_there: 5;
         a_files_pages_move_and_fork: 2;
         a_write_of_nothing_leaves_nothing: 5;
         a_file_copies_from_itself: 10;
         a_cut_beside_another_cpu: 20;
         a_touch_beside_a_cut: 20;
+        a_touch_where_a_cut_has_been: 20;
         the_last_mapping_keeps_its_file: 10;
         a_memory_ends_after_the_cut: 20;
         a_full_tree_says_how_much_is_in: 20;

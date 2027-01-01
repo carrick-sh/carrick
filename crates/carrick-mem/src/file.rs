@@ -451,7 +451,9 @@ impl<S: Sys> Has<S> {
         };
         let took = Places {
             pages: Pages(1),
-            lists: Pages(usize::from(list.is_some())),
+            lists: Pages(usize::from(
+                list.is_some() && !wrong!(AWriteOfNothingKeepsAPlace),
+            )),
         };
         self.fewer(took);
         Some((slot, list, took))
@@ -821,6 +823,12 @@ impl<S: Sys> Data<S> {
                 let slots = has.all.get(&block);
                 let slots = slots.and_then(|list| list.slots().get(place..));
                 let slots = slots.unwrap_or_default().iter().take(many);
+                // While a cut goes on there are pages behind the end. It may have been at this memory already, and then nobody would take them out.
+                let left = if wrong!(NeighboursComeFromBehindTheEnd) {
+                    usize::MAX
+                } else {
+                    left
+                };
                 let places = rest.iter_mut().take(left.saturating_sub(done));
                 for (frame, slot) in places.zip(slots) {
                     S::step();

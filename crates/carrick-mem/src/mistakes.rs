@@ -16,12 +16,20 @@ carrick_wire::mistakes! {
     ACutVisitsNobody => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
     /// A program has a file mapped twice, close together, and a cut finds only the first place.
     ACutSeesOneMappingInABlock => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
+    /// A cut looks at so many mappings of a program as go in one hold, and never at the others.
+    ACutLooksOnce => ["carrick-ladder rows::a_cut_finds_a_file_behind_many_others" says "what a cut leaves behind many mappings"];
+    /// The entries of a file's pages go, and the memory still counts as if it had them.
+    AFilesPagesCountForever => ["carrick-ladder rows::a_files_pages_count_while_they_are_there" says "how large the memory is"];
     /// The entries of a file's pages go, and a CPU still uses them.
     ACutDoesntFlush => ["carrick-ladder rows::a_cut_beside_another_cpu" says "a page that the file had before"];
     /// A touch gets a page of a file, wherever the file ends.
     ATouchDoesntAskForTheEnd => ["carrick-ladder rows::a_mapping_ends_with_its_file" says "behind the end"];
     /// A write finds no byte to take, and the page that it brought stays behind the end.
     AWriteOfNothingLeavesAPage => ["carrick-ladder rows::a_write_of_nothing_leaves_nothing" says "what it holds"];
+    /// The list that came with that page goes too, and the file still takes a place for it.
+    AWriteOfNothingKeepsAPlace => ["carrick-ladder rows::a_write_of_nothing_leaves_nothing" says "the places that it takes"];
+    /// A touch brings the pages beside it too, wherever the file ends.
+    NeighboursComeFromBehindTheEnd => ["carrick-ladder rows::a_touch_where_a_cut_has_been" says "behind the end where the cut has been"];
     /// The last mapping of a file goes, and with it the file, before every CPU has flushed.
     AFileGoesBeforeTheFlush => ["carrick-ladder rows::the_last_mapping_keeps_its_file" says "something of it has come back"];
     /// A program runs bytes of a file that its CPU has never seen as instructions.

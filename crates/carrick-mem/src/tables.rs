@@ -479,7 +479,9 @@ impl<S: Sys> Tables<S> {
         self.tells(counts);
         counts.has_fewer(gone);
         turn.names.fewer_files(files_gone);
-        counts.has_fewer_of_files(files_gone)
+        if !wrong!(AFilesPagesCountForever) {
+            counts.has_fewer_of_files(files_gone)
+        }
     }
 }
 /// The page isn't there, or it's another one, or more than the right to write would change: [`adds_write`](Tables::adds_write).

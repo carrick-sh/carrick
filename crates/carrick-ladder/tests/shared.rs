@@ -333,6 +333,14 @@ fn a_cut_takes_pages_from_programs() {
     passes("a_cut_takes_pages_from_programs", 10);
 }
 #[test]
+fn a_cut_finds_a_file_behind_many_others() {
+    passes("a_cut_finds_a_file_behind_many_others", 20);
+}
+#[test]
+fn a_files_pages_count_while_they_are_there() {
+    passes("a_files_pages_count_while_they_are_there", 200);
+}
+#[test]
 fn a_files_pages_move_and_fork() {
     passes("a_files_pages_move_and_fork", 10);
 }
@@ -351,6 +359,10 @@ fn a_cut_beside_another_cpu() {
 #[test]
 fn a_touch_beside_a_cut() {
     passes("a_touch_beside_a_cut", 200);
+}
+#[test]
+fn a_touch_where_a_cut_has_been() {
+    passes("a_touch_where_a_cut_has_been", 200);
 }
 #[test]
 fn the_last_mapping_keeps_its_file() {

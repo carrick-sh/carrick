@@ -823,7 +823,7 @@ impl<S: Sys> Layout<S> {
         let start = self.at(from).map_or(from, |(start, _)| start);
         for (looked, (start, mapping)) in self.each_from(start).enumerate() {
             if looked == IN_ONE_LOOK {
-                return (None, Some(start));
+                return (None, Some(start).filter(|_| !wrong!(ACutLooksOnce)));
             }
             S::step();
             let its = mapping.what.file().filter(|(its, _)| ptr::eq(*its, file));
