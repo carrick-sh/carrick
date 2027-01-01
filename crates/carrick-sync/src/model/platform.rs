@@ -2,7 +2,7 @@
 //! its CPU is idle.
 //!
 //! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
-use super::{a_pause_wants_a_step, lock_comes_first, queues, sync::*};
+use super::{a_pause_does_nothing, a_pause_wants_a_step, lock_comes_first, queues, sync::*};
 use carrick_wire::{CpuId, Stumble};
 use loom::{
     cell::UnsafeCell,
@@ -361,7 +361,7 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
 fn lets_others_go() {
     if a_pause_wants_a_step() {
         yield_now()
-    } else {
+    } else if !a_pause_does_nothing() {
         give_way()
     }
 }

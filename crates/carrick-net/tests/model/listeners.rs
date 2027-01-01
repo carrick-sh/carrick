@@ -216,6 +216,12 @@ impl<S: Sys> Face<S> {
             };
             if may || wrong!(ASocketBeginsTwice) {
                 before = Ok(*it);
+                // The end of its last try may have come just before this one begins.
+                let is_as_new = it.comes == Direction::Open && !it.has_gone;
+                assert!(
+                    is_as_new || phase != Phase::Connecting || !may,
+                    "an old end speaks at the face of the next connect"
+                );
                 it.phase = phase
             }
         });

@@ -208,3 +208,7 @@ fn lock_comes_first() -> bool {
 fn a_pause_wants_a_step() -> bool {
     false
 }
+/// The same.
+fn a_pause_does_nothing() -> bool {
+    false
+}
