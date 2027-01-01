@@ -823,7 +823,8 @@ fn two_names_of_a_file_are_two_entries() {
             Err(Refused)
         };
         let end = one.link(cx.at, by, two(), until, refuses);
-        assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
+        let refused = matches!(end, Err(ChangeEnd::Refused(Refused)));
+        assert!(refused, "the look comes, and says no: {end:?}");
         assert_eq!(links(cx.at), 1);
         one.link(cx.at, by, two(), until, &mut may_move)
             .expect("the name is free");
