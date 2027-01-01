@@ -305,6 +305,7 @@ fn two_wait_at_one_face<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let ([way], [stands]) = come::<SHIPS, 1>(here);
+        let before = looks(&way).came;
         for _ in 0..2 {
             here.watches(&way, |it| it.comes == Direction::Broken)
         }
@@ -312,6 +313,8 @@ fn two_wait_at_one_face<const SHIPS: bool>() {
         join_all::<SHIPS>();
         here.is_free(this());
         assert_eq!(fate(&way), Fate::Breaks);
+        let is_news = looks(&way).came > before;
+        assert!(is_news, "a break is no news for whoever reads");
         goes_back::<SHIPS>((way, stands))
     })
 }

@@ -113,8 +113,8 @@ carrick_wire::mistakes! {
     /// An accept says what it has left in the queue, and not that somebody came meanwhile. The word of that one is late, and dropped. So whoever waits for
     /// news never hears of it.
     AnAcceptDoesntSayWhoCame => [
-        "carrick-net a_queue_and_a_door::many::two_tell_of_one_queue" says "a client came, and that was no news",
-        "carrick-net a_queue_and_a_door::ships::two_tell_of_one_queue" says "a client came, and that was no news"];
+        "carrick-net a_queue_and_a_door::many::two_tell_of_one_queue" says "a listener's face says something else than its queue",
+        "carrick-net a_queue_and_a_door::ships::two_tell_of_one_queue" says "a listener's face says something else than its queue"];
     /// An accept has found nobody, and waits for whoever comes after its next look at the face. One came in between.
     AnAcceptWaitsFromNowOn => [
         "carrick-net a_queue_and_a_door::many::an_accept_sleeps" says "a thread sleeps for ever",
@@ -166,8 +166,8 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_begins_again::ships::a_listener_after_a_refused_connect" says "a thread sleeps for ever"];
     /// A server stops listening. Whoever was in its queue is never told.
     AStopForgetsItsQueue => [
-        "carrick-net a_listener_begins_again::many::a_client_beside_a_stop_and_a_listen" says "what those hear who came before the stop",
-        "carrick-net a_listener_begins_again::ships::a_client_beside_a_stop_and_a_listen" says "what those hear who came before the stop"];
+        "carrick-net a_listener_begins_again::many::a_client_beside_a_stop_and_a_listen" says "it has stopped, and nobody is told",
+        "carrick-net a_listener_begins_again::ships::a_client_beside_a_stop_and_a_listen" says "it has stopped, and nobody is told"];
     /// A server stops as a client is in its queue. The client hears of the end, and the socket says for ever that somebody is there.
     AStoppedOneStillHasClients => [
         "carrick-net a_listener_begins_again::many::a_client_beside_a_stop_and_a_listen" says "it has stopped, and says that somebody is there",
@@ -199,8 +199,8 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_goes::ships::a_watcher_at_the_door" says "a refusal is no news for whoever sends"];
     /// A listener ends. A client in its queue that waits with `epoll` never hears of the break.
     ABreakIsNoNews => [
-        "carrick-net a_listener_goes::many::two_wait_at_one_face" says "a thread sleeps for ever",
-        "carrick-net a_listener_goes::ships::two_wait_at_one_face" says "a thread sleeps for ever"];
+        "carrick-net a_listener_goes::many::two_wait_at_one_face" says "a break is no news for whoever reads",
+        "carrick-net a_listener_goes::ships::two_wait_at_one_face" says "a break is no news for whoever reads"];
     /// A longer queue lets somebody in, and whoever waits for clients with `epoll` doesn't hear of it.
     ALongerQueueIsNoNews => [
         "carrick-net a_queue_and_a_door::many::a_longer_queue" says "a listener's face says something else than its queue",

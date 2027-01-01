@@ -28,7 +28,11 @@ carrick_kernel::scenarios! {
 fn stops<const SHIPS: bool>(server: &Server<SHIPS>) -> super::server::Claim<SHIPS> {
     let claim = server.stops().expect("nobody else has ended it");
     let shows = looks(&server.face);
-    assert_eq!(shows.phase, Phase::Stopped);
+    assert_eq!(
+        shows.phase,
+        Phase::Stopped,
+        "it has stopped, and nobody is told"
+    );
     assert_eq!(
         shows.bytes,
         There::Nothing,
