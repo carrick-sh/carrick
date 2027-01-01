@@ -101,6 +101,10 @@ Slice 5's `itimer` program (from `old`) lives in `../std-slice5-itimer.x86_64.ta
 
 - **No wall-clock timeout in the spin loop:** `itimer` spins until the expected signals arrive instead of giving up after 10 s, so a lost signal hangs rather than failing on a slow machine, and checks every syscall return value with `must`.
 
+Slice 6's `dentrycache` program (from `old`) lives in `../std-slice6-dentrycache.x86_64.tar.xz` and `../std-slice6-dentrycache.aarch64.tar.xz`. What we changed:
+
+- **`dentrycache` targets `/etc` (with `passwd` as the lower image file) and `/var` (for a surviving lower `DT_DIR`)** instead of `/usr/lib` and `os-release`, matching `Image::Small`'s layout, runs with `Container::WithARootToWrite`, calls `SYS_utimensat` directly (so musl's `futimens` does not mask an `ENOSYS` by falling back to `utimes` on x86-64), and checks its cleanup calls.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
