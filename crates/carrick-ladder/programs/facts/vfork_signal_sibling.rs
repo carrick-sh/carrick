@@ -1,7 +1,13 @@
 use crate::facts::*;
 
+const LAST_WAIT: Miss = Miss {
+    name: "futex",
+    call: both(202, 98),
+    why: "futex: the other thread may have ended before anybody waits for that",
+};
 /// The thread may have run the handler before anybody looks into `/proc`. Then nobody asks what came of the look.
 const NOBODY_LOOKS: &[Miss] = &[
+    LAST_WAIT,
     Miss {
         name: "openat",
         call: both(257, 56),
@@ -19,6 +25,7 @@ const SIBLING: Facts = Facts {
         &[exits(0), exits(1)],
         "it stops with 1 if `clone` or a look into `/proc` has no memory",
     ),
+    may_miss: &[LAST_WAIT],
     ..Facts::of(Case::plain("vfork_signal_sibling"))
 };
 
