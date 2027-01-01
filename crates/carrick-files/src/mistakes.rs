@@ -57,6 +57,8 @@ carrick_wire::mistakes! {
     // From here on they are in the names of a tree in memory: `names.rs`.
     /// A rename takes the name out of one folder in one hold, and puts it into the other in the next. Somebody who looks into both finds it nowhere.
     ARenameIsTwoHolds => ["carrick-files trees::many::a_move_beside_whoever_looks" says "it is in neither folder"];
+    /// Somebody asks what an open file is called by now, and only a folder ever knows that.
+    OnlyAFolderKnowsItsName => ["carrick-ladder memory::an_open_file_knows_its_name" says "a file knows what it's called"];
     /// Two folders move into each other at once. Neither is below the top any more.
     FoldersMoveWithoutATurn => ["carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself"];
     /// Whoever moves a folder is killed as they wait for the turn. They move it all the same, without the turn and without a climb.

@@ -227,6 +227,63 @@ fn what_is_new_has_its_rights() {
         stop(host)
     })
 }
+/// mknod(2) makes whatever has a name but folders and links. A pipe and a file have no device, whatever number comes with them.
+#[test]
+fn mknod_makes_each_kind() {
+    alone("names::tests::mknod_makes_each_kind", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let names = ["pipe", "null", "disk", "file", "socket", "nothing"];
+        let paths = names.map(|path| texts.at(path));
+        let [slash, mount] = ["slash/", "/folder"].map(|path| texts.at(path));
+        let modes = [0o017_777, 0o020_666, 0o060_600, 0o100_644, 0o140_755, 0o004];
+        const NULL: u32 = 0x103;
+        let makes = |path, mode| call(SYS_MKNOD, [path, mode, NULL]);
+        let [there, never, unknown, missing] =
+            [Errno::EEXIST, Errno::EPERM, Errno::EINVAL, Errno::ENOENT].map(no);
+        let opens = |path| call(SYS_OPEN, [path, 0, 0]);
+        let mut rows = std::vec![("umask", call(SYS_UMASK, [0o27]), 0o22)];
+        rows.extend(
+            (names.into_iter().zip(paths).zip(modes))
+                .map(|((name, path), mode)| (name, makes(path, mode), 0)),
+        );
+        rows.extend([
+            ("one that is there", makes(paths[0], 0o010_644), there),
+            ("a folder", makes(slash, 0o040_755), never),
+            ("a link", makes(slash, 0o120_777), unknown),
+            ("a kind that there isn't", makes(slash, 0o030_777), unknown),
+            ("a slash behind its name", makes(slash, 0o010_644), missing),
+            ("where something is mounted", makes(mount, 0o010_644), there),
+            ("a device opens", opens(paths[1]), no(Errno::EACCES)),
+            ("a socket opens", opens(paths[4]), no(Errno::ENXIO)),
+            ("a file opens", opens(paths[3]), 3),
+        ]);
+        rows.extend(paths.into_iter().flat_map(|path| {
+            let [asks, says] = says(SYS_STAT, path, STAT);
+            [("stat", asks, 0), ("its words", says, STAT as i64)]
+        }));
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        let is: Vec<_> = said
+            .chunks(STAT)
+            .map(|stat| {
+                let its = crate::mounting::tests::its(stat);
+                // `st_rdev` in `struct stat`.
+                let words: [u64; STAT / 8] = Cursor::new(stat).take().expect("all of it");
+                (its.mode, words[5])
+            })
+            .collect();
+        let want = [
+            (0o017_750, 0),
+            (0o020_640, NULL.into()),
+            (0o060_600, NULL.into()),
+            (0o100_640, 0),
+            (0o140_750, 0),
+            (0o100_000, 0),
+        ];
+        assert_eq!(is, want, "the kind with its rights, and the device");
+        stop(host)
+    })
+}
 fn owner_of(stat: &[u8]) -> (u64, u64, u64) {
     let its = crate::mounting::tests::its(stat);
     (its.mode, its.user, its.group)
