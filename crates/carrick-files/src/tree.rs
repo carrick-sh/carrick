@@ -11,7 +11,9 @@ use crate::{
     Asker, Asks, Attr, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name, OwnerBytes,
     ReadEnd, TreeSize, WallTime,
 };
-use carrick_mem::{AccessError, Array, Bytes, MemObject, Ref, Sys, TakeError, Transfer, UserRange};
+use carrick_mem::{
+    AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
+};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
 };
@@ -20,7 +22,7 @@ use core::{any::Any, ops::ControlFlow};
 
 /// What a tree has of one file for as long as somebody uses it, also when its last name has gone. A tree in memory has its record of the file
 /// here. An image has nothing: all of it stays.
-pub trait Held: Any + Send + Sync {}
+pub trait Held: Itself + Send + Sync {}
 
 /// One file, folder, link or device of a tree. What it means, only that tree knows.
 #[derive(Clone)]

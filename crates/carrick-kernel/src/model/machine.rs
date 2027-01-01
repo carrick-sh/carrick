@@ -250,6 +250,7 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             restrict_me: |_, _| unreachable!("nobody is moved here"),
             leaves: |_, _, _| unreachable!("nobody is moved here"),
             usage: |_, _| all_that_is_used(),
+            usage_in_a_hold: |_, _| all_that_is_used(),
             usage_of: |_, _| unreachable!("nobody here asks for the time"),
             last_usage: |_, _| unreachable!("nobody here asks for the time"),
             // No CPU looks by itself here: `has_worked`.

@@ -1,10 +1,16 @@
 #!/bin/sh
 # Stand-in for `cargo` used by `tests/before_push.rs`.
 set -eu
-echo "cargo $*" >> "$ROOM/calls"
+case " ${RUSTFLAGS-} " in
+*" carrick_planted "*) echo "cargo [planted] $*" >> "$ROOM/calls" ;;
+*) echo "cargo $*" >> "$ROOM/calls" ;;
+esac
 case "${1-}" in
 fmt)
     [ "${FAKE_FMT_FAIL-}" != "1" ]
+    ;;
+clippy)
+    [ "${FAKE_CLIPPY_FAIL-}" != "1" ]
     ;;
 test)
     [ "${FAKE_LIST_FAIL-}" != "1" ]

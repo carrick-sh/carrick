@@ -758,7 +758,7 @@ fn what_comes_as_a_poller_falls_asleep() {
                     let heard = watch.as_ref().got().expect("it has won");
                     let of_the_end = wanted == PollEvents::NONE;
                     assert!(
-                        !of_the_end || heard.others_gone,
+                        !of_the_end || heard.others == Others::Gone,
                         "it woke too early: {name}"
                     );
                     Ok::<_, Ended>(its.found(program.at))

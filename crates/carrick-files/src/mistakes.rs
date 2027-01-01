@@ -124,6 +124,24 @@ carrick_wire::mistakes! {
     AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
+    /// A link in a tree in memory says that it's empty.
+    ANewLinkHasNoSize => ["carrick-ladder memory::a_link_leads_somewhere" says "a link's size"];
+    /// A link may lead to nothing at all, and its way may be longer than any program can read.
+    ALinkLeadsAnywhere => ["carrick-ladder memory::a_link_leads_somewhere" says "no link leads there"];
+    /// A file gets one more name, and says that it has as many as before. Its first name that goes takes it away.
+    ASecondNameIsNoLink => ["carrick-ladder memory::a_file_has_more_than_one_name" says "how many names it has"];
+    /// Somebody still has a file whose last name has gone, and gives it a new one.
+    WhatHasGoneGetsAName => [
+        "carrick-ladder memory::a_file_has_more_than_one_name" says "a file without a name gets one",
+        "carrick-files trees::many::one_more_name_beside_a_remove" says "a file without a name gets one"];
+    /// A file has a great many names, and nobody pays for what they take.
+    ASecondNameCountsNothing => [
+        "carrick-ladder memory::a_file_has_more_than_one_name" says "what more names take",
+        "carrick-ladder memory::each_name_is_one_of_its_files" says "a full tree takes one more name"];
+    /// A file whose last name has gone is still there for whoever has it open, and its tree counts it no more. So nobody ever finds the tree full.
+    WhatHasNoNameIsNoFile => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "somebody has it open"];
+    /// Nobody pays for where a link leads, and that may be as much as a page.
+    AWayCountsNothing => ["carrick-ladder memory::a_link_leads_somewhere" says "whose memory a link's way is"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
     /// `statfs` says that a whole limit is free, also if the machine hasn't as much.
