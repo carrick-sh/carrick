@@ -114,26 +114,46 @@ impl<S: Sys> Ways<S> {
         at: &mut At<'_, H>,
         client: &OneLife<S>,
         room: Pages,
-        [first, second]: [By<'_, S>; 2],
+        by: [By<'_, S>; 2],
     ) -> Result<Ref<Way<S>>, TakeError> {
+        let parts = self.parts(at, client, room, by)?;
+        Ref::made(at, &self.ways, move || parts.way(), |_| {})
+    }
+    #[inline(never)]
+    fn parts<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        client: &OneLife<S>,
+        room: Pages,
+        [first, second]: [By<'_, S>; 2],
+    ) -> Result<Parts<S>, TakeError> {
         let list = |at: &mut At<'_, H>, by: &By<'_, S>| {
             ItsList::new(at, room, Pieces::Any, by.bytes.clone())
         };
-        let lists = [list(at, &first)?, list(at, &second)?];
-        let faces = Each(client.clone(), self.faces.connected(at)?);
-        let shares = [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF));
-        let way = move || {
-            let [first, second] = lists;
-            Way {
-                halves: Each(first.half(), second.half()),
-                faces,
-                _shares: shares,
-            }
-        };
-        Ref::made(at, &self.ways, way, |_| {})
+        Ok(Parts {
+            lists: [list(at, &first)?, list(at, &second)?],
+            faces: Each(client.clone(), self.faces.connected(at)?),
+            shares: [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF)),
+        })
     }
 }
 
+/// All of a new [`Way`] that memory may be missing for. It's small.
+struct Parts<S: Sys> {
+    lists: [ItsList<S>; 2],
+    faces: Each<OneLife<S>>,
+    shares: [Share<S>; 2],
+}
+impl<S: Sys> Parts<S> {
+    fn way(self) -> Way<S> {
+        let [first, second] = self.lists;
+        Way {
+            halves: Each(first.half(), second.half()),
+            faces: self.faces,
+            _shares: self.shares,
+        }
+    }
+}
 /// It's there as long as one of its ends is.
 struct Way<S: Sys> {
     /// What each end sends.
