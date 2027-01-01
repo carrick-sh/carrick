@@ -21,7 +21,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Resource, Sees, Session, Signal, Status,
     ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Map, NoMemory, OneThread, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, AlsoInRounds, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, InRounds, Killed, Law,
     Level, Locked, ObjectL, Owed, Round, State, Ticks, Timed, Timer, Top, Until, Watch,
@@ -264,6 +264,8 @@ enum Person<S: Sys> {
         robust_list: Word,
         /// Its [group's number](Number::stood) counts it too.
         stood: Stood,
+        /// Its place in the container. The kernel's process has that until its last thread is out, and then it waits here until the process leaves.
+        place: Option<OneThread<S>>,
     },
     /// It has ended, and nobody has waited for it. Its parent can still move it to another group, and everybody can still ask
     /// [about](About) it.
@@ -280,6 +282,8 @@ enum Person<S: Sys> {
         worked: Used,
         /// Its first thread could run there: sched_getaffinity(2).
         ran_on: Option<CpuSet>,
+        /// It still counts for the container's limit on threads and processes *(record: `task_limit`)*.
+        _place: Option<OneThread<S>>,
         #[cfg(carrick_planted)]
         robust_list: Word,
     },
@@ -589,6 +593,7 @@ impl<S: Sys> Known<S> {
             main: Nth::FIRST,
             robust_list,
             stood: Stood::No,
+            place: None,
         };
         self.one_more(belongs);
         belongs
@@ -849,41 +854,48 @@ impl<S: Sys> Known<S> {
         at: &mut At<'_, FamilyL>,
         how: Status,
     ) -> (Person<S>, Option<Pid>, Orphans, Option<Sender>, Over) {
-        let (parent, belongs, about, (the_rest, over, worked), ran_on, (name, masks), _kept_list) =
-            match person {
-                Person::Lives {
-                    parent,
-                    belongs,
-                    member,
-                    main,
-                    robust_list,
-                    ..
-                } => {
-                    // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
-                    let the_rest = (member.children).with(at, |all, _| {
-                        let over = all.at_its_own_end(how);
-                        let worked = if wrong!(AClockHasTheChildrenToo) {
-                            over.spent.usage.time
-                        } else {
-                            all.its.usage.time
-                        };
-                        (all.news_of_the_first(), over, worked)
-                    });
-                    (
-                        *parent,
-                        *belongs,
-                        member.about.clone(),
-                        the_rest,
-                        member.signals.the_first_ran_on(at),
-                        member.signals.first_status(at, *main),
-                        *robust_list,
-                    )
-                }
-                Person::Comes
-                | Person::Thread { .. }
-                | Person::Left { .. }
-                | Person::OnlyAName(_) => stop("a process leaves that isn't there"),
-            };
+        let (
+            parent,
+            belongs,
+            about,
+            (the_rest, over, worked),
+            ran_on,
+            (name, masks),
+            (_kept_list, place),
+        ) = match person {
+            Person::Lives {
+                parent,
+                belongs,
+                member,
+                main,
+                robust_list,
+                place,
+                ..
+            } => {
+                // Whoever is still here has ended, and nobody will wait for it: see `leaves_the_rest`.
+                let the_rest = (member.children).with(at, |all, _| {
+                    let over = all.at_its_own_end(how);
+                    let worked = if wrong!(AClockHasTheChildrenToo) {
+                        over.spent.usage.time
+                    } else {
+                        all.its.usage.time
+                    };
+                    (all.news_of_the_first(), over, worked)
+                });
+                (
+                    *parent,
+                    *belongs,
+                    member.about.clone(),
+                    the_rest,
+                    member.signals.the_first_ran_on(at),
+                    member.signals.first_status(at, *main),
+                    (*robust_list, place.take()),
+                )
+            }
+            Person::Comes | Person::Thread { .. } | Person::Left { .. } | Person::OnlyAName(_) => {
+                stop("a process leaves that isn't there")
+            }
+        };
         if !wrong!(NobodySeesAnEnd) {
             about.end.comes_to(at, Stage::ENDED)
         }
@@ -896,6 +908,7 @@ impl<S: Sys> Known<S> {
             masks,
             worked,
             ran_on,
+            _place: place,
             #[cfg(carrick_planted)]
             robust_list: if wrong!(TheDeadKeepTheirList) {
                 _kept_list
@@ -1183,8 +1196,20 @@ impl<S: Sys> Known<S> {
     /// Whoever ends while another one is still [`Leaving`] does the next step for that one, and the next, until it's its own turn. So whoever
     /// has seen a part of an end can't end before the whole of it, and nor can anybody whom it tells or kills. On real Linux too an end is
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
-    fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
+    fn leaves(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        who: &Member<S>,
+        (how, its_place): (Status, &mut Option<OneThread<S>>),
+    ) -> AHold<S> {
         let mut hold = AHold::BEGINS;
+        if its_place.is_some()
+            && self.knows(who)
+            && let Some(number) = self.people.get_mut(&who.pid)
+            && let Person::Lives { place, .. } = &mut number.person
+        {
+            *place = its_place.take()
+        }
         let process = match self.knows(who).then(|| self.found_one(who.pid)).flatten() {
             Some(Found::Lives { process, .. }) => process,
             Some(Found::Over) | None => None,
@@ -2936,13 +2961,20 @@ impl<S: Sys> Member<S> {
     ///
     /// This is one hold of the family's lock, which moves only so many children. Returns whether it has left. If not, the caller
     /// has to [pause](carrick_kernel::LastOut::pauses) before the next one.
+    ///
+    /// The first hold takes its place in the container. That goes back once somebody has waited for it, or once nobody ever will.
     #[must_use = "until this says so, it hasn't left"]
-    pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) -> bool {
+    pub(crate) fn leaves(
+        &self,
+        at: &mut At<'_, Drain>,
+        how: Status,
+        place: &mut Option<OneThread<S>>,
+    ) -> bool {
         let known = &self.family.known;
         if wrong!(AnEndIsSeenTooEarly) {
             known.with(at, |_, at| self.about.end.comes_to(at, Stage::ENDED))
         }
-        let mut hold = known.with(at, |known, at| known.leaves(at, self, how));
+        let mut hold = known.with(at, |known, at| known.leaves(at, self, (how, place)));
         hold.finish(at, signal::goes_on_at_once);
         hold.is_done
     }
