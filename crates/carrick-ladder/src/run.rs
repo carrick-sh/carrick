@@ -1,7 +1,7 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
-    directly::its_mounts,
-    facts::Mounted,
+    directly::{its_limit, its_mounts},
+    facts::{Mounted, Tasks},
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
     packed::{tree, with_the_lines},
     programs::{
@@ -381,6 +381,7 @@ fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     let env: Vec<_> = case.env.iter().map(|one| text(one)).collect();
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
+        most_threads: its_limit(case).and_then(Tasks::most),
         ..with_trees(
             its_mounts(case),
             Features::default(),
@@ -503,7 +504,7 @@ mod tests {
             "no list can name both"
         );
         let its = case_of(&Witness {
-            test: "carrick-ladder cases_that_run_already_s_z",
+            test: "carrick-ladder cases_that_run_already_t_z",
             says: line,
             only_on: None,
         });

@@ -14,8 +14,10 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AtItsParentsEnd, ExitCode, Pid, SigAction, Signal, SignalSet, Status, Tid, Whom,
 };
+use carrick_mem::{MostThreads, OneThread, Ref, Tally};
 use std::{
     cell::{Cell, RefCell},
+    num::NonZeroU32,
     rc::Rc,
 };
 
@@ -178,6 +180,21 @@ fn a_name_beside_a_fork_elsewhere<const SHIPS: bool>() {
         leaves(cx, its)
     })
 }
+/// What counts for a container with two threads that may have no third one.
+fn container_of_two<const SHIPS: bool>() -> Ref<Tally<Loom<SHIPS>>> {
+    Tally::new(&mut top()).expect("there is memory")
+}
+fn one_more<const SHIPS: bool>(of: &Ref<Tally<Loom<SHIPS>>>) -> Option<OneThread<Loom<SHIPS>>> {
+    Tally::one_more_thread(of, NonZeroU32::new(2).map(MostThreads::of))
+}
+/// Whoever finds a thread's number gone may have a new thread at once.
+fn has_room_once_it_has_gone<const SHIPS: bool>(is_there: bool, full: &Ref<Tally<Loom<SHIPS>>>) {
+    let new = (!is_there).then(|| one_more(full));
+    assert!(
+        new.is_none_or(|place| place.is_some()),
+        "its number has gone, and its place is taken"
+    )
+}
 /// Two threads leave at the same moment, and each has a child. So the later one may hear "not yet", and has to sort the other one's child first. A
 /// third CPU asks for the later one's number, twice, and both ways in one hold: whether it names somebody, and whether that thread is there. Both say
 /// the same, and nobody who has gone comes back.
@@ -189,13 +206,18 @@ fn a_number_goes_with_its_thread<const SHIPS: bool>() {
             its.forks_as(cx, other.nth(), leaves);
         }
         let asked = others[0].tid();
+        let full = container_of_two::<SHIPS>();
         for other in others {
-            let goes = member.clone();
-            beside::<SHIPS>(move || goes.thread_goes_alone(&mut top().lend(), &other))
+            let (goes, place) = (member.clone(), one_more(&full));
+            beside::<SHIPS>(move || {
+                assert!(place.is_some(), "there is room for two");
+                goes.thread_goes_with_its_place(&mut top().lend(), &other, place)
+            })
         }
         let found = [(); 2].map(|()| {
             let [number, thread] = member.finds_it_both_ways(&mut cx.at, asked);
             assert_eq!(number, thread, "there is a number, and nobody has it");
+            has_room_once_it_has_gone(number, &full);
             number
         });
         assert_ne!(found, [false, true], "it has gone, and is there again");
@@ -234,13 +256,18 @@ fn a_number_goes_after_the_signals<const SHIPS: bool>() {
             child.hears_of_its_parent(&mut cx.at, Nth::FIRST, AtItsParentsEnd(Some(NEW)))
         }
         let asked = others[0].tid();
+        let full = container_of_two::<SHIPS>();
         for other in others {
-            let goes = member.clone();
-            beside::<SHIPS>(move || goes.thread_goes_alone(&mut top().lend(), &other))
+            let (goes, place) = (member.clone(), one_more(&full));
+            beside::<SHIPS>(move || {
+                assert!(place.is_some(), "there is room for two");
+                goes.thread_goes_with_its_place(&mut top().lend(), &other, place)
+            })
         }
         for _ in 0..2 {
             let [number, thread] = member.finds_it_both_ways(&mut cx.at, asked);
             assert_eq!(number, thread, "there is a number, and nobody has it");
+            has_room_once_it_has_gone(number, &full);
             let has_it = (children[0].signals.waiting(&mut cx.at, Nth::FIRST)).has(NEW);
             assert!(
                 number || has_it,
