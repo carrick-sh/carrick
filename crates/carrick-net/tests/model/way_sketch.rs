@@ -21,7 +21,7 @@
 //! In between, a writer at the other end may still put bytes in. It shows them in a hold of the first face too, and finds there that nobody is here. So
 //! nobody will ever read them, and it says "broken" at its own face. Of the two, whoever comes second to that face sees what the first one left.
 //!
-//! On Windows the close also [sends the calls away](Does::Close). They leave as if there were nothing for them, and the last of them ends the
+//! On Windows the close of the last handle also [sends the calls away](Does::Close). They leave as if there were nothing for them, and the last of them ends the
 //! connection by the same two steps. So there is only one way out, and no call has to know whether others are in there.
 use std::collections::HashSet;
 
@@ -51,6 +51,12 @@ enum Shape {
     TheEndHidesTheBytes,
     /// A later break takes the place of an end.
     ABreakAfterTheEndCounts,
+    /// Whoever says that it breaks off has to be the last one, or nobody hears of it.
+    ABreakOffIsItsOwn,
+    /// An end is shown at the other face first. That one may close and break this direction before its own end has ended it.
+    TheOtherEndHearsFirst,
+    /// A writer that finds its reader gone says so only of what it sends. Until the closer comes to its second hold, a read there still hears "nothing yet".
+    AWriterBreaksOnlyItsOwn,
 }
 /// What an end has heard of a direction. The first thing stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -78,6 +84,8 @@ struct Face {
     ends_waits: bool,
     /// Nobody is at this end any more.
     has_gone: bool,
+    /// Its end is a break, whoever is the last one.
+    breaks_off: bool,
 }
 impl Face {
     fn hears(&mut self, how: How, shape: Shape) {
@@ -166,6 +174,7 @@ struct Program {
     seen: Option<Face>,
     /// It has a number, or a call is in there. The connection ends with the last of them.
     has: bool,
+    /// Only for [`Shape::ABreakOffIsItsOwn`].
     breaks_off: bool,
     said: Vec<Said>,
     /// What it has read, in this order.
@@ -203,6 +212,7 @@ impl Way {
             reads_no_more: false,
             ends_waits: false,
             has_gone: false,
+            breaks_off: false,
         };
         let programs = programs.iter().map(|&(end, todo)| Program {
             end,
@@ -357,22 +367,29 @@ impl Way {
                 if does == Some(EndSending) && face.comes == Open {
                     face.comes = Ended
                 }
-                let writes = matches!(does, Some(Write(_) | WriteNow(_)));
                 let sees = shape != Shape::AWriterDoesntSeeThatTheReaderHasGone;
-                if face.has_gone && writes && face.bytes && sees {
+                if face.has_gone && face.bytes && sees {
                     Step::SaysItBroke
                 } else {
                     Step::ShowsRoom
                 }
             }
             Step::SaysItBroke => {
-                self.faces[end].hears(How::WithSomethingUnread, shape);
+                if shape == Shape::AWriterBreaksOnlyItsOwn {
+                    self.faces[end].stops_sending(Broken)
+                } else {
+                    self.faces[end].hears(How::WithSomethingUnread, shape)
+                }
                 Step::ShowsRoom
             }
             Step::ShowsRoom => {
                 let (half, reader) = self.direction(&program);
                 let half = &mut self.halves[half];
-                self.faces[1 - reader].room = MOST - half.bytes.len() >= SHOWS_AT;
+                let face = &mut self.faces[1 - reader];
+                face.room = MOST - half.bytes.len() >= SHOWS_AT;
+                if does == Some(EndSending) && shape == Shape::TheOtherEndHearsFirst {
+                    face.stops_sending(Ended)
+                }
                 if half.turn == Some(who) {
                     half.turn = None
                 }
@@ -381,7 +398,12 @@ impl Way {
             Step::Leaves => {
                 let face = &mut self.faces[end];
                 let unread = face.bytes && shape != Shape::ACloseDoesntLook;
-                let how = if unread || program.breaks_off {
+                let breaks_off = if shape == Shape::ABreakOffIsItsOwn {
+                    program.breaks_off
+                } else {
+                    face.breaks_off
+                };
+                let how = if unread || breaks_off {
                     How::WithSomethingUnread
                 } else {
                     How::Clean
@@ -454,6 +476,7 @@ impl Way {
             }
             BreakOff => {
                 self.programs[who].breaks_off = true;
+                self.faces[end].breaks_off = true;
                 self.says(who, Said::Done);
                 self.goes_away(who, shape)
             }
@@ -483,6 +506,7 @@ impl Way {
                     program.got.extend(bytes.drain(..program.done))
                 }
             }
+            EndSending if shape == Shape::TheOtherEndHearsFirst => {}
             EndSending => self.faces[end].stops_sending(Ended),
             EndReading | HearsOfTheEnd | Close(_) | BreakOff => unreachable!("it has no turn"),
         }
@@ -579,10 +603,10 @@ impl Way {
             if lost && face.goes == Open {
                 return Some("bytes that nobody can read haven't broken the connection");
             }
-            let off = self
-                .programs
-                .iter()
-                .any(|it| it.end != end && it.breaks_off);
+            let off = other.breaks_off;
+            if off && face.goes == Open {
+                return Some("it was broken off, and the other end hasn't heard of that");
+            }
             if !lost && !off && (face.comes == Broken || face.goes == Broken) {
                 return Some("it is broken, and everything was read");
             }
@@ -648,7 +672,7 @@ fn calls() -> Vec<Vec<Does>> {
     vec![
         vec![Write(1)],
         vec![Write(MOST + 1)],
-        vec![WriteNow(1), WriteNow(1)],
+        vec![WriteNow(1), WriteNow(1), ReadNow(1)],
         vec![Read(1), Write(1)],
         vec![Read(MOST), Read(1)],
         vec![ReadNow(1), ReadNow(1)],
@@ -751,6 +775,9 @@ fn other_shapes_are_found_out() {
         Shape::ACloseForgetsWhoSleeps,
         Shape::TheEndHidesTheBytes,
         Shape::ABreakAfterTheEndCounts,
+        Shape::ABreakOffIsItsOwn,
+        Shape::TheOtherEndHearsFirst,
+        Shape::AWriterBreaksOnlyItsOwn,
     ] {
         let found = (starts(0).into_iter().chain(starts(MOST)))
             .find_map(|(name, start)| wrong(&start, shape).map(|why| (name, why)));
