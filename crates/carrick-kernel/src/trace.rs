@@ -1,7 +1,7 @@
 //! Notes what each CPU did last, for whoever reads the wreckage, and how often.
 #![deny(clippy::todo)]
 use crate::ThisCpu;
-use carrick_arch::{CpuId, Ticks};
+use carrick_arch::{Arch, CpuId, Ticks};
 use carrick_mem::Sys;
 use carrick_wire::{Count, Event, Out, TraceRing, index, low_half, must, wrong};
 use core::sync::atomic::Ordering::{Relaxed, Release};
@@ -35,6 +35,16 @@ pub(crate) fn noted<S: Sys>() -> u64 {
 pub(crate) fn count<S: Sys>(what: Count) {
     let counts = &ring(ThisCpu::<S>::mine()).counts;
     must(counts.get(what as usize), "nobody counts that").fetch_add(1, Relaxed);
+}
+/// A program has asked for something that its personality hasn't got yet. It's counted, and the note says which call it was. Only the latest notes
+/// stay, so there may be fewer of them than were counted.
+///
+/// Bare: the number that the program gave. Only its personality knows what that means.
+pub fn lacks<S: Sys>(number: u32) {
+    S::count(Count::UnknownCall);
+    if !wrong!(NobodySaysWhichCallIsMissing) {
+        trace::<S>(S::A::now(), Event::UnknownCall, number.into(), 0)
+    }
 }
 /// What is out, over all of these CPUs. Only right while none of them takes anything or gives it back.
 pub(crate) fn out<S: Sys>(cpus: impl Iterator<Item = CpuId> + Clone) -> Out {

@@ -14,7 +14,7 @@ use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
-use carrick_wire::{Count, Noted, wrong};
+use carrick_wire::{Noted, wrong};
 
 pub(crate) fn enter<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
@@ -40,7 +40,7 @@ where
         Err(Early::Refused(why)) => why.into(),
         Err(Early::Unwritten) => {
             if !wrong!(UnknownCallNotCounted) {
-                S::count(Count::UnknownCall)
+                carrick_kernel::lacks::<S>(cx.regs().number())
             }
             Errno::ENOSYS.into()
         }
