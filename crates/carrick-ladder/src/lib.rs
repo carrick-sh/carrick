@@ -129,6 +129,49 @@ pub mod must_not_compile {
     /// ```
     pub mod carricks_time_for_dockers {}
 
+    /// With a file's turn nobody tells the many who may watch a pipe:
+    /// ```compile_fail,E0308
+    /// use carrick_kernel::pipe::{Reader, Untold};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(pipe: &Reader<Fake>, file: &Mutex<(), SizeL, Fake>, rest: Untold, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = file.with(at, me, Until::default(), |_, at| pipe.tells(at, rest));
+    /// }
+    /// let _: fn(&_, &_, Untold, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    /// After it:
+    /// ```
+    /// use carrick_kernel::pipe::{Reader, Untold};
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(pipe: &Reader<Fake>, file: &Mutex<(), SizeL, Fake>, rest: Untold, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = file.with(at, me, Until::default(), |_, _| ());
+    ///     pipe.tells(at, rest)
+    /// }
+    /// let _: fn(&_, &_, Untold, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    pub mod a_pipes_rest_in_a_files_turn {}
+
+    /// Whoever has a pipe's turn never asks for a file's:
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(pipe: &Mutex<(), StreamL, Fake>, file: &Mutex<(), SizeL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = pipe.with(at, me, Until::default(), |_, at| file.with(at, me, Until::default(), |_, _| ()));
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    /// The other way round:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(pipe: &Mutex<(), StreamL, Fake>, file: &Mutex<(), SizeL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = file.with(at, me, Until::default(), |_, at| pipe.with(at, me, Until::default(), |_, _| ()));
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    pub mod a_pipes_turn_outside_of_a_files {}
+
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;

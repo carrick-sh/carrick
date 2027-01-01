@@ -1336,7 +1336,8 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 | `SignalsL` 40 | `ObjectL` 60 | a signal that a signalfd shows |
 | `SignalsL` 40 | `WatchL` 55, then `TimerL` 85 | whoever clears SIGALRM's bit, and sets the timer again in the same hold |
 | `SizeL` 12 | `LayoutL` and what a copy needs | the events go out to the program |
-| `SizeL` 12 | `WatchL` 55, `ObjectL` 60 | whoever takes events, ADD, MOD, DEL; a pipe's turn that changes its marks |
+| `SizeL` 12 | `WatchL` 55, `ObjectL` 60 | whoever takes events, ADD, MOD, DEL |
+| `StreamL` 13 | `WatchL` 55, `ObjectL` 60 | a pipe's turn that changes its marks |
 | `WatchL` 55 | `ObjectL` 60 | `looks`; a timer that shows its marks |
 | `WatchL` 55 | `TimerL` 85 | a timer that is set |
 | `TimerL` 85 | `NodeL` 100 | a time grants an object, as today |

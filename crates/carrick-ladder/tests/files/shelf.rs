@@ -7,14 +7,15 @@ use carrick_files::{
     FileId, Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
     Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, Part, ReadEnd,
-    Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps,
-    SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which,
-    Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Source,
+    Stamps, SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What,
+    Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
 use carrick_sync::{
-    At, Current, Drain, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
+    At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, StreamL, Top, TreeL,
+    Until,
 };
 use carrick_wire::Racy;
 use std::{
@@ -117,10 +118,12 @@ static MEETS: Mutex<Option<OtherChange>> = Mutex::new(None);
 type OtherChange = fn(&Shelf, &mut At<'_, PositionL>, &Asker<'_, Fake>, &Which);
 /// From this place on, nobody can read a file.
 static IS_DAMAGED_FROM: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Somebody else acts while a file is read, before its bytes go anywhere.
+pub static WHILE_READ: Mutex<Option<fn()>> = Mutex::new(None);
 static SHELVES: Pool<Shelf> = Pool::new::<Fake>();
 static RECORDS: Pool<Record> = Pool::new::<Fake>();
 
-fn new_shelf(at: &mut At<'_, Top>, nr: u64) -> Node<Fake> {
+pub fn new_shelf(at: &mut At<'_, Top>, nr: u64) -> Node<Fake> {
     let names = Names {
         entries: Vec::new(),
         last: 0,
@@ -341,7 +344,7 @@ impl Tree<Fake> for Shelf {
     }
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, Fake>,
         of: &Which,
         from: u64,
@@ -350,6 +353,10 @@ impl Tree<Fake> for Shelf {
     ) -> Result<usize, ReadEnd> {
         if from >= IS_DAMAGED_FROM.load(Relaxed) {
             return Err(FileEnd::Damaged.into());
+        }
+        let then = *WHILE_READ.lock().expect("nobody panics with it");
+        if let Some(then) = then {
+            then()
         }
         let bytes = record(of).bytes.with(at, |Contents(bytes), _| {
             let behind = bytes.iter().skip(from as usize);
@@ -651,11 +658,11 @@ impl Tree<Fake> for Shelf {
         by: &Asker<'_, Fake>,
         of: &Which,
         to: WriteTo<'_>,
-        from: &mut dyn Gives<Fake>,
+        from: &mut dyn Source<Fake>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
         let it = record(of);
-        let end = it.turn.with(at, by.me, until, |(), at| {
+        let writes = |at: &mut At<'_, StreamL>, from: &mut dyn Gives<Fake>| {
             let first = match to.at {
                 WriteAt::Place(place) => place,
                 WriteAt::End => it.len(),
@@ -681,6 +688,9 @@ impl Tree<Fake> for Shelf {
                     it.len.store(bytes.len() as u64, Relaxed);
                 });
                 done += came;
+                if came == 0 && end.is_ok() {
+                    break;
+                }
                 match end {
                     Err(why) if done == 0 => return Err(WriteEnd::Memory(why)),
                     Err(_) => break,
@@ -692,8 +702,14 @@ impl Tree<Fake> for Shelf {
                 end: (first + done) as u64,
                 count: done,
             })
+        };
+        let mut written = None;
+        let turn = it.turn.with(at, by.me, until, |(), at| {
+            from.in_its_turn(at, by.me, &mut |at, from| written = Some(writes(at, from)))
         });
-        end.map_err(|why| ChangeEnd::File(FileEnd::Ended(why)))?
+        let ended = |why: Ended| ChangeEnd::File(FileEnd::Ended(why));
+        turn.map_err(ended)?.map_err(ended)?;
+        written.expect("whoever gives the bytes calls this once")
     }
     fn cut(
         &self,
@@ -1131,7 +1147,7 @@ fn entry(cx: &mut super::Cx<'_, '_, '_>, root: &Node<Fake>, called: &[u8]) -> Op
         .expect("it's there");
     entry
 }
-fn new_file(cx: &mut super::Cx<'_, '_, '_>, root: &Node<Fake>, called: &[u8]) -> Node<Fake> {
+pub fn new_file(cx: &mut super::Cx<'_, '_, '_>, root: &Node<Fake>, called: &[u8]) -> Node<Fake> {
     let by = &Asker::nobody(cx.me);
     match root.make(cx.at, by, file(called), Until::default(), &mut may) {
         Ok(Made::New(node)) => node,

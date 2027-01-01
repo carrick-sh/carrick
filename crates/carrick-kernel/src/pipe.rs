@@ -24,7 +24,7 @@
 //! the turn. If somebody else has a turn meanwhile and changes it again, that one tells the rest.
 //!
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few.
-pub use crate::half::{Begins, End, Moved, NoRoom};
+pub use crate::half::{Begins, End, Hand, Moved, NoRoom, Untold};
 use crate::{
     AllIdle, Finding,
     half::{Half, Left, Of, Pieces, Ring, Shows, Turn, UNTIL_A_PAUSE},
@@ -34,10 +34,10 @@ use carrick_arch::Pages;
 use carrick_mem::{Held, Pool, Pooled, Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Errand, Gate, InRounds, Keep, Level, Locked, MayAllocate,
-    MayWaitForever, NextPart, Node, ObjectL, Observer, OnlyLooks, PositionL, Round, Rounds, SizeL,
-    State, Top, Until, Watch, WatchL,
+    MayWaitForever, NextPart, Node, ObjectL, Observer, OnlyLooks, PositionL, Round, Rounds, State,
+    StreamL, Top, Until, Watch, WatchL,
 };
-use carrick_wire::wrong;
+use carrick_wire::{Racy, must, wrong};
 use core::{
     mem::{offset_of, take},
     ptr::NonNull,
@@ -237,7 +237,7 @@ impl<S: Sys> Side<S> {
 }
 
 impl<S: Sys> Shows<S> for Pipe<S> {
-    fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2] {
+    fn shows(&self, at: &mut At<'_, StreamL>, left: Left) -> [Round; 2] {
         let has_come = if wrong!(MoreBytesAreNoNews) {
             self.readers.look(at).there == There::Nothing && left.bytes == There::Something
         } else {
@@ -346,14 +346,14 @@ impl<S: Sys> Pipe<S> {
     }
     /// How many pages it has room for.
     pub fn room(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Pages, Ended> {
-        let room = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Pages(ring.slots.len());
+        let room = |ring: &mut Ring<S>, _: &mut At<'_, StreamL>| Pages(ring.slots.len());
         self.half.ring.with(at, me, Until::default(), room)
     }
     /// How many bytes are in it.
     ///
     /// Bare: a count of bytes.
     pub fn bytes(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<usize, Ended> {
-        let bytes = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.bytes();
+        let bytes = |ring: &mut Ring<S>, _: &mut At<'_, StreamL>| ring.bytes();
         self.half.ring.with(at, me, Until::default(), bytes)
     }
     /// For a test: as many as it says that it has, and as many as there are. The kernel that ships hasn't got this.
@@ -445,7 +445,7 @@ impl<S: Sys> Reader<S> {
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         begins: Begins,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         if to.left() == 0 {
@@ -480,6 +480,35 @@ impl<S: Sys> Reader<S> {
         let (Ok(end) | Err(end)) = all;
         Moved { bytes, end }
     }
+    /// Sleeps until there are bytes, or nobody writes any more. It takes nothing, so somebody else may be faster. For whoever needs the turn of
+    /// something else before it takes them: nobody in the line waits for that.
+    pub fn waits<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<(), Ended> {
+        let pipe = &*self.0;
+        pipe.half.waits(at, me, (pipe, Of::Readers), until)
+    }
+    /// One turn, in which `takes` gets at the bytes. For whoever has a file's turn, into which they go. Once it has left that, it [tells](Self::tells) the
+    /// rest of those who watch.
+    pub fn lends<H: MayWaitForever, R>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        rest: &mut Untold,
+        takes: impl FnOnce(&mut Lent<'_, S>, &mut At<'_, StreamL>) -> R,
+    ) -> Result<R, Ended> {
+        let pipe = &*self.0;
+        pipe.half.turn_in_another(at, me, pipe, rest, |ring, at| {
+            Ok(takes(&mut Lent(ring), at))
+        })
+    }
+    /// Whoever calls this has no turn, or everybody at the file would wait for all who watch the pipe.
+    pub fn tells(&self, at: &mut At<'_, Top>, Untold(rounds): Untold) {
+        self.0.tells_the_rest(at, rounds)
+    }
     pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.0.readers.look(at)
     }
@@ -497,6 +526,29 @@ impl<S: Sys> Reader<S> {
     }
 }
 
+/// The bytes of a pipe, for whoever has its [turn](Reader::lends).
+pub struct Lent<'a, S: Sys>(&'a mut Ring<S>);
+impl<S: Sys> Lent<'_, S> {
+    /// Bare: a count of bytes.
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+    /// Copies so many out as `to` is long, or as there are. Each leaves the pipe once it's copied.
+    ///
+    /// Bare: a count of bytes.
+    pub fn gives(&mut self, to: &Racy<'_>) -> usize {
+        self.0.gives_to(to)
+    }
+}
+
+/// What came of pages that somebody [hands over](Writer::takes).
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    /// Bare: a count of bytes.
+    pub bytes: usize,
+    /// So many more have room now. Nobody keeps it free.
+    pub room: Pages,
+}
 /// The writing end.
 pub struct Writer<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Writer<S> {
@@ -522,7 +574,7 @@ impl<S: Sys> Writer<S> {
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         begins: Begins,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         if from.left() == 0 {
@@ -562,6 +614,41 @@ impl<S: Sys> Writer<S> {
         pipe.after_the_call(at);
         let (Ok(end) | Err(end)) = all;
         Moved { bytes, end }
+    }
+    /// For pages that come from elsewhere than a program. What is in it counts as the pipe's own.
+    pub fn hand(&self) -> Hand<S> {
+        Hand::new(self.0.by.clone())
+    }
+    /// Takes the pages that somebody has in hand, as many as there is room for. With an empty hand it only waits for room. With `None` it mustn't wait for a
+    /// reader.
+    ///
+    /// Whoever sleeps here has its pages with it, and they go in by the very turn in which it finds room. So a file's pages come before the turn, and
+    /// nobody reads a file with it.
+    pub fn takes<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        hand: &mut Hand<S>,
+        until: Option<Until>,
+    ) -> Result<Taken, End> {
+        let (pipe, mut taken) = (&*self.0, None);
+        let begins = Begins::New;
+        pipe.half
+            .call(at, me, (pipe, Of::Writers), begins, |ring, at| {
+                if pipe.writers.others_gone(at) {
+                    return Err(End::NobodyReads);
+                }
+                let bytes = ring.takes(hand);
+                let room = ring.room();
+                if bytes == 0 && room == Pages(0) {
+                    return Ok(Turn::FoundNothing(until));
+                }
+                taken = Some(Taken { bytes, room });
+                Ok(Turn::Over(End::Done))
+            })?;
+        #[cfg(carrick_planted)]
+        pipe.after_the_call(at);
+        Ok(must(taken, "the call is over"))
     }
     pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.0.writers.look(at)

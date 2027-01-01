@@ -219,6 +219,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | `PositionL` | the place in an open file, for `read`, `write` and `lseek` |
 | `NameL`, sleeps | "a folder moves": one at a time in a tree |
 | `SizeL`, sleeps | who may change this file's length now, first come, first served |
+| `StreamL`, sleeps | the turn of a pipe or of a connection's half. Bytes go between it and a file with the file's turn first |
 | `ChangeL`, sleeps | a memory's list, for the walk of a cut |
 | `LayoutL` | where things are mapped in a memory. A touch has it when it asks the file (rule 2) |
 | `TreeL`, short | all names of one tree |
@@ -231,7 +232,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 2. A touch asks the file in the same hold in which the entry goes in. A cut sets the length first and walks after it. So one of the two sees the other.
 3. A fork puts the child on the list of all memories before it asks each file for its length, and asks before it lets go of its parent.
 4. Frames go back only when no CPU can still reach them by an old entry.
-5. Whoever has a turn at `SizeL` waits for only two things: memory, and a change of a memory's list that is under way (`ChangeL`), such as a long fork. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
+5. Whoever has a turn at `SizeL` waits for only three things: memory, a change of a memory's list that is under way (`ChangeL`), such as a long fork, and a pipe's turn (`StreamL`), whose holder asks for no file. It never sleeps until a pipe has room or bytes: for that it gives both turns back first. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
 6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`.
 7. No memory is asked for in a short hold. It comes before, and what a hold takes out is freed after it.
 

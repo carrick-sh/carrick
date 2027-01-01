@@ -11,7 +11,7 @@ use crate::{
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Drain, PositionL, SizeL, Until};
+use carrick_sync::{At, ChangeL, Current, Drain, PositionL, StreamL, Until};
 use carrick_wire::{image::LONGEST_TARGET, must, wrong};
 use core::{
     any::Any,
@@ -659,7 +659,7 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
     /// Its texts belong to whoever has them open.
     fn read(
         &self,
-        _: &mut At<'_, SizeL>,
+        _: &mut At<'_, StreamL>,
         _: &Current<'_, S>,
         _: &Which,
         _: u64,

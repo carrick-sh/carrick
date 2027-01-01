@@ -20,7 +20,7 @@ use carrick_ladder::{
 use carrick_mem::{
     AccessError, Maps, Mark, NewMapping, PageNr, Piece, Ref, Source, Space, Sys, Tally, Transfer,
 };
-use carrick_sync::{At, Current, PagesL, SizeL, Top, TreeL, Until};
+use carrick_sync::{At, Current, PagesL, StreamL, Top, TreeL, Until};
 use carrick_wire::Racy;
 use std::{
     sync::{
@@ -121,7 +121,7 @@ impl Cx<'_, '_, '_> {
             Err(why) => panic!("a cut: {why:?}"),
         }
     }
-    fn when_written(&mut self, file: &Node) -> WallTime {
+    pub fn when_written(&mut self, file: &Node) -> WallTime {
         self.attr(file).expect("it's there").times.written
     }
     fn space(&mut self, tree: &Node) -> TreeSize {
@@ -332,7 +332,7 @@ fn times_come_before_the_first_byte() {
         )]
         fn gives(
             &mut self,
-            _: &mut At<'_, SizeL>,
+            _: &mut At<'_, StreamL>,
             me: &Current<'_, Fake>,
             to: &Racy<'_>,
         ) -> Result<(), AccessError> {
@@ -433,7 +433,7 @@ fn whoever_is_later_brings_a_later_time() {
         }
         fn gives(
             &mut self,
-            _: &mut At<'_, SizeL>,
+            _: &mut At<'_, StreamL>,
             _: &Current<'_, Fake>,
             to: &Racy<'_>,
         ) -> Result<(), AccessError> {

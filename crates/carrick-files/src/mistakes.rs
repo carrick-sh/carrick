@@ -128,6 +128,12 @@ carrick_wire::mistakes! {
     AFolderIsCopiedAsAnEmptyFile => ["carrick-ladder bytes::a_copy_says_which_file_is_at_fault" says "a folder has no bytes"];
     /// Somebody copies a file of an image, and the host hears of no page before it's touched.
     ACopyTellsTheHostNothing => ["carrick-ladder objects::soon::a_copy_says_what_it_will_read" says "the stretches of a copy"];
+    /// Pages come from a file, and another writer fills the pipe first. They still count as gone, and the next call goes on behind them.
+    WhatWasReadCounts => ["carrick-ladder piped::somebody_is_faster_than_a_files_pages" says "nothing went"];
+    /// A tree is full in the middle of a pipe's bytes. What had no room is in neither of the two.
+    WhatTheFileDoesntTakeIsLost => ["carrick-ladder piped::a_pipe_goes_into_a_file" says "the tree is full"];
+    /// Whoever puts a pipe's bytes into a file takes the file's turn before it has seen that there are any. So it waits for somebody's long write, although it mustn't wait.
+    ASpliceAsksTheFileFirst => ["carrick-ladder piped::an_empty_pipe_is_seen_without_the_file" says "it waits for somebody's write to the file"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// Nobody asks how many files a tree may have.

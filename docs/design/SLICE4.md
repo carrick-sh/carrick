@@ -272,7 +272,7 @@ This is how they were found, and not how they are now. N2 to N5 are done, and N1
 
 | Level | Guards | Kind |
 |---|---|---|
-| `PositionL` 8, `NameL` 10, `SizeL` 12 | a file's position; names (slice 6); a pipe's turn | sleeps, and its holder may wait for ever |
+| `PositionL` 8, `NameL` 10, `SizeL` 12, `StreamL` 13 | a file's position; names (slice 6); a file's turn; a pipe's turn | sleeps, and its holder may wait for ever |
 | `LayoutL` 20 | a space's list of mappings and its pages | sleeps. Its holder may wait only for a flush |
 | `FamilyL` 30, `SignalsL` 40 | Linux's numbers and relatives; a process's signals | the one lock |
 | `ContainerL` 45, `MembersL` 50 | who is in a container; the threads of a process, and its phase | the one lock |

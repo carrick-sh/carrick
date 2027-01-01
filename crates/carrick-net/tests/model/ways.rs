@@ -15,7 +15,7 @@ use carrick_kernel::{
 use carrick_mem::{
     MapError, Mapped, Mark, NewMapping, Pool, Purse, Ref, Space, Tally, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, SizeL, Until, Watched, wait_any};
+use carrick_sync::{At, Current, StreamL, Until, Watched, wait_any};
 use carrick_wire::Racy;
 use std::{
     pin::{Pin, pin},
@@ -39,7 +39,7 @@ carrick_kernel::scenarios! {
 type S<const SHIPS: bool> = Loom<SHIPS>;
 type End<const SHIPS: bool> = Ref<Connected<S<SHIPS>>>;
 
-fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
     Some(Until::default())
 }
 /// A thread with two pages of its own, which it has touched. So no copy waits for memory.

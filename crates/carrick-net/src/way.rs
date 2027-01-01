@@ -25,7 +25,7 @@ use carrick_kernel::{
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, InRounds, Level, MayAllocate, MayWaitForever, ObjectL, OnlyLooks,
-    PositionL, Round, Rounds, SizeL, State, Top, Until, Watch,
+    PositionL, Round, Rounds, State, StreamL, Top, Until, Watch,
 };
 
 /// What one end has heard of a direction. The first thing stays: a break that comes after an end changes nothing.
@@ -246,8 +246,8 @@ impl<S: Sys> Sends<'_, S> {
     }
 }
 impl<S: Sys> half::Shows<S> for Sends<'_, S> {
-    fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2] {
-        let readers = |at: &mut At<'_, SizeL>, is_lost: &mut bool| {
+    fn shows(&self, at: &mut At<'_, StreamL>, left: Left) -> [Round; 2] {
+        let readers = |at: &mut At<'_, StreamL>, is_lost: &mut bool| {
             self.face(Of::Readers).changes_now(at, |face| {
                 face.bytes = left.bytes;
                 if self.also == Also::TheEnd {
@@ -256,7 +256,7 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
                 *is_lost = face.has_gone && left.bytes == There::Something
             })
         };
-        let writers = |at: &mut At<'_, SizeL>, is_lost: bool| {
+        let writers = |at: &mut At<'_, StreamL>, is_lost: bool| {
             self.face(Of::Writers).changes_now(at, |face| {
                 face.room = left.room;
                 if self.also == Also::TheEnd {
@@ -407,7 +407,7 @@ impl<S: Sys> Connected<S> {
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         (begins, before): (Begins, BeforeABreak),
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         if to.left() == 0 {
@@ -452,7 +452,7 @@ impl<S: Sys> Connected<S> {
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         begins: Begins,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         let sends = self.sends(Also::Nothing);
@@ -518,7 +518,7 @@ impl<S: Sys> Connected<S> {
             self.way.faces.of(self.nth.other()).changes(at, comes);
             return Ok(());
         }
-        let nothing = |_: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(());
+        let nothing = |_: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::TheEnd), nothing)
     }
@@ -539,7 +539,7 @@ impl<S: Sys> Connected<S> {
     /// For a test: as many pages as are on their way from here. The kernel that ships hasn't got this.
     #[cfg(not(target_os = "none"))]
     pub fn pages(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Pages, Ended> {
-        let count = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(ring.pages());
+        let count = |ring: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(ring.pages());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::Nothing), count)
     }

@@ -102,7 +102,7 @@ pub struct Shows {
 |---|---|
 | `PositionL`, sleeps | the line of readers, of writers, of those who accept |
 | `NameL`, sleeps | "what this socket becomes": one `bind`, `listen` or `connect` at a time. Its holder waits only for memory |
-| `SizeL`, sleeps | the turn of one half. Its holder copies, and waits only for memory |
+| `StreamL`, sleeps | the turn of one half. Its holder copies, and waits only for memory |
 | `ObjectL`, short | a face, a listener, a socket's claim, the table of ports |
 
 **No new level is needed.** Whoever has one of the short locks takes no other. That is already the rule for `ObjectL`, and the compiler holds it. So everything that touches two of them happens in two holds, and section 6 says in which order and why that is enough.

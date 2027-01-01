@@ -96,4 +96,8 @@ carrick_wire::mistakes! {
         "carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
     /// A write has put bytes into a pipe, and then comes to a bad address. Only the first few hear of the bytes.
     AnErrorForgetsTheRest => ["carrick-ladder poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
+    /// Somebody sleeps at a full pipe with pages that it has filled from a file. They count for nobody.
+    PagesInHandCountForNobody => ["carrick-ladder piped::somebody_is_faster_than_a_files_pages" says "a page in somebody's hand counts"];
+    /// A short write goes in behind a file's bytes, into their page. On Linux that page is the file's.
+    AFilesPageGrows => ["carrick-ladder a_short_write_stays_out_of_a_files_page" says "it has a page of its own"];
 }

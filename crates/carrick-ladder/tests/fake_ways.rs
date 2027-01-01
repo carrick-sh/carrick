@@ -11,7 +11,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{Pool, Purse, Ref, Space, Tally, Transfer, UserRange};
 use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Ways, Why};
-use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
+use carrick_sync::{Alerts, At, Current, StreamL, Top, Until};
 use carrick_wire::{Count, Racy};
 use std::{
     sync::{LazyLock, Mutex},
@@ -35,7 +35,7 @@ enum Waits {
     Never,
 }
 impl Waits {
-    fn until(self) -> impl Fn(&mut At<'_, SizeL>) -> Option<Until> {
+    fn until(self) -> impl Fn(&mut At<'_, StreamL>) -> Option<Until> {
         move |_| match self {
             Waits::Forever => Some(FOREVER),
             Waits::Never => None,
