@@ -562,3 +562,30 @@ fn a_device_of_no_kind_is_damage() {
         stop(host)
     })
 }
+
+/// No tree that a program can reach has different times yet, so this asks the function itself.
+#[test]
+fn stat_tells_the_times_apart() {
+    let owner = Owner::new(Device::NONE, Uid(7), Gid(8), Mode(0o644));
+    let file = Attr {
+        id: FileId {
+            tree: carrick_files::TreeId::new(1),
+            nr: 2,
+        },
+        kind: Kind::File,
+        size: 0,
+        links: 1,
+        times: carrick_files::Times {
+            made: WallTime(SECOND),
+            read: WallTime(2 * SECOND),
+            written: WallTime(3 * SECOND),
+            changed: WallTime(4 * SECOND),
+        },
+        runnable: false,
+        owner: OwnerBytes::of(&owner),
+    };
+    let info = info_of(&file, FileSystemKind::Image).expect("it isn't damaged");
+    let times = [info.accessed, info.modified, info.changed];
+    let should = [2, 3, 4].map(|n| TimeSpec::from(WallTime(n * SECOND)));
+    assert_eq!(times, should, "each time in its place");
+}

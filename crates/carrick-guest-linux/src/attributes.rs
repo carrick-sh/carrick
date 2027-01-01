@@ -26,7 +26,8 @@ const PAGE: u32 = 4096;
 
 /// What the stat family says of something in an image or made-up tree.
 ///
-/// An image has only one time, because the host's packer keeps no other. There all three are that one.
+/// An image has only one time, because the host's packer keeps no other. There all three are that one, and so they are in each tree that we have so
+/// far.
 fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
     // An image doesn't say how large a folder is, and `/proc` says 0.
@@ -45,7 +46,11 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
         size,
         at_once: PAGE,
         blocks: in_blocks(size),
-        accessed: file.times.read.into(),
+        accessed: if wrong!(AReadIsAWrite) {
+            file.times.written.into()
+        } else {
+            file.times.read.into()
+        },
         modified: file.times.written.into(),
         changed: file.times.changed.into(),
     })
