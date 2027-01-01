@@ -1,0 +1,33 @@
+{
+  "program": "splice_into",
+  "arch": "aarch64",
+  "program_sha256": "3ec8b3e216d20eaf6449a9785338624835257b8e3f0d786516838ba565290b07",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 238,
+  "stdout_sha256": "a61b6adb028b13801e5b7c1d78e2ab01fd431f3a922c31db8bd3669dc6e4d726",
+  "stdout": "into a terminal, as a program in it writes:\n  a line of six bytes 6\n    still in the pipe 0\n    at the other side come 7\ninto its other side, as somebody types:\n  a line of six bytes 6\n    still in the pipe 0\n    at the other side come 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6653ddcb02509e5855d0525e2e39afd4a7b3c2ec73a3a4212aeba4f6b043b716",
+    "noticed": [
+      29,
+      56,
+      57,
+      59,
+      63,
+      64,
+      76
+    ],
+    "unnoticed": []
+  }
+}

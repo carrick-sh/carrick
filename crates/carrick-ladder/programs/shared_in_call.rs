@@ -75,3 +75,11 @@ impl InCall {
         self.seen.answer.load(Ordering::SeqCst) as i64
     }
 }
+impl InCall {
+    /// The thread gets this signal while it waits. Nobody else does.
+    #[track_caller]
+    pub fn gets(&self, signal: u64) {
+        let me = must(call(GETPID, []));
+        must(call(TGKILL, [me, self.thread.id, signal]));
+    }
+}

@@ -63,6 +63,8 @@ pub struct Can {
     pub makes: Makes,
     /// Whether [`Tree::remove_now`] works.
     pub removes_now: Removes,
+    /// What a look-up of one name is sure to find.
+    pub finds: Finds,
 }
 impl Can {
     /// Nobody can change it, and all that is in it stays.
@@ -72,7 +74,17 @@ impl Can {
         notes: TakesNotes::No,
         makes: Makes::NOTHING,
         removes_now: Removes::No,
+        finds: Finds::TheExactName,
     };
+}
+/// Whether a tree finds a name that is there in other letters, such as `A` for `a`. It's for a personality whose programs expect that. In a tree that
+/// doesn't, it has to go through the folder's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finds {
+    /// The name with these bytes. A host's folder may find others too, but it can't promise that.
+    TheExactName,
+    /// Also one in other letters. Whoever made the tree has said [which are the same](crate::SameNames::Letters).
+    NamesInAnyLetters,
 }
 /// How a file's bytes are read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,6 +231,18 @@ pub struct Seen<'a> {
     pub folder: Option<&'a Attr>,
     /// What has the name, or what was asked for. `None` if the name is free.
     pub node: Option<SeenNode<'a>>,
+    /// The name is free, and a yes of this look makes something that has it. `None` for every other question, and in a tree that can't know it yet.
+    ///
+    /// **After a yes nothing may fail any more, so these numbers are true when the hold ends.** A personality with a table of its own, such as of who
+    /// has what open, puts the new one in during the look, and nobody finds the file before its record. After a no nobody gets the file's number, and
+    /// the entry's goes to the next one that is made.
+    pub new: Option<SeenNew>,
+}
+/// What something new will be called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenNew {
+    pub file: FileId,
+    pub entry: EntryNr,
 }
 /// The same for [`Tree::rename`], and [`Tree::link`].
 pub struct SeenMove<'a> {
@@ -588,7 +612,12 @@ fn sees_what_stays<S: Sys>(
     let node = Some(SeenNode::that_stays(&attr, None));
     // A look runs in a hold, so that it takes no lock there that it couldn't take elsewhere. Nobody else has this one.
     let hold = Locked::<Alone, TreeL, S>::new(Alone);
-    hold.with(at, |_, at| look(at, Seen { folder, node }))?;
+    let seen = Seen {
+        folder,
+        node,
+        new: None,
+    };
+    hold.with(at, |_, at| look(at, seen))?;
     Ok(())
 }
 /// A tree of files.
@@ -711,6 +740,8 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     /// that hold on the file can't end, whatever becomes of its names. What [`find`](Self::find) gives back may be only a number. So whoever opens
     /// something asks here, and only what is kept goes to [`object`](Self::object), [`link`](Self::link), [`change`](Self::change),
     /// [`write`](Self::write), [`cut`](Self::cut) and [`remove_now`](Self::remove_now).
+    ///
+    /// **After a yes of the look nothing may fail any more.** So a mark or a record that it has made is true as soon as the hold ends.
     ///
     /// Every tree has it. One in which everything stays gives back its key.
     fn ask(

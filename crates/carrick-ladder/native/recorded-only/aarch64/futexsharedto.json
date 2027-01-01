@@ -1,0 +1,42 @@
+{
+  "program": "futexsharedto",
+  "arch": "aarch64",
+  "program_sha256": "166396318c40f7546ec36141a8ada82e820fe3ed4f698c5cfa907841e0d2d162",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 63,
+  "stdout_sha256": "46bea12db4ab7a7c971b8052440d437a1542eb80e01e3b5e08a5219dfbafc3b6",
+  "stdout": "timed_out=true\nslept_for_all_of_it=true\nother_word_eagain=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3029dbbdffa64b70a4d55c11f5b44da1744febc03900a6a0f79e8d64eaecd2e5",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      64,
+      73,
+      98,
+      134,
+      215,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

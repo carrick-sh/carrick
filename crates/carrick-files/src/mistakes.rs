@@ -96,6 +96,8 @@ carrick_wire::mistakes! {
     AClimbIsDeaf => ["carrick-ladder memory::a_climb_hears_a_kill" says "a climb goes on after a kill"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
+    /// `statfs` says that a whole limit is free, also if the machine hasn't as much.
+    ALimitIsAlwaysFree => ["carrick-ladder memory::a_limit_is_no_more_than_there_is" says "a limit behind all memory"];
     /// A full tree doesn't open what is in it, if somebody would have made it otherwise.
     WhatIsThereNeedsRoomToo => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "what is there can still be opened"];
     /// The tree says that a folder isn't empty, and the personality is never asked. It may have another answer.
@@ -116,6 +118,8 @@ carrick_wire::mistakes! {
     ARenameSetsNoTimes => ["carrick-ladder memory::a_change_of_a_name_sets_the_times" says "a rename over a file"];
     /// A folder needs a turn to move, and its personality is asked before that and again with it.
     ATurnIsLookedAtToo => ["carrick-ladder memory::a_look_comes_once" says "how often a personality is asked"];
+    /// Somebody makes a file, and the look hears the number of the entry that came before this one.
+    ALookHearsTheEntryBefore => ["carrick-ladder memory::a_look_knows_what_is_made" says "what the look heard"];
     /// Something is removed at a drain point, and the look sees the other personality's bytes.
     ALateRemoveAsksTheOther => ["carrick-ladder memory::what_goes_later_is_looked_at_for_its_own" says "whose bytes a late look sees"];
     /// Somebody asks about an open file whose name has gone, and hears that there is none.
@@ -128,6 +132,8 @@ carrick_wire::mistakes! {
     ALookSeesHowANameIsWritten => ["carrick-ladder memory::letters_that_are_the_same" says "one name in other letters is two"];
     /// A file is to be called `A` and no longer `a`. That is its own name, so nothing happens.
     OtherLettersAreNothingNew => ["carrick-ladder memory::letters_that_are_the_same" says "its own name isn't taken"];
+    /// A tree finds names in any letters, and says that it finds only the exact one. So somebody goes through each list for nothing.
+    ATreeHidesThatItKnowsLetters => ["carrick-ladder memory::a_tree_says_which_names_it_finds" says "what it says, and what it does"];
     /// A file takes the name of another one in other letters, and a list still shows the old ones.
     AReplacedNameKeepsItsLetters => ["carrick-ladder memory::letters_that_are_the_same" says "a replaced name has the new letters"];
     /// A folder has moved, and the way up from it is still the old one.

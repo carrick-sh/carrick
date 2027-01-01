@@ -1,0 +1,44 @@
+{
+  "program": "task_limit",
+  "arch": "aarch64",
+  "program_sha256": "20143dccb3eb02c9d3de8073fe42b76401623885d0c0b51184c740fad4dd1db1",
+  "args": [
+    "20"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 604,
+  "stdout_sha256": "558e5dd5cb46d7ec4040cfe8c5faf7f7e7f913bc94ceeac0fd30d8d25bc76e7a",
+  "stdout": "processes that wait for something, beside this one:\n  as many as the limit says: yes\none of them has ended, and nobody has waited for it:\n  there is room for a new one: no\nnow somebody has:\n  there is room for a new one: yes\n  and for a second one: no\nthreads of one process:\n  as many as processes: yes\none of them has ended:\n  there is room for a new one: yes\n  and for a second one: no\na process whose first thread has ended, and whose second one goes on:\n  it counts as one: no\n  it counts as two: yes\na process whose second thread has called execve:\n  as many fit beside it as beside any other: yes\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5144058669d35a758ee0f9ac72e42ec9beaadb2eb9c0422db30d0f585202b35f",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      95,
+      98,
+      124,
+      129,
+      172,
+      173,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
