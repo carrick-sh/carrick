@@ -41,7 +41,7 @@ fn in_connect() {
         let to = [it.0, &raw const at as u64, Address::LEN];
         let all = [(); 2].map(|()| InCall::new(CONNECT, to));
         if let Some(which) = ends {
-            say(b"  shutdown ", call(SHUTDOWN, [it.0, which]))
+            must(call(SHUTDOWN, [it.0, which]));
         } else {
             listener.close()
         }
@@ -88,7 +88,7 @@ fn its_name() {
     let [here, there] = Tcp::pair();
     let all = [(); 2].map(|()| InCall::new(SENDTO, [here.0, from, A_LOT, MSG_NOSIGNAL]));
     say(b"  it has a port ", (here.address().port() != 0).into());
-    say(b"  shutdown ", call(SHUTDOWN, [here.0, SHUT_WR]));
+    must(call(SHUTDOWN, [here.0, SHUT_WR]));
     say(b"  it has a port ", (here.address().port() != 0).into());
     // How much the first one has sent is its own affair, and the second one may have sent some too, or hears that it can't.
     for one in all {
