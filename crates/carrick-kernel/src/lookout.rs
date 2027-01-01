@@ -586,14 +586,12 @@ pub(crate) fn ends_in_parts<T: InParts<S>, S: Sys>(this: Ref<T>, at: &mut At<'_,
     }
 }
 /// The same, but the first part too comes only as the running thread finishes that.
-///
-/// It's on no list: nobody has called this since its last part began. Most things end once, and a [board](crate::Board) keeps account of it.
 pub(crate) fn ends_later<T: InParts<S>, S: Sys>(this: Ref<T>) {
     let raw = Keep::into_raw(this);
     // SAFETY: `into_raw` has kept the count, so the object is there until `goes_on` takes that. The whole object's pointer, moved to the
     // field.
     let errand = unsafe { raw.byte_add(T::REST).cast() };
-    // SAFETY: it's on no list, as said above: there is one end, or one thread has a board's rest. It's valid until it runs, as above.
+    // SAFETY: there is one end, and it's on no list between its parts. It's valid until it runs, as above.
     unsafe { S::drain_list(|list| list.push_rest(errand)) }
 }
 /// The next part.
