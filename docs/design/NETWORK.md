@@ -223,7 +223,34 @@ The switches `sockets` and `internet` are there already. `carrick-net` is the fi
 - A port after the server has closed first. Here it's a difference on purpose (section 7).
 - When a connect at a full queue gives up by itself. tcp(7) has a time for that, about two minutes. We wait for ever, or until the program's own limit: a difference for `docs/linux.md`, until something needs it.
 
-**Which calls real programs make** is being traced. From the census it's known that Node and Go use `accept4`, `getsockname`, `getpeername`, `SO_ERROR`, the five options above that are remembered or set, and `somaxconn`. The trace can add lines to N5 and N6, and changes nothing below them.
+### What five real servers ask for
+
+Traced in Docker with official images pinned by digest (`nginx:1.27`, `redis:7.4`, `python:3.13`, `golang:1.24`, `node:22`), client and server on one machine over `127.0.0.1` and `::1` only (#5840). Calls and files that none of the five asked for (such as `/proc/net/*`, `AF_NETLINK`, legacy `accept`, `sendmmsg`, `recvmmsg`, `sendfile`) are left out.
+
+| Call, option or file | Flags / values | Family | Cases | Piece |
+|---|---|---|---|---|
+| `socket` | `SOCK_STREAM`, optional `SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_IP`/`IPPROTO_TCP` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `socket` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `IPPROTO_MPTCP` | `AF_INET`, `AF_INET6` | go | **says no** (`EPROTONOSUPPORT`; Go probes once at startup and falls back to TCP) |
+| `socket` + `connect` | `SOCK_STREAM\|SOCK_CLOEXEC\|SOCK_NONBLOCK`, `/var/run/nscd/socket` | `AF_UNIX` | nginx+curl, python | **says no** (`EAFNOSUPPORT` until slice 7, or `ENOENT`; glibc falls back to `/etc/nsswitch.conf` and `/etc/hosts`) |
+| `socketpair`, `sendmsg`, `recvmsg`, `ioctl(FIOASYNC)`, `fcntl(F_SETOWN)` | `SOCK_STREAM`, `0` (nginx master/worker channel) | `AF_UNIX` | nginx+curl | **says no** (Unix sockets are slice 7; nginx runs without a master channel until then) |
+| `bind` | `127.0.0.1` / `::1`, fixed port or `0` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `listen` | backlog `5`, `511`, `4096` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `accept4` | `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, both; addr or `NULL` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `connect` | `0`, `EINPROGRESS`, `ECONNREFUSED` | `AF_INET` / `AF_INET6` | all 5 | **N5** / **N8** |
+| `getsockname`, `getpeername` | – | `AF_INET` / `AF_INET6` | nginx+curl, python, go, node (`getpeername`: nginx+curl, go) | **N5** / **N8** |
+| `getsockopt` | `SOL_SOCKET`, `SO_ERROR` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node | **N5** |
+| `setsockopt` | `SOL_SOCKET`, `SO_REUSEADDR` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `setsockopt` | `SOL_TCP`, `TCP_NODELAY` (`[1]`) | `AF_INET`, `AF_INET6` | all 5 | **N6** |
+| `setsockopt` | `SOL_SOCKET`, `SO_KEEPALIVE` (`[1]`), `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT` | `AF_INET`, `AF_INET6` | nginx+curl, redis, go, node (`TCP_KEEPCNT`: redis, go, node) | **N6** |
+| `setsockopt` | `SOL_IPV6`, `IPV6_V6ONLY` (`[1]` and `[0]`) | `AF_INET6` | nginx+curl, redis, go, node | **N8** |
+| `sendto`, `recvfrom` | `0` or `MSG_NOSIGNAL`, `addr=NULL` | `AF_INET`, `AF_INET6` | nginx+curl, redis, python (`MSG_NOSIGNAL`: nginx+curl) | **N5** |
+| `read`, `write`, `writev` | stream I/O directly (`go` and `node` use no `sendto`/`recvfrom`) | `AF_INET`, `AF_INET6` | all 5 (`writev`: nginx, node) | **N5** |
+| `shutdown` | `SHUT_WR` | `AF_INET`, `AF_INET6` | python | **N5** |
+| `ioctl` | `FIONBIO`, `FIOCLEX` | `AF_INET`, `AF_INET6` | nginx+curl, node (`FIONBIO`); python (`FIOCLEX`) | **N5** |
+| `fcntl` | `F_GETFD`, `F_SETFD FD_CLOEXEC`, `F_GETFL`, `F_SETFL O_NONBLOCK`, `F_DUPFD` | `AF_INET`, `AF_INET6` | all 5 | **N5** |
+| `poll`, `epoll_*` | `POLLIN`/`OUT`/`ERR`/`HUP`; `EPOLLIN`/`OUT`/`RDHUP`/`ET` | `AF_INET`, `AF_INET6` | all 5 (`epoll` only: go, node) | **N6** |
+| `/proc/sys/net/core/somaxconn` | default listen backlog (`4096`) | – | redis, go | **N5** (if missing: Go falls back to `128`, Redis warns and continues) |
+| `/etc/hosts`, `/etc/nsswitch.conf`, `/etc/resolv.conf`, `/etc/host.conf` | local name resolution | – | nginx+curl, python, node | container image (Go skips them for numeric `127.0.0.1`/`::1`) |
 
 ## 10. The models, before any code
 
