@@ -183,7 +183,8 @@ fn read_in_place<S: Sys>(
         let stretch = Stretch::of(&attr, next.at(), asked, len)?;
         // Nobody has moved it if there is nothing to read. Otherwise whoever stands before a hole would leave its rest to nobody.
         let only_asks = stretch.len == 0 && !wrong!(WhoeverAsksHasSetIt);
-        let stays = only_asks || wrong!(AReaderCopiesFirst) || wrong!(ReadersHaveTheirOwnPosition);
+        let copies_first = wrong!(AReaderCopiesFirst);
+        let stays = only_asks || copies_first || wrong!(ReadersHaveTheirOwnPosition);
         let mine = (!stays).then(|| next.set(stretch.after(stretch.len)));
         Ok::<_, Errno>((stretch, mine))
     })?;
