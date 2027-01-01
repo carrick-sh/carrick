@@ -392,6 +392,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("only_builds"),
     ladder("plant"),
     ladder("reasons"),
+    ladder("rebalance"),
     ladder("run_bg"),
     ladder("soft_arm64"),
     ladder("soft_x86"),
