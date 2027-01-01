@@ -1,9 +1,9 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it is a
 //! [`MemObject`] of its own, with its own locks, and the names know nothing of it but its length.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Gives, Held, Keeps,
-    Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped,
-    Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Gives, Held,
+    Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
+    Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes,
     SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteAt,
     WriteEnd, WriteTo, Written,
     names::{
@@ -380,6 +380,12 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
+            finds: match self.names_by.1 {
+                SameNames::Letters(_) if !wrong!(ATreeHidesThatItKnowsLetters) => {
+                    Finds::NamesInAnyLetters
+                }
+                SameNames::Letters(_) | SameNames::Bytes => Finds::TheExactName,
+            },
         }
     }
     fn custody(&self) -> Custody {

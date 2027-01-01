@@ -2,7 +2,7 @@
 //! `carrick-files`, and how long a hold is in `fake_names.rs`.
 use super::{Cx, Node, in_the_kernel};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made, Mark,
+    Asker, ChangeEnd, FileEnd, Finds, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made, Mark,
     MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, SameNames, Seen,
     SeenMove, SeenThere, Stamps, Target, TreeId, WallTime, Whose,
 };
@@ -670,6 +670,51 @@ fn what_goes_later_is_looked_at_for_its_own() {
     })
 }
 
+/// A personality with a table of its own writes down who has a new file open before anybody else can find it. So the look that says yes hears both
+/// numbers, and they are true. After a no, the file's number is lost and the entry's isn't. Nobody hears of numbers where nothing is made.
+#[test]
+fn a_look_knows_what_is_made() {
+    in_the_kernel("memory::a_look_knows_what_is_made", |cx| {
+        let root = cx.tree();
+        cx.file(&root, "before");
+        let by = &Asker::nobody(cx.me);
+        let until = Until::default();
+        let mut heard = Vec::new();
+        let mut makes = |cx: &mut Cx<'_, '_, '_>, called: &str, says: Result<(), Refused>| {
+            let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                assert_eq!(seen.new.is_some(), seen.node.is_none(), "{called}");
+                heard.extend(seen.new.map(|new| (new.file, new.entry)));
+                says
+            };
+            let new = new(called.as_bytes(), NewKind::Folder);
+            root.make(cx.at, by, new, until, looks).map(drop)
+        };
+        let no = makes(cx, "new", Err(Refused));
+        assert!(matches!(no, Err(ChangeEnd::Refused(Refused))), "{no:?}");
+        makes(cx, "new", Ok(())).expect("nobody refuses");
+        makes(cx, "new", Ok(())).expect("it's there, and the look hears no numbers");
+        let [refused, made] = heard[..] else {
+            panic!("how often a look heard numbers: {heard:?}")
+        };
+        let mut is = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            assert_eq!(seen.new, None, "nothing is made");
+            is = seen.node.map(|node| (node.attr.id, node.entry));
+            Ok(())
+        };
+        root.ask(cx.at, by, Some(name(b"new")), Keeps::File, until, looks)
+            .expect("it's there");
+        let (file, entry) = is.expect("it's there");
+        assert_eq!(
+            Some(made),
+            entry.map(|entry| (file, entry)),
+            "what the look heard"
+        );
+        assert_ne!(refused.0, made.0, "the file's number is lost after a no");
+        assert_eq!(refused.1, made.1, "the entry's number isn't");
+    })
+}
+
 /// What is open stays what it is, also without a name. A look gets no entry for it then.
 #[test]
 fn an_open_file_without_a_name() {
@@ -736,6 +781,33 @@ fn large(rest: &[u8]) -> Letter {
         },
         [] => panic!("nothing is left of this name"),
     }
+}
+/// A personality asks the tree once and then relies on it. So what it says is what a look-up does, for both kinds of tree.
+#[test]
+fn a_tree_says_which_names_it_finds() {
+    in_the_kernel("memory::a_tree_says_which_names_it_finds", |cx| {
+        for (same, finds) in [
+            (SameNames::Bytes, Finds::TheExactName),
+            (SameNames::Letters(large), Finds::NamesInAnyLetters),
+        ] {
+            let by = Tally::new(cx.at).expect("there is memory");
+            let root = grows_with(cx, by, (NO_LIMIT, same)).expect("there is memory");
+            let file = cx.file(&root, "name");
+            let by = &Asker::nobody(cx.me);
+            let until = Until::default();
+            let there = root.ask(cx.at, by, Some(name(b"NAME")), Keeps::File, until, &mut may);
+            let does = match there {
+                Ok(it) if it.same(&file) => Finds::NamesInAnyLetters,
+                Err(ChangeEnd::Missing) => Finds::TheExactName,
+                other => panic!("neither: {:?}", other.map(drop)),
+            };
+            assert_eq!(
+                (root.can().finds, does),
+                (finds, finds),
+                "what it says, and what it does"
+            );
+        }
+    })
 }
 /// In such a tree each name is there once, however somebody writes it. It stays as it was made, until somebody gives it other letters.
 #[test]
