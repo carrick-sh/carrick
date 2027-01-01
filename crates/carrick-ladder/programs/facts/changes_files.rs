@@ -12,6 +12,7 @@ pub const PROGRAM: Program = Program::manual(
             &[exits(0), exits(1)],
             "it says what each call has answered, and goes on",
         ),
+        otherwise_on_arm64: Some("it also changes files by the older calls, which only x86-64 has"),
         ..Facts::of(Case::plain("changes_files"))
     }],
 );
