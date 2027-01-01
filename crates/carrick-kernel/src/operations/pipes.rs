@@ -1,5 +1,5 @@
 //! An end of a pipe as one that programs have operations at. The pipe has learnt nothing new for it.
-use super::{AllOperations, Failed, Here, One, OpEnd, Side, SoFar, Tried, What};
+use super::{APart, AllOperations, Failed, Here, One, OpEnd, Side, SoFar, Tried, What};
 #[cfg(carrick_planted)]
 use crate::operations::By;
 use crate::{
@@ -56,10 +56,10 @@ impl<S: Sys> OpEnd<S> for PipeEnd<S> {
     fn audits(&self, idle: &mut AllIdle<'_, S>, places: &Self::Places) -> Result<(), Finding> {
         self.sees().audit(idle, places)
     }
-    fn a_part_is_enough(&self) -> bool {
+    fn a_part(&self) -> APart {
         match self {
-            PipeEnd::Reads(_) => true,
-            PipeEnd::Writes(_) => wrong!(AHalfWriteSaysDone),
+            PipeEnd::Writes(_) if !wrong!(AHalfWriteSaysDone) => APart::IsNothing,
+            PipeEnd::Reads(_) | PipeEnd::Writes(_) => APart::IsEnough,
         }
     }
     fn tries(&self, here: &mut Here<'_, '_, S>, what: What<'_, S>) -> Tried {
