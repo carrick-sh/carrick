@@ -12,6 +12,34 @@ carrick_wire::mistakes! {
     ReadGoesToTheEndOfThePage => ["carrick-ladder rows::a_file_does_what_bytes_do" says "how long it is"];
     /// A file gets shorter and keeps the pages behind its end.
     ACutKeepsItsPages => ["carrick-ladder rows::a_file_does_what_bytes_do" says "how many pages it has"];
+    /// A file gets shorter, and programs that have it mapped still see what was behind its end.
+    ACutVisitsNobody => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
+    /// A program has a file mapped twice, close together, and a cut finds only the first place.
+    ACutSeesOneMappingInABlock => ["carrick-ladder rows::a_cut_takes_pages_from_programs" says "what it finds behind the end"];
+    /// A cut looks at so many mappings of a program as go in one hold, and never at the others.
+    ACutLooksOnce => ["carrick-ladder rows::a_cut_finds_a_file_behind_many_others" says "what a cut leaves behind many mappings"];
+    /// It goes on behind the mapping at which it stopped, and has never looked at that one.
+    ACutLeavesOneOut => ["carrick-ladder rows::a_cut_finds_a_file_behind_many_others" says "what a cut leaves behind many mappings"];
+    /// The pages of files that a memory has aren't a part of how large it is.
+    AFilesPagesArentShared => ["carrick-ladder rows::a_files_pages_count_while_they_are_there" says "how large the memory is"];
+    /// The entries of a file's pages go, and the memory still counts as if it had them.
+    AFilesPagesCountForever => ["carrick-ladder rows::a_files_pages_count_while_they_are_there" says "how large the memory is"];
+    /// The entries of a file's pages go, and a CPU still uses them.
+    ACutDoesntFlush => ["carrick-ladder rows::a_cut_beside_another_cpu" says "a page that the file had before"];
+    /// A touch gets a page of a file, wherever the file ends.
+    ATouchDoesntAskForTheEnd => ["carrick-ladder rows::a_mapping_ends_with_its_file" says "behind the end"];
+    /// A write finds no byte to take, and the page that it brought stays behind the end.
+    AWriteOfNothingLeavesAPage => ["carrick-ladder rows::a_write_of_nothing_leaves_nothing" says "what it holds"];
+    /// The list that came with that page goes too, and the file still takes a place for it.
+    AWriteOfNothingKeepsAPlace => ["carrick-ladder rows::a_write_of_nothing_leaves_nothing" says "the places that it takes"];
+    /// A touch brings the pages beside it too, wherever the file ends.
+    NeighboursComeFromBehindTheEnd => ["carrick-ladder rows::a_touch_where_a_cut_has_been" says "behind the end where the cut has been"];
+    /// The last mapping of a file goes, and with it the file, before every CPU has flushed.
+    AFileGoesBeforeTheFlush => ["carrick-ladder rows::the_last_mapping_keeps_its_file" says "something of it has come back"];
+    /// A program runs bytes of a file that its CPU has never seen as instructions.
+    AFilesCodeIsntPublished => ["carrick-ladder objects::a_files_code_runs" says "it runs other code"];
+    /// A cut is the last to keep a memory, and that ends while others wait for the file.
+    AMemoryEndsInsideOfACut => ["carrick-ladder rows::a_memory_ends_after_the_cut" says "the memory ends inside of the cut"];
     /// Two write at the end of a file. Both look where that is, and only then does one wait for the other.
     TheEndIsFoundBeforeTheTurn => ["carrick-ladder rows::two_at_the_end_lose_nothing" says "the second one goes behind the first"];
     /// A file is longer before the bytes are in, and somebody reads zeros that nobody has written.
@@ -22,6 +50,14 @@ carrick_wire::mistakes! {
     ALongReadIsDeaf => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "pages read after a kill"];
     /// Somebody reads a file from one end to the other, and no other thread gets the CPU meanwhile.
     ALongReadKeepsItsCpu => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "how often it gives way"];
+    /// The lists of a file's pages take no place in the machine's room, and a file with many holes takes more than its pages say.
+    AListTakesNoRoom => ["carrick-ladder rows::a_list_takes_room_too" says "places for pages and lists"];
+    /// A cut gives the file's turn back, and only then do its pages go. Somebody makes the file longer meanwhile.
+    ACutEndsItsTurnFirst => ["carrick-ladder rows::a_cut_keeps_the_turn" says "a write goes on beside a cut"];
+    /// Somebody waits for a file's turn and hears nothing but a kill.
+    AWaitForTheTurnIsDeaf => ["carrick-ladder rows::a_wait_for_the_turn_ends" says "it sleeps, and was called before"];
+    /// A cut takes only as many pages as go in one hold, and those behind them stay.
+    ACutIsOneHold => ["carrick-ladder rows::a_long_cut_in_a_block_takes_all" says "pages that a long cut leaves"];
     /// A cut gives the room of its pages back first, and only then are their frames on their way.
     RoomGoesBeforeItsPages => ["carrick-ladder rows::a_cut_gives_room_back_last" says "room while the pages go"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.

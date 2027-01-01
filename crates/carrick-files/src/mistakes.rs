@@ -96,6 +96,8 @@ carrick_wire::mistakes! {
     AClimbIsDeaf => ["carrick-ladder memory::a_climb_hears_a_kill" says "a climb goes on after a kill"];
     /// Nobody asks how many files a tree may have.
     ATreeHasNoLimit => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "a full tree takes one more"];
+    /// `statfs` says that a whole limit is free, also if the machine hasn't as much.
+    ALimitIsAlwaysFree => ["carrick-ladder memory::a_limit_is_no_more_than_there_is" says "a limit behind all memory"];
     /// A full tree doesn't open what is in it, if somebody would have made it otherwise.
     WhatIsThereNeedsRoomToo => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "what is there can still be opened"];
     /// The tree says that a folder isn't empty, and the personality is never asked. It may have another answer.
@@ -283,4 +285,24 @@ carrick_wire::mistakes! {
     AReaderLooksForEachPage => [
         "carrick-files a_first_write::many::a_reader_beside_a_cut" says "a reader gets half of a file",
         "carrick-files a_first_write::ships::a_reader_beside_a_cut" says "a reader gets half of a file"];
+    /// Somebody asks for a file and mayn't have it. Its record goes, and somebody else has that file open.
+    ARefusedOneTakesTheRecordAlong => [
+        "carrick-files a_file_is_kept::many::somebody_who_may_not_beside_a_last_user" says "somebody keeps it, and nobody finds its record",
+        "carrick-files a_file_is_kept::ships::somebody_who_may_not_beside_a_last_user" says "somebody keeps it, and nobody finds its record"];
+    /// A file has bytes of its own, and two cut it. The second one asks how long it is before the first one is done.
+    ALaterCutLooksBeforeItsTurn => [
+        "carrick-files a_first_write::many::two_cuts_after_a_write" says "what the looks saw",
+        "carrick-files a_first_write::ships::two_cuts_after_a_write" says "what the looks saw"];
+    /// A folder of the image has gone, and somebody removes one of the image's files in it, which has gone too.
+    ARemoveDoesntAskTheFolder => [
+        "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "it had a name",
+        "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "it had a name"];
+    /// The same with a rename. A file that has gone gets a name again.
+    ARenameDoesntAskTheSource => [
+        "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "it has a name",
+        "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "it has a name"];
+    /// Somebody goes on with a list of a folder that has gone, and gets the image's names.
+    AListDoesntAskTheFolder => [
+        "carrick-files a_folder_over_another::many::nobody_looks_into_a_folder_that_has_gone" says "somebody lists a folder that has gone",
+        "carrick-files a_folder_over_another::ships::nobody_looks_into_a_folder_that_has_gone" says "somebody lists a folder that has gone"];
 }

@@ -43,5 +43,7 @@ numbered! {
         SharedPage = 5,
         /// There is no such program, or no such working folder, in the image.
         NotFound = 6,
+        /// A mount that the container asked for can't be made: there is no folder at its path.
+        BadMount = 7,
     }
 }

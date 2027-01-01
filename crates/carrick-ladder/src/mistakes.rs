@@ -839,6 +839,15 @@ carrick_wire::mistakes! {
     /// Random calls that were never made count as calls that the kernel has stood.
     ARunThatTriesNothingIsGreen => ["carrick-ladder lists_that_try_nothing_are_red"
         says "a run without answers is green"];
+    /// A night's first number stands in the public log as it is.
+    EverybodyReadsTheFirstNumber => ["carrick-ladder night::the_first_number_is_for_whoever_has_the_key"
+        says "the log has the number"] only_on "x86_64";
+    /// The first number can't be encrypted, and the night goes on without the line.
+    NobodyMissesTheLine => ["carrick-ladder night::no_number_without_its_line" says "it goes on without the line"] only_on "x86_64";
+    /// Whoever sleeps in a read of their input is taken for one who waits forever. But its other end is still open somewhere, and goes soon.
+    TheInputNeverEnds => ["carrick-ladder whoever_reads_their_input_doesnt_wait_forever" says "its input can still end"] only_on "x86_64";
+    /// A public log has a difference with its number, and later the kernel stops at one that follows.
+    ADifferenceIsSaidBeforeAStop => ["carrick-ladder night::a_stop_leaves_no_number_behind" says "the log has the number"] only_on "x86_64";
     /// An older Linux record is used even when running on Linux 7.0.
     OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must use the main record"];
@@ -874,6 +883,12 @@ carrick_wire::mistakes! {
     /// On a machine that runs programs without a container, a case with trees in memory has none either.
     TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
         says "has no container, First"];
+    /// Docker never hears of a container's limit on threads and processes, so a program finds none.
+    ALimitIsNotPassedOn => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
+        says "the limit of task_limit, First"];
+    /// On a machine that runs programs without a container, a case with such a limit has none either, and nothing stops it.
+    ALimitIsLeftToTheMachine => ["carrick-ladder native::every_case::nobody_asks_for_a_limit_without_a_container"
+        says "task_limit has no container, First"];
     /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
     EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
         says "gets [\"--tmpfs=/tmp\"]"];

@@ -15,8 +15,8 @@ use carrick_ladder::{
     one_each::{Cpu, OneEach},
 };
 use carrick_linux_abi::{
-    ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, Parsed, Part, Payload, Program,
-    Told, Word,
+    ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, MountList, Parsed, Part,
+    Payload, Program, Told, Word,
 };
 use carrick_mem::{Array, Counted, ImageBytes, MemObject, Ref, Sys, Transfer};
 use carrick_sync::{At, Current, Killed, Top, Until};
@@ -170,6 +170,7 @@ fn start(
         path: PATH,
         folder: c"/",
         features: Features::default(),
+        mounts: MountList::default(),
     };
     let len = Payload::write(&first, args, env, &mut *buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");

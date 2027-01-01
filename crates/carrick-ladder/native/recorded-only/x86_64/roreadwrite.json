@@ -1,0 +1,42 @@
+{
+  "program": "roreadwrite",
+  "arch": "x86_64",
+  "program_sha256": "101abb6fbd44a1fea85a3b781364df136d0a04510c3487f228a5f94c40b93b03",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 103,
+  "stdout_sha256": "6514e74c7e0ee1b4bf67193349bc2c9dbedf4c94c285d116e4c8130a84296598",
+  "stdout": "read_zeros_efault=true\nread_file_efault=true\nwrite_efault=false\nuntouched=true\nafter_it=[0, 0]\nfile=48\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4dd5ed076c042fdcdbd0e4c09b45f17aca0d14dd8afb2b8735348f2429078ade",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
