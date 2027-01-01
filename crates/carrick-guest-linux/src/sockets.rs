@@ -36,7 +36,7 @@ pub(crate) fn getpeername<S: Sys>(
         // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH`.
         What::Place(_) if !wrong!(APlaceIsNoSocketEither) => Errno::EBADF,
         What::Place(_)
-        | What::Null(_)
+        | What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)

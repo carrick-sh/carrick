@@ -1,0 +1,46 @@
+{
+  "program": "memfdsharedcoherence",
+  "arch": "aarch64",
+  "program_sha256": "8828f94a7d2d45fb1d5f77790e5f3bbba7a0c419790c94248919d09272fe0ce7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 242,
+  "stdout_sha256": "f2c6d90f09ec3a364907741a5fbc47ac5591e1e54fa91ead57d9f46b6345c85b",
+  "stdout": "zeros=true\nstore_in_file=[5a, 6b]\nstore_in_second_map=[5a, 6b]\nwrite_in_maps=[3c, 4d]\nchild=exit:0\nits_store=[99, 99]\nits_write=[88, 88]\nprivate_sees=[5a, 6b]\nprivate_has=[22, 0]\nothers_have=[5a, 33, 5a]\nafter_the_last_close=[5a, 99, 88, 77]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3b883f92c9b71537c4f6065f3d36f7d3537e43f5cff5b3aacdce5b1795b11191",
+    "noticed": [
+      23,
+      46,
+      57,
+      64,
+      67,
+      68,
+      73,
+      134,
+      215,
+      220,
+      222,
+      226,
+      227,
+      260,
+      279
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214
+    ]
+  }
+}

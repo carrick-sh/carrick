@@ -828,6 +828,9 @@ carrick_wire::mistakes! {
     /// A sequence that stopped early on Linux < 7.0 counts as equal instead of not-compared-to-end.
     StoppedEarlyCountsAsEqual => ["carrick-ladder review::a_wrong_flag"
         says "stopped early must not count as equal"];
+    /// Carrick's kernel stops, and a public log says with which seed and which steps.
+    EverybodyReadsOfAStop => ["carrick-ladder nobody_reads_how_the_kernel_stopped"
+        says "a public log has"];
     /// A public machine plays any list of random calls, and says which one stopped the kernel.
     AnySeedIsPlayedInPublic => ["carrick-ladder a_public_machine_plays_only_what_is_known"
         says "a public machine plays"];
@@ -836,6 +839,15 @@ carrick_wire::mistakes! {
     /// Random calls that were never made count as calls that the kernel has stood.
     ARunThatTriesNothingIsGreen => ["carrick-ladder lists_that_try_nothing_are_red"
         says "a run without answers is green"];
+    /// A night's first number stands in the public log as it is.
+    EverybodyReadsTheFirstNumber => ["carrick-ladder night::the_first_number_is_for_whoever_has_the_key"
+        says "the log has the number"] only_on "x86_64";
+    /// The first number can't be encrypted, and the night goes on without the line.
+    NobodyMissesTheLine => ["carrick-ladder night::no_number_without_its_line" says "it goes on without the line"] only_on "x86_64";
+    /// Whoever sleeps in a read of their input is taken for one who waits forever. But its other end is still open somewhere, and goes soon.
+    TheInputNeverEnds => ["carrick-ladder whoever_reads_their_input_doesnt_wait_forever" says "its input can still end"] only_on "x86_64";
+    /// A public log has a difference with its number, and later the kernel stops at one that follows.
+    ADifferenceIsSaidBeforeAStop => ["carrick-ladder night::a_stop_leaves_no_number_behind" says "the log has the number"] only_on "x86_64";
     /// An older Linux record is used even when running on Linux 7.0.
     OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must use the main record"];
@@ -859,6 +871,21 @@ carrick_wire::mistakes! {
     /// The root of every case can be written, and a program that asks what a root says on which nobody may write hears something else.
     EverybodyMayWriteTheRoot => ["carrick-ladder directly::tests::who_writes_its_root_has_a_container_in_each_form"
         says "hello may not write"];
+    /// A case's tree in memory has no limit, so a program could fill the machine, and what it asks about a full one never comes.
+    AMountHasNoLimit => ["carrick-ladder directly::tests::who_has_mounts_has_a_container_in_each_form"
+        says "what Docker gets for mount_edges"];
+    /// On a machine that runs programs without a container, a case with trees in memory has none either.
+    TreesAreMountedInTheMachine => ["carrick-ladder native::every_case::no_tree_is_ever_mounted_in_the_machine"
+        says "has no container, First"];
+    /// Docker never hears of a container's limit on threads and processes, so a program finds none.
+    ALimitIsNotPassedOn => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
+        says "the limit of task_limit, First"];
+    /// On a machine that runs programs without a container, a case with such a limit has none either, and nothing stops it.
+    ALimitIsLeftToTheMachine => ["carrick-ladder native::every_case::nobody_asks_for_a_limit_without_a_container"
+        says "task_limit has no container, First"];
+    /// Every case finds a tree in memory, so what it says of its files isn't what its record was taken for.
+    EveryCaseFindsATree => ["carrick-ladder native::every_case::only_who_asks_for_it_gets_another_container"
+        says "gets [\"--tmpfs=/tmp\"]"];
     /// A program with a new record says something else as a child without an `execve`, and nobody minds.
     AChildMaySayAnything => ["carrick-ladder a_new_record_is_for_a_child_too"
         says "as a child it has a parent that is process 1"] only_on "x86_64";
@@ -868,6 +895,8 @@ carrick_wire::mistakes! {
         "carrick-ladder the_core_names_no_linux" says "names no crate of Linux's any more"];
     /// The runner and the image store stand on Linux, and the core gets their files too.
     WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
+    /// Somebody asks for a tree by its type, and only questions by name are looked for.
+    ATypeIsNoQuestion => ["carrick-ladder trees::tests::each_question_is_seen" says "what this asks"];
     /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
     /// The kernel gets a second feature, which only tests switch on.

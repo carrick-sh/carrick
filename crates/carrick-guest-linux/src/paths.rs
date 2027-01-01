@@ -20,7 +20,7 @@ pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo, Umask};
 use carrick_mem::{Array, Bytes, NoMemory, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{must, stop, wrong};
+use carrick_wire::{check, must, stop, wrong};
 use core::{ffi::CStr, mem::replace};
 
 /// The path that a program gave: 1 to 4095 bytes, and then its zero.
@@ -108,6 +108,8 @@ pub(crate) struct Found<S: Sys> {
     pub(crate) there: Option<There<S>>,
     /// Whether the target mount permits writes.
     pub(crate) writable: Writable,
+    /// Whether files can be made in the last folder.
+    pub(crate) makes_files: bool,
     /// A folder, if it ended with a slash, or a link at its end did.
     pub(crate) wants: Wants,
 }
@@ -178,9 +180,20 @@ pub(crate) fn find<S: Sys>(
     last: Last,
 ) -> Result<Found<S>, Early> {
     let location = begin(cx, me, to, path)?;
-    let mounts = me.process.paths.mounts();
-    let found = walk(&mut Steps::new(cx, me), mounts, location, path, last);
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    let found = walk(&mut Steps::new(cx, me), &mounts, location, path, last);
     found.map_err(|why| walk_end(cx, me, why))
+}
+/// The same for whoever wants [what is there](Found::there).
+#[inline(never)]
+pub(crate) fn find_there<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: RelativeTo,
+    path: &Path<S>,
+    last: Last,
+) -> Result<There<S>, Early> {
+    Ok(find(cx, me, to, path, last)?.there()?)
 }
 pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: WalkEnd) -> Early {
     match why {
@@ -220,7 +233,7 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
         What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place.clone()),
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
@@ -364,38 +377,7 @@ fn walk_inner<S: Sys>(
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    let Location { root, folder } = from;
-    let place = if path.is_absolute() {
-        root.clone()
-    } else {
-        folder
-    };
-    let attr = place.attr_by(by)?;
-    let mut walk = Walk {
-        mounts,
-        root,
-        here: There { place, attr },
-        texts: Array::new(),
-        last,
-        links: 0,
-        wants: Wants::Anything,
-        step,
-    };
-    by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
-    let end = walk.goes_on(by)?;
-    let writable = mounts.writable(&walk.here.place);
-    let there = match end {
-        End::Here => {
-            walk.here.place.alive_by(by, carrick_files::Asks::Stands)?;
-            Some(walk.here)
-        }
-        End::Nothing => None,
-    };
-    Ok(Found {
-        there,
-        writable,
-        wants: walk.wants,
-    })
+    Walk::begins(by, (mounts, from), path, last, step)?.ends(by)
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -417,6 +399,60 @@ struct Walk<'p, 'm, S: Sys> {
     /// What the text said whose end is the end of the way.
     wants: Wants,
     step: Option<&'m mut Option<LastStep<S>>>,
+}
+impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
+    #[inline(never)]
+    fn begins(
+        by: &mut impl Loader<S>,
+        (mounts, Location { root, folder }): (&'m Mounts<S>, Location<S>),
+        path: &'p Path<S>,
+        last: Last,
+        step: Option<&'m mut Option<LastStep<S>>>,
+    ) -> Result<Self, WalkEnd> {
+        let place = if path.is_absolute() {
+            root.clone()
+        } else {
+            folder
+        };
+        let attr = place.attr_by(by)?;
+        let mut walk = Walk {
+            mounts,
+            root,
+            here: There { place, attr },
+            texts: Array::new(),
+            last,
+            links: 0,
+            wants: Wants::Anything,
+            step,
+        };
+        by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
+        Ok(walk)
+    }
+    /// Goes all of it.
+    #[inline(never)]
+    fn ends(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
+        let there = match self.goes_on(by)? {
+            End::Here => {
+                (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
+                true
+            }
+            End::Nothing => false,
+        };
+        Ok(Found {
+            writable: self.mounts.writable(&self.here.place),
+            makes_files: self.here.place.makes_files(),
+            wants: self.wants,
+            there: there.then_some(self.here),
+        })
+    }
+    /// Only for a mistake: the root of all, out of the process's own.
+    #[inline(never)]
+    fn outside(&self, by: &mut impl Loader<S>, mut root: Place<S>) -> Result<Place<S>, FileEnd> {
+        while let Some(its) = self.mounts.called_by(by, &root)? {
+            root = its.above
+        }
+        Ok(root)
+    }
 }
 /// What is left of a text.
 struct Left<'p, S: Sys> {
@@ -607,9 +643,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
-                while let Some(its) = self.mounts.called_by(by, &root)? {
-                    root = its.above
-                }
+                root = self.outside(by, root)?
             }
             self.here.attr = root.attr_by(by)?;
             self.here.place = root
@@ -674,6 +708,8 @@ impl<S: Sys> Clone for Location<S> {
 /// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
 pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
 struct Now<S: Sys> {
+    /// The container's table, which never changes. `None` until the [first thread has made it](crate::mounting), before its program begins.
+    mounts: Option<Ref<Mounts<S>>>,
     location: Location<S>,
     mask: Umask,
 }
@@ -694,24 +730,29 @@ pub(crate) enum Stands {
 }
 /// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
-    mounts: Ref<Mounts<S>>,
     stand: Ref<Stand<S>>,
 }
 impl<S: Sys> OfProcess<S> {
-    /// In the root of the mount table, with the usual umask.
+    /// In the root, with the usual umask. Nothing is mounted yet, and until [`sees`](OfProcess::sees) nobody may ask for a mount.
     pub(crate) fn new(
         at: &mut At<'_, Top>,
         pool: &'static Pool<Stand<S>>,
-        mounts: Ref<Mounts<S>>,
+        root: Place<S>,
     ) -> Result<OfProcess<S>, TakeError> {
-        let root = mounts.root();
         let folder = root.clone();
         let now = Now {
+            mounts: None,
             location: Location { root, folder },
             mask: Umask::USUAL,
         };
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
-        Ok(OfProcess { mounts, stand })
+        Ok(OfProcess { stand })
+    }
+    /// From now on these are its mounts. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
+    /// finished.
+    pub(crate) fn sees<H: Level>(&self, at: &mut At<'_, H>, mounts: Ref<Mounts<S>>) {
+        let before = (self.stand.0).with(at, |now, _| now.mounts.replace(mounts));
+        check(before.is_none(), "a container's mounts never change")
     }
     /// For a child: fork(2) and clone(2). It has the mount table with its parent.
     pub(crate) fn copy(
@@ -720,12 +761,12 @@ impl<S: Sys> OfProcess<S> {
         pool: &'static Pool<Stand<S>>,
         stands: Stands,
     ) -> Result<OfProcess<S>, TakeError> {
-        let mounts = self.mounts.clone();
         let stand = match stands {
             Stands::WithItsParent if !wrong!(CloneFsIsForgotten) => self.stand.clone(),
             Stands::ByItself if wrong!(EveryChildStandsWithItsParent) => self.stand.clone(),
             Stands::WithItsParent | Stands::ByItself => {
                 let mut now = self.stand.0.with(at, |now, _| Now {
+                    mounts: now.mounts.clone(),
                     location: now.location.clone(),
                     mask: now.mask,
                 });
@@ -735,10 +776,11 @@ impl<S: Sys> OfProcess<S> {
                 Ref::new(at, pool, Stand(Locked::new(now)))?
             }
         };
-        Ok(OfProcess { mounts, stand })
+        Ok(OfProcess { stand })
     }
-    pub(crate) fn mounts(&self) -> &Mounts<S> {
-        &self.mounts
+    pub(crate) fn mounts<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Mounts<S>> {
+        let mounts = (self.stand.0).with(at, |now, _| now.mounts.clone());
+        must(mounts, "the first thread has made the table")
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
     pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {

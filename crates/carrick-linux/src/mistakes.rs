@@ -17,6 +17,12 @@ carrick_wire::mistakes! {
     /// An image says `HOME=`, and its program doesn't know where its home is.
     AnEmptyHomeStays => ["carrick-linux container::tests::whoever_starts_it_has_the_last_word"
         says "an empty HOME is none"];
+    /// `/a/b` is mounted before `/a`, and then `/a` covers it.
+    AsSomebodySaysThem => ["carrick-linux container::tests::mounts_go_along_and_the_outer_one_first" says "the outer one comes first"];
+    /// Somebody mounts two trees at one path, and only one of them is ever seen.
+    TheLastMountWins => ["carrick-linux container::tests::a_place_that_no_mount_can_have_is_named" says "nobody says what is wrong with"];
+    /// Somebody mounts a tree over the container's own `/proc`.
+    AnyPlaceIsFree => ["carrick-linux container::tests::a_place_that_no_mount_can_have_is_named" says "nobody says what is wrong with"];
     /// Whoever writes to one name of a file doesn't see it under the other.
     AHardLinkIsACopy => ["carrick-linux a_folder_comes_back_as_it_was" says "links: 1"];
     /// The image has a file of the host that isn't in the folder.

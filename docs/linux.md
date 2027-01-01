@@ -96,7 +96,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. `/dev/null` works. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -550,15 +550,15 @@ the list above.
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
 maps, and `carrick-oci` does the same with the images that it has pulled. Each program starts from
-such a file. Docker mounts several files over each image, and carrick mounts only `/proc`. So it puts these into the packed file, in place of what the image has there:
+such a file. Docker mounts several files over each image, and carrick mounts only `/proc`, `/dev`, `/dev/shm`, and what an embedder asks for. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
 |---|---|---|
-| `/dev/null` | The null device. Nothing else is in `/dev`, unless the image has it | More devices, such as `/dev/zero` and `/dev/tty` |
+| `/dev/null` | The null device. No program sees it there, because `/dev` is mounted over it | The same |
 | `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
 | `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
 | `/etc/resolv.conf` | Nothing | The host's name servers |
-| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` is then mounted over it at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` and `/dev` are then mounted over theirs at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
 
 An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
 is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
@@ -818,6 +818,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   Its kind is a number of our own, `0x63617272`. Its size is that of the packed image, it counts all files, folders and links, and nothing in it is free. Its flags say that nobody can write there and that no reading changes a time. In Docker an image is an overlayfs, `0x794c7630`, as large as the host's disk, and `/dev` is a tmpfs of its own.
   *Why:* No kind of Linux's is like this one, and a program that goes by the kind could rely on something that isn't there. A number that it doesn't know tells it to rely on nothing. `tail -f` of Debian treats it as it treats overlayfs, and looks again and again *(Linux 6.12)*. `stat -f` prints the number.
 
+- **How large a tree in memory without a limit is.**
+  `statfs` says what is in it and what the container could still get. On Linux a tmpfs has half of the machine's memory as its limit, unless somebody gives it one.
+  *Why:* Whoever mounts one here says whether it has a limit, and no number of ours goes in between.
+
 - **Whoever is next at a pipe looks before it sleeps.**
   Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back.
   *Why:* Nobody has to pass a wake on to the next one, so none can be lost.
@@ -1037,8 +1041,17 @@ Nobody has chosen these for good. Don't rely on them.
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
 
+- **What is in `/dev`.**
+  `null`, `zero`, `full`, `random`, `urandom`, and `shm`, which is a tree in memory of 64 MiB as in Docker. Docker also has `tty`, `pts` with `ptmx`, `mqueue`, and the links `fd`, `stdin`, `stdout`, `stderr` and `core`. `/dev` belongs to the container and hides what the image has there, as in Docker. An embedder's own mount on `/dev` hides these too. Docker puts them into it.
+
+- **The devices in `/dev` that are only memory.**
+  `mmap` of `/dev/zero` is ENODEV. Linux has pages of zeros for it. `/dev/random` can't be put into an `epoll` set, which is ENOSYS, and all its own commands for `ioctl` are EINVAL, such as the one that says how good its numbers are. What a program writes there is read and dropped. Linux mixes it into its random numbers.
+
 - **Almost all files are on one file system.**
-  Only `/proc` is mounted as its own device; everything else has the root image's device and cannot be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
+  Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
+
+- **Trees in memory over an image.**
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. But no program can make a file there yet, and `open` with `O_CREAT` is ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
@@ -1096,7 +1109,7 @@ Nobody has chosen these for good. Don't rely on them.
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
-  `memfd_create`, no `/dev/shm`, and no System V shared memory.
+  `memfd_create` and no System V shared memory. `/dev/shm` is there, and no program can make a file in it yet, so `shm_open` fails.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

@@ -1,0 +1,46 @@
+{
+  "program": "pipeextra",
+  "arch": "x86_64",
+  "program_sha256": "f5a44fe87e673f4e621dfe6aa9534827f161e8b5c00603a295a6fe3d8e9a81e3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 338,
+  "stdout_sha256": "b93e952b5c62eb6d6fdceffaedd07140a272e3a480377c9306906171ef2860f2",
+  "stdout": "plain_nonblock=[false, false]\nplain_cloexec=[0, 0]\nnonblock_nonblock=[true, true]\nnonblock_cloexec=[0, 0]\ncloexec_nonblock=[false, false]\ncloexec_cloexec=[1, 1]\nbad_flag_einval=true\npackets=[3, 2]\nempty_eagain=true\nreader_has_waiting=13\nwriter_has_waiting=13\nfull_eagain=true\nno_writer=0\nno_reader_epipe=true\nsignals=1\nplaces_espipe=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3f815530a85a19ef9f8a2d76d2c697c92e24f3f227099499e4eb60f15d738553",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      16,
+      17,
+      18,
+      22,
+      72,
+      158,
+      293
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

@@ -16,13 +16,11 @@ use crate::{
     regs::StoppedInACall,
 };
 use carrick_files::{
-    Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf, Named, Node,
-    OwnerBytes, Portion, RowNr, TreeId, WallTime,
+    AsTree, Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf,
+    Named, Node, OwnerBytes, Portion, RowNr, Times, Tree, TreeId, WallTime,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{
-    Device, FileSystem, FileSystemKind, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid,
-};
+use carrick_linux_abi::{Device, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid};
 use carrick_mem::{Array, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{At, ChangeL, Drain};
 use carrick_wire::{must, wrong};
@@ -244,20 +242,8 @@ impl<S: Sys> Proc<S> {
         }
     }
     /// Root node of this `/proc` mount.
-    pub(crate) fn root_node(this: Ref<Proc<S>>) -> Node<S> {
-        Node::made(as_dyn!(this, dyn MadeUp<S>), Key::row(ROW_ROOT))
-    }
-    /// `statfs` / `fstatfs` answer for `/proc` (same device number as `stat`).
-    pub(crate) fn file_system() -> FileSystem {
-        FileSystem {
-            kind: FileSystemKind::Proc,
-            device: crate::attributes::device_of(FileId {
-                tree: PROC_TREE,
-                nr: 0,
-            }),
-            bytes: 0,
-            files: 0,
-        }
+    pub(crate) fn root_node(this: Ref<AsTree<Proc<S>>>) -> Node<S> {
+        Node::of(as_dyn!(this, dyn Tree<S>), Key::row(ROW_ROOT))
     }
     /// Single access check for every `/proc` operation.
     fn may_look(&self, _by: &Asker<'_, S>, key: Key) -> Result<&'static Row<S>, FileEnd> {
@@ -376,7 +362,7 @@ fn file_nr(key: Key) -> u64 {
 
 impl<S: Sys> Proc<S> {
     /// Lists static named child rows of `key` starting at 0-based row index `after`.
-    /// Returns `More::Yes(Mark(idx))` if `to` filled up, or `More::No` when all static rows
+    /// Returns `More::Yes(Mark::at(idx))` if `to` filled up, or `More::No` when all static rows
     /// have been emitted.
     ///
     /// Bare: 0-based row index cursor.
@@ -393,7 +379,7 @@ impl<S: Sys> Proc<S> {
             };
             let name = must(Name::new(row_name).ok(), "row name is valid");
             let child_key = key.with_row(row_nr);
-            let next = Mark(idx.saturating_add(1) as u64);
+            let next = Mark::at(idx.saturating_add(1) as u64);
             if !to.push(
                 name,
                 file_nr(child_key),
@@ -401,7 +387,7 @@ impl<S: Sys> Proc<S> {
                 owner_bytes(row.rights),
                 next,
             ) {
-                return More::Yes(Mark(idx as u64));
+                return More::Yes(Mark::at(idx as u64));
             }
         }
         More::No
@@ -415,13 +401,13 @@ impl<S: Sys> Proc<S> {
         to: &mut Portion,
     ) -> Result<More, FileEnd> {
         let static_end = rows::<S>().len() as u64;
-        if after.0 < static_end {
-            match Self::list_static(Key::row(ROW_ROOT), after.0, to) {
+        if after.get() < static_end {
+            match Self::list_static(Key::row(ROW_ROOT), after.get(), to) {
                 More::Yes(next) => return Ok(More::Yes(next)),
-                More::No => return Ok(More::Yes(Mark(static_end))),
+                More::No => return Ok(More::Yes(Mark::at(static_end))),
             }
         }
-        let pid_after = after.0.saturating_sub(static_end);
+        let pid_after = after.get().saturating_sub(static_end);
         let dir_owner = owner_bytes(Mode(0o040_555));
         let batch = self.family.proc_list_processes(at, pid_after);
         let mut tmp = [0u8; 16];
@@ -431,15 +417,17 @@ impl<S: Sys> Proc<S> {
             let name = must(Name::new(s).ok(), "pid is a valid name");
             let k = Key::new(ROW_PID, Some(from_proc(named)), None);
             let next = static_end.saturating_add(u64::from(pid)).saturating_add(1);
-            if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark(next)) {
+            if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark::at(next)) {
                 if wrong!(ProcListLosesTail) {
                     break;
                 }
-                return Ok(More::Yes(Mark(static_end.saturating_add(u64::from(pid)))));
+                return Ok(More::Yes(Mark::at(
+                    static_end.saturating_add(u64::from(pid)),
+                )));
             }
         }
         Ok(match batch.next_mark {
-            Some(next) => More::Yes(Mark(static_end.saturating_add(next))),
+            Some(next) => More::Yes(Mark::at(static_end.saturating_add(next))),
             None => More::No,
         })
     }
@@ -453,7 +441,7 @@ impl<S: Sys> Proc<S> {
         to: &mut Portion,
     ) -> Result<More, FileEnd> {
         self.check_row(at, key, Asks::Used)?;
-        Ok(Self::list_static(key, after.0, to))
+        Ok(Self::list_static(key, after.get(), to))
     }
 
     #[inline(never)]
@@ -466,7 +454,10 @@ impl<S: Sys> Proc<S> {
     ) -> Result<More, FileEnd> {
         let dir_owner = owner_bytes(Mode(0o040_555));
         let parent = key.of().ok_or(FileEnd::Gone)?;
-        let Some(batch) = self.family.proc_list_tasks(at, to_proc(parent), after.0) else {
+        let Some(batch) = self
+            .family
+            .proc_list_tasks(at, to_proc(parent), after.get())
+        else {
             return Err(FileEnd::Gone);
         };
         let mut tmp = [0u8; 16];
@@ -476,15 +467,15 @@ impl<S: Sys> Proc<S> {
             let name = must(Name::new(s).ok(), "tid is a valid name");
             let k = Key::new(ROW_TID, Some(parent), Some(from_proc(entry)));
             let next = u64::from(entry_tid).saturating_add(1);
-            if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark(next)) {
+            if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark::at(next)) {
                 if wrong!(TaskListLosesTail) {
                     break;
                 }
-                return Ok(More::Yes(Mark(u64::from(entry_tid))));
+                return Ok(More::Yes(Mark::at(u64::from(entry_tid))));
             }
         }
         Ok(match batch.next_mark {
-            Some(next) => More::Yes(Mark(next)),
+            Some(next) => More::Yes(Mark::at(next)),
             None => More::No,
         })
     }
@@ -507,7 +498,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             kind,
             size: 0,
             links,
-            modified: PROC_TIME,
+            times: Times::all(PROC_TIME),
             runnable: kind == Kind::Folder,
             owner: owner_bytes(row.rights),
         })

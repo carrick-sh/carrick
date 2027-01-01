@@ -15,8 +15,8 @@ use carrick_ladder::{
     one_each::{Cpu, OneEach},
 };
 use carrick_linux_abi::{
-    ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, Parsed, Part, Payload, Program,
-    Told, Word,
+    ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, MountList, Parsed, Part,
+    Payload, Program, Told, Word,
 };
 use carrick_mem::{Array, Counted, ImageBytes, MemObject, Ref, Sys, Transfer};
 use carrick_sync::{At, Current, Killed, Top, Until};
@@ -170,6 +170,7 @@ fn start(
         path: PATH,
         folder: c"/",
         features: Features::default(),
+        mounts: MountList::default(),
     };
     let len = Payload::write(&first, args, env, &mut *buffer).expect("room");
     let payload = Payload::read(&buffer[..len]).expect("we wrote it");
@@ -497,7 +498,14 @@ fn a_stack_ends_at_a_hole(cx: &mut Cx) {
     const PAGES: u64 = STACK / PAGE as u64;
     const NEEDS: u64 = PAGES + GUARD;
     let page = |n: u64| UserVa::END - n * PAGE as u64;
-    let code = file(cx, CODE).object(&mut cx.at).expect("it's a file");
+    let code = file(cx, CODE)
+        .object(
+            &mut cx.at,
+            &carrick_files::Asker::nobody(&cx.me),
+            carrick_files::MayWrite::No,
+            carrick_sync::Until::default(),
+        )
+        .expect("it's a file");
     for _ in 0..cx.rounds() {
         // From the top down, with gaps that are just too small or just large enough.
         let mut parts = [memory(0, 0); 5];
@@ -583,7 +591,14 @@ fn run_out(cx: &mut Cx) {
         flags: SegmentFlags::READ,
         ..part
     };
-    let code = file(cx, CODE).object(&mut cx.at).expect("it's a file");
+    let code = file(cx, CODE)
+        .object(
+            &mut cx.at,
+            &carrick_files::Asker::nobody(&cx.me),
+            carrick_files::MayWrite::No,
+            carrick_sync::Until::default(),
+        )
+        .expect("it's a file");
     let load_with = |cx: &mut Cx, space: &Space, parts: &[Segment]| {
         let made = Made::new(CODE_AT, parts);
         let program = made.program();

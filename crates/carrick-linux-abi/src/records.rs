@@ -656,6 +656,13 @@ impl Device {
     pub const NONE: Device = Device(0);
     /// 1:3 in null(4).
     pub const NULL: Device = Device(0x103);
+    /// 1:5 in the same page.
+    pub const ZERO: Device = Device(0x105);
+    /// 1:7 in full(4).
+    pub const FULL: Device = Device(0x107);
+    /// 1:8 and 1:9 in random(4).
+    pub const RANDOM: Device = Device(0x108);
+    pub const URANDOM: Device = Device(0x109);
 }
 record! {
     /// Which file on its device.

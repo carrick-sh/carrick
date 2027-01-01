@@ -1,0 +1,4 @@
+Slice 6's first old programs (`pathflagmatrix`, `nativeprefixwrite`, from `old`) live in `../../std-slice6-prep.x86_64.tar.xz` and `../../std-slice6-prep.aarch64.tar.xz`. What we changed:
+
+- **`pathflagmatrix` sizes `Statx` to 256 bytes (`_rest: [u8; 256 - 128]`)** instead of 240 bytes, with a compile-time size assertion, so `statx` no longer overwrites the stack; uses `/dev/shm/pathflagmatrix_<pid>` so it runs on a read-only rootfs; and cuts the deferred `openat2` section (#5824) and `renameat2_cross_dir_exchange_ok` (`RENAME_EXCHANGE`, #5826) while keeping all 51 checks across `fstatat`, `statx`, `renameat2`, `unlinkat`, `faccessat2`, `fchownat`, and `utimensat`.
+- **`nativeprefixwrite` creates and cleans up its own directory in `/dev/shm/nativeprefixwrite_<pid>`** instead of expecting a harness-provided `/out` directory.

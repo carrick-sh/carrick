@@ -92,6 +92,9 @@ pub type SignalsL = Rank<40>;
 pub type ContainerL = Rank<45>;
 /// Who is in a process.
 pub type MembersL = Rank<50>;
+/// All names of a tree of files. It's [apart](is_apart), so behind it comes only `ObjectL`: whoever changes a name lets a personality look, and that may
+/// take short locks of its own there.
+pub type TreeL = Rank<53>;
 /// Who watches something, and what a timer is set to: the list of a set that is waited for, and the watchers of an open file. It comes
 /// before `ObjectL`, because whoever has such a list looks at what is watched.
 pub type WatchL = Rank<55>;
@@ -141,7 +144,7 @@ macro_rules! spin {
     )*};
 }
 spin!(TheKernels, false: FamilyL SignalsL ContainerL MembersL WatchL PagesL TimerL CpuL HeapL);
-spin!(ItsOwn<T>, true: ObjectL NodeL);
+spin!(ItsOwn<T>, true: TreeL ObjectL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
 /// can't use it again until that lock opens.
@@ -202,8 +205,8 @@ impl<L: Level> At<'_, L> {
 pub(crate) const fn spins<L: Level>() -> bool {
     L::RANK > Drain::RANK
 }
-/// Each object has a lock of its own, and so has each node. All other spinlocks are the kernel's one lock (`SLICE4.md`,
-/// 4.14). So the kernel's comes first, then an object's, then a node's, and whoever has a later one never waits for an earlier.
+/// Each tree of files has a lock of its own, and so has each object and each node. All other spinlocks are the kernel's one lock (`SLICE4.md`,
+/// 4.14). So the kernel's comes first, then a tree's, then an object's, then a node's, and whoever has a later one never waits for an earlier.
 ///
 /// The kernel's order asks this, and so do its locks, and the mode of the models that ships. So they can't differ.
 pub const fn is_apart<L: Level>() -> bool {
@@ -213,5 +216,5 @@ pub const fn is_apart<L: Level>() -> bool {
 ///
 /// Bare: a rank, as in [`Rank`].
 pub const fn has_locks_apart(rank: u8) -> bool {
-    rank == ObjectL::RANK || rank == NodeL::RANK
+    rank == TreeL::RANK || rank == ObjectL::RANK || rank == NodeL::RANK
 }

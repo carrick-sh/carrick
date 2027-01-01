@@ -73,6 +73,48 @@ fn every_program_has_a_file_or_a_name() {
     }
 }
 
+/// Every packed `std*.tar.xz` archive has its own note in `programs/std/notes/<archive>.md`,
+/// and no stray or empty note lives there.
+#[test]
+fn every_std_archive_has_its_note() {
+    let archives: BTreeSet<String> = facts::programs()
+        .filter_map(|program| match program.spec.kind {
+            programs::ProgramKind::Std(programs::Archive(name)) => Some(name.to_owned()),
+            programs::ProgramKind::Linux
+            | programs::ProgramKind::Toy
+            | programs::ProgramKind::ToyWithAClock
+            | programs::ProgramKind::Front => None,
+        })
+        .collect();
+    let notes_dir = ladder().join("programs/std/notes");
+    let all_entries: Vec<String> = fs::read_dir(&notes_dir)
+        .expect("programs/std/notes")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .into_string()
+                .expect("utf8")
+        })
+        .collect();
+    for entry in &all_entries {
+        assert!(
+            entry.ends_with(".md"),
+            "unexpected file in programs/std/notes: {entry}"
+        );
+    }
+    let notes = files(&notes_dir, ".md");
+    assert_eq!(
+        notes, archives,
+        "programs/std/notes/*.md must match the Std archives in programs/facts/"
+    );
+    for name in &archives {
+        let path = notes_dir.join(format!("{name}.md"));
+        let text = fs::read_to_string(&path).expect("note file");
+        assert!(!text.trim().is_empty(), "{} is empty", path.display());
+    }
+}
+
 /// These programs read `/proc/PID/syscall` by themselves.
 const ASK_BY_THEMSELVES: [(&str, &str); 4] = [
     ("shared_proc", "it's the one that all others ask"),
@@ -364,6 +406,37 @@ fn a_file_says_why_and_is_about_its_program() {
         },
         Facts {
             container: Some(facts::Container::WithARootToWrite("")),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::WithMounts(
+                const { &[facts::Mounted::new("/a", facts::Mib(1))] },
+                "",
+            )),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::WithAtMost(
+                const { facts::Tasks::new(20) },
+                "",
+            )),
+            ..PLAIN
+        },
+        // None at all, and more than one case may have.
+        Facts {
+            container: Some(facts::Container::WithMounts(&[], "a reason")),
+            ..PLAIN
+        },
+        Facts {
+            container: Some(facts::Container::WithMounts(
+                const {
+                    &[
+                        facts::Mounted::new("/a", facts::Mib(200)),
+                        facts::Mounted::new("/b", facts::Mib(56)),
+                    ]
+                },
+                "a reason",
+            )),
             ..PLAIN
         },
         Facts {

@@ -222,6 +222,12 @@ pub enum Container {
     /// writes lies over the image, and goes with its container. Each run has a container of its own, so it never finds what another one has
     /// left. Nobody ever tries it without one: there its root would be a folder of the machine.
     WithARootToWrite(&'static str),
+    /// **It finds these trees in memory,** and otherwise what every case finds. Docker mounts them before it begins, and only for this case. They
+    /// are empty, and they go with its container. Nobody ever tries it without one: there they would be mounted in the machine.
+    WithMounts(&'static [Mounted], &'static str),
+    /// **Its container may have only so many threads and processes together.** Docker sets the limit before it begins, and only for this case. Nobody
+    /// ever tries it without one: there nothing would stop it. So the program has to count for itself too.
+    WithAtMost(Tasks, &'static str),
     /// It isn't ours, and brings its own image. No facts say this: the image does. For now all of these stay in Docker (#5143).
     Official,
 }
@@ -230,10 +236,144 @@ impl Container {
         match self {
             Container::Never(why)
             | Container::Otherwise(why)
-            | Container::WithARootToWrite(why) => why,
+            | Container::WithARootToWrite(why)
+            | Container::WithMounts(_, why)
+            | Container::WithAtMost(_, why) => why,
             Container::Official => "it is somebody else's program, in an image of theirs",
         }
     }
+}
+/// How many threads and processes a container may have together, its first process too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Tasks(
+    /// Bare: a count of threads.
+    u32,
+);
+impl Tasks {
+    /// In a fact this is looked at as it's compiled. Docker reads a 0 as "no limit", and GitHub's machines are small.
+    ///
+    /// ```
+    /// use carrick_ladder::facts::Tasks;
+    /// const GOOD: Tasks = Tasks::new(20);
+    /// # assert_eq!(GOOD, GOOD);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::facts::Tasks;
+    /// const NO_LIMIT: Tasks = Tasks::new(0);
+    /// # assert_eq!(NO_LIMIT, NO_LIMIT);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::facts::Tasks;
+    /// const TOO_MANY: Tasks = Tasks::new(101);
+    /// # assert_eq!(TOO_MANY, TOO_MANY);
+    /// ```
+    ///
+    /// Bare: a count of threads.
+    pub const fn new(most: u32) -> Tasks {
+        assert!(
+            most > 0 && most <= 100,
+            "a container may have at least one thread and at most 100"
+        );
+        Tasks(most)
+    }
+    /// What `docker create` gets for it.
+    pub fn option(self) -> String {
+        format!("--pids-limit={}", self.0)
+    }
+}
+/// A size in MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mib(
+    /// Bare: a count of MiB.
+    pub u32,
+);
+/// A tree in memory for a case: where it is, and how many bytes fit in. Nothing of the machine's is in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mounted {
+    at: &'static str,
+    limit: Mib,
+    may_run: bool,
+}
+impl Mounted {
+    /// In a fact this is looked at as it's compiled: the path has to be a plain one that begins in the root, and there is no tree without a
+    /// limit. Docker reads a 0 as "no limit".
+    ///
+    /// ```
+    /// use carrick_ladder::facts::{Mib, Mounted};
+    /// const GOOD: Mounted = Mounted::new("/a/b", Mib(1));
+    /// # assert_eq!(GOOD, GOOD);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::facts::{Mib, Mounted};
+    /// const NO_LIMIT: Mounted = Mounted::new("/a/b", Mib(0));
+    /// # assert_eq!(NO_LIMIT, NO_LIMIT);
+    /// ```
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::facts::{Mib, Mounted};
+    /// const ANOTHER_OPTION: Mounted = Mounted::new("/a:exec", Mib(1));
+    /// # assert_eq!(ANOTHER_OPTION, ANOTHER_OPTION);
+    /// ```
+    pub const fn new(at: &'static str, limit: Mib) -> Mounted {
+        assert!(
+            is_a_plain_path(at.as_bytes()),
+            "a tree is mounted at a path such as /a/b"
+        );
+        assert!(limit.0 > 0, "a tree without a limit could fill the machine");
+        Mounted {
+            at,
+            limit,
+            may_run: false,
+        }
+    }
+    /// Programs may run from it. Without this none does, as in Docker.
+    pub const fn may_run(self) -> Mounted {
+        Mounted {
+            may_run: true,
+            ..self
+        }
+    }
+    /// What `docker create` gets for it.
+    pub fn option(&self) -> String {
+        let Mounted { at, limit, may_run } = self;
+        let runs = if *may_run { ",exec" } else { "" };
+        let limit = if wrong!(AMountHasNoLimit) {
+            String::new()
+        } else {
+            format!("size={}m,", limit.0)
+        };
+        format!("--tmpfs={at}:{limit}mode=1777{runs}")
+    }
+}
+/// GitHub's machines are small, and a program may fill all of its trees.
+const MOST_TOGETHER: Mib = Mib(255);
+/// One tree at least, and all of them together no larger than that.
+const fn fit_together(all: &[Mounted]) -> bool {
+    let (mut at, mut sum) = (0, 0u32);
+    while at < all.len() {
+        sum = sum.saturating_add(all[at].limit.0);
+        at += 1
+    }
+    sum > 0 && sum <= MOST_TOGETHER.0
+}
+/// Only letters, digits and lines between its slashes, and at least one name. So Docker can't read anything else in it.
+///
+/// Bare: a path that one of our facts has.
+const fn is_a_plain_path(path: &[u8]) -> bool {
+    if path.is_empty() || path[0] != b'/' || path[path.len() - 1] == b'/' {
+        return false;
+    }
+    let mut at = 1;
+    while at < path.len() {
+        let is_fine = match path[at] {
+            b'/' => path[at - 1] != b'/',
+            other => other.is_ascii_alphanumeric() || other == b'_' || other == b'-',
+        };
+        if !is_fine {
+            return false;
+        }
+        at += 1
+    }
+    true
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Missing {
@@ -580,6 +720,11 @@ pub mod check {
             None => None,
             Some(Missing { why, .. }) => Some(why),
         };
+        if let Some(Container::WithMounts(all, _)) = facts.container
+            && !fit_together(all)
+        {
+            return false;
+        }
         let container = match facts.container {
             None => None,
             Some(container) => Some(container.why()),

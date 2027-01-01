@@ -2,6 +2,7 @@
 use crate::{
     Counted, Held, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     TakeError, Tally, Vacant,
+    file::Data,
     frames::{Need, Nr},
     list::List,
     space::{BlockNr, Shows},
@@ -25,10 +26,10 @@ use core::{
 ///
 /// **A page of the kernel's own file** is as one of an image: see [`KernelPage`].
 pub struct MemObject<S: Sys> {
-    back: Back<S>,
+    pub(crate) back: Back<S>,
 }
 /// Where its pages come from.
-enum Back<S: Sys> {
+pub(crate) enum Back<S: Sys> {
     Image {
         image: ImageBytes,
         file: FileBytes,
@@ -38,6 +39,8 @@ enum Back<S: Sys> {
         len: Pages,
         touched: Locked<Touched<S>, PagesL, S>,
     },
+    /// A file in memory, which programs write and cut.
+    File(Data<S>),
     /// One page, and nothing behind it: there is more of the kernel.
     Kernels(Frame),
 }
@@ -116,7 +119,7 @@ impl<S: Sys, T: Atomics> LivePage<S, T> {
     }
 }
 /// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
-struct Touched<S: Sys> {
+pub(crate) struct Touched<S: Sys> {
     all: Map<BlockNr, List<S>, S>,
     /// Those pages and lists, for the container whose program has made the object. For none are a [`LivePage`] and those of tests.
     held: Option<Held<S>>,
@@ -169,7 +172,7 @@ impl<S: Sys> MemObject<S> {
         let frame = S::memory().frames.frame_of_the_kernel(page);
         MemObject::new(at, Back::Kernels(frame))
     }
-    fn new<H: carrick_sync::MayAllocate>(
+    pub(crate) fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         back: Back<S>,
     ) -> Result<Ref<MemObject<S>>, TakeError> {
@@ -190,6 +193,7 @@ impl<S: Sys> MemObject<S> {
                 Name::Zeros(Nr(ptr::from_ref(self).addr() as u64))
             }
             Back::Zeros { nr, .. } => Name::Zeros(*nr),
+            Back::File(data) => Name::InMemory(data.nr),
             Back::Kernels(its) => Name::Kernels(*its),
         })
     }
@@ -198,7 +202,7 @@ impl<S: Sys> MemObject<S> {
     fn for_all(&self, most: Rights) -> Rights {
         let writes = match &self.back {
             Back::Image { .. } | Back::Kernels(_) => wrong!(AnImageIsSharedToWrite),
-            Back::Zeros { .. } => true,
+            Back::Zeros { .. } | Back::File(_) => true,
         };
         Rights {
             write: most.write && writes,
@@ -210,6 +214,7 @@ impl<S: Sys> MemObject<S> {
             Back::Image { image, file } => (image, file),
             Back::Zeros { len, .. } if nr >= PageNr(0).behind(*len) => return Below::Nothing,
             Back::Zeros { touched, .. } => return Below::Everybodys(Everybodys { touched, nr }),
+            Back::File(data) => return Below::Files(data, nr),
             Back::Kernels(its) if nr == PageNr(0) => return Below::Image(*its),
             Back::Kernels(its) if wrong!(MoreOfTheKernelIsBehind) => {
                 return Below::Image(Frame(its.0.saturating_add(nr.0)));
@@ -221,7 +226,11 @@ impl<S: Sys> MemObject<S> {
         };
         match image.has_more_behind(*file, nr) {
             None => Below::Image(from),
-            Some(len) => Below::Damaged(Copied { from, len }),
+            Some(len) => Below::Damaged(Copied {
+                from,
+                len,
+                writes: Writes::Nobody,
+            }),
         }
     }
 }
@@ -231,6 +240,7 @@ impl<S: Sys> MemObject<S> {
     fn is_there<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
         match &self.back {
             Back::Image { .. } | Back::Kernels(_) => true,
+            Back::File(data) => data.has_page(at, nr),
             Back::Zeros { touched, .. } => {
                 let (block, place) = BlockNr::of_page(nr);
                 touched.with(at, |Touched { all, .. }, _| {
@@ -256,6 +266,7 @@ enum Name {
         file: FileBytes,
     },
     Zeros(Nr),
+    InMemory(Nr),
     Kernels(Frame),
 }
 /// One byte of an object. It's the same one for all who can get there, whatever its address is for each of them.
@@ -323,7 +334,7 @@ impl<S: Sys> Source<S> {
         self.object.is_there(at, self.first.behind(before))
     }
     /// The page behind so many of these, if it's everybody's and somebody has touched it. It brings none, and counts nobody: the object
-    /// keeps each page for as long as it's there itself, and so does whoever has this.
+    /// keeps each page for as long as it's there itself, and so does whoever has this. A file's page may go with a cut, so it's none of these.
     pub(crate) fn everybodys_if_there<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -393,10 +404,29 @@ pub(crate) struct Copied {
     pub from: Frame,
     /// Bare: a count of bytes, at most a page.
     pub len: usize,
+    pub writes: Writes,
+}
+/// Whether somebody may write to a page while another one copies it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writes {
+    Nobody,
+    /// It's a file's own. The copy has some of the old bytes then, and some of the new ones, but each word is whole: as if its program had read them
+    /// one word after the other.
+    Others,
 }
 impl Copied {
     pub(crate) fn all_of(from: Frame) -> Copied {
-        Copied { from, len: PAGE }
+        Copied {
+            from,
+            len: PAGE,
+            writes: Writes::Nobody,
+        }
+    }
+    pub(crate) fn of_a_file(from: Frame) -> Copied {
+        Copied {
+            writes: Writes::Others,
+            ..Copied::all_of(from)
+        }
     }
 }
 /// What a program finds in a page of a mapping, as long as its space has none of its own there.
@@ -404,6 +434,8 @@ pub(crate) enum Below<'a, S: Sys> {
     Zeros,
     /// The object's own page, there or not yet.
     Everybodys(Everybodys<'a, S>),
+    /// A file's own page, if that is so long.
+    Files(&'a Data<S>, PageNr),
     /// The image's own page, which nobody may write to.
     Image(Frame),
     /// The same, but only this much of it is the file's.
@@ -417,7 +449,7 @@ pub(crate) struct Everybodys<'a, S: Sys> {
     nr: PageNr,
 }
 /// An object's list for 2 MiB without pages, and its place among the others. Both are taken before the lock.
-pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
+pub(crate) struct NewBlock<S: Sys>(pub(crate) Vacant<BlockNr, List<S>, S>, pub(crate) List<S>);
 impl<S: Sys> NewBlock<S> {
     pub(crate) fn take<H: MayAllocate>(
         at: &mut At<'_, H>,
@@ -490,10 +522,32 @@ impl<S: Sys> Everybodys<'_, S> {
 }
 impl<S: Sys> Mapped<S> {
     /// What nobody can have yet.
-    pub(crate) fn is_private_over_shared(&self) -> bool {
-        match self {
-            Mapped::Private(Some(source)) => matches!(source.object.back, Back::Zeros { .. }),
-            Mapped::Private(None) | Mapped::Reserved | Mapped::Shared(_) => false,
+    pub(crate) fn cant_be_yet(&self) -> bool {
+        let is_private = matches!(self, Mapped::Private(_));
+        self.source()
+            .is_some_and(|source| match &source.object.back {
+                Back::Zeros { .. } => is_private,
+                Back::Image { .. } | Back::File(_) | Back::Kernels(_) => false,
+            })
+    }
+    /// The file in memory that it shows, and its first page there. Those pages stand only in page tables, and only the [copies](Self::has_copies)
+    /// of a private mapping stand in a list.
+    pub(crate) fn file(&self) -> Option<(&Data<S>, PageNr)> {
+        let Source { object, first, .. } = self.source()?;
+        match &object.back {
+            Back::File(data) => Some((data, *first)),
+            Back::Image { .. } | Back::Zeros { .. } | Back::Kernels(_) => None,
+        }
+    }
+    /// It's private, and of a file in memory. Whoever writes there gets a copy of the page, and a cut of the file takes that away too.
+    pub(crate) fn has_copies(&self) -> bool {
+        matches!(self, Mapped::Private(_)) && self.file().is_some()
+    }
+    /// What an entry of the file's own page allows here, if the mapping has these rights. In a private one nobody writes to it.
+    pub(crate) fn of_the_files(&self, rights: Rights) -> Rights {
+        Rights {
+            write: rights.write && (!self.has_copies() || wrong!(ACopyIsNeverMade)),
+            ..rights
         }
     }
     fn source(&self) -> Option<&Source<S>> {

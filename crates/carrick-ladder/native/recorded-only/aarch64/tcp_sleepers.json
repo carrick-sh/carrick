@@ -1,0 +1,50 @@
+{
+  "program": "tcp_sleepers",
+  "arch": "aarch64",
+  "program_sha256": "db534b75b404e6c8b5ee8ee54432d17adb0fe5dba825604fb7cccdde84bb0167",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1316,
+  "stdout_sha256": "2bbee775d8f49c5029fbc6d96891318a003fec631dffd9821711038e70612c09",
+  "stdout": "a thread sleeps in accept, and another one closes the listener:\n  it sleeps on 1\n  a client comes all the same\n  accept gives a socket 1\n  and the next client -111\nanother one ends its reading:\n  accept -22\na thread sleeps in recv, and another one closes the socket:\n  it sleeps on 1\n  recv 5\n  poll at the other end 8197\nanother one ends its reading:\n  it sleeps on 0\n  recv 0\nanother one ends its sending:\n  it sleeps on 1\n  recv 0\nthe other end closes:\n  recv 0\n  its error 0\n  once more 0\nthe other end breaks off:\n  recv -104\n  its error 0\n  once more 0\na thread sleeps in send, and another one closes the socket:\n  it sleeps on 1\n  the other end reads all 1\n  send has sent all 1\n  poll at the other end 8197\nanother one ends its sending:\n  send has sent some of it 1\n  its error 0\n  once more -32\nanother one ends its reading:\n  it sleeps on 1\n  and then the other end closes, and hasn't read it:\n  send has sent some of it 1\n  poll 8221\n  once more -104\n  its error 0\na thread sleeps in connect, and another one closes the socket:\n  it sleeps on 1\n  connect 0\nanother one ends its reading:\n  shutdown 0\n  it sleeps on 0\n  connect -104\n  poll 20\nanother one ends its sending:\n  shutdown 0\n  it sleeps on 0\n  connect -104\n  poll 20\nanother one ends both:\n  shutdown 0\n  it sleeps on 0\n  connect -104\n  poll 20\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0464f366145f11296cb1a13f086d1b8ec9ee43043da3ece9d1b48cf5164e4486",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      122,
+      123,
+      124,
+      168,
+      172,
+      198,
+      200,
+      201,
+      203,
+      204,
+      206,
+      207,
+      208,
+      209,
+      210,
+      220,
+      222,
+      242
+    ],
+    "unnoticed": []
+  }
+}

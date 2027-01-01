@@ -6,21 +6,22 @@ use crate::{
     args::not_copied,
     arguments,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
+    devices::MemDevice,
     files,
     linux::{Early, LinuxThread},
     load::Steps,
     node::{NodeEnd, Place},
     paths::{
-        Found, Last, Path, There, Wanted, Wants, Who, find, may, path_of, place_of, walk_end,
-        way_to, what_is,
+        Found, Last, Path, There, Wanted, Wants, Who, find, find_there, may, path_of, place_of,
+        walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{FileEnd, Kind, Writable};
+use carrick_files::{Data, FileEnd, Kind, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
-    OpenFlags, Owner, Position, RelativeTo,
+    Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, How, Make, OpenFlag, OpenFlags, Owner,
+    Position, RelativeTo,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::{Locked, Mutex};
@@ -151,6 +152,10 @@ fn opened<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
     let kind = found.there.as_ref().map(|there| there.attr.kind);
+    // Nobody has written yet how a program makes a file.
+    if found.makes_files && makes_one(how, kind) && !wrong!(ANewFileIsOnlyMissing) {
+        return Err(Early::Unwritten);
+    }
     let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
     let there = found.there()?;
     #[cfg(carrick_planted)]
@@ -168,7 +173,7 @@ fn opened<S: Sys, C: Cpu>(
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
                 Kind::File => {
-                    if there.place.is_made() {
+                    if there.place.data() == Data::AsAText {
                         What::File(
                             there.place,
                             Reads::Text(Mutex::new(TextState {
@@ -193,6 +198,13 @@ fn opened<S: Sys, C: Cpu>(
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
     Ok(open)
+}
+fn makes_one(how: How, there: Option<Kind>) -> bool {
+    match how {
+        How::Place { .. } => false,
+        How::File { make, .. } => make.is_some() && there.is_none(),
+        How::Nameless { .. } => true,
+    }
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
@@ -244,23 +256,22 @@ fn at_the_end<C: Cpu>(
         Kind::File | Kind::Folder | Kind::Special => Ok(kind),
     }
 }
-/// `/dev/null` in an image is the same as everybody's. Nobody has written another device yet, or a named pipe. "No such
-/// device" (ENXIO) is what open(2) has for that, but Docker has the usual ones, so it's counted.
+/// `/dev/null` in an image is the same as everybody's, and so are its like. Nobody has written another device yet, or a named pipe. "No such
+/// device" (ENXIO) is what open(2) has for that, but Docker has a few more, so it's counted.
 fn special<S: Sys, C: Cpu>(
     There { place, attr }: There<S>,
     flags: OpenFlags<C>,
 ) -> Result<What<S>, Early> {
     let owner = attr.owner.read::<Owner>();
-    let is_null = owner.is == Device::NULL && owner.mode == owner.mode.of_a(FileKind::Characters);
-    if !is_null {
+    let Some(device) = MemDevice::of(&owner) else {
         S::count(Count::UnknownCall);
         return Err(Errno::ENXIO.into());
-    }
+    };
     // It can't do without the page cache.
     if flags.has(OpenFlag::DIRECT) {
         return Err(Errno::EINVAL.into());
     }
-    Ok(What::Null(Some(place)))
+    Ok(What::Device(device, Some(place)))
 }
 /// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
 /// call, nobody ever hears of again.
@@ -302,8 +313,8 @@ pub(crate) fn chdir<S: Sys>(
     args: ChdirArgs,
 ) -> Result<(), Early> {
     let path = path_of(cx, args.path.read())?.ok_or(Errno::ENOENT)?;
-    let found = find(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
-    goes_into(cx, me, found.there()?)
+    let there = find_there(cx, me, RelativeTo::WorkingFolder, &path, Last::Follow)?;
+    goes_into(cx, me, there)
 }
 arguments! {
     pub(crate) struct FchdirArgs { fd: Fd | EBADF }
@@ -354,9 +365,9 @@ pub(crate) fn getcwd<S: Sys>(
     args: GetcwdArgs,
 ) -> Result<ByteCount, Early> {
     let location = me.process.paths.now(&mut cx.at);
-    let mounts = me.process.paths.mounts();
+    let mounts = me.process.paths.mounts(&mut cx.at);
     let way =
-        way_to(&mut Steps::new(cx, me), mounts, location).map_err(|why| walk_end(cx, me, why))?;
+        way_to(&mut Steps::new(cx, me), &mounts, location).map_err(|why| walk_end(cx, me, why))?;
     let to = args.to.read().whole(way.len())?;
     put(cx, to, &way)
 }
@@ -442,7 +453,7 @@ fn itself<S: Sys>(
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.what() {
         What::Place(place) => Ok(place.clone()),
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
