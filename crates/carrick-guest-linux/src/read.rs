@@ -178,9 +178,17 @@ fn read_in_place<S: Sys>(
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
+    #[cfg(carrick_planted)]
+    let asked_before = if wrong!(AReaderAsksTooEarly) {
+        Some(attr(cx, me, open, file)?)
+    } else {
+        None
+    };
     let (stretch, mine) = in_turn(cx, me, next, |next, mut turn| {
         // In the turn: whoever stands there by now may have written what this finds.
         let attr = attr(&mut turn, me, open, file)?;
+        #[cfg(carrick_planted)]
+        let attr = asked_before.unwrap_or(attr);
         let stretch = Stretch::of(&attr, next.at(), asked, len)?;
         // Nobody has moved it if there is nothing to read. Otherwise whoever stands before a hole would leave its rest to nobody.
         let only_asks = stretch.len == 0 && !wrong!(WhoeverAsksHasSetIt);

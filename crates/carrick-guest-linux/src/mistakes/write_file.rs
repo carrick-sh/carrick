@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     AWriteStaysWhereItWas => ["carrick-guest-linux write_file::tests::one_write_goes_behind_the_other" says "the place behind it"];
     /// A file opened with `O_APPEND` is written where the position is. Two who keep one log write over each other.
     AnAppendGoesToItsPlace => ["carrick-guest-linux write_file::tests::an_append_goes_to_the_end" says "behind the other one's"];
+    /// Whoever writes looks where the position is, and lets go of it until its bytes are in. Another program that has the same open file writes there too.
+    TwoWriteAtOnePlace => ["carrick-guest-linux write_file::tests::two_programs_write_at_one_position" says "how long it is"];
     /// `pwrite` moves the position, and the next `write` goes on from there.
     PwriteMovesThePosition => ["carrick-guest-linux write_file::tests::a_write_at_a_place_moves_nothing" says "the place stays"];
     /// Nobody asks `RLIMIT_FSIZE`.

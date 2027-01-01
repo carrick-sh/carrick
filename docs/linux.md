@@ -154,7 +154,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
 
-- **`truncate`:** All of it, in a tree in memory. In the image it's EROFS *(record: `writes_files`)*.
+- **`truncate`:** All of it, in a tree in memory. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
 

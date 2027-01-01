@@ -2,12 +2,18 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, PAGE, Texts, boot_on, call, no},
-    mounting::tests::image,
+    calls::{ANSWERS, DATA, PAGE, Texts, boot_on, call, forks, no},
+    exec::tests::both_are_at,
+    mounting::tests::{at, image, mounted},
     names::tests::{Row, each_says},
 };
-use carrick_ladder::{alone::alone, hosted::stop};
+use carrick_ladder::{
+    alone::alone,
+    fake_cpu::Step,
+    hosted::{Slow, launch_linux_in, stop},
+};
 use carrick_linux_abi::{Errno, x86_64::*};
+use core::mem;
 use std::vec;
 
 /// Where a call puts its answer.
@@ -16,6 +22,7 @@ const O_CREAT: u32 = 0o100;
 const O_APPEND: u32 = 0o2000;
 const WRONLY: u32 = 1;
 const RDWR: u32 = 2;
+const ROOM: usize = 64;
 const SET: u32 = 0;
 const CUR: u32 = 1;
 /// The first two files of a program.
@@ -118,6 +125,89 @@ fn a_write_at_a_place_moves_nothing() {
             .concat();
             let said = each_says(&mut host, (image(), 1), &rows, &texts);
             assert_eq!(said, b"deca", "what is in");
+            stop(host)
+        },
+    )
+}
+
+/// A parent and its child have one open file. The child comes while the parent's bytes are still on their way, and stands behind all of them.
+#[test]
+fn two_programs_write_at_one_position() {
+    alone(
+        "write_file::tests::two_programs_write_at_one_position",
+        || {
+            const ALL: u32 = u32::MAX;
+            const END: u32 = 2;
+            let mut host = boot_on(2);
+            let mut texts = Texts::default();
+            let [file, abc] = ["file", "abc"].map(|text| texts.at(text));
+            // Each of them stops when it comes here.
+            let (bytes, child) = (DATA + PAGE as u32, DATA + 1024);
+            let its = [Step::Load(child.into()), call(SYS_WRITE, [FILE, abc, 3])];
+            let parents = [
+                call(SYS_WRITE, [FILE, bytes, 96]),
+                call(SYS_WAIT4, [ALL, 0, 0, 0]),
+                call(SYS_LSEEK, [FILE, 0, END]),
+            ];
+            let open = call(SYS_OPEN, [file, O_CREAT | RDWR, 0o644]);
+            let steps = [&[open][..], &forks(&its, &parents)].concat();
+            let what = mounted(&[at(c"/folder")], c"/folder", &steps, &texts);
+            host.hold(child.into());
+            host.hold(bytes.into());
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(&mut host, image(), 1, [0; 3], &what);
+            slow.serve(&mut host, |_, _| ());
+            both_are_at(&host, [child, bytes]);
+            host.let_go(child.into());
+            slow.serve(&mut host, |_, _| ());
+            host.let_go(bytes.into());
+            slow.serve(&mut host, |_, _| ());
+            let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+            assert_eq!(answers.last(), Some(&99), "how long it is");
+            stop(host)
+        },
+    )
+}
+
+/// Three programs. One makes a file longer, with a descriptor of its own. Meanwhile two others stand behind it: one that writes three bytes at a position,
+/// and one that reads on from there. By then the file is as long as the first one has made it.
+#[test]
+fn whoever_reads_behind_a_writer_finds_its_bytes() {
+    alone(
+        "write_file::tests::whoever_reads_behind_a_writer_finds_its_bytes",
+        || {
+            const ALL: u32 = u32::MAX;
+            let mut host = boot_on(3);
+            let mut texts = Texts::default();
+            let [file, abc] = ["file", "abc"].map(|text| texts.at(text));
+            // Each of them stops when it comes here.
+            let bytes = DATA + PAGE as u32;
+            let [writes, reads] = [1024, 1032].map(|at| DATA + at);
+            let writer = [Step::Load(writes.into()), call(SYS_WRITE, [FILE, abc, 3])];
+            let reader = [
+                Step::Load(reads.into()),
+                call(SYS_READ, [FILE, DATA + 2048, 2048]),
+            ];
+            let waits = call(SYS_WAIT4, [ALL, 0, 0, 0]);
+            let first = [call(SYS_WRITE, [OTHER, bytes, 96]), waits, waits];
+            let open = |flags| call(SYS_OPEN, [file, flags, 0o644]);
+            let opens = [open(O_CREAT | RDWR), open(WRONLY)];
+            let steps = [&opens[..], &forks(&writer, &forks(&reader, &first))].concat();
+            let what = mounted(&[at(c"/folder")], c"/folder", &steps, &texts);
+            for at in [bytes, writes, reads] {
+                host.hold(at.into())
+            }
+            let mut slow = Slow::new(ROOM);
+            launch_linux_in(&mut host, image(), 1, [0; 3], &what);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(host.held().len(), 3, "each is at its place");
+            // The writer has the position now and waits for the file, and then the reader waits for the position.
+            for at in [writes, reads, bytes] {
+                host.let_go(at.into());
+                slow.serve(&mut host, |_, _| ());
+            }
+            let answers = mem::take(&mut *ANSWERS.lock().unwrap());
+            assert!(answers.contains(&93), "how much is behind it: {answers:?}");
             stop(host)
         },
     )

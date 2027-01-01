@@ -140,13 +140,21 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
         look: &mut LookAtChange<'_>,
     ) -> Result<(), NodeStays> {
-        // What a walk gives out may be only a number, and only what is kept can be changed.
-        let kept = wait_to_change(at, me, |tok, asker, until| {
-            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
-            (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing)
-        })?;
+        let Node(kept) = self.keeps(at, me)?;
         wait_to_change(at, me, |tok, asker, until| {
             kept.change(tok, asker, until, look)
+        })
+    }
+    /// What a walk gives out may be only a number, and only what is kept can be changed.
+    pub(crate) fn keeps<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Node<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
+            let kept = (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing);
+            kept.map(Node)
         })
     }
     /// How its bytes are read.

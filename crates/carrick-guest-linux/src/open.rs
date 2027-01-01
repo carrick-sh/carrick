@@ -237,7 +237,7 @@ fn empties<S: Sys>(
         && place.can().makes.files
         && !wrong!(AnEmptyFileStaysAsOld)
     {
-        write_file::cut(cx, me, place, Position::START)?
+        write_file::is_cut(cx, me, place, Position::START)?
     }
     Ok(())
 }
@@ -261,11 +261,13 @@ fn opened<S: Sys, C: Cpu>(
     let begin = Next::beginning();
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.place), Access::Neither),
-        How::File { access, .. } => {
+        How::File {
+            access, truncate, ..
+        } => {
             // With access 3 it wants both, and gets neither: open(2), "Notes".
             let want = Wanted {
                 read: access != Access::Write,
-                write: access != Access::Read,
+                write: access != Access::Read || truncate,
                 run: false,
             };
             may(Who::Root, &there.attr, want)?;

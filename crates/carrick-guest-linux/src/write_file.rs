@@ -12,12 +12,14 @@ use crate::{
     folders::in_turn,
     linux::{Early, LinuxThread},
     names::written_at,
-    node::{NodeStays, Place},
-    paths::{Last, find_there, path_of},
+    node::{Node, NodeStays, Place},
+    paths::{Last, Wanted, Who, find_there, may, path_of},
     signal::{self, AtWait},
     write::split,
 };
-use carrick_files::{ChangeEnd, Kind, Refused, SeenCut, SyncLevel, Writable, WriteAt, Written};
+use carrick_files::{
+    ChangeEnd, FileEnd, Kind, Refused, SeenCut, SyncLevel, Writable, WriteAt, Written,
+};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, Errno, Fd, Offset, Position, RelativeTo, Resource, Signal};
 use carrick_mem::{AccessError, Space, Sys, Transfer, UserRange};
@@ -87,6 +89,19 @@ pub(crate) fn bytes<S: Sys>(
         })
     };
     let done = match to {
+        #[cfg(carrick_planted)]
+        Where::Next if wrong!(TwoWriteAtOnePlace) => {
+            let here = in_turn(cx, me, next, |next, _| next.at())?;
+            let to = to_place(here)?;
+            let (process, thread, space) = (cx.process(), cx.thread(), &*cx.space);
+            let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
+            let done = once(&mut at, me, (file, space), to, how, (len, &buffers));
+            if let Ok(Written { end, .. }) = done {
+                let end = Position::new(end).unwrap_or(here);
+                in_turn(cx, me, next, |next, _| next.set(end))?;
+            }
+            done
+        }
         Where::Next => in_turn(cx, me, next, |next, mut turn| {
             let to = to_place(next.at())?;
             let space = turn.space();
@@ -94,7 +109,7 @@ pub(crate) fn bytes<S: Sys>(
             if let Ok(Written { end, count: 1.. }) = done
                 && !wrong!(AWriteStaysWhereItWas)
             {
-                // The tree writes nothing behind the last place.
+                // A write of nothing at the end leaves it where it was. And the tree writes nothing behind the last place.
                 next.set(Position::new(end).unwrap_or(next.at()));
             }
             Ok::<_, Errno>(done)
@@ -218,7 +233,7 @@ pub(crate) fn ftruncate<S: Sys>(
         {
             Err(Errno::EINVAL.into())
         }
-        What::File(file, Reads::InPlace(_)) => cut(cx, me, file, len),
+        What::File(file, Reads::InPlace(_)) => cut(cx, me, &file.node(), len),
         // Nobody has asked Linux what comes of a file of `/proc`.
         What::File(_, Reads::Text(_)) => Err(Early::Unwritten),
         What::Input(_)
@@ -255,18 +270,40 @@ pub(crate) fn truncate<S: Sys>(
     if !there.place.can().makes.files {
         return Err(Early::Unwritten);
     }
-    cut(cx, me, &there.place, len)
+    // Whoever adds other users finds this by `Who::Root`.
+    let wants = Wanted {
+        read: false,
+        write: true,
+        run: false,
+    };
+    may(Who::Root, &there.attr, wants)?;
+    is_cut(cx, me, &there.place, len)
 }
-/// Also if it stays as long, its times are new *(record: `writes_files`)*.
-pub(crate) fn cut<S: Sys>(
+/// The same for a file that a walk has just found. Its last name may have gone since: ENOENT.
+pub(crate) fn is_cut<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    file: &Place<S>,
+    place: &Place<S>,
+    len: Position,
+) -> Result<(), Early> {
+    let kept = place.keeps(cx, me).map_err(|why| {
+        if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
+            return Errno::ENOENT.into();
+        }
+        why.into_early(None)
+    })?;
+    cut(cx, me, &kept, len)
+}
+/// Also if it stays as long, its times are new *(record: `writes_files`)*.
+fn cut<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Node<S>,
     len: Position,
 ) -> Result<(), Early> {
     let (longest, kernel) = (longest(cx, me), cx.kernel());
     let mut is_too_long = false;
-    let done = file.node().cut(
+    let done = file.cut(
         cx,
         me,
         (len.get(), &|| written_at(kernel.now().wall)),
