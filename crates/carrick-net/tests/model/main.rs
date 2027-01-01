@@ -6,6 +6,7 @@
 //! | ports: two binds, a search, a listen, a close, and a connect that still looks (`NETWORK.md`, section 10) | `who_has_the_port.rs` |
 //! | clients, the queue and the door, accepts, and whoever watches from before (sections 6 and 10, piece N4), before their code | `a_queue_and_a_door.rs`, and the sketch in `listeners.rs` |
 //! | a listener's end beside all of them, and the port after it | `a_listener_goes.rs`, and the same sketch |
+//! | a socket that stops listening and begins again | `a_listener_begins_again.rs`, and the same sketch |
 //!
 //! **For the ports it runs the library's own code:** `ports.rs` is compiled in here by its path.
 //!
@@ -23,6 +24,7 @@ mod instead {
 }
 use instead::wrong;
 
+mod a_listener_begins_again;
 mod a_listener_goes;
 mod a_queue_and_a_door;
 mod listeners;

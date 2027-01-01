@@ -1,6 +1,6 @@
 //! A listener ends, and each client hears of one end.
 use super::{
-    listeners::{Close, Direction, IfFull, No, Phase, Stands, Stood, Way},
+    listeners::{Close, Direction, IfFull, No, Phase, Shows, Stands, Stood, Way},
     server::{Here, Server, all, most, this},
 };
 use carrick_kernel::model::{
@@ -8,6 +8,7 @@ use carrick_kernel::model::{
     platform::{Loom, drain, top, whole},
 };
 use carrick_mem::Ref;
+use carrick_sync::Until;
 use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::Arc;
 
@@ -21,19 +22,21 @@ carrick_kernel::scenarios! {
     a_close_lets_an_accept_wait = a_close_lets_it_wait::<SHIPS>, None, None;
     a_close_ends_an_accept = a_close_ends_it::<SHIPS>, Some(4), Some(4);
     a_close_ends_two_accepts = a_close_ends_two::<SHIPS>, Some(2), Some(2);
+    who_ends_it_stands_at_its_door = who_ends_it::<SHIPS>, None, None;
+    two_wait_at_one_face = two_wait_at_one_face::<SHIPS>, Some(2), Some(2);
     one_address_beside_all = one_address_beside_all::<SHIPS>, None, None;
 }
 
-type Its<const SHIPS: bool> = Ref<Way<Loom<SHIPS>>>;
+pub type Its<const SHIPS: bool> = Ref<Way<Loom<SHIPS>>>;
 /// What a client hears in the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Fate {
+pub enum Fate {
     Accepted,
     Breaks,
     Refused,
 }
 /// Whoever accepts says so with a clean close. Nothing else makes one here.
-fn fate<const SHIPS: bool>(way: &Its<SHIPS>) -> Fate {
+pub fn fate<const SHIPS: bool>(way: &Its<SHIPS>) -> Fate {
     let shows = way.client.looks(&mut top());
     match (shows.phase, shows.comes) {
         (Phase::Connected, Direction::Ended) => Fate::Accepted,
@@ -43,7 +46,7 @@ fn fate<const SHIPS: bool>(way: &Its<SHIPS>) -> Fate {
     }
 }
 /// As many clients, and they stand where they came to.
-fn come<const SHIPS: bool, const N: usize>(
+pub fn come<const SHIPS: bool, const N: usize>(
     here: &Here<SHIPS>,
 ) -> ([Its<SHIPS>; N], [Stands<Loom<SHIPS>>; N]) {
     let clients = [(); N].map(|()| here.client());
@@ -163,9 +166,10 @@ fn a_longer_queue<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let (ways, stand) = come::<SHIPS, 3>(here);
-        let its = server.clone();
+        // Found before the end. Looked up beside it, the two parts that this needs would never pass meanwhile: after each part loom lets another one go first.
+        let its = server.listener().expect("it listens");
         here.beside(move |_| {
-            its.listener.has_room_for(&mut top(), most(3));
+            its.has_room_for(&mut top(), most(3));
             drop(its);
             drain()
         });
@@ -185,11 +189,11 @@ fn a_close_lets_it_wait<const SHIPS: bool>() {
         let (server, client) = (here.listens(most(1)), here.client());
         let way = client.way.clone();
         let its = server.clone();
-        its.listener.has_one_more(&mut top());
+        its.socket.enters(&mut top());
         here.beside(move |here| {
             let it = here.accepts(1, &its).expect("its socket is still there");
             it.closes(&mut top());
-            here.goes(its, Close::LetsThemWait)
+            here.leaves(its)
         });
         here.goes(server, Close::LetsThemWait);
         let stands = here.connects(client, IfFull::SaysSo);
@@ -209,7 +213,7 @@ fn a_close_ends_it<const SHIPS: bool>() {
         let (server, client) = (here.listens(most(1)), here.client());
         let way = client.way.clone();
         let its = server.clone();
-        its.listener.has_one_more(&mut top());
+        its.socket.enters(&mut top());
         drop(here.connects(client, IfFull::SaysSo));
         here.beside(move |here| {
             let first = here.accepts(1, &its).map(|it| it.closes(&mut top()));
@@ -219,7 +223,7 @@ fn a_close_ends_it<const SHIPS: bool>() {
                 matches!(next, Err(No::Stopped)),
                 "nobody else comes: {next:?}"
             );
-            here.goes(its, Close::EndsTheWaits)
+            here.leaves(its)
         });
         here.goes(server, Close::EndsTheWaits);
         join_all::<SHIPS>();
@@ -233,11 +237,11 @@ fn a_close_ends_two<const SHIPS: bool>() {
         let server = here.listens(most(1));
         for who in [1, 2] {
             let its = server.clone();
-            its.listener.has_one_more(&mut top());
+            its.socket.enters(&mut top());
             here.beside(move |here| {
                 let it = here.accepts(who, &its).map(|_| ());
                 assert!(matches!(it, Err(No::Stopped)), "nobody comes: {it:?}");
-                here.goes(its, Close::EndsTheWaits)
+                here.leaves(its)
             })
         }
         here.goes(server, Close::EndsTheWaits);
@@ -272,5 +276,44 @@ fn one_address_beside_all<const SHIPS: bool>() {
             assert_eq!(fate(&way), Fate::Breaks, "it was with the first one")
         }
         here.stops(others)
+    })
+}
+/// A program stands at the door of its own listener, closes that, and sleeps until its connect is through. What the close has left to do comes before that
+/// sleep, or nobody would ever do it.
+fn who_ends_it<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let (ways, [first, second, last]) = come::<SHIPS, 3>(here);
+        here.goes_in_a_call(server, Close::LetsThemWait);
+        here.is_free(this());
+        let shows = here.waits(0, &last, Until::default());
+        assert_eq!(shows.expect("nobody ends it").phase, Phase::Refused);
+        here.goes_back();
+        let fates = ways.each_ref().map(fate);
+        assert_eq!(fates, [Fate::Breaks, Fate::Refused, Fate::Refused]);
+        drop((ways, first, second, last))
+    })
+}
+/// Two watch a client in the queue, as the listener goes. Both hear of it. A part of its end looks at one who waits.
+fn two_wait_at_one_face<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let ([way], [stands]) = come::<SHIPS, 1>(here);
+        for who in [1, 2] {
+            let face = way.client.clone();
+            here.beside(move |here| {
+                let shows = face.looks(&mut top());
+                let mut heard = (shows.came, shows.room);
+                if shows.comes == Direction::Open {
+                    let breaks = |it: Shows| it.comes == Direction::Broken;
+                    here.hears(who, &face, breaks, &mut heard)
+                }
+            })
+        }
+        here.goes(server, Close::LetsThemWait);
+        join_all::<SHIPS>();
+        here.is_free(this());
+        assert_eq!(fate(&way), Fate::Breaks);
+        drop((way, stands))
     })
 }

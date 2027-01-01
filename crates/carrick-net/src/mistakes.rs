@@ -39,8 +39,8 @@ carrick_wire::mistakes! {
         "carrick-net a_queue_and_a_door::ships::an_accept_is_faster_than_the_connect" says "a client gets bytes before it is connected"];
     /// A client gets to a listener that has just ended. Nobody ever accepts it, and nobody tells it.
     AListenerTakesOneMore => [
-        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "a client is neither accepted nor told of the end",
-        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "a client is neither accepted nor told of the end"];
+        "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "nobody has told a client of the end",
+        "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "nobody has told a client of the end"];
     /// A client has given up, and its server still gets it later, as if it waited.
     WhoGaveUpStaysAtTheDoor => [
         "carrick-net a_queue_and_a_door::many::a_client_gives_up_beside_an_accept" says "somebody is let in who has given up",
@@ -106,4 +106,21 @@ carrick_wire::mistakes! {
     ALongerQueueOutlivesItsListener => [
         "carrick-net a_listener_goes::many::a_longer_queue_beside_the_end" says "somebody is let in after the end",
         "carrick-net a_listener_goes::ships::a_longer_queue_beside_the_end" says "somebody is let in after the end"];
+    /// A server stops listening and begins again. Its new queue counts from the beginning, so its face takes each word for an old one, and nobody hears of a
+    /// client.
+    ANewQueueCountsFromTheBeginning => [
+        "carrick-net a_listener_begins_again::many::a_client_beside_a_stop_and_a_listen" says "a listener's face says something else than its queue",
+        "carrick-net a_listener_begins_again::ships::a_client_beside_a_stop_and_a_listen" says "a listener's face says something else than its queue"];
+    /// A server stops listening. Whoever was in its queue is never told.
+    AStopForgetsItsQueue => [
+        "carrick-net a_listener_begins_again::many::a_client_beside_a_stop_and_a_listen" says "nobody has told a client of the end",
+        "carrick-net a_listener_begins_again::ships::a_client_beside_a_stop_and_a_listen" says "nobody has told a client of the end"];
+    /// One thread stops a listener as another one closes the last handle. Each leaves the port to the other.
+    ACallIsNoUser => [
+        "carrick-net a_listener_begins_again::many::a_stop_beside_the_last_close" says "the port isn't free after its listener",
+        "carrick-net a_listener_begins_again::ships::a_stop_beside_the_last_close" says "the port isn't free after its listener"];
+    /// A listener ends, and two wait for one client: one in its connect, and one in `poll`. Only the first hears of it.
+    ARestForgetsWhoWatches => [
+        "carrick-net a_listener_goes::many::two_wait_at_one_face" says "a thread sleeps for ever",
+        "carrick-net a_listener_goes::ships::two_wait_at_one_face" says "a thread sleeps for ever"];
 }

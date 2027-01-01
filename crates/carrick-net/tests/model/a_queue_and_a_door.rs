@@ -1,6 +1,6 @@
 //! Clients that come to a listener, and who accepts them.
 use super::{
-    listeners::{Awaits, Direction, IfFull, No, Phase, Shows, Stood},
+    listeners::{Direction, IfFull, No, Phase, Stood},
     server::{Here, Server, most},
 };
 use carrick_kernel::{
@@ -10,8 +10,7 @@ use carrick_kernel::{
         platform::{drain, top, whole},
     },
 };
-use carrick_sync::{Alert, Alerts, Ended, Until, Watched, wait_any};
-use std::pin::{Pin, pin};
+use carrick_sync::{Alert, Alerts, Ended, Until};
 
 carrick_kernel::scenarios! {
     two_connects_and_an_accept = two_connects_and_an_accept::<SHIPS>, Some(2), Some(2);
@@ -188,7 +187,11 @@ fn a_longer_queue<const SHIPS: bool>() {
         let [first, second, third, last] = clients;
         let stand = [first, second, third].map(|it| here.connects(it, IfFull::ToTheDoor));
         let its = server.clone();
-        here.beside(move |_| its.listener.has_room_for(&mut top(), most(3)));
+        here.beside(move |_| {
+            its.listener()
+                .expect("it listens")
+                .has_room_for(&mut top(), most(3))
+        });
         let another = here.connects(last, IfFull::ToTheDoor);
         join_all::<SHIPS>();
         let phases = ways.each_ref().map(|it| it.client.looks(&mut top()).phase);
@@ -207,7 +210,10 @@ fn a_shorter_queue<const SHIPS: bool>() {
         let [first, second, last] = [(); 3].map(|()| here.client());
         let way = last.way.clone();
         let stand = [first, second].map(|it| here.connects(it, IfFull::SaysSo));
-        server.listener.has_room_for(&mut top(), most(1));
+        server
+            .listener()
+            .expect("it listens")
+            .has_room_for(&mut top(), most(1));
         let last = here.connects(last, IfFull::ToTheDoor);
         for phase in [Phase::Connecting, Phase::Connected, Phase::Connected] {
             let it = server.accepts_at_once().expect("it listens");
@@ -226,13 +232,13 @@ fn two_tell_of_one_queue<const SHIPS: bool>() {
         let server = here.listens(most(2));
         let [first, second] = [(); 2].map(|()| here.client());
         drop(here.connects(first, IfFull::SaysSo));
-        let heard = server.face.looks(&mut top()).came;
+        let heard = server.face().looks(&mut top()).came;
         here.beside(move |here| drop(here.connects(second, IfFull::SaysSo)));
         let it = server.accepts_at_once().expect("it listens");
         it.expect("one is there").closes(&mut top());
         join_all::<SHIPS>();
         server.says_what_is_there();
-        let shows = server.face.looks(&mut top());
+        let shows = server.face().looks(&mut top());
         assert_eq!(shows.there, There::Something);
         assert!(shows.came > heard, "a client came, and that was no news");
         here.stops(server)
@@ -328,34 +334,6 @@ fn a_signal_at_the_door<const SHIPS: bool>() {
         here.stops(server)
     })
 }
-impl<const SHIPS: bool> Here<SHIPS> {
-    /// As `epoll` does for an edge: it sleeps until there is news, and looks. True when it has seen what it wants.
-    fn hears(
-        &self,
-        who: usize,
-        face: &super::server::Face<SHIPS>,
-        wants: impl Fn(Shows) -> bool,
-        (came, room): &mut (Times, Times),
-    ) {
-        loop {
-            let shows = face.looks(&mut top());
-            let is_news = shows.came > *came || shows.room > *room;
-            (*came, *room) = (shows.came, shows.room);
-            if is_news && wants(shows) {
-                return;
-            }
-            let me = self.world.me(who);
-            let news = Awaits::News {
-                came: *came,
-                room: *room,
-            };
-            let watch = pin!(face.watch(&me, news));
-            let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
-            let came = wait_any(&mut top(), &me, &set, Until::default());
-            assert_eq!(came.expect("nobody ends it"), 0)
-        }
-    }
-}
 /// Somebody watches a socket from before its connect. It stands at the door and is let in, and then bytes come. The watcher hears of both.
 fn a_watcher_from_before<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
@@ -389,7 +367,7 @@ fn a_watcher_from_before<const SHIPS: bool>() {
 fn a_watcher_from_before_the_listen<const SHIPS: bool>() {
     Here::<SHIPS>::with(|here| {
         let (server, client): (Server<SHIPS>, _) = (here.binds(most(1)), here.client());
-        let face = server.face.clone();
+        let face = server.face().clone();
         here.beside(move |here| {
             let mut heard = (Times::NEVER, Times::NEVER);
             here.hears(1, &face, |it| it.there == There::Something, &mut heard)
