@@ -1,0 +1,355 @@
+//! The library's own names of a layer, [`over`](super::over), over an image of names with one letter. A hold of a list goes over one name here, and a part of an
+//! end over one record. So something can come between any two of them.
+use super::{
+    layers::{Image, Made, No, Use, What},
+    machine::{OnEachCpu, Place as Name},
+    names::{Begins, Few, Was},
+    over::{self, Above, Aim, Before, Below, Names, Over, Parts, Place, Wants},
+};
+use carrick_files::{
+    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, NewTimes, Note,
+    OwnerBytes, Refused, Seen, Stamps, Times, TreeId, WallTime, Whose,
+};
+use carrick_kernel::{
+    model::{
+        machine::{join_all, nothing_is_left, start},
+        platform::{Loom, World, top},
+    },
+    parts::Portions,
+};
+use carrick_mem::{Pool, Pooled, Purse, Ref, Tally, as_dyn};
+use carrick_sync::{At, Drain, TreeL};
+use std::any::Any;
+
+const ONE: Few = Few {
+    climbs: 1,
+    lists: 1,
+    ends: 1,
+};
+const STAMPS: Stamps = {
+    const NONE: NewTimes = NewTimes {
+        made: None,
+        read: None,
+        written: None,
+        changed: None,
+    };
+    Stamps {
+        folder: NONE,
+        node: NONE,
+    }
+};
+const WE: Whose = Whose::First;
+const ITS_NUMBER: TreeId = TreeId::new(9000);
+
+/// A name's place in the image's table is its entry's number.
+pub struct Under(Image<char>);
+impl Under {
+    fn find(&self, (folder, name): Name) -> Option<Before> {
+        let mut all = (1..).zip(self.0.0);
+        let (nr, its) = all.find(|(_, it)| (it.0, it.1) == (folder, name))?;
+        let kind = match its.3 {
+            super::layers::Kind::File => Kind::File,
+            super::layers::Kind::Folder => Kind::Folder,
+        };
+        Some(Before {
+            entry: EntryNr(nr),
+            attr: self.attr(its.2, kind),
+        })
+    }
+    fn attr(&self, file: FileNr, kind: Kind) -> Attr {
+        let folders = (self.0.0.iter())
+            .filter(|it| it.0 == file && it.3 == super::layers::Kind::Folder)
+            .count();
+        Attr {
+            id: FileId {
+                tree: ITS_NUMBER,
+                nr: file.0,
+            },
+            kind,
+            size: 0,
+            links: match kind {
+                Kind::Folder => 2 + folders as u32,
+                Kind::File | Kind::Link | Kind::Special => 1,
+            },
+            times: Times::all(WallTime(0)),
+            runnable: false,
+            owner: OwnerBytes::ZERO,
+        }
+    }
+    fn has(&self, file: FileNr) -> bool {
+        file < self.free_numbers().file
+    }
+    /// Only for what it has.
+    fn folder_above(&self, folder: FileNr) -> Option<Result<FileNr, FileEnd>> {
+        let its = self.0.0.iter().find(|it| it.2 == folder);
+        self.has(folder).then(|| Ok(its.map_or(folder, |it| it.0)))
+    }
+    /// What it says of a file that somebody has looked up.
+    fn attr_of(&self, file: FileNr) -> Option<Attr> {
+        let is = |it: &&(FileNr, char, FileNr, super::layers::Kind)| it.2 == file;
+        let kind = match self.0.0.iter().find(is) {
+            Some(it) if it.3 == super::layers::Kind::File => Kind::File,
+            Some(_) | None => Kind::Folder,
+        };
+        self.has(file).then(|| self.attr(file, kind))
+    }
+}
+impl Below for Under {
+    fn free_numbers(&self) -> Found {
+        Found {
+            entry: EntryNr(100),
+            file: FileNr(100),
+        }
+    }
+    fn count(&self, folder: FileNr) -> Result<u64, FileEnd> {
+        Ok(self.0.0.iter().filter(|it| it.0 == folder).count() as u64)
+    }
+}
+impl From<ChangeEnd> for No {
+    fn from(why: ChangeEnd) -> No {
+        match why {
+            ChangeEnd::Missing => No::NotThere,
+            ChangeEnd::FolderGone => No::FolderHasGone,
+            ChangeEnd::NotEmpty => No::HasNames,
+            ChangeEnd::IntoItself => No::IntoItself,
+            ChangeEnd::Refused(Refused) => No::Refused,
+            // A file that somebody has looked up.
+            ChangeEnd::File(FileEnd::Gone) => No::NotThere,
+            ChangeEnd::File(_)
+            | ChangeEnd::ReadOnly
+            | ChangeEnd::Taken
+            | ChangeEnd::NoFolder
+            | ChangeEnd::OtherTree
+            | ChangeEnd::NotThisKind
+            | ChangeEnd::TooLarge
+            | ChangeEnd::NoRoom => panic!("nobody expects this: {why:?}"),
+        }
+    }
+}
+/// For who asks about a folder.
+fn gone(why: FileEnd) -> No {
+    assert!(matches!(why, FileEnd::Gone), "nobody expects this: {why:?}");
+    No::FolderHasGone
+}
+/// That somebody does this with a file. The first one who keeps it leaves it there, and it goes with the record. So whoever finds the same one has found the
+/// same record.
+pub struct Does(pub Use);
+impl Note for Does {}
+impl Pooled for Does {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// Somebody keeps a file, and that is the note they have found or left.
+pub struct Has<const SHIPS: bool> {
+    keeper: Ref<over::Keeper<char, Under, Loom<SHIPS>>>,
+    entry: EntryNr,
+    pub note: Ref<dyn Note>,
+}
+impl<const SHIPS: bool> Has<SHIPS> {
+    pub fn nr(&self) -> FileNr {
+        self.keeper.file()
+    }
+}
+/// What this thread has let go ends, also what ends in parts.
+pub fn finishes<const SHIPS: bool>() {
+    carrick_kernel::finishes::<Loom<SHIPS>>(&mut top().lend())
+}
+fn may(_: &mut At<'_, TreeL>, _: Seen<'_>) -> Result<(), Refused> {
+    Ok(())
+}
+fn a_pool<const SHIPS: bool, T: Pooled>() -> &'static Pool<T> {
+    Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()))
+}
+
+pub struct Real<const SHIPS: bool>(Names<char, Under, Loom<SHIPS>>);
+impl<const SHIPS: bool> OnEachCpu<SHIPS> for Real<SHIPS> {}
+impl<const SHIPS: bool> Clone for Real<SHIPS> {
+    fn clone(&self) -> Self {
+        Real(self.0.clone())
+    }
+}
+impl<const SHIPS: bool> Real<SHIPS> {
+    /// When all CPUs have stopped and everybody has let go, it is as a layer should be. After its end nothing is left.
+    pub fn with(image: Image<char>, does: impl FnOnce(&Self)) {
+        // The CPUs are part of it.
+        let _world = World::<SHIPS>::new();
+        start::<SHIPS>(|_, _| Ok(()));
+        let at = &mut top();
+        let by = Tally::new(at).expect("there is memory");
+        let purse = Ref::new(at, a_pool::<SHIPS, _>(), Purse::new(by)).expect("there is memory");
+        let parts = Box::leak(Box::new(Parts::new()));
+        let names = Over::new(ITS_NUMBER, Under(image), parts, purse, ONE);
+        let names = Ref::new(at, a_pool::<SHIPS, _>(), Portions::new(names));
+        let layer = Real(names.expect("there is memory"));
+        does(&layer);
+        join_all::<SHIPS>();
+        finishes::<SHIPS>();
+        layer.is_right();
+        Portions::ends(layer.0.clone(), &mut at.lend());
+        finishes::<SHIPS>();
+        drop(layer);
+        finishes::<SHIPS>();
+        nothing_is_left::<SHIPS>()
+    }
+    /// As far as anybody can say who sees all of it.
+    pub fn is_right(&self) {
+        assert_eq!(self.0.check(&mut top()), Ok(()))
+    }
+    fn with_place<R>(&self, (folder, name): Name, f: impl FnOnce(&Place<'_, char>) -> R) -> R {
+        let below = self.0.below();
+        let (its, found) = (below.attr_of(folder), below.find((folder, name)));
+        f(&Place {
+            folder,
+            its: its.as_ref(),
+            name,
+            below: found.as_ref(),
+        })
+    }
+    /// The note says what somebody does with the file. Nobody runs it while somebody writes to it, nor the other way round.
+    pub fn keeps(&self, what: What<char>, does: Use) -> Result<Has<SHIPS>, No> {
+        let at = &mut top();
+        let note = Ref::new(at, a_pool::<SHIPS, _>(), Does(does)).expect("there is memory");
+        let mut ours = Some(as_dyn!(note, dyn Note));
+        let mut is = None;
+        let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            let notes = seen.node.and_then(|node| node.notes);
+            let note = notes.expect("a layer has them").of(WE);
+            if let Some(there) = note {
+                let there: &dyn Any = &**there;
+                let Does(before) = there.downcast_ref().expect("nobody leaves another one");
+                let is_free = !matches!(
+                    (before, does),
+                    (_, Use::Refused) | (Use::Writes, Use::Runs) | (Use::Runs, Use::Writes)
+                );
+                if !is_free {
+                    return Err(Refused);
+                }
+            } else if does == Use::Refused {
+                return Err(Refused);
+            } else {
+                *note = ours.take()
+            }
+            is = note.clone();
+            Ok(())
+        };
+        let kept = match what {
+            What::Name(place) => self.with_place(place, |place| {
+                Over::ask(&self.0, at, &Wants::Name(*place), WE, look)
+            }),
+            What::Looked(file) => {
+                let below = self.0.below().attr_of(file);
+                Over::ask(&self.0, at, &Wants::Looked(file, below.as_ref()), WE, look)
+            }
+        };
+        let has = kept.map(|(entry, keeper)| Has {
+            keeper,
+            entry,
+            note: is.take().expect("it's there by now"),
+        });
+        drop(ours);
+        finishes::<SHIPS>();
+        Ok(has?)
+    }
+    pub fn finds(&self, (folder, name): Name) -> Result<FileNr, No> {
+        let below = self.0.below().find((folder, name)).map(|it| Found {
+            entry: it.entry,
+            file: FileNr(it.attr.id.nr),
+        });
+        let found = self.0.find(&mut top(), folder, name, below);
+        found.map_err(gone)?.ok_or(No::NotThere)
+    }
+    /// Nobody keeps it afterwards.
+    pub fn makes(&self, place: Name, kind: Kind) -> Result<Made, No> {
+        let mut new = Begins {
+            kind,
+            runnable: false,
+            owner: OwnerBytes::ZERO,
+            stamps: STAMPS,
+        };
+        let made = self.with_place(place, |its| {
+            Over::make(&self.0, &mut top(), its, (place.1, &mut new, WE), &mut may)
+        });
+        let made = made.map(|(was, _, keeper)| match was {
+            Was::Made => Made::New(keeper.file()),
+            Was::There => Made::There(keeper.file()),
+        });
+        finishes::<SHIPS>();
+        Ok(made?)
+    }
+    pub fn removes(&self, place: Name) -> Result<(), No> {
+        let at = &mut top();
+        let done = self.with_place(place, |its| {
+            let needs = Over::removal(&self.0, at, its, place.1);
+            let mut needs = needs.expect("there is memory");
+            let rooms = needs.first_mut().map(|it| &mut it.rooms);
+            (self.0).remove(at, &Aim::Name(*its), rooms, (STAMPS, WE), &mut may)
+        });
+        finishes::<SHIPS>();
+        Ok(done?)
+    }
+    /// The entry by which somebody has opened something, wherever that is now. `place` is where the image has it.
+    pub fn removes_what_is_open(&self, has: &Has<SHIPS>, place: Name) -> Result<(), No> {
+        let at = &mut top();
+        let done = self.with_place(place, |its| {
+            let needs = Over::removal(&self.0, at, its, place.1);
+            let mut needs = needs.expect("there is memory");
+            let rooms = needs.first_mut().map(|it| &mut it.rooms);
+            let what = Aim::Entry(has.entry, Some(*its));
+            (self.0).remove(at, &what, rooms, (STAMPS, WE), &mut may)
+        });
+        finishes::<SHIPS>();
+        Ok(done?)
+    }
+    pub fn above(&self, folder: FileNr) -> Result<FileNr, No> {
+        let above = match self
+            .0
+            .above(
+                &mut top(),
+                (folder, over::Has::TheFile),
+                self.0.below().folder_above(folder),
+            )
+            .map_err(gone)?
+        {
+            Above::Is(folder) => folder,
+            Above::Was(keeper) => keeper.file(),
+        };
+        finishes::<SHIPS>();
+        Ok(above)
+    }
+    pub fn last_mark(&self, folder: FileNr) -> Result<Mark, No> {
+        self.0.last_mark(&mut top(), folder).map_err(gone)
+    }
+    /// The next name behind a mark: of those that the image has first, each in a hold of its own.
+    pub fn next(&self, folder: FileNr, behind: Mark) -> Result<Option<(Mark, char, FileNr)>, No> {
+        let below = self.0.below();
+        if below.has(folder) {
+            for (mark, it) in (1..).map(Mark::at).zip(below.0.0) {
+                if mark <= behind || it.0 != folder {
+                    continue;
+                }
+                let is = self.0.lists_below(&mut top(), (folder, it.1), it.2);
+                if let Some(file) = is.map_err(gone)? {
+                    return Ok(Some((mark, it.1, file)));
+                }
+            }
+        }
+        let mut next = None;
+        let each = &mut |one: over::Lists<'_, char>| next = Some((one.mark, *one.name, one.file));
+        let end = self.0.list(&mut top(), folder, behind, WE, each);
+        end.map_err(gone)?;
+        Ok(next)
+    }
+    /// It ends where the folder ended as it began.
+    pub fn lists(&self, folder: FileNr) -> Vec<(char, FileNr)> {
+        let last = self.last_mark(folder).expect("the folder is there");
+        let (mut all, mut behind) = (Vec::new(), Mark::FIRST);
+        loop {
+            match self.next(folder, behind).expect("the folder is there") {
+                Some((mark, name, file)) if mark <= last => {
+                    all.push((name, file));
+                    behind = mark
+                }
+                Some(_) | None => return all,
+            }
+        }
+    }
+}

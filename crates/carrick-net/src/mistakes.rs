@@ -53,7 +53,7 @@ carrick_wire::mistakes! {
     TwoHearOfOneError => [
         "carrick-net ways::many::two_ask_what_went_wrong" says "one error, and two ask",
         "carrick-net ways::ships::two_ask_what_went_wrong" says "one error, and two ask"];
-    /// A thread waits in poll(2) for a connect, and another one calls it off. The first one sleeps on.
+    /// A thread waits in poll(2) for an error of a connect, and another one calls it off. Nobody keeps that, and the first one sleeps on.
     WhoeverWatchesACalledOffConnectSleepsOn => [
         "carrick-net a_queue_and_a_door::many::a_connect_is_called_off_beside_a_watcher" says "a thread sleeps for ever",
         "carrick-net a_queue_and_a_door::ships::a_connect_is_called_off_beside_a_watcher" says "a thread sleeps for ever"];

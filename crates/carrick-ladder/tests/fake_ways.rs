@@ -537,7 +537,7 @@ fn a_look_leaves_the_bytes() {
             let mut its = program.memory(len);
             let how = (Begins::New, BeforeABreak::CanBeRead, takes);
             let Moved { bytes, why } = other.reads(program.at, program.me, &mut its, how, |_| None);
-            assert!(matches!(why, Why::Done), "{why:?}");
+            assert!(matches!(why, Why::Done), "the bytes have gone: {why:?}");
             let mut own = vec![0; SOME];
             let got = program
                 .memory(SOME)

@@ -744,6 +744,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Rmdir
         | Call::Unlink
         | Call::Unlinkat
+        | Call::Symlink
+        | Call::Symlinkat
+        | Call::Link
+        | Call::Linkat
         | Call::Chmod
         | Call::Fchmodat
         | Call::Fchmodat2

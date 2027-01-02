@@ -840,12 +840,12 @@ impl<S: Sys> Stands<S> {
             }
         });
         if let Some((_place, caller)) = out {
-            let phase = if wrong!(WhoeverWatchesACalledOffConnectSleepsOn) {
-                Phase::New
+            let unheard = if wrong!(WhoeverWatchesACalledOffConnectSleepsOn) {
+                Unheard::Nothing
             } else {
-                Phase::Stopped
+                Unheard::CalledOff
             };
-            caller.never_was(at, (phase, Unheard::CalledOff))
+            caller.never_was(at, (Phase::Stopped, unheard))
         }
         stood
     }

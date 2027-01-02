@@ -10,10 +10,13 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     node::{NodeStays, Place},
-    paths::{Free, LastName, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end},
+    paths::{
+        Free, LastName, Path, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end,
+    },
 };
 use carrick_files::{
-    Attr, Kind, Made, Name, New, NewKind, NewTimes, OwnerBytes, Refused, Seen, Stamps, Writable,
+    Attr, Kind, Made, Name, New, NewKind, NewTimes, OwnerBytes, Refused, Seen, SeenMove, Stamps,
+    Writable,
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -36,8 +39,20 @@ pub(crate) fn looks<'a>(
         })
     }
 }
+/// The same for whoever gives a file another name.
+pub(crate) fn looks_at_a_move<'a>(
+    why: &'a mut Option<Errno>,
+    mut look: impl FnMut(SeenMove<'_>) -> Result<(), Errno> + 'a,
+) -> impl FnMut(&mut At<'_, TreeL>, SeenMove<'_>) -> Result<(), Refused> + 'a {
+    move |_, seen| {
+        look(seen).map_err(|no| {
+            *why = Some(no);
+            Refused
+        })
+    }
+}
 /// To change which names are in a folder.
-fn may_change(folder: Option<&Attr>) -> Result<(), Errno> {
+pub(crate) fn may_change(folder: Option<&Attr>) -> Result<(), Errno> {
     let want = Wanted {
         read: false,
         write: true,
@@ -81,7 +96,7 @@ fn belongs(owner: &mut OwnerBytes, kind: Kind, folder: Option<&Attr>) {
 }
 /// Makes it, or finds what has the name by now. Whoever calls this has asked whether anybody may write there.
 #[inline(never)]
-fn make<S: Sys>(
+pub(crate) fn make<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (folder, name): (&Place<S>, Name<'_>),
@@ -98,10 +113,11 @@ fn make<S: Sys>(
             node: all_at(now),
         },
     };
-    let its = if matches!(kind, NewKind::Folder) {
-        Kind::Folder
-    } else {
-        Kind::File
+    let its = match kind {
+        NewKind::File => Kind::File,
+        NewKind::Folder => Kind::Folder,
+        NewKind::Link(_) => Kind::Link,
+        NewKind::Special => Kind::Special,
     };
     let mut why = None;
     let made = {
@@ -162,7 +178,7 @@ fn make_folder<S: Sys>(
         LastName::Name(name) => Name::new(name).map_err(no_name)?,
         LastName::Itself | LastName::Above | LastName::Root => return Err(Errno::EEXIST.into()),
     };
-    made_nowhere(cx, me, (&folder, name))?;
+    made_nowhere(cx, me, (&folder, name), Kind::Folder)?;
     let mode = rights.of_a_folder(me.process.paths.mask(&mut cx.at));
     match make(
         cx,
@@ -206,24 +222,40 @@ fn make_any<S: Sys>(
 ) -> Result<(), Early> {
     let kind = mode.kind()?;
     let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
-    let ToAName {
-        folder,
-        name,
-        wants,
-    } = find_name(cx, me, to, &path)?;
-    let name = match name {
-        LastName::Name(name) => Name::new(name).map_err(no_name)?,
-        LastName::Itself | LastName::Above | LastName::Root => return Err(Errno::EEXIST.into()),
-    };
-    made_nowhere(cx, me, (&folder, name))?;
-    if wants == Wants::AFolder {
-        return Err(only_a_folder(cx, me, (&folder, name)));
-    }
+    let (folder, name) = name_of_any(cx, me, (to, &path), kind)?;
     let new = new_one(cx, me, (kind, mode.rights()), device);
     match make(cx, me, (&folder, name), new)? {
         Made::New(_) => Ok(()),
         Made::There(_) => Err(Errno::EEXIST.into()),
     }
+}
+/// Where it goes, if anything of this kind can be made there.
+#[inline(never)]
+fn name_of_any<'p, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (to, path): (RelativeTo, &'p Path<S>),
+    kind: FileKind,
+) -> Result<(Place<S>, Name<'p>), Early> {
+    let ToAName {
+        folder,
+        name,
+        wants,
+    } = find_name(cx, me, to, path)?;
+    let name = match name {
+        LastName::Name(name) => Name::new(name).map_err(no_name)?,
+        LastName::Itself | LastName::Above | LastName::Root => return Err(Errno::EEXIST.into()),
+    };
+    let its = if kind == FileKind::File {
+        Kind::File
+    } else {
+        Kind::Special
+    };
+    made_nowhere(cx, me, (&folder, name), its)?;
+    if wants == Wants::AFolder {
+        return Err(only_a_folder(cx, me, (&folder, name)));
+    }
+    Ok((folder, name))
 }
 /// Only a folder may have a name with a slash behind it. What anything else hears depends on whether the name is free.
 #[inline(never)]
@@ -261,14 +293,21 @@ fn new_one<S: Sys>(
 }
 /// Where nothing can be made, whoever makes something hears first that the name isn't free. Otherwise it's EROFS, and in `/proc` ENOENT
 /// *(asked: Linux 6.12)*. A name on which something is mounted is one of the tree below too, so the tree says itself that it isn't free.
-fn made_nowhere<S: Sys>(
+pub(crate) fn made_nowhere<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (folder, name): (&Place<S>, Name<'_>),
+    kind: Kind,
 ) -> Result<(), Early> {
     let mounts = me.process.paths.mounts(&mut cx.at);
     let writable = mounts.writable(folder) == Writable::Yes;
-    let makes = folder.can().makes.folders;
+    let can = folder.can().makes;
+    let makes = match kind {
+        Kind::File => can.files,
+        Kind::Folder => can.folders,
+        Kind::Link => can.links,
+        Kind::Special => can.special,
+    };
     if writable && makes {
         return Ok(());
     }
@@ -387,7 +426,7 @@ fn goes<S: Sys>(
 }
 /// Whether anything has this name for the process, a mount included.
 #[inline(never)]
-fn is_there<S: Sys>(
+pub(crate) fn is_there<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (folder, name): (&Place<S>, Name<'_>),

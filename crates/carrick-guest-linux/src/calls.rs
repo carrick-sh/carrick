@@ -26,8 +26,8 @@ use carrick_linux_abi::{
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
-    Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
-    low_half,
+    Count, End, Event, HostError, How, News, PersonalityName, Request, StartError, Writer,
+    bytes_of, low_half,
     x86::{MxcsrBits, XSave},
 };
 use core::{
@@ -803,6 +803,13 @@ fn an_unwritten_case_is_counted() {
         assert_eq!(answers, want, "what isn't written");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, unwritten.len() as u64);
+        let notes = host.trace().concat();
+        let noted = notes.iter().filter(|it| it.event == Event::UnknownCall);
+        let noted: Vec<_> = noted.map(|it| it.about).collect();
+        let calls = [SYS_POLL, SYS_POLL, SYS_PPOLL, SYS_PPOLL];
+        let fcntl = [SYS_FCNTL; 5];
+        let want: Vec<u64> = calls.iter().chain(&fcntl).map(|&nr| nr.into()).collect();
+        assert_eq!(noted, want, "which calls are missing");
         stop(host)
     })
 }
@@ -978,37 +985,82 @@ fn a_call_that_mustnt_wait_says_so() {
 /// What the steps of [`sleeps_in_poll`] find: a pipe, and behind it their own sockets. `HERE` is a port above those of the system, at 127.0.0.1: ip(7).
 const SOCKET: u32 = 5;
 const HERE: [u8; 16] = [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
-/// A child sleeps in `poll` at this socket until one of these events is there. Once it's that far, its parent does this, and waits for its end. These are
-/// the answers after the `fork`.
+/// A child sleeps in this call. Once it's that far, its parent does this, and waits for its end. These are the answers after the `fork`.
 ///
 /// There is one CPU, and the child has it from its byte in the pipe until it sleeps.
-fn sleeps_in_poll(before: &[Step], (socket, events): (u8, u8), then: Step) -> Vec<i64> {
-    const ROOM: u32 = DATA + 32;
-    const FOR_EVER: u32 = u32::MAX;
-    let data = [&HERE[..], &[socket, 0, 0, 0, events, 0, 0, 0]].concat();
-    let polled = DATA + HERE.len() as u32;
-    let child = [
-        call(SYS_WRITE, [4, DATA, 1]),
-        call(SYS_POLL, [polled, 1, FOR_EVER]),
-    ];
+fn sleeps_in(data: &[u8], before: &[Step], child: Step, then: Step) -> Vec<i64> {
+    let child = [call(SYS_WRITE, [4, DATA, 1]), child];
     let parent = [
-        call(SYS_READ, [3, ROOM, 1]),
+        call(SYS_READ, [3, SOME_ROOM, 1]),
         then,
         call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
     ];
-    let pipe = [call(SYS_PIPE, [ROOM])];
+    let pipe = [call(SYS_PIPE, [SOME_ROOM])];
     let steps = [&pipe, before, &forks(&child, &parent)].concat();
     let mut host = boot_on(1);
-    let (_, mut answers) = runs(&mut host, 1, &program(&steps, &data));
+    let (_, mut answers) = runs(&mut host, 1, &program(&steps, data));
     stop(host);
     answers.split_off(before.len() + 1)
 }
-/// The child's 0 and the parent's number from the `fork`, the byte from both, what the parent has done, and only then the child's `poll`. It's process 2.
+const SOME_ROOM: u32 = DATA + 32;
+/// It sleeps in `poll` at this socket until one of these events is there.
+fn sleeps_in_poll(before: &[Step], (socket, events): (u8, u8), then: Step) -> Vec<i64> {
+    const FOR_EVER: u32 = u32::MAX;
+    let data = [&HERE[..], &[socket, 0, 0, 0, events, 0, 0, 0]].concat();
+    let polled = DATA + HERE.len() as u32;
+    let polls = call(SYS_POLL, [polled, 1, FOR_EVER]);
+    sleeps_in(&data, before, polls, then)
+}
+/// The child's 0 and the parent's number from the `fork`, the byte from both, what the parent has done, and only then the child's call. It's process 2.
 fn comes_to(answer: i64) -> [i64; 7] {
     [0, 2, 1, 1, answer, 1, 2]
 }
 const INET: u32 = 2;
 const STREAM: u32 = 1;
+/// Three bytes of eight are there when it begins to read, and the others come once it sleeps: `MSG_WAITALL` of recv(2).
+#[test]
+fn a_read_that_wants_all_waits_for_the_rest() {
+    const WAITS_FOR_ALL: u32 = 0x100;
+    const SERVER: u32 = SOCKET + 2;
+    alone("calls::a_read_that_wants_all_waits_for_the_rest", || {
+        let sends = |bytes| call(SYS_SENDTO, [SOCKET + 1, DATA, bytes, 0]);
+        let before = [
+            call(SYS_SOCKET, [INET, STREAM, 0]),
+            call(SYS_BIND, [SOCKET, DATA, 16]),
+            call(SYS_LISTEN, [SOCKET, 1]),
+            call(SYS_SOCKET, [INET, STREAM, 0]),
+            call(SYS_CONNECT, [SOCKET + 1, DATA, 16]),
+            call(SYS_ACCEPT, [SOCKET, 0, 0]),
+            sends(3),
+        ];
+        let reads = call(SYS_RECVFROM, [SERVER, SOME_ROOM, 8, WAITS_FOR_ALL]);
+        let answers = sleeps_in(&HERE, &before, reads, sends(5));
+        // Its parent has sent them before it goes on.
+        let want = [0, 2, 1, 1, 5, 8, 2];
+        assert_eq!(answers, want, "three are there, and five come later")
+    })
+}
+/// `MSG_NOSIGNAL` of send(2). It's a child, because SIGPIPE doesn't end process 1. That one ends without the flag is in the record of `tcp_told`.
+#[test]
+fn whoever_wants_no_signal_goes_on() {
+    alone("calls::whoever_wants_no_signal_goes_on", || {
+        const NO_SIGNAL: u32 = 0x4000;
+        let child = [
+            call(SYS_SENDTO, [3, DATA, 1, NO_SIGNAL]),
+            call(SYS_GETPID, []),
+        ];
+        let parent = [call(SYS_WAIT4, [u32::MAX, 0, 0, 0])];
+        let socket = [call(SYS_SOCKET, [INET, STREAM, 0])];
+        let steps = [&socket[..], &forks(&child, &parent)].concat();
+        let mut host = boot_on(1);
+        let (_, mut answers) = runs(&mut host, 1, &program(&steps, &HERE));
+        stop(host);
+        // Who says first how the `fork` went is nobody's business here.
+        answers.sort();
+        let want = [no(Errno::EPIPE), 0, 2, 2, 2, 3];
+        assert_eq!(answers, want, "it has heard EPIPE, and goes on")
+    })
+}
 #[test]
 fn a_process_sleeps_in_poll_until_a_client_comes() {
     const POLLIN: u8 = 1;

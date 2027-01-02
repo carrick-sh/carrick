@@ -36,13 +36,13 @@ carrick_wire::mistakes! {
     /// `recv` with `MSG_ERRQUEUE` wants errors, and takes the bytes.
     BytesAreErrorsToo => ["carrick-ladder cases_that_run_already_t_z" says "tcp_messages: not as on Linux"];
     /// `recv` with `MSG_WAITALL` comes back with the first bytes that are there.
-    SomeOfItIsAll => ["carrick-ladder cases_that_run_already_t_z" says "tcp_echo: not as on Linux"];
+    SomeOfItIsAll => ["carrick-guest-linux calls::a_read_that_wants_all_waits_for_the_rest" says "three are there, and five come later"];
     /// A program writes where nobody reads any more, and doesn't get SIGPIPE. A pipeline never ends.
     AStreamBreaksWithoutASignal => ["carrick-ladder cases_that_run_already_t_z" says "tcp_breaks: not as on Linux"];
     /// `recv` with `MSG_DONTWAIT` finds nothing, and sleeps.
     AFlagOfOneCallIsForgotten => ["carrick-guest-linux calls::a_call_that_mustnt_wait_says_so" says "it waits, after"];
     /// A program says `MSG_NOSIGNAL`, and ends by SIGPIPE all the same.
-    NobodyCanRefuseTheSignal => ["carrick-ladder cases_that_run_already_t_z" says "tcp_breaks: not as on Linux"];
+    NobodyCanRefuseTheSignal => ["carrick-guest-linux calls::whoever_wants_no_signal_goes_on" says "it has heard EPIPE, and goes on"];
     /// A server ends its sending, which means nothing for one that listens. It stops listening.
     AListenerStopsWhenItSendsNoMore => ["carrick-ladder cases_that_run_already_t_z" says "tcp_halves: not as on Linux"];
     /// A server sleeps in `poll` until a client comes, and a client until it's connected. Nobody tells them.

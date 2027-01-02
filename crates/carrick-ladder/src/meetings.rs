@@ -225,7 +225,8 @@ fn calls<'p>(noted: &[Noted], places: &'p [Place]) -> Vec<Call<'p>> {
             | Event::FlushDone
             | Event::RequestSent
             | Event::ReplySeen
-            | Event::Fatal => {}
+            | Event::Fatal
+            | Event::UnknownCall => {}
         }
     }
     all
