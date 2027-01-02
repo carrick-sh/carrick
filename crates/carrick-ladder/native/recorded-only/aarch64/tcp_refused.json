@@ -1,7 +1,7 @@
 {
   "program": "tcp_refused",
   "arch": "aarch64",
-  "program_sha256": "ccb670d0deff0e0f2391b7f4df52802cc518bb0db9e8f29c7d53f14d8cdac5f8",
+  "program_sha256": "89fb9a21525fc3b6f3b3fd209a32a78ca587f5416825b64f5845b5e8a36b1d88",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1304d92cea5a89686d7a7681f1c8b46d5cff5fc1a35ac6b7570053ca0c1c6c80",
+    "by_sha256": "2467fe7e1e95e756720441c0e2004a654f5749ae28eb8f32c04aa019f71724f9",
     "noticed": [
       57,
       64,
@@ -30,7 +30,8 @@
       200,
       201,
       203,
-      204
+      204,
+      208
     ],
     "unnoticed": []
   }
