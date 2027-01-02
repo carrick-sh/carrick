@@ -1663,6 +1663,7 @@ impl<S: Sys> Front<S> {
     }
     /// The page there, if somebody has touched it.
     fn frame_at(&self, va: UserVa) -> Option<Frame> {
+        S::before_a_look();
         let block = self.blocks.get(&BlockNr::of(va))?;
         slots_of(&block.list, one_page(va)).first()?.frame()
     }

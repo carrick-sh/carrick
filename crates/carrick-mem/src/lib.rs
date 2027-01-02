@@ -120,6 +120,9 @@ pub trait Sys: Platform {
     /// Called on the shared-list touch path between claiming an empty slot and writing its page-table entry,
     /// so a model can explore interleavings at that boundary.
     fn between_claim_and_entry() {}
+    /// Called before somebody looks at a page's entry, or at its place in a list, maybe with the tables only to read. So a model can try each moment
+    /// of another CPU's touch.
+    fn before_a_look() {}
     /// Called whenever a page fault enters the exclusive `LayoutLock::write` repair path,
     /// so tests can assert a bound on exclusive fault holds.
     fn exclusive_touch() {}

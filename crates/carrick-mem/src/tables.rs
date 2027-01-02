@@ -211,6 +211,7 @@ impl<S: Sys> Tables<S> {
     }
     /// What a program may do at `va` as things are, if the page is there.
     pub(crate) fn look(&self, va: UserVa) -> Result<Option<Rights>, Missing> {
+        S::before_a_look();
         let table = self.last_table(va, None)?;
         let order = if wrong!(ALookLoadsEntryRelaxed) {
             Relaxed

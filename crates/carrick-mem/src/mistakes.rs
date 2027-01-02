@@ -236,6 +236,8 @@ carrick_wire::mistakes! {
     /// On the shared-list touch path, the page-table entry is written before the empty slot is claimed.
     ASharedTouchClaimsAfterEntry => [
         "carrick-kernel model::memory::many::a_third_cpu_reads_between_claim_and_entry"
+            says "PAGE: an entry for a page that isn't there",
+        "carrick-kernel model::memory::many::two_looks_beside_a_touch"
             says "PAGE: an entry for a page that isn't there"];
     /// On the shared-list touch path, a thread that loses the CAS on an empty slot leaks its frame instead of giving it back.
     ALostClaimKeepsItsPage => [

@@ -66,6 +66,7 @@ scenarios! {
     // With RwWord, Some(2) explores >530k orders (~300s); Some(1) runs in ~11-14s and still
     // catches ASharedTouchClaimsAfterEntry (Some(0) does not).
     a_third_cpu_reads_between_claim_and_entry = third_cpu_reads_between_claim_and_entry::<SHIPS>, Some(1), Some(1);
+    two_looks_beside_a_touch = two_looks_beside_a_touch::<SHIPS>, Some(2), Some(2);
     a_shared_touch_beside_mprotect = shared_touch_beside_mprotect::<SHIPS>, Some(2), Some(2);
     a_shared_touch_beside_munmap = shared_touch_beside_munmap::<SHIPS>, Some(2), Some(2);
     a_shared_touch_beside_fork = shared_touch_beside_fork::<SHIPS>, Some(2), Some(2);
@@ -1053,6 +1054,32 @@ fn third_cpu_reads_between_claim_and_entry<const SHIPS: bool>() {
     join_all::<SHIPS>();
     assert_eq!(reads(&space, 2), 22);
     assert_eq!(reads(&space, 4), 44);
+    drop(space);
+    nothing_is_left::<SHIPS>()
+}
+
+/// One CPU touches a page with the tables only to read, and another one reads that page twice. Nobody waits for anybody by hand: each of its looks may
+/// come at any step of the touch. What it has read once stays.
+fn two_looks_beside_a_touch<const SHIPS: bool>() {
+    let (world, space) = warm_shared_space::<SHIPS>();
+    let seen = Box::leak(Box::new(AtomicU32::new(0)));
+    let theirs = Has {
+        space: space.clone(),
+        seen,
+    };
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let [one, other] = [(); 2].map(|()| reads(&theirs.space, 2));
+        assert!(
+            matches!((one, other), (0, 0 | 22) | (22, 22)),
+            "page 2 had {one}, and then {other}"
+        );
+        theirs.goes()
+    });
+    writes(&space, 2, 22);
+    join_all::<SHIPS>();
+    assert_eq!(reads(&space, 2), 22);
+    assert_eq!(space.most_pages(), Pages(2), "two pages were touched");
     drop(space);
     nothing_is_left::<SHIPS>()
 }

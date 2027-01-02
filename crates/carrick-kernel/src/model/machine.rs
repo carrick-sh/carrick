@@ -703,6 +703,12 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
             f()
         }
     }
+    fn before_a_look() {
+        // It changes nothing. A plain load would do, but loom would also try older values of it, and here they say nothing.
+        home::<Self>()
+            .shared_touch_point
+            .fetch_add(0, loom::sync::atomic::Ordering::Relaxed);
+    }
     fn between_claim_and_entry() {
         home::<Self>()
             .shared_touch_point
