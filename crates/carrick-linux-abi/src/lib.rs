@@ -106,7 +106,7 @@ pub use itimer::{AlarmIn, AlarmLeft, Interval, IntervalTimer, ItimerVal};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewRights, PageSize, Stretch,
+    MoveFlags, NewRights, PageSize, Stretch, SyncFlags,
 };
 pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};

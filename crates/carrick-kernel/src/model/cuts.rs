@@ -21,16 +21,16 @@
 //! 8. Whoever makes a file longer first clears the rest of its last page. A program may have written there.
 //! 9. A write brings its page before it has any bytes. If none come, it takes that out again, but not if somebody has the file mapped: a program may
 //!    have found the page by then, and written there.
-//! 10. A mapping keeps its open file, and whatever that has to do at its end comes outside of its file's turn. A cut may be the last who keeps a
-//!     memory, if the program ends during the walk. Then that memory ends once the turn is over, or whoever waits for the turn
-//!     waits for that too.
+//! 10. A mapping keeps its open file, and others may keep the same one. Whatever that has to do at its end comes outside of its file's turn. A cut
+//!     may be the last who keeps a memory, if the program ends during the walk. Then that memory ends once the turn is over, or whoever waits for
+//!     the turn waits for that too.
 //!
 //! **What must never happen:** a program uses a page that has gone, or it finds what was cut after the cut is over. Each use of a page here asks for
 //! both, so every scenario does.
 //!
 //! **What this leaves out.** A file has two pages, and a page two halves. A memory has two places. Memory never runs out, and nobody is killed
 //! while he waits. Nobody writes to a copy after a fork, so nothing copies it again. A move of a mapping, a fork and an end of a mapping
-//! are one hold here. The kernel's own have several, and `carrick-mem` has its tests. Each mapping here has an open file of its own. There are two CPUs,
+//! are one hold here. The kernel's own have several, and `carrick-mem` has its tests. There are two CPUs,
 //! and what one remembers goes with a flush, however long it takes to get there. Loom switches threads by force as often as each line says.
 use super::platform::{Loom, Seat, World, cpu, go, join, top, whole};
 use carrick_sync::{
@@ -202,20 +202,11 @@ enum Kind {
     Shared,
     Private,
 }
-/// One page of a file, at one place of a memory. The file counts it as long as it's there, and it's the last one who keeps its open file.
-struct Mapping<const SHIPS: bool> {
+/// What somebody has opened. It ends with the last one who keeps it.
+struct Open<const SHIPS: bool> {
     file: Arc<File<SHIPS>>,
-    n: usize,
-    kind: Kind,
 }
-impl<const SHIPS: bool> Mapping<SHIPS> {
-    fn new(file: &Arc<File<SHIPS>>, n: usize, kind: Kind) -> Self {
-        file.data.with(&mut top(), |data, _| data.mapped += 1);
-        let file = file.clone();
-        Mapping { file, n, kind }
-    }
-}
-impl<const SHIPS: bool> Drop for Mapping<SHIPS> {
+impl<const SHIPS: bool> Drop for Open<SHIPS> {
     fn drop(&mut self) {
         // If a scenario has failed already, it says that.
         if !std::thread::panicking() {
@@ -225,6 +216,38 @@ impl<const SHIPS: bool> Drop for Mapping<SHIPS> {
                 "an open file ends inside of its file's turn"
             )
         }
+    }
+}
+/// One page of a file, at one place of a memory. The file counts it as long as it's there.
+struct Mapping<const SHIPS: bool> {
+    file: Arc<File<SHIPS>>,
+    keeps: Arc<Open<SHIPS>>,
+    n: usize,
+    kind: Kind,
+}
+impl<const SHIPS: bool> Mapping<SHIPS> {
+    /// Nobody else keeps its open file: whoever has opened it has closed it.
+    fn new(file: &Arc<File<SHIPS>>, n: usize, kind: Kind) -> Self {
+        let file = file.clone();
+        Self::of(&Arc::new(Open { file }), n, kind)
+    }
+    fn of(keeps: &Arc<Open<SHIPS>>, n: usize, kind: Kind) -> Self {
+        let (file, keeps) = (keeps.file.clone(), keeps.clone());
+        file.data.with(&mut top(), |data, _| data.mapped += 1);
+        Mapping {
+            file,
+            keeps,
+            n,
+            kind,
+        }
+    }
+    /// For a child, or for another place.
+    fn one_more(&self) -> Self {
+        Self::of(&self.keeps, self.n, self.kind)
+    }
+}
+impl<const SHIPS: bool> Drop for Mapping<SHIPS> {
+    fn drop(&mut self) {
         (self.file.data).with(&mut top(), |data, _| data.mapped -= 1)
     }
 }
@@ -406,6 +429,15 @@ impl<const SHIPS: bool> Machine<SHIPS> {
             (memory.layout).write(at, &me, |layout, _| layout.mappings[place] = Some(new))
         })
     }
+    /// One more like the one that is there, as mremap(2) makes it of an old length of 0. Both keep one open file.
+    fn maps_again(&self, cpu: Cpu, memory: &Memory<SHIPS>, from: usize, to: usize) {
+        let me = self.me(cpu);
+        memory.change.with_prompt(&mut top(), &me, |(), at| {
+            memory.layout.write(at, &me, |layout, _| {
+                layout.mappings[to] = layout.mappings[from].as_ref().map(Mapping::one_more)
+            })
+        })
+    }
     /// What it had there goes after the flush.
     fn unmaps(&self, cpu: Cpu, memory: &Memory<SHIPS>, place: usize) {
         let me = self.me(cpu);
@@ -465,10 +497,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
                 self.is_there(&child)
             }
             let (theirs, entries) = parent.layout.write(at, &me, |layout, _| {
-                let its = |mapping: &Option<Mapping<SHIPS>>| {
-                    let mapping = mapping.as_ref()?;
-                    Some(Mapping::new(&mapping.file, mapping.n, mapping.kind))
-                };
+                let its = |it: &Option<Mapping<SHIPS>>| it.as_ref().map(Mapping::one_more);
                 let theirs = Layout {
                     mappings: layout.mappings.each_ref().map(its),
                     copies: layout.copies.clone(),
@@ -547,7 +576,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         let me = self.me(cpu);
         let finds = |layout: &mut Layout<SHIPS>| {
             let mapping = layout.mappings[place].as_ref();
-            let Mapping { file, n, kind } = mapping.ok_or(Fault::NothingIsMapped)?;
+            let Mapping { file, n, kind, .. } = mapping.ok_or(Fault::NothingIsMapped)?;
             if let Some(copy) = &layout.copies[place] {
                 let (page, may_write) = (copy.nr, true);
                 return Ok(Entry { page, may_write });
@@ -1158,13 +1187,14 @@ fn stores_beside_a_write_of_nothing<const SHIPS: bool>(
         "what the program wrote isn't in the file"
     )
 }
-/// A program ends while a cut goes over the memories, and the cut is the last who keeps its memory. With that goes an open file, and the turn is over by
-/// then.
+/// A program ends while a cut goes over the memories, and the cut is the last who keeps its memory. Two mappings are in it, and with the second one goes
+/// their open file. The turn is over by then.
 fn the_last_who_keeps_a_memory<const SHIPS: bool>() {
     let it = Machine::<SHIPS>::new();
     let file = it.file(WHOLE);
     let memory = it.memory(&[Cpu::A]);
     it.maps(Cpu::A, &memory, HERE, &file, (SECOND, Kind::Shared));
+    it.maps_again(Cpu::A, &memory, HERE, THERE);
     assert_eq!(it.uses(Cpu::A, &memory, HERE, Does::Reads), Ok(OLD));
     let a = go!([it] it.ends(Cpu::A, memory));
     assert_eq!(it.cuts(Cpu::B, &file, ONE_PAGE, Look::LetsAll), Ok(()));
