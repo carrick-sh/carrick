@@ -3,10 +3,10 @@
 //! too.
 use crate::{
     ChildTid, ControlNumber, CpuMask, CpuNumber, FdBits, FdWord, Gid, InAnInt, InMemory,
-    ItimerSpec, ItimerVal, NodeNumber, ParentTid, PollEvents, Rlimit, RoomFor, RseqCpus, RseqPlace,
-    Rusage, Seconds, SigAction, SigChild, SigInfo, SigStack, SigWhat, SignalSet, StatArm, StatX86,
-    Statfs, Statx, Sysinfo, ThreadName, TimeSpec, TimeVal, TimeZone, Tms, Utsname, WaitStatus,
-    Word,
+    ItimerSpec, ItimerVal, NodeNumber, Offset, ParentTid, PollEvents, Rlimit, RoomFor, RseqCpus,
+    RseqPlace, Rusage, Seconds, SigAction, SigChild, SigInfo, SigStack, SigWhat, SignalSet,
+    StatArm, StatX86, Statfs, Statx, Sysinfo, ThreadName, TimeSpec, TimeVal, TimeZone, Tms,
+    Utsname, WaitStatus, Word,
 };
 use carrick_wire::{Record, check};
 
@@ -33,5 +33,5 @@ gives! {
         TimeZone Tms Utsname;
     u16: PollEvents;
     u32: ChildTid [Gid; 1] ControlNumber CpuNumber FdWord InAnInt NodeNumber ParentTid RoomFor RseqPlace SigChild SigWhat WaitStatus;
-    u64: FdBits RseqCpus Seconds TimeVal Word;
+    u64: FdBits Offset RseqCpus Seconds TimeVal Word;
 }

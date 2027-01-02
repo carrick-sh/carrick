@@ -13,15 +13,19 @@ use crate::{
     signal::{self, AtWait},
     write_file::Unwritten,
 };
-pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, BadImage, Can, ChangeEnd, CopyEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
+    MountWord, Name, New, NewTimes, Origin, Part, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen,
+    Stamps, SyncLevel, TakesNotes, Target, TreeSize, Waits, Writable, WriteAt, WriteEnd, WriteTo,
+    Written,
 };
-use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
+pub(crate) use carrick_files::{Piped, Shown};
+use carrick_kernel::{
+    Cx, WaitingIn,
+    pipe::{Reader, Writer},
+};
+use carrick_linux_abi::{Errno, FileSystemKind, Pid, Position, Programs, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, NoMemory, Pool, Pooled, Ref, Sys, Transfer,
     UserRange,
@@ -80,6 +84,43 @@ pub(crate) struct Called<S: Sys> {
     pub(crate) name: Bytes<S>,
 }
 
+/// Bytes of a file or a device, for another file or for a pipe.
+pub(crate) struct Piece<'a, S: Sys> {
+    pub(crate) of: Origin<'a, S>,
+    pub(crate) at: Position,
+    /// Bare: a count of bytes. A file may have fewer.
+    pub(crate) len: usize,
+}
+impl<S: Sys> Piece<'_, S> {
+    fn part(&self) -> Part<'_, S> {
+        Part {
+            of: self.of,
+            at: self.at.get(),
+            len: self.len,
+        }
+    }
+    /// [`carrick_files::Node::goes_into`]. With `None` it mustn't wait for room. One try of a [wait](signal::waits).
+    pub(crate) fn goes_into(
+        &self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        pipe: &Writer<S>,
+        room: Option<Until>,
+    ) -> Piped {
+        let by = &Asker::new(&cx.me, me);
+        let waits = Waits {
+            pipe: room,
+            file: until_for_file(signal::until_a_signal()),
+        };
+        carrick_files::Node::goes_into(self.part(), &mut cx.at, by, pipe, waits)
+    }
+}
+/// Why nothing of one file has come into another one.
+pub(crate) enum Uncopied {
+    Source(NodeEnd),
+    Target(Unwritten),
+}
+
 /// A node paired with the mount it was reached through, honoring fatal signals on every wait.
 #[repr(transparent)]
 pub(crate) struct Place<S: Sys>(carrick_files::Place<S>);
@@ -98,6 +139,66 @@ impl<S: Sys> Place<S> {
     }
     pub(crate) fn same(&self, other: &Place<S>) -> bool {
         self.0.same(&other.0)
+    }
+    /// Whether one tree has both, whatever mount leads there.
+    pub(crate) fn is_beside(&self, other: &Place<S>) -> bool {
+        self.0.node().is_beside(other.0.node())
+    }
+    /// For a [`Piece`] of it.
+    pub(crate) fn origin(&self) -> Origin<'_, S> {
+        Origin::File(self.0.node())
+    }
+    /// [`carrick_files::Node::copies`]: where to, how long the file may get by it, and its new times.
+    ///
+    /// Bare: a file's length in bytes.
+    pub(crate) fn copies(
+        &self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        (to, most, times): (WriteAt, u64, &SaysTimes<'_>),
+        from: &Piece<'_, S>,
+    ) -> Result<Written, Uncopied> {
+        let mut stays = None;
+        let at = to;
+        let done = wait_to_change(cx, me, |tok, asker, until| {
+            let to = WriteTo { at, most, times };
+            let why = match self.0.node().copies(tok, asker, to, from.part(), until) {
+                Ok(done) => return Ok(Some(done)),
+                Err(CopyEnd::Target(WriteEnd::Change(why))) => return Err(why),
+                Err(CopyEnd::Source(why @ FileEnd::Ended(_))) => return Err(why.into()),
+                Err(CopyEnd::Source(why)) => Uncopied::Source(NodeEnd::File(why)),
+                Err(CopyEnd::Target(WriteEnd::Memory(why))) => {
+                    Uncopied::Target(Unwritten::Memory(why))
+                }
+            };
+            stays = Some(why);
+            Ok(None)
+        });
+        match done {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => Err(must(stays, "it has said why")),
+            Err(why) => Err(Uncopied::Target(Unwritten::Stays(why))),
+        }
+    }
+    /// [`carrick_files::Node::takes_from`]: at most so many bytes. With `None` it mustn't wait for the first one. One try of a [wait](signal::waits).
+    ///
+    /// Bare: a file's length in bytes, and a count of bytes.
+    pub(crate) fn takes_from(
+        &self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        (at, most, times): (WriteAt, u64, &SaysTimes<'_>),
+        (pipe, bytes): (&Reader<S>, usize),
+        first: Option<Until>,
+    ) -> Piped {
+        let by = &Asker::new(&cx.me, me);
+        let waits = Waits {
+            pipe: first,
+            file: until_for_file(signal::until_a_signal()),
+        };
+        let to = WriteTo { at, most, times };
+        let node = self.0.node();
+        node.takes_from(&mut cx.at, by, to, (pipe, bytes), waits)
     }
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())

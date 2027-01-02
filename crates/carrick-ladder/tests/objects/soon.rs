@@ -1,6 +1,6 @@
 //! The host hears which stretches of an image will be wanted soon: each once, whoever comes first.
 use super::*;
-use carrick_files::{Asker, Layers, NewLayer, NewTimes, Part, TreeId, WriteAt, WriteTo};
+use carrick_files::{Asker, Layers, NewLayer, NewTimes, Origin, Part, TreeId, WriteAt, WriteTo};
 use carrick_kernel::Secret;
 use carrick_mem::{Tally, Transfer};
 use carrick_wire::image::Soon;
@@ -120,7 +120,7 @@ fn a_copy_says_what_it_will_read() {
                 times: &NewTimes::default,
             };
             let from = Part {
-                file: &file,
+                of: Origin::File(&file),
                 at,
                 len: LONG,
             };

@@ -9,6 +9,7 @@ use crate::Arguments;
 use crate::LinuxRegs;
 use crate::args::Passed;
 use crate::attributes;
+use crate::between;
 use crate::change;
 use crate::clock;
 use crate::epoll;
@@ -306,9 +307,10 @@ door_dispatch! {
         Call::Utimes => passed.to(|args| change::utimes(cx, me, args)),
     }
 
-    /// The calls of `open.rs` and `read.rs`.
+    /// The calls of `open.rs`, `read.rs` and `between.rs`.
     group to_a_file(cx, me, passed) {
         Call::Chdir => passed.to(|args| open::chdir(cx, me, args)),
+        Call::CopyFileRange => passed.to(|args| between::copy_file_range(cx, me, args)),
         Call::Fchdir => passed.to(|args| open::fchdir(cx, me, args)),
         Call::Getcwd => passed.to(|args| open::getcwd(cx, me, args)),
         Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
@@ -317,6 +319,8 @@ door_dispatch! {
         Call::Pread64 => passed.to(|args| read::pread64(cx, me, args)),
         Call::Readlink => passed.to(|args| open::readlink(cx, me, args)),
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),
+        Call::Sendfile => passed.to(|args| between::sendfile(cx, me, args)),
+        Call::Splice => passed.to(|args| between::splice(cx, me, args)),
     }
 
     /// The calls of `sockets.rs`.

@@ -46,9 +46,10 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 /// |---|---|
 /// | `statx` | the fifth argument. In `ppoll` that's how long a set of signals is, and in all other calls it's 0 |
 /// | `fadvise64` | [`WHOLE`] if the second number is one argument |
+/// | `copy_file_range`, `splice` | the fifth argument, and the flags in the highest 8 bits: [`moves`] |
 /// | the others | what the first two arguments have above their lower half: see [`far`] |
 ///
-/// Only `mmap` has six: see [`maps`].
+/// Of the others only `mmap` has six: see [`maps`].
 impl LinuxRegs for FakeRegs {
     type Cpu = X86_64;
     type Extra = FakeExtra;
@@ -67,6 +68,14 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let above = |shift: u32| (n >> shift & 0x7fff) << 32;
         let mut args = match low_half(n) {
+            SYS_COPY_FILE_RANGE | SYS_SPLICE => [
+                half(one),
+                one >> 32,
+                half(two),
+                two >> 32,
+                n >> 32 & 0xff_ffff,
+                n >> 56,
+            ],
             SYS_STATX | SYS_GETSOCKOPT | SYS_SETSOCKOPT | 25 => {
                 [half(one), one >> 32, half(two), two >> 32, n >> 32, 0]
             }
@@ -252,6 +261,13 @@ pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let has_a_fifth = [SYS_STATX, SYS_GETSOCKOPT, SYS_SETSOCKOPT].contains(&n);
     assert!(N < 5 || has_a_fifth, "only these have a fifth here");
     Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
+}
+/// `copy_file_range` or `splice`: from a descriptor and a place there, to another one, so many bytes.
+pub(crate) fn moves(n: u32, from: [u32; 2], to: [u32; 2], len: u32, flags: u8) -> Step {
+    assert!(len < 1 << 24, "there are 24 bits for it");
+    let two = |[low, high]: [u32; 2]| u64::from(low) | u64::from(high) << 32;
+    let n = u64::from(n) | u64::from(len) << 32 | u64::from(flags) << 56;
+    Step::Call([n, two(from), two(to)])
 }
 /// `mmap` of a file, from this page of it on. Linux doesn't look at the upper bits of the rights, so they have the last two.
 pub(crate) fn maps(at: u32, len: u32, rights: u32, flags: u32, fd: u32, from: i16) -> Step {

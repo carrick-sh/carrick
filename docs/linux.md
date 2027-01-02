@@ -173,6 +173,12 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
 
+- **`copy_file_range`:** All of it, in a tree in memory *(records: `moving_arguments`, `filetofile`)*. Between two trees it's EXDEV, as on Linux.
+
+- **`sendfile`:** From a file or a device into a file, a pipe or a device *(records: `moving_arguments`, `filetofile`, `devices_between`)*. What goes into a device is counted and never read: a part of the image that can't be read is no mistake there. Into the program's own input or output that the host has, a socket, an eventfd or a file of `/proc`, it's ENOSYS, and that is counted.
+
+- **`splice`:** From a file or a device into a pipe, and from a pipe into one of them *(records: `moving_arguments`, `filetopipe`, `devices_between`)*. From one pipe into another one, and with a socket or what the host has, it's ENOSYS, and that is counted.
+
 - **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
 
 - **`fdatasync`:** The same.

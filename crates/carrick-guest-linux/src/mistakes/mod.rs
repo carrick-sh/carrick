@@ -4,6 +4,7 @@ mod args;
 mod at_file;
 mod attributes;
 mod bell;
+mod between;
 mod chain;
 mod change;
 mod clock;
@@ -62,6 +63,7 @@ carrick_wire::mistakes_of!(
     at_file,
     attributes,
     bell,
+    between,
     chain,
     change,
     clock,
