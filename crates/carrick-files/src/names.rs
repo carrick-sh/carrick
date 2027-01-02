@@ -24,7 +24,7 @@ use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL, ObjectL,
     TreeL, Until,
 };
-use carrick_wire::{must, stop};
+use carrick_wire::{Ticks, must, stop};
 use core::cmp::Ordering;
 
 /// By which entry a root was opened: none.
@@ -81,6 +81,8 @@ impl<S: Sys> Pooled for Way<S> {
 }
 struct Kept<S: Sys> {
     times: Times,
+    /// The last [touch through a mapping](MemObject::last_touch) that `times` knows of.
+    touched: Ticks,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     links: u32,
     runnable: bool,
@@ -172,6 +174,7 @@ impl<S: Sys> File<S> {
     ) -> File<S> {
         let mut kept = Kept {
             times: Times::all(WallTime(0)),
+            touched: Ticks(0),
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
             owners: [OwnerBytes::ZERO; 2],
@@ -203,15 +206,35 @@ impl<S: Sys> File<S> {
             Inside::Way(way) if !wrong!(ANewLinkHasNoSize) => way.way.len() as u64,
             Inside::Bytes(_) | Inside::Way(_) | Inside::Nothing => 0,
         };
-        self.kept.with(at, |kept, _| Attr {
-            id: self.id(tree),
-            kind: self.kind,
-            size,
-            links: kept.links,
-            times: kept.times,
-            runnable: kept.runnable,
-            owner: *kept.owner(whose),
+        self.kept.with(at, |kept, _| {
+            self.hears_of_touches(kept);
+            Attr {
+                id: self.id(tree),
+                kind: self.kind,
+                size,
+                links: kept.links,
+                times: kept.times,
+                runnable: kept.runnable,
+                owner: *kept.owner(whose),
+            }
         })
+    }
+    /// A program that writes through a mapping leaves the time at the file's object, and no more, because its touch has other locks. Whoever looks at
+    /// the record or changes it takes that time over first. So one that is set by hand later stays.
+    fn hears_of_touches(&self, kept: &mut Kept<S>) {
+        let last = match &self.has {
+            Inside::Bytes(data) => data.last_touch(),
+            Inside::Way(_) | Inside::Nothing => return,
+        };
+        if last > kept.touched {
+            kept.touched = last;
+            let then = Some(S::wall_at(last));
+            kept.stamp(NewTimes {
+                written: then,
+                changed: then,
+                ..NewTimes::default()
+            })
+        }
     }
     /// Something in it has changed.
     pub fn stamps<H: Level>(&self, at: &mut At<'_, H>, new: NewTimes) {
@@ -228,7 +251,12 @@ impl<S: Sys> File<S> {
         }
     }
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
-        self.kept.with(at, |kept, _| f(kept))
+        self.kept.with(at, |kept, _| {
+            if !wrong!(ATimeByHandForgetsTheTouch) {
+                self.hears_of_touches(kept)
+            }
+            f(kept)
+        })
     }
     /// One name less or one more, or for a folder one folder in it.
     fn links<H: Level>(&self, at: &mut At<'_, H>, more: Links, stamp: NewTimes) {
@@ -413,6 +441,8 @@ impl From<Full> for ChangeEnd {
         ChangeEnd::NoRoom
     }
 }
+/// Whether there is room for a new name in the place of this one.
+pub type RoomFor<'a, N> = dyn Fn(&N) -> Result<(), Full> + 'a;
 /// What one hold goes over.
 #[derive(Clone, Copy)]
 pub struct Few {
@@ -970,16 +1000,18 @@ impl<N: Called, S: Sys> Names<N, S> {
 
     /// The file gets another name, and what has that one goes. In one hold, so nobody finds neither name, or a folder below itself. If it's
     /// its own name already, nothing happens after the look.
+    ///
+    /// `room` is asked last of all, in the hold, and with the old name.
     pub fn rename<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        what: &Moves<'_, N>,
+        (what, room): (&Moves<'_, N>, &RoomFor<'_, N>),
         until: Until,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
         // Most often it's a file, and needs nobody's turn.
-        match self.moves(at, what, Turn::IsNobodys, look) {
+        match self.moves(at, (what, room), Turn::IsNobodys, look) {
             Ok(()) => return Ok(()),
             Err(Stays::Because(why)) => return Err(why),
             Err(Stays::NeedsTheTurn) => {}
@@ -995,14 +1027,14 @@ impl<N: Called, S: Sys> Names<N, S> {
             }
             // If the name means something else by now, that's no folder that was there as we climbed: such a one would have needed the turn. A newer
             // one isn't above anything that is older.
-            self.moves(at, what, Turn::IsTheirs, look)
+            self.moves(at, (what, room), Turn::IsTheirs, look)
                 .map_err(|why| match why {
                     Stays::Because(why) => why,
                     Stays::NeedsTheTurn => stop("the turn is theirs"),
                 })
         });
         if done.is_err() && wrong!(AKilledOneMovesItsFolder) {
-            let moved = self.moves(at, what, Turn::IsTheirs, look);
+            let moved = self.moves(at, (what, room), Turn::IsTheirs, look);
             return moved.map_err(|_| ChangeEnd::NotThisKind);
         }
         done.map_err(FileEnd::Ended)?
@@ -1044,7 +1076,7 @@ impl<N: Called, S: Sys> Names<N, S> {
     fn moves<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        what: &Moves<'_, N>,
+        (what, room): (&Moves<'_, N>, &RoomFor<'_, N>),
         turn: Turn,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), Stays> {
@@ -1054,6 +1086,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let from = match self.may_move(all, at, what, turn, look)? {
                 Goes::Nowhere => return Ok(None),
                 Goes::IntoOtherLetters(place) => {
+                    room(&place.1)?;
                     let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
                     if !wrong!(OtherLettersLeaveTheFilesTimes) {
                         entry.is.file.links(at, Links::Same, what.stamps.node);
@@ -1066,6 +1099,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 }
                 Goes::From(place) => place,
             };
+            room(&from.1)?;
             let taken = all.takes(&from).ok_or(ChangeEnd::Missing)?;
             all.loses(at, from.0, taken.1.is.file.kind, what.stamps.folder);
             if wrong!(ARenameIsTwoHolds) {

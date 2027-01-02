@@ -6,12 +6,12 @@
 //! copy beside the previous one so a mid-way failure never leaves a half-built text behind.
 use crate::{
     Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Keeps, Kind, Lasts, Listed,
-    ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, Takes, TakesNotes,
-    Tree, TreeSize, Which, Whose,
+    ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, SaysTimes, Takes,
+    TakesNotes, Tree, TreeSize, Which, Whose,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Drain, PositionL, SizeL, Top, Until};
+use carrick_sync::{At, ChangeL, Current, Drain, PositionL, StreamL, Top, Until};
 use carrick_wire::{image::LONGEST_TARGET, must, wrong};
 use core::{
     any::Any,
@@ -667,7 +667,7 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
     /// Its texts belong to whoever has them open.
     fn read(
         &self,
-        _: &mut At<'_, SizeL>,
+        _: &mut At<'_, StreamL>,
         _: &Current<'_, S>,
         _: &Which,
         _: u64,
@@ -675,6 +675,17 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         _: Until,
     ) -> Result<usize, ReadEnd> {
         Err(FileEnd::OtherKind.into())
+    }
+    /// Its texts belong to whoever has them open.
+    fn for_writing(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: &SaysTimes<'_>,
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Ok(())
     }
     fn object(
         &self,

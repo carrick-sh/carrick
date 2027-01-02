@@ -32,12 +32,12 @@ use crate::{
     space::BlockNr,
     tally::takes,
 };
-use carrick_arch::{Frame, PAGE, Pages};
+use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, Mutex, PagesL,
-    PositionL, SizeL, Until,
+    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, MayWaitForever,
+    Mutex, PagesL, PositionL, SizeL, StreamL, Until,
 };
-use carrick_wire::{Racy, check, index, must, stop, wrong};
+use carrick_wire::{Racy, Ticks, check, index, must, stop, wrong};
 use core::{
     mem,
     ops::Range,
@@ -49,7 +49,8 @@ use core::{
 ///
 /// **All files in memory together take at most seven eighths of the machine's memory,** also if their trees have no limit. So there is always some
 /// left to run a program that removes one. Here the lists of their pages count too, each as a page, and in a tree they don't: a program sees that
-/// number, and expects one for each page. The few bytes that a file needs beside both count nowhere.
+/// number, and expects one for each page. The names and records of a tree count here as well, as the frames that they would fill:
+/// [`Purse::of_files`](crate::Purse::of_files).
 pub struct TreeRoom<S: Sys> {
     taken: S::U64,
     /// `None` if nobody has set a limit.
@@ -238,7 +239,7 @@ impl From<Ended> for WriteEnd {
     }
 }
 /// Gives the next bytes of a write: fills all of it, or says how many are in and why no more.
-pub type NextBytes<'a, S> = dyn FnMut(&mut At<'_, SizeL>, &Current<'_, S>, &Racy<'_>) -> (usize, Result<(), AccessError>)
+pub type NextBytes<'a, S> = dyn FnMut(&mut At<'_, StreamL>, &Current<'_, S>, &Racy<'_>) -> (usize, Result<(), AccessError>)
     + 'a;
 
 /// A piece of a file, for whoever reads.
@@ -253,7 +254,7 @@ pub enum Piece<'a> {
 }
 /// Takes one piece after the other.
 pub type NextPiece<'a, S> =
-    dyn FnMut(&mut At<'_, SizeL>, &Current<'_, S>, Piece<'_>) -> Result<(), AccessError> + 'a;
+    dyn FnMut(&mut At<'_, StreamL>, &Current<'_, S>, Piece<'_>) -> Result<(), AccessError> + 'a;
 /// Bare: so many bytes, at most a page's, and all are 0.
 fn zeros(count: usize) -> &'static [u8] {
     static ZEROS: [u8; PAGE] = [0; PAGE];
@@ -329,7 +330,31 @@ pub(crate) struct Data<S: Sys> {
     /// So many mappings show it, or parts of one. The first one comes under the lock of `has`, so a look at a cut knows of it. Whoever makes
     /// another out of one that is there needs no lock, and whoever lets go of one has flushed before.
     mapped: S::U64,
+    /// When a program last touched one of its pages to write there through a mapping. It changes only in a hold of `has`.
+    touched: Latest<S::U64>,
     room: Ref<TreeRoom<S>>,
+}
+/// What the counter said at the latest of many moments, and 0 if there was none. It only grows, whatever becomes of the wall clock.
+struct Latest<N>(N);
+impl<N: AtomU64> Latest<N> {
+    /// Nobody else does this meanwhile. But what this CPU's counter says may be a little less than what the last one's said.
+    fn hears(&self, Ticks(now): Ticks) {
+        // Whoever looks has no lock, and wants no more than the number.
+        if now > self.0.load(Relaxed) || wrong!(AnOlderTouchComesBack) {
+            self.0.store(now, Relaxed)
+        }
+    }
+    fn get(&self) -> Ticks {
+        Ticks(self.0.load(Relaxed))
+    }
+}
+/// Why somebody asks for the file's own page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Touches {
+    Reads,
+    /// Also for a copy that only its program sees.
+    Copies,
+    Writes,
 }
 struct Has<S: Sys> {
     all: Map<BlockNr, List<S>, S>,
@@ -542,6 +567,7 @@ impl<S: Sys> Data<S> {
             len: S::U64::new(0),
             has: Locked::new(has),
             mapped: S::U64::new(0),
+            touched: Latest(S::U64::new(0)),
             room,
         }
     }
@@ -578,7 +604,7 @@ impl<S: Sys> Data<S> {
     /// Bare: a place in the file, and counts of bytes.
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         from: u64,
         wanted: usize,
@@ -622,71 +648,80 @@ impl<S: Sys> Data<S> {
         }
         Ok(done)
     }
-    /// See [`MemObject::write`].
+    /// See [`MemObject::turn`].
+    fn write_turn<R, H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+        f: impl FnOnce(&WriteTurn<'_, S>, &mut At<'_, SizeL>) -> R,
+    ) -> Result<R, Ended> {
+        let early = wrong!(TheEndIsFoundBeforeTheTurn).then(|| self.len(at));
+        self.turn.with(at, me, hears(until), |(), at| {
+            f(&WriteTurn { data: self, early }, at)
+        })
+    }
+    /// See [`WriteTurn::writes`].
     ///
     /// Bare: a place in the file that is the longest that it may be, and a count of bytes.
     fn write(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         (to, most, len): (WriteAt, u64, usize),
-        until: Until,
-        begins: &mut dyn FnMut(&mut At<'_, SizeL>),
+        early: Option<u64>,
+        begins: &mut dyn FnMut(&mut At<'_, StreamL>),
         from: &mut NextBytes<'_, S>,
     ) -> Result<Written, WriteEnd> {
-        let until = hears(until);
-        let early = wrong!(TheEndIsFoundBeforeTheTurn).then(|| self.len(at));
-        self.turn.with(at, me, until, |(), at| {
-            let begin = match to {
-                WriteAt::Place(place) => place,
-                WriteAt::End => early.unwrap_or_else(|| self.len(at)),
-            };
-            if len == 0 {
-                return Ok(Written {
-                    end: begin,
-                    count: 0,
-                });
-            }
-            let room = most.min(MemObject::<S>::LONGEST).checked_sub(begin);
-            let room = room.filter(|room| *room > 0).ok_or(WriteEnd::TooLarge)?;
-            let len = usize::try_from(room).map_or(len, |room| room.min(len));
-            begins(at);
-            let (mut count, mut pages) = (0, 0);
-            while count < len {
-                let place = begin + count as u64;
-                let (nr, start) = page_of(place);
-                let some = (len - count).min(PAGE - start);
-                let (copied, end) = self.writes(at, me, nr, start..start + some, from);
-                count += if wrong!(AShortSourceCountsAsWhole) {
-                    some
-                } else {
-                    copied
-                };
-                if let Err(why) = end {
-                    if count == 0 {
-                        return Err(why);
-                    }
-                    break;
-                }
-                // Whoever gives the bytes has no more. That's so if they come from a file which ends before it was to.
-                if copied < some && !wrong!(AShortSourceCountsAsWhole) {
-                    break;
-                }
-                pages += 1;
-                if me.word().alive().is_err() && !wrong!(ALongWriteIsDeaf) {
-                    break;
-                }
-                if pages % IN_ONE_STRETCH == 0 {
-                    S::pauses(&mut at.lend())
-                }
-            }
-            let end = if wrong!(AWriteEndsWhereItBegan) {
-                begin
+        let begin = match to {
+            WriteAt::Place(place) => place,
+            WriteAt::End => early.unwrap_or_else(|| self.len(at)),
+        };
+        if len == 0 {
+            return Ok(Written {
+                end: begin,
+                count: 0,
+            });
+        }
+        let room = most.min(MemObject::<S>::LONGEST).checked_sub(begin);
+        let room = room.filter(|room| *room > 0).ok_or(WriteEnd::TooLarge)?;
+        let len = usize::try_from(room).map_or(len, |room| room.min(len));
+        begins(at);
+        let (mut count, mut pages) = (0, 0);
+        while count < len {
+            let place = begin + count as u64;
+            let (nr, start) = page_of(place);
+            let some = (len - count).min(PAGE - start);
+            let (copied, end) = self.writes(at, me, nr, start..start + some, from);
+            count += if wrong!(AShortSourceCountsAsWhole) {
+                some
             } else {
-                begin + count as u64
+                copied
             };
-            Ok(Written { end, count })
-        })?
+            if let Err(why) = end {
+                if count == 0 {
+                    return Err(why);
+                }
+                break;
+            }
+            // Whoever gives the bytes has no more. That's so if they come from a file which ends before it was to.
+            if copied < some && !wrong!(AShortSourceCountsAsWhole) {
+                break;
+            }
+            pages += 1;
+            if me.word().alive().is_err() && !wrong!(ALongWriteIsDeaf) {
+                break;
+            }
+            if pages % IN_ONE_STRETCH == 0 {
+                S::pauses(&mut at.lend())
+            }
+        }
+        let end = if wrong!(AWriteEndsWhereItBegan) {
+            begin
+        } else {
+            begin + count as u64
+        };
+        Ok(Written { end, count })
     }
     /// One page's part of a write, with the turn. Says how much is in, and why no more. Whatever is in belongs to the file already.
     ///
@@ -696,7 +731,7 @@ impl<S: Sys> Data<S> {
     /// Bare: a place in the page, and a count of bytes.
     fn writes(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         nr: PageNr,
         within: Range<usize>,
@@ -735,7 +770,7 @@ impl<S: Sys> Data<S> {
     /// The page there, and if there is none, one of zeros comes.
     fn page_for_a_write(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         nr: PageNr,
     ) -> Result<(Counted<S>, Came), WriteEnd> {
         let (there, lacks) = self.has.with(at, |has, _| (has.page(nr), has.lacks(nr)));
@@ -809,6 +844,7 @@ impl<S: Sys> Data<S> {
         &self,
         at: &mut At<'_, H>,
         nr: PageNr,
+        touches: Touches,
         brings: Brings<'_, S>,
     ) -> Result<(Frame, Came), NoFilePage> {
         self.has.with(at, |has, _| {
@@ -816,6 +852,7 @@ impl<S: Sys> Data<S> {
                 return Err(NoFilePage::PastTheEnd);
             }
             if let Some(frame) = has.frame(nr) {
+                self.hears_of(touches);
                 return Ok((frame, Came::Before));
             }
             let lacks = has.lacks(nr);
@@ -830,8 +867,21 @@ impl<S: Sys> Data<S> {
             let mut room = self.room.one(lacks).ok_or(NoFilePage::NoRoom)?;
             let page = must(brings.pages.next(), "it's there");
             has.brings(nr, page, brings.block, &mut room);
+            self.hears_of(touches);
             Ok((must(has.frame(nr), "it has just come"), Came::Now))
         })
+    }
+    /// In a hold of `has`, so two CPUs never do this at once.
+    fn hears_of(&self, touches: Touches) {
+        let writes = match touches {
+            Touches::Reads => false,
+            Touches::Copies => wrong!(ACopyIsAWriteToTheFile),
+            Touches::Writes => !wrong!(AWriteThroughAMappingHasNoTime),
+        };
+        if !writes {
+            return;
+        }
+        self.touched.hears(S::A::now())
     }
     /// The first page that is behind its end.
     pub(crate) fn end<H: Level>(&self, at: &mut At<'_, H>) -> PageNr {
@@ -896,9 +946,9 @@ impl<S: Sys> Data<S> {
     /// See [`MemObject::cut`].
     ///
     /// Bare: a file's length in bytes.
-    fn cut<R>(
+    fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
@@ -937,6 +987,29 @@ impl<S: Sys> Data<S> {
             Ok(done) => done.map_err(CutEnd::Refused),
             Err(why) => Err(CutEnd::Ended(why)),
         }
+    }
+}
+
+/// The turn of somebody who writes to a file. Nobody else writes to it or cuts it meanwhile.
+pub struct WriteTurn<'a, S: Sys> {
+    data: &'a Data<S>,
+    /// Bare: a place in the file, where it ended by then. Planted mistake `TheEndIsFoundBeforeTheTurn`.
+    early: Option<u64>,
+}
+impl<S: Sys> WriteTurn<'_, S> {
+    /// As [`MemObject::write`]. `begins` comes before the first byte, if there is something to write and a place for it. Also if nothing gets in then: so a
+    /// tree sets a file's times there, as Linux does.
+    ///
+    /// Bare: a place in the file that is the longest that it may be, and a count of bytes.
+    pub fn writes(
+        &self,
+        at: &mut At<'_, StreamL>,
+        me: &Current<'_, S>,
+        to: (WriteAt, u64, usize),
+        begins: &mut dyn FnMut(&mut At<'_, StreamL>),
+        from: &mut NextBytes<'_, S>,
+    ) -> Result<Written, WriteEnd> {
+        self.data.write(at, me, to, self.early, begins, from)
     }
 }
 
@@ -983,7 +1056,7 @@ impl<S: Sys> MemObject<S> {
     /// Bare: a place in the file, and counts of bytes.
     pub fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         from: u64,
         wanted: usize,
@@ -1005,28 +1078,30 @@ impl<S: Sys> MemObject<S> {
         until: Until,
         from: &mut NextBytes<'_, S>,
     ) -> Result<Written, WriteEnd> {
-        self.writes_after(at, me, (to, most, len), until, &mut |_| (), from)
+        self.turn(at, me, until, |turn, at| {
+            turn.writes(&mut at.lend(), me, (to, most, len), &mut |_| (), from)
+        })?
     }
-    /// The same, and `begins` comes in the file's turn before the first byte, if there is something to write and a place for it. Also if nothing
-    /// gets in then: so a tree sets a file's times there, as Linux does.
-    ///
-    /// Bare: a place in the file that is the longest that it may be, and a count of bytes.
-    pub fn writes_after(
+    /// The file's turn, for one write or several. Whoever takes the bytes out of something that has a turn of its own takes that in here.
+    pub fn turn<R, H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        (to, most, len): (WriteAt, u64, usize),
         until: Until,
-        begins: &mut dyn FnMut(&mut At<'_, SizeL>),
-        from: &mut NextBytes<'_, S>,
-    ) -> Result<Written, WriteEnd> {
-        self.data()
-            .write(at, me, (to, most, len), until, begins, from)
+        f: impl FnOnce(&WriteTurn<'_, S>, &mut At<'_, SizeL>) -> R,
+    ) -> Result<R, Ended> {
+        self.data().write_turn(at, me, until, f)
     }
     /// Whether a program has a part of it mapped. It asks no lock. So a mapping that has just gone may still count, and one that was there before
     /// this began is never missed. Only a look at a [`cut`](MemObject::cut) knows that none comes before the change.
     pub fn is_mapped(&self) -> Maps {
         self.data().maps()
+    }
+    /// When a program last touched a page to write there through a mapping, by the counter: [`Sys::wall_at`]. 0 if nobody has. It asks no lock.
+    ///
+    /// More writes to the same page, and one to a page that the mapping has read before, go by unseen.
+    pub fn last_touch(&self) -> Ticks {
+        self.data().touched.get()
     }
     /// Makes it so long, shorter or longer. What is new is zeros.
     ///
@@ -1034,9 +1109,9 @@ impl<S: Sys> MemObject<S> {
     /// changed the cut has happened, and the pages behind the end have to go, whoever is killed. It gives way between two blocks of them.
     ///
     /// Bare: a file's length in bytes.
-    pub fn cut<R>(
+    pub fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
@@ -1044,5 +1119,23 @@ impl<S: Sys> MemObject<S> {
         then: impl FnOnce(&mut At<'_, SizeL>),
     ) -> Result<(), CutEnd<R>> {
         self.data().cut(at, me, to, until, look, then)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU64;
+
+    /// The later of two touches stays, whichever is heard first.
+    #[test]
+    fn the_latest_touch_stays() {
+        for both in [[3, 5], [5, 3]] {
+            let latest = Latest(AtomicU64::new(0));
+            for now in both {
+                latest.hears(Ticks(now))
+            }
+            assert_eq!(latest.get(), Ticks(5), "the later one of the two")
+        }
     }
 }

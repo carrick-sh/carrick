@@ -7,7 +7,9 @@ use carrick_mem::{
     AccessError, Array, Counted, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt,
     WriteEnd, Written,
 };
-use carrick_sync::{Alert, Alerts, At, Current, Ended, Mutex, PagesL, PositionL, SizeL, Until};
+use carrick_sync::{
+    Alert, Alerts, At, Current, Ended, Mutex, PagesL, PositionL, SizeL, StreamL, Until,
+};
 use carrick_wire::{Count, Racy};
 use core::{
     array,
@@ -104,7 +106,7 @@ pub fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
 pub fn cut(cx: &mut Cx, file: &File, to: u64) {
     let look = |_: &mut At<'_, PagesL>, _| Ok::<_, ()>(());
     let cut = file.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         to,
         Until::default(),
@@ -115,7 +117,7 @@ pub fn cut(cx: &mut Cx, file: &File, to: u64) {
 }
 /// Says that so many bytes came, and brings none.
 fn nothing(
-    _: &mut At<'_, SizeL>,
+    _: &mut At<'_, StreamL>,
     _: &carrick_sync::Current<'_, OneEach>,
     page: &Racy<'_>,
 ) -> (usize, Result<(), AccessError>) {
@@ -204,7 +206,7 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                 let refuses = cx.below(4) == 0;
                 let (from, to) = (len, if cx.below(5) == 0 { 0 } else { place });
                 let end = file.cut(
-                    &mut cx.at.lend(),
+                    &mut cx.at.lend::<PositionL>(),
                     &cx.me,
                     BEGINS + to as u64,
                     Until::default(),
@@ -340,7 +342,7 @@ fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {
     let look = |_: &mut At<'_, PagesL>, _| Err::<(), _>("it's asked");
     let never = |_: &mut At<'_, SizeL>| unreachable!("it isn't cut");
     let end = (one.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         u64::MAX,
         Until::default(),
@@ -754,7 +756,7 @@ fn a_wait_for_the_turn_ends(cx: &mut Cx) {
                         }
                     } else {
                         let end = file.cut(
-                            &mut cx.at.lend(),
+                            &mut cx.at.lend::<PositionL>(),
                             &cx.me,
                             9,
                             until,
@@ -855,14 +857,15 @@ fn two_write_with_one_position(cx: &mut Cx) {
             let mut writes = |place: &mut u64, at: &mut At<'_, PositionL>| {
                 let to = (WriteAt::Place(*place), ANY, LINE);
                 let mut done = 0;
-                let from = &mut |_: &mut At<'_, SizeL>, _: &Current<'_, OneEach>, to: &Racy<'_>| {
-                    if let (0, Some(both)) = (done, &mut stays) {
-                        both.stay()
-                    }
-                    to.copy_from(&line[done..done + to.len()]);
-                    done += to.len();
-                    (to.len(), Ok(()))
-                };
+                let from =
+                    &mut |_: &mut At<'_, StreamL>, _: &Current<'_, OneEach>, to: &Racy<'_>| {
+                        if let (0, Some(both)) = (done, &mut stays) {
+                            both.stay()
+                        }
+                        to.copy_from(&line[done..done + to.len()]);
+                        done += to.len();
+                        (to.len(), Ok(()))
+                    };
                 let written = file.write(at, &cx.me, to, Until::default(), from);
                 *place = written.expect("there is room").end;
                 *place
@@ -911,7 +914,7 @@ fn a_file_is_written_from_a_file(cx: &mut Cx) {
         let mut place = 0;
         let to_write = (WriteAt::End, ANY, len);
         let until = Until::default();
-        let gives = &mut |at: &mut At<'_, SizeL>, me: &Current<'_, OneEach>, to: &Racy<'_>| {
+        let gives = &mut |at: &mut At<'_, StreamL>, me: &Current<'_, OneEach>, to: &Racy<'_>| {
             let mut done = 0;
             let read = from.read(at, me, place, to.len(), &mut |_, _, piece| {
                 let (to, len) = match &piece {

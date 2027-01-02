@@ -148,6 +148,7 @@ impl<S: Sys, F: ClockFace + Atomics> ClockMemory<S, F> {
                     write: reads.write || wrong!(ProgramsMayAskToWriteTheClock),
                     execute: false,
                 },
+                keeps: None,
             }),
         }
     }

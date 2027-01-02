@@ -29,7 +29,7 @@ use carrick_kernel::{
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, SizeL, Until,
+    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, StreamL, Until,
 };
 
 /// Which of the two ends. The first one is the client's.
@@ -204,8 +204,8 @@ impl<S: Sys> Sends<'_, S> {
     }
 }
 impl<S: Sys> half::Shows<S> for Sends<'_, S> {
-    fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2] {
-        let readers = |at: &mut At<'_, SizeL>, is_lost: &mut bool| {
+    fn shows(&self, at: &mut At<'_, StreamL>, left: Left) -> [Round; 2] {
+        let readers = |at: &mut At<'_, StreamL>, is_lost: &mut bool| {
             self.face(Of::Readers).says_now(at, |face| {
                 face.has_bytes(left);
                 if self.also == Also::TheEnd {
@@ -214,7 +214,7 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
                 *is_lost = face.has_gone && left.bytes == There::Something
             })
         };
-        let writers = |at: &mut At<'_, SizeL>, is_lost: bool| {
+        let writers = |at: &mut At<'_, StreamL>, is_lost: bool| {
             self.face(Of::Writers).says_now(at, |face| {
                 face.has_room(left);
                 if self.also == Also::TheEnd {
@@ -395,7 +395,7 @@ impl<S: Sys> Connected<S> {
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         (begins, before): (Begins, BeforeABreak),
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         if to.left() == 0 {
@@ -440,7 +440,7 @@ impl<S: Sys> Connected<S> {
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         begins: Begins,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         let sends = self.sends(Also::Nothing);
@@ -506,7 +506,7 @@ impl<S: Sys> Connected<S> {
             self.way.faces.of(self.nth.other()).says(at, comes);
             return Ok(());
         }
-        let nothing = |_: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(());
+        let nothing = |_: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::TheEnd), nothing)
     }
@@ -531,7 +531,7 @@ impl<S: Sys> Connected<S> {
         at: &mut At<'_, carrick_sync::Top>,
         me: &Current<'_, S>,
     ) -> Result<Pages, Ended> {
-        let count = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(ring.pages());
+        let count = |ring: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(ring.pages());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::Nothing), count)
     }

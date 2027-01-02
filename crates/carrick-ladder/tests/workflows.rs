@@ -345,3 +345,216 @@ fn workflow_values_avoid_plain_traps() {
         .is_empty()
     );
 }
+
+/// Steps in jobs that `limits` needs that may carry `continue-on-error:`, with why.
+/// Any other `continue-on-error:` (at job or step level) would let a check fail silently.
+const ALLOWED_CONTINUE_ON_ERROR: &[(&str, &str, &str)] = &[(
+    "mistakes",
+    "Download prebuilt planted binaries",
+    "first attempt has a 3-minute timeout and is retried by the next step, which has no continue-on-error (#5646)",
+)];
+
+/// Step-level `if:` conditions in jobs that `limits` needs, with why.
+/// Any other step-level `if:` could skip the step that runs the check while leaving the job green.
+const ALLOWED_STEP_IFS: &[(&str, &str, &str)] = &[
+    (
+        "what",
+        "steps.tier.outputs.records == 'true'",
+        "only non-batch PRs touching crates/carrick-ladder/ install rustup and run take_records",
+    ),
+    (
+        "lint",
+        "matrix.part == 'normal'",
+        "bare-metal cross-target checks run once in the `normal` matrix part",
+    ),
+    (
+        "checks",
+        "failure()",
+        "prints host diagnostics (uname, lscpu, dmesg) only after a check failed",
+    ),
+    (
+        "mistakes",
+        "needs.what.outputs.full == 'true'",
+        "downloads and unpacks the prebuilt planted pack, which only the full set builds",
+    ),
+    (
+        "mistakes",
+        "needs.what.outputs.full == 'true' && steps.download-pack.outcome != 'success'",
+        "retries downloading the prebuilt planted pack if the first attempt timed out (#5646)",
+    ),
+    (
+        "ships",
+        "matrix.part == '2/2'",
+        "product release tests run once in part 2/2",
+    ),
+    (
+        "ships",
+        "failure()",
+        "prints host diagnostics (uname, lscpu, dmesg) only after a check failed",
+    ),
+];
+
+/// Returns every job-level or step-level `continue-on-error:` and every step-level `if:` in jobs
+/// listed in `limits`'s `needs:` that is not explicitly allowed above.
+fn silenced_checks(workflow: &str) -> Vec<String> {
+    let Some((_, jobs)) = workflow.split_once("\njobs:\n") else {
+        return vec!["workflow has no `jobs:` section".to_owned()];
+    };
+    let mut limits_needs: Vec<&str> = Vec::new();
+    let mut cur_job = "";
+    for line in jobs.lines() {
+        if let Some(name) = line.strip_prefix("  ").and_then(|it| it.strip_suffix(':'))
+            && !name.starts_with([' ', '#'])
+        {
+            cur_job = name;
+        } else if cur_job == "limits"
+            && let Some(raw) = line.strip_prefix("    needs: ")
+        {
+            let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            limits_needs.extend(inner.split(',').map(str::trim).filter(|s| !s.is_empty()));
+        }
+    }
+    if limits_needs.is_empty() {
+        return vec!["`limits` job has no `needs:` list".to_owned()];
+    }
+
+    let mut bad = Vec::new();
+    let mut job = "";
+    let mut in_steps = false;
+    let mut step_name = String::new();
+    let mut block: Option<usize> = None;
+    for (idx, line) in jobs.lines().enumerate() {
+        let no = idx + 1;
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if block.is_some_and(|b| indent > b) {
+            continue;
+        }
+        block = None;
+
+        if indent == 2
+            && let Some(name) = trimmed.strip_suffix(':')
+        {
+            job = name;
+            in_steps = false;
+            step_name.clear();
+            continue;
+        }
+        if !limits_needs.contains(&job) {
+            continue;
+        }
+        if indent == 4 {
+            if trimmed == "steps:" {
+                in_steps = true;
+                step_name.clear();
+            } else if trimmed.starts_with("continue-on-error:") {
+                bad.push(format!(
+                    "job `{job}` (jobs line {no}): job-level `continue-on-error` is forbidden"
+                ));
+            }
+            continue;
+        }
+        if !in_steps {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("      - ") {
+            step_name.clear();
+            if let Some(name) = rest.strip_prefix("name: ") {
+                step_name = name.trim().to_owned();
+            }
+            if let Some(val) = rest.strip_prefix("continue-on-error:") {
+                bad.push(format!(
+                    "job `{job}` (jobs line {no}): unallowed step-level `continue-on-error:{val}`"
+                ));
+            } else if let Some(cond) = rest.strip_prefix("if: ") {
+                let cond = cond.trim();
+                if !ALLOWED_STEP_IFS
+                    .iter()
+                    .any(|&(j, c, _)| j == job && c == cond)
+                {
+                    bad.push(format!(
+                        "job `{job}` (jobs line {no}): unallowed step-level `if: {cond}`"
+                    ));
+                }
+            }
+            if rest.ends_with('|') || rest.ends_with('>') || rest.ends_with(">-") {
+                block = Some(8);
+            }
+        } else if let Some(rest) = line.strip_prefix("        ") {
+            if let Some(name) = rest.strip_prefix("name: ") {
+                step_name = name.trim().to_owned();
+            } else if let Some(val) = rest.strip_prefix("continue-on-error:") {
+                let allowed = ALLOWED_CONTINUE_ON_ERROR
+                    .iter()
+                    .any(|&(j, s, _)| j == job && s == step_name);
+                if !allowed {
+                    bad.push(format!(
+                        "job `{job}` step `{step_name}` (jobs line {no}): unallowed `continue-on-error:{val}`"
+                    ));
+                }
+            } else if let Some(cond) = rest.strip_prefix("if: ") {
+                let cond = cond.trim();
+                if !ALLOWED_STEP_IFS
+                    .iter()
+                    .any(|&(j, c, _)| j == job && c == cond)
+                {
+                    bad.push(format!(
+                        "job `{job}` step `{step_name}` (jobs line {no}): unallowed step-level `if: {cond}`"
+                    ));
+                }
+            }
+            if rest.ends_with('|') || rest.ends_with('>') || rest.ends_with(">-") {
+                block = Some(8);
+            }
+        }
+    }
+    bad
+}
+
+/// No job that `limits` waits for may silently ignore failures (`continue-on-error`) or gate its
+/// check step behind an unlisted step-level `if:`.
+#[test]
+fn no_check_is_silenced() {
+    let checks = workflows()
+        .into_iter()
+        .find(|(name, _)| name == "checks.yml")
+        .expect("checks.yml")
+        .1;
+    let found = silenced_checks(&checks);
+    assert!(
+        found.is_empty(),
+        "checks.yml has silenced checks: {}",
+        found.join("; ")
+    );
+
+    // Planted mistake 1: job-level `continue-on-error: true` on a job `limits` needs.
+    let job_coe = checks.replacen("  checks:\n", "  checks:\n    continue-on-error: true\n", 1);
+    assert!(
+        !silenced_checks(&job_coe).is_empty(),
+        "must catch job-level continue-on-error"
+    );
+
+    // Planted mistake 2: step-level `continue-on-error: true` on a check step.
+    let step_coe = checks.replacen(
+        "      - run: scripts/checks.sh ${{ matrix.part }}\n",
+        "      - run: scripts/checks.sh ${{ matrix.part }}\n        continue-on-error: true\n",
+        1,
+    );
+    assert!(
+        !silenced_checks(&step_coe).is_empty(),
+        "must catch step-level continue-on-error on a check step"
+    );
+
+    // Planted mistake 3: unlisted step-level `if:` on a check step (e.g. official-images).
+    let step_if = "\njobs:\n  official-images:\n    if: needs.what.outputs.batch == 'true'\n    steps:\n      - if: false\n        run: scripts/official-images.sh\n  limits:\n    needs: [official-images]\n";
+    let caught = silenced_checks(step_if);
+    assert!(
+        caught
+            .iter()
+            .any(|msg| msg.contains("official-images") && msg.contains("if: false")),
+        "must catch unlisted step-level if on official-images: {caught:?}"
+    );
+}

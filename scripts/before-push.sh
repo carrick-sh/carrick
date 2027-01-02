@@ -5,17 +5,19 @@
 #
 # 1. Format (`cargo fmt --all --check`, and `rustfmt --edition 2024 --check` on
 #    `crates/carrick-ladder/programs/*.rs` and `crates/carrick-ladder/programs/std/src/**/*.rs`).
-# 2. Clippy on the crates touched since BASE, plain and planted (`--cfg carrick_planted`), using
-#    the same `[package.metadata.carrick] linted = [...]` roles and flags as `scripts/lint.sh`,
-#    including both bare-metal kernel targets (`x86_64-unknown-none`, `aarch64-unknown-none-softfloat`)
-#    when a touched crate has a kernel/guest role.
+# 2. The tests of our lists (`facts`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
+#    when `scripts/tier.sh` says the change touches `crates/carrick-ladder/`).
+# 3. Mistakes list & witness check (`scripts/mistakes.sh check --since BASE --near`): reads the
+#    tree once, lists touched mistakes, and verifies every touched witness test exists in the
+#    compiled test list before clippy or slow tests run (even when above the local cap).
+# 4. Clippy on the crates touched since BASE via `scripts/lint.sh --crates ...` (plain and
+#    planted, batched `-p` per role, including both bare-metal kernel targets when a touched
+#    crate has a kernel/guest role).
 #    Disk note: clippy keeps its own build files under `target/<host-target>/`,
 #    `target/x86_64-unknown-none/`, `target/aarch64-unknown-none-softfloat/`, and `target/planted/`
 #    (shared with `scripts/mistakes.sh`) — about 5.7 GB total on a clean tree (2.2 GB host +
 #    0.4 GB bare-metal + 3.1 GB planted).
-# 3. The tests of our lists (`facts`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
-#    when `scripts/tier.sh` says the change touches `crates/carrick-ladder/`).
-# 4. The planted mistakes that the change against BASE adds or touches (`scripts/mistakes.sh list --since BASE --near`).
+# 5. The planted mistakes that the change against BASE adds or touches (`scripts/mistakes.sh --since BASE --near`).
 #    When at most CARRICK_BEFORE_PUSH_CAP (default 20) are selected, runs them locally; above the cap,
 #    skips the run so GitHub's parallel runners try them and records `N-not-tried` in the receipt.
 #
@@ -44,6 +46,9 @@ wrong() {
     echo "before-push.sh: $1" >&2
     exit 1
 }
+
+current_step="init"
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "before-push.sh: FAILED at step [$current_step] (exit $rc)" >&2; fi' EXIT
 
 git rev-parse --verify "$base" >/dev/null 2>&1 || wrong "unknown base commit or ref: $base"
 merge_base=$(git merge-base "$base" HEAD 2>/dev/null) || wrong "no common ancestor with $base"
@@ -107,42 +112,65 @@ if [ "$code" = "false" ]; then
     exit 0
 fi
 
-echo "before-push.sh: [1/4] format"
+current_step="1/5 format"
+echo "before-push.sh: [1/5] format"
 cargo fmt --all --check
 rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
 find crates/carrick-ladder/programs/std/src -name '*.rs' -exec rustfmt --edition 2024 --check {} +
 
-# Clippy flags matching `scripts/lint.sh`.
-clippy_all="-D warnings -A clippy::todo"
-clippy_tests="$clippy_all -A clippy::unwrap_used -A clippy::let_underscore_must_use -A clippy::mem_forget
-    -A clippy::indexing_slicing -A clippy::cast_possible_truncation -A clippy::cast_possible_wrap
-    -A clippy::cast_sign_loss -A clippy::fn_params_excessive_bools"
-clippy_guest="$clippy_all -W clippy::panic -W clippy::expect_used -W clippy::unreachable -W clippy::unimplemented
-    -W clippy::disallowed_macros -W clippy::large_stack_frames"
-clippy_door="-W clippy::arithmetic_side_effects"
-clippy_library="$clippy_door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy::print_stdout
-    -W clippy::print_stderr"
+current_step="2/5 list tests"
+echo "before-push.sh: [2/5] list tests"
+cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows
+touches_guest_src=$(
+    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
+        /^crates\/carrick-guest-linux\/src\// { print; exit }
+    '
+)
+if [ -n "$touches_guest_src" ]; then
+    current_step="2/5 any_calls source check"
+    echo "before-push.sh: [2/5] any_calls source check (carrick-guest-linux/src changed)"
+    cargo test --locked -p carrick-ladder --test any_calls -- --exact \
+        the_source_says_what_each_call_takes \
+        a_seed_is_a_list_and_no_call_is_left_out
+fi
+touches_calls_or_facts=$(
+    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
+        /^crates\/carrick-guest-linux\/src\// ||
+        /^crates\/carrick-linux-abi\/src\// ||
+        /^crates\/carrick-ladder\/programs\/facts\// ||
+        /^crates\/carrick-ladder\/calls\// ||
+        $0 == "crates/carrick-ladder/src/facts.rs" ||
+        $0 == "crates/carrick-ladder/src/programs.rs" { print; exit }
+    '
+)
+if [ -n "$touches_calls_or_facts" ]; then
+    current_step="2/5 native early list checks"
+    echo "before-push.sh: [2/5] native early list checks (calls or facts changed)"
+    cargo test --locked -p carrick-ladder --test native -- --exact \
+        early::the_lists_are_the_page \
+        early::every_early_case_has_its_program \
+        early::what_must_pass_isnt_only_recorded \
+        early::every_program_of_ours_has_a_case \
+        early::a_record_of_another_runner_is_refused \
+        early::a_lost_call_is_seen \
+        early::a_slice_whose_calls_are_here_isnt_early \
+        early::whoever_has_all_its_calls_has_to_pass \
+        early::a_case_for_later_keeps_no_slice_early \
+        early::every_source_is_on_a_list
+fi
+if [ "$records" = "true" ]; then
+    current_step="2/5 records check"
+    echo "before-push.sh: [2/5] records check (tier.sh: records=true)"
+    cargo run --locked -p carrick-ladder --bin take_records -- --records "$branch"
+fi
 
-host_target() {
-    os=$(uname -s)
-    arch=$(uname -m)
-    case "$os:$arch" in
-    Linux:x86_64) echo "x86_64-unknown-linux-gnu" ;;
-    Linux:aarch64 | Linux:arm64) echo "aarch64-unknown-linux-gnu" ;;
-    Darwin:arm64 | Darwin:aarch64) echo "aarch64-apple-darwin" ;;
-    *) echo "x86_64-unknown-linux-gnu" ;;
-    esac
-}
-
-run_clippy_both() {
-    cargo clippy --locked "$@"
-    planted="--cfg carrick_planted"
-    case " $* " in
-    *" aarch64-unknown-none-softfloat "*) planted="$planted -C target-feature=+lse" ;;
-    esac
-    planted="$planted -C force-unwind-tables=yes"
-    RUSTFLAGS="$planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
-}
+current_step="3/5 mistakes check"
+echo "before-push.sh: [3/5] mistakes list & witness check (--since $base --near)"
+if ! mistakes_list=$(sh scripts/mistakes.sh check --since "$base" --near); then
+    [ -n "$mistakes_list" ] && printf '%s\n' "$mistakes_list" >&2
+    exit 1
+fi
+try_count=$(printf '%s\n' "$mistakes_list" | awk '/^(try|new) / { n++ } END { print n + 0 }')
 
 touched_crates=$(
     printf '%s\n' "$files_list" | tr '\t' '\n' | awk -F '/' '
@@ -157,86 +185,42 @@ for crate in $touched_crates; do
     fi
 done
 
+workspace_lint_files=$(
+    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
+        $0 == "clippy.toml" || $0 == "Cargo.toml" || $0 == "Cargo.lock" { print }
+    '
+)
+
+current_step="4/5 clippy"
 if [ -n "$clippy_crates" ]; then
-    ht=$(host_target)
-    echo "before-push.sh: [2/4] clippy on touched crates:$clippy_crates"
-    for pkg in $clippy_crates; do
-        roles=$(grep "^linted =" "crates/$pkg/Cargo.toml" || true)
-        # Always lint all host targets of the touched crate with the test flag set.
-        run_clippy_both --no-deps -p "$pkg" --all-targets --target "$ht" -- $clippy_tests
-        case "$roles" in
-        *'"host"'*)
-            run_clippy_both --no-deps --lib --bins -p "$pkg" --target "$ht" -- $clippy_all
-            ;;
-        esac
-        case "$roles" in
-        *'"embedder"'*)
-            run_clippy_both --no-deps -p "$pkg" --target "$ht" -- $clippy_all $clippy_door
-            ;;
-        esac
-        case "$roles" in
-        *'"library"'*)
-            run_clippy_both --no-deps -p "$pkg" --target "$ht" -- $clippy_all $clippy_library
-            ;;
-        esac
-        for bt in x86_64-unknown-none aarch64-unknown-none-softfloat; do
-            case "$roles" in
-            *'"guest"'*)
-                run_clippy_both --no-deps -p "$pkg" --target "$bt" -- $clippy_guest
-                ;;
-            esac
-            case "$roles" in
-            *'"leaf"'*)
-                run_clippy_both --no-deps -p "$pkg" --target "$bt" -- $clippy_guest -A clippy::indexing_slicing
-                ;;
-            esac
-            case "$roles" in
-            *'"personality"'*)
-                run_clippy_both --no-deps -p "$pkg" --target "$bt" -- $clippy_guest $clippy_door -W clippy::disallowed_types
-                ;;
-            esac
-            case "$roles" in
-            *'"kernel"'*)
-                run_clippy_both --no-deps -p "$pkg" --target "$bt" -- $clippy_guest -W clippy::disallowed_types
-                ;;
-            esac
-            case "$roles" in
-            *'"guest-tests"'*)
-                if [ "$pkg" = "carrick-ladder" ]; then
-                    run_clippy_both --no-deps -p carrick-ladder --lib --bin kernel-test --bin memory --bin rows --target "$bt" -- $clippy_tests
-                else
-                    run_clippy_both -p "$pkg" --target "$bt" -- $clippy_tests
-                fi
-                ;;
-            esac
-        done
-    done
+    echo "before-push.sh: [4/5] clippy on touched crates:$clippy_crates"
+    sh scripts/lint.sh --crates $clippy_crates
+elif [ -n "$workspace_lint_files" ]; then
+    echo "before-push.sh: [4/5] top-level workspace/lint config changed ($workspace_lint_files) without a crate edit; run scripts/lint.sh for full workspace clippy."
 else
-    echo "before-push.sh: [2/4] no crates touched since $base; skipping clippy."
+    echo "before-push.sh: [4/5] no crates touched since $base; skipping clippy."
 fi
 
-echo "before-push.sh: [3/4] list tests"
-cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows
-if [ "$records" = "true" ]; then
-    echo "before-push.sh: [3/4] records check (tier.sh: records=true)"
-    cargo run --locked -p carrick-ladder --bin take_records -- --records "$branch"
-fi
-
-echo "before-push.sh: [4/4] planted mistakes touched since $base (--near)"
-mistakes_list=$(sh scripts/mistakes.sh list --since "$base" --near)
-try_count=$(printf '%s\n' "$mistakes_list" | awk '/^(try|new) / { n++ } END { print n + 0 }')
+current_step="5/5 planted mistakes"
+echo "before-push.sh: [5/5] planted mistakes touched since $base (--near)"
 receipt_kind="all"
 skipped_note=""
 if [ "$try_count" -eq 0 ]; then
-    echo "before-push.sh: [4/4] no planted mistakes touched since $base (--near); skipping run."
+    echo "before-push.sh: [5/5] no planted mistakes touched since $base (--near); skipping run."
 elif [ "$try_count" -gt "$cap" ]; then
-    echo "before-push.sh: [4/4] $try_count --near mistakes (over cap $cap); skipping run (GitHub will run them)."
+    echo "before-push.sh: [5/5] $try_count --near mistakes (over cap $cap); skipping run (GitHub will run them)."
     receipt_kind="${try_count}-not-tried"
     skipped_note="${try_count} --near mistakes (over cap $cap), "
 else
-    first_new=$(printf '%s\n' "$mistakes_list" | awk '/^new / { sub(/.*,[ ]*/, ""); print; exit }')
-    if [ -n "$first_new" ]; then
-        echo "before-push.sh: [4/4] new program(s) in stumble; to check fast first, try: CARRICK_CASE=$first_new cargo test --locked -p carrick-ladder --test stumble"
+    first_new_line=$(printf '%s\n' "$mistakes_list" | awk '/^new / { print; exit }')
+    if [ -n "$first_new_line" ]; then
+        first_new_test=$(printf '%s\n' "$first_new_line" | awk '{ sub(/^new[[:space:]]+/, ""); sub(/,.*/, ""); sub(/^[^[:space:]]+[[:space:]]+/, ""); print }')
+        first_new_case=$(printf '%s\n' "$first_new_line" | awk '{ sub(/.*,[[:space:]]*/, ""); print }')
+        stumble_flags="--cfg carrick_planted -C force-unwind-tables=yes"
+        case "$(uname -m)" in
+        arm64 | aarch64) stumble_flags="--cfg carrick_planted -C target-feature=+lse -C force-unwind-tables=yes" ;;
+        esac
+        echo "before-push.sh: [5/5] new program(s) in stumble; to check fast first, try: CARGO_TARGET_DIR=target/planted RUSTFLAGS=\"$stumble_flags\" CARRICK_CASE=$first_new_case CARRICK_ALONE=1 cargo test --locked -p carrick-ladder --test stumble -- --exact $first_new_test"
     fi
     sh scripts/mistakes.sh --since "$base" --near
 fi
