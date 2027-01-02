@@ -201,7 +201,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`dup3`:** All of it.
 
-- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows.
+- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. `F_SETOWN` and `F_GETOWN` say who gets SIGIO from an end of a pair of Unix sockets, and `O_ASYNC` switches it on *(records: `unix_pair_signs`, `unix_pair_owner`)*. ENOSYS for an owner that is a group or a thread, for the owner of any other file, for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for `O_ASYNC` on a stream of IPv4, for locks, and for the other commands that Linux knows.
 
 - **`stat`, only on x86-64:** All of it. "Different on purpose" has the few things that an image doesn't say.
 
@@ -225,7 +225,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
 
-- **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. No two files share blocks, so `FICLONE` is EOPNOTSUPP, and `cp` then copies. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
+- **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, `FIOASYNC` of a pair of Unix sockets, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. No two files share blocks, so `FICLONE` is EOPNOTSUPP, and `cp` then copies. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC` of anything else, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
@@ -1140,6 +1140,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **An end of a pair that is on its way through another pair.**
   A program can pass descriptors through a pair, as on Linux. Two things are ETOOMANYREFS, and Linux lets both in *(record: `unix_ring`)*: to send an end that has other ends on their way to it, and to send an end to one that is on its way itself. Otherwise two ends could keep each other open for ever, after every program has closed them. Linux looks for such rings and clears them away. nginx sends neither, but browsers and systemd do. Slice 7 decides whether carrick clears rings away too.
+
+- **SIGIO for room, at an end of a pair of Unix sockets.**
+  It comes once a third of the room is free again after there was less. Linux also waits for some of it to be read, but sends the signal only if a write has found no room before *(record: `unix_pair_signs`)*. So a program that has filled more than two thirds of the room, and none of whose writes had to wait, hears one signal more here. By signal(7) a program may get SIGIO at any time, and looks what there is.
 
 - **What `getrusage` says of faults, of memory, of switches and of files.**
   It says of each fault that nobody had to read a file for it (`ru_minflt`), and `ru_majflt` is always 0, because nobody counts which touch had to ask the host. Linux tells the two apart. The first touch of a page may bring more pages with it, so the number is another one than on Linux. A page that the kernel has to bring in the middle of a call, for a program's buffer, is no fault here. A forked child begins with as much memory as its parent has at that moment. But it has none of its copies yet, and each counts when it's made, as does what the child takes itself. `ru_maxrss` is the higher of the two numbers. On Linux the child has it all from the start, so what it takes comes on top. What a process still does after its files are closed, such as leaving its children to somebody else, is in nobody's time. Linux counts that too: a process that had 3,000 children took about 9 ms for its end, and its parent heard of them. Here the number has to be there before the process leaves its parent, and that leaving is what takes the time. Its clock stands still from there on, so it never shows more than the parent hears. A thread that moves another one with `sched_setaffinity` may have to wait until that one has left its CPU. Each such wait is a switch of its own accord (`ru_nvcsw`). Linux counts them so too, but waits less often: of 1,000 moves on Linux 7.0, between 50 and 71 were counted. `ru_inblock` and `ru_oublock` are 0: a machine has no block device of its own.

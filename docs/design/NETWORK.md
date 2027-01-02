@@ -188,7 +188,7 @@ These are data and no callback, because the table looks at them under its lock. 
 | A socket, a way, a listener | the container of the program that made it. They are small, so they share a `Purse` | the files that a program may have open |
 | A connection that nobody has accepted | whoever connected | the queue: as `listen` says, at most 4,096. Linux takes one more than it says *(`tcp_backlog`)*, and that one is Linux's to add |
 | Those at the door | whoever connected | each is an open socket of its own program |
-| Files on their way between Unix sockets (N5b) | the container of the program that sent them: each of them, and its place in the list | so many for a container, set with N5b and from its first version on. One more is `ETOOMANYREFS` |
+| Files on their way between Unix sockets (N5b) | the container of the program that sent them: each of them, and its place in the list | once more are on their way in the container than the sender may have open (`RLIMIT_NOFILE`), the next message is `ETOOMANYREFS` |
 | Ports | nobody | 65,535 for an address, and for port 0 the range: 32768 to 60999 on Linux *(asked once)*, 49152 to 65535 on Windows *(Windows)* |
 
 No hold takes more than 6,000 steps: 64 watchers, 16 of a queue that ends, or 64 ports of a search in one.
@@ -395,6 +395,18 @@ So ends never lie more than one deep, and a ring would need two. Every other kin
 All of this is in the turn, and after the look for room, so whoever is killed as it waits has marked nothing yet. The marks come before the files go into the list, because a reader's end may go at any moment, and it takes back the marks of what it finds there. Whoever takes files out of a list takes back their marks, and nobody else does. If no byte went in, or the list was over, the sender takes them back itself.
 
 Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. Linux lets all of it in *(record: `unix_ring`)*. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, and it stands in `docs/linux.md`. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
+
+### How an owner hears of its end
+
+**The end's face is the only one that says something has happened.** It counts whatever is news to a reader or a writer: bytes, room, and an end. SIGIO comes for just that. So each end has one small object for its owner. It waits at the face without a thread, as `epoll` does, and at each news it sends the signal and waits again.
+
+- **Who owns what.** The object alone knows the owner, whether signals are wanted, what it has seen, and whether it waits at the face. One short lock has all of it. The face only knows that somebody waits.
+- **Who wakes whom.** Whoever changes the face wakes the object, and by then everything can be seen that the signal is about. The object sends at the next drain point, with no lock held, as an alarm does.
+- **Nobody leaves the face but at the socket's end.** Whoever wants no more signals is left there, and the next news finds that out. Otherwise an old wake could still be on its way while a new wait has begun.
+- **The object keeps the face and the face keeps the object,** as long as it waits there. So the socket's end takes it away, before anything else goes.
+- **The owner is a process and never only its number.** Once it has ended, nobody hears anything, whoever has the number then.
+
+A process that gets many signals at once hears one, as on Linux. Two kinds of news are none to the owner: that it has ended its own writing, and that the other side reads no more.
 
 ### What is the core's, and what is Linux's
 
