@@ -638,7 +638,10 @@ extern "C" fn other(has_its_own: u64) {
     called(b"  /proc/self, its own ", OTHERS);
     THREADS[1].store(own, Ordering::SeqCst);
     // It's over with the first one's files before it is called a zombie.
-    until(|| state_of(process, process) == Ok(b'Z'));
+    until(|| match state_of(process, process) {
+        Ok(state) => state == b'Z',
+        Err(why) => stop(b"  nobody can say what the first one does ", why),
+    });
     title(b"  and once the first one has gone");
     asks(process, own);
     called(b"  /proc/self, its own ", OTHERS);
