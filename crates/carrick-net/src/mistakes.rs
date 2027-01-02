@@ -326,6 +326,14 @@ carrick_wire::mistakes! {
     NobodySaysThatOneWasCutOff => [
         "carrick-net operations::many::the_last_handle_cuts_off_a_receive" says "a receive was cut off",
         "carrick-net operations::ships::the_last_handle_cuts_off_a_receive" says "a receive was cut off"];
+    /// The same for a send of which a part is in. The other end takes that part for all of it.
+    ASendIsCutOffInSilence => [
+        "carrick-net operations::many::the_last_handle_cuts_off_a_send" says "a send was cut off",
+        "carrick-net operations::ships::the_last_handle_cuts_off_a_send" says "a send was cut off"];
+    /// A receive of 0 bytes waits for news, and the connection breaks. It says that the other end has ended well.
+    ALookTakesABreakForTheEnd => ["carrick-ladder operations::a_receive_of_nothing_has_five_answers" says "broken, and nothing is left"];
+    /// The same, and bytes had come before. The program wants none of them after a break, and hears that there are some.
+    ALookFindsLostBytes => ["carrick-ladder operations::a_receive_of_nothing_has_five_answers" says "broken, and what had come is lost"];
     /// An accept has let a client in, and its program goes before it hears so. The port of that connection is taken for ever.
     AConnectionIsLostWithItsAccept => [
         "carrick-net operations::many::an_accept_goes_with_its_program" says "nobody has ever had it",

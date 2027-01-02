@@ -400,6 +400,112 @@ fn makes_one(
     Side::the_last_handle_goes(side, &mut program.at.lend());
     None
 }
+/// A receive of 0 bytes takes none. It says whether some are there, whether more can come, and whether the connection is broken.
+#[test]
+fn a_receive_of_nothing_has_five_answers() {
+    on(
+        "operations::a_receive_of_nothing_has_five_answers",
+        1,
+        |program| {
+            let its = program.operations().expect("there is memory");
+            let all = [
+                // What the other end has sent, whether it breaks off, whether it has gone, and whether the program wants what came before a break.
+                (
+                    "some are there",
+                    &b"some"[..],
+                    false,
+                    false,
+                    FROM_THE_START,
+                    Over::Done,
+                ),
+                (
+                    "some are there, and then the end",
+                    b"some",
+                    false,
+                    true,
+                    FROM_THE_START,
+                    Over::Done,
+                ),
+                (
+                    "the end",
+                    b"",
+                    false,
+                    true,
+                    FROM_THE_START,
+                    Over::NobodyIsThere,
+                ),
+                (
+                    "broken, and some are left",
+                    b"some",
+                    true,
+                    true,
+                    FROM_THE_START,
+                    Over::Done,
+                ),
+                (
+                    "broken, and nothing is left",
+                    b"",
+                    true,
+                    true,
+                    FROM_THE_START,
+                    Over::Broken,
+                ),
+                (
+                    "broken, and what had come is lost",
+                    b"some",
+                    true,
+                    true,
+                    BeforeABreak::AreLost,
+                    Over::Broken,
+                ),
+            ];
+            for (nr, (what, sent, breaks, goes, before, answer)) in zip(1.., all) {
+                let [one, other] = program.connects(4);
+                if !sent.is_empty() {
+                    program.writes(&one, sent)
+                }
+                if breaks {
+                    one.breaks_off_when_it_goes(&mut program.at.lend())
+                }
+                let mut one = Some(one);
+                if goes && let Some(one) = one.take() {
+                    program.lets_go(one)
+                }
+                let socket = program.socket(other).expect("there is memory");
+                let asks = NetAsks::Receives(socket.end.clone(), before);
+                let asks = (asks, program.bytes(0, 0));
+                program
+                    .begins(&its, &socket.receives, nr, asks)
+                    .expect(IT_GOES_ON);
+                let heard = program.hears_of_one(&its);
+                let [Heard { how, .. }] = &heard[..] else {
+                    panic!("one operation, and one end")
+                };
+                assert_eq!((how.why, how.bytes), (answer, 0), "{what}");
+                program.closes(socket);
+                if let Some(one) = one {
+                    program.lets_go(one)
+                }
+            }
+            // Nothing is there, and something can come. So it waits.
+            let [one, other] = program.connects(4);
+            let socket = program.socket(other).expect("there is memory");
+            let asks = NetAsks::Receives(socket.end.clone(), FROM_THE_START);
+            let asks = (asks, program.bytes(0, 0));
+            program
+                .begins(&its, &socket.receives, 9, asks)
+                .expect(IT_GOES_ON);
+            let heard = take(&mut *HEARD[0].lock().expect("no panic"));
+            assert!(heard.is_empty(), "nothing is there yet");
+            program.writes(&one, b"now");
+            let heard = program.hears_of_one(&its);
+            assert!(heard.iter().all(|one| one.how.why == Over::Done));
+            program.closes(socket);
+            program.lets_go(one);
+            program.ends(its)
+        },
+    )
+}
 /// Memory runs out at one place after the other, as a program makes and begins one of these. It hears so, nothing has begun, and nothing stays behind. A
 /// connect that comes to nothing so stands at the door no more.
 #[test]
