@@ -32,12 +32,12 @@ carrick_wire::mistakes! {
         "carrick-kernel model::operations::ships::a_second_one_beside_the_first_try" says "a thread sleeps for ever"];
     /// The last handle goes, and the side stays open for as long as an operation is there.
     AnOperationKeepsTheEndOpen => [
-        "carrick-kernel model::operations::many::the_last_handle_beside_the_try" says "a thread sleeps for ever",
-        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try" says "a thread sleeps for ever"];
+        "carrick-kernel model::operations::many::the_last_handle_beside_the_try_once" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try_once" says "a thread sleeps for ever"];
     /// The last handle goes beside a try, and closes the side at once. The bytes of the try come after that.
     TheEndComesBeforeTheLastBytes => [
-        "carrick-kernel model::operations::many::the_last_handle_beside_the_try" says "bytes come after the end",
-        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try" says "bytes come after the end",
+        "carrick-kernel model::operations::many::the_last_handle_beside_the_try_once" says "bytes come after the end",
+        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try_once" says "bytes come after the end",
         "carrick-ladder the_last_handle_beside_the_try" says "the end comes before the last bytes",
         "carrick-ladder the_last_handle_beside_a_first_try" says "the end comes before the last bytes"];
     /// The last handle goes, and the program keeps its row there. With it stays the pipe, for each one that the program has ever had.

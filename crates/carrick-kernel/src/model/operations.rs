@@ -46,6 +46,7 @@ crate::scenarios! {
     two_reads_and_bytes_for_one = two_reads_and_bytes_for_one::<SHIPS>, Some(2);
     a_second_one_beside_the_first_try = a_second_one_beside_the_first_try::<SHIPS>, Some(1);
     the_last_handle_beside_the_try = the_last_handle_beside_the_try::<SHIPS>, Some(2);
+    the_last_handle_beside_the_try_once = the_last_handle_beside_the_try::<SHIPS>, Some(1);
     a_call_behind_the_last_handle = a_call_behind_the_last_handle::<SHIPS>, Some(2);
     two_wait_as_the_last_handle_goes = two_wait_as_the_last_handle_goes::<SHIPS>, Some(1);
     one_side_in_two_programs = one_side_in_two_programs::<SHIPS>, Some(1);
@@ -503,6 +504,8 @@ impl<const SHIPS: bool> ALastWrite<SHIPS> {
 /// once, and whoever reads hears of the end behind the last byte.
 ///
 /// What the program does behind that is [a scenario of its own](a_call_behind_the_last_handle), or there would be more orders than a test has time for.
+///
+/// The planted mistakes ask it `once`, with one forced switch: their job builds the kernel unoptimised, and all orders with two take it minutes.
 fn the_last_handle_beside_the_try<const SHIPS: bool>() {
     let it = ALastWrite::<SHIPS>::new(ComesTo::AFullPipe);
     the_last_handle_goes(&it.side);
