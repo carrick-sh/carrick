@@ -10,7 +10,6 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::AlreadyIn(Slice(6)),
             after: AFTER,
-            may_never_end: Some("it waits in `read` for a message that it couldn't send"),
             ..Facts::of(Case::plain("unix_rights_many"))
         },
         // It becomes another user, and there is none in carrick yet.

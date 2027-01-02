@@ -22,6 +22,7 @@ const SCM_RIGHTS: i32 = 1;
 const F_GETFD: u64 = 1;
 const MSG_PEEK: u64 = 0x02;
 const MSG_DONTWAIT: u64 = 0x40;
+const MSG_WAITALL: u64 = 0x100;
 const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 const ONE_FD: usize = 24;
 
@@ -150,7 +151,8 @@ fn close_in_flight(r: &mut Recv) {
     if r.one(b"  recv ", a, 0) > 0 {
         say(b"  pipe poll ", poll_pipe(pr));
         let w = call(WRITE, [r.fds[0] as u64, b"z".as_ptr() as u64, 1]);
-        say(b"  write ", w);
+        // Without this byte the read behind it would wait for ever.
+        say(b"  write ", must(w) as i64);
         let mut byte = [0u8; 1];
         say(b"  read ", call(READ, [pr, byte.as_mut_ptr() as u64, 1]));
         say(b"  matches ", (byte[0] == b'z') as i64);
@@ -211,6 +213,34 @@ fn boundaries(r: &mut Recv) {
     }
     r.get(b"  second half ", a, 2, ONE_FD, 0);
     close_all(&[pr, a, b]);
+
+    title(b"the rest of a message, and the next one");
+    for next_has_one in [false, true] {
+        let [a, b] = pair();
+        let pr = send_pipe(b, b"abcd");
+        let next = if next_has_one {
+            send_pipe(b, b"ee")
+        } else {
+            must(send_fds(b, b"ee", &[]));
+            pipe()[0]
+        };
+        if r.get(b"  two bytes ", a, 2, ONE_FD, 0) > 0 {
+            close_all(&[r.fds[0] as u64]);
+        }
+        if r.one(b"  all that there is ", a, MSG_DONTWAIT) > 0 {
+            close_all(&[r.fds[0] as u64]);
+        }
+        close_all(&[pr, next, a, b]);
+    }
+
+    title(b"MSG_WAITALL for aa with fd and bb without");
+    let [a, b] = pair();
+    let pr = send_pipe(b, b"aa");
+    must(send_fds(b, b"bb", &[]));
+    if r.get(b"  four bytes ", a, 4, ONE_FD, MSG_WAITALL) > 0 {
+        close_all(&[r.fds[0] as u64]);
+    }
+    close_all(&[pr, a, b]);
 }
 
 fn limits_and_flags(r: &mut Recv) {
@@ -227,7 +257,7 @@ fn limits_and_flags(r: &mut Recv) {
     let [a, b] = pair();
     let [pr, pw] = pipe();
     let many = [pw as i32; 254];
-    say(b"  send 253 ", send_fds(b, b"x", &many[..253]));
+    say(b"  send 253 ", must(send_fds(b, b"x", &many[..253])) as i64);
     let n = r.get(b"  recv 253 ", a, 8, cmsg_space(253 * 4), 0);
     for &fd in &r.fds[..n] {
         close_all(&[fd as u64]);

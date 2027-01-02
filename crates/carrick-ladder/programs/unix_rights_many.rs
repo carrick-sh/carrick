@@ -69,6 +69,10 @@ fn fills(title_of: &[u8], many: usize) {
         }
         went += 1
     };
+    // Something has to be there for the read further down, or it would wait for ever.
+    if went == 0 {
+        stop(b"  not even one message has gone ", last)
+    }
     say(b"  so many messages ", went);
     say(b"  the next one ", last);
     let mut ready = 0u32;
