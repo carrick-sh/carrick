@@ -254,7 +254,7 @@ fn take<S: Sys>(
                 me,
                 streams::bytes::Moves { file, by },
                 (len, buffers),
-                &mut None,
+                &mut streams::rights::ItsFiles::new(0),
             )
         }
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),

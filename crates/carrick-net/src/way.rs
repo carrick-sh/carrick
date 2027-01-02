@@ -413,11 +413,12 @@ impl<S: Sys> Pooled for Connected<S> {
 ///
 /// Whoever uses it does so for each read and each write of that direction. It may count them.
 pub trait Beside<S: Sys> {
-    /// A read takes no more than so many, and then goes back to its program.
+    /// A read takes no more than so many, and then goes back to its program. Whatever it needs for what it finds beside them it brings here, before any byte
+    /// is taken. Without that, all of it stays.
     ///
     /// Bare: a count of bytes.
-    fn most(&mut self, _: &mut At<'_, StreamL>) -> usize {
-        usize::MAX
+    fn most(&mut self, _: &mut At<'_, StreamL>) -> Result<usize, TakeError> {
+        Ok(usize::MAX)
     }
     /// So many have been read, or only looked at. Never none.
     ///
@@ -516,7 +517,7 @@ impl<S: Sys> Connected<S> {
             let is_lost = face.comes == Direction::Broken && before == BeforeABreak::AreLost;
             let is_hidden = face.comes != Direction::Open && wrong!(TheEndHidesTheBytes);
             if !is_lost && !is_hidden {
-                let most = beside.most(at);
+                let most = beside.most(at).map_err(Stops::from)?;
                 let read = ring.read(at, me, to, (takes, most), &mut bytes);
                 if bytes > 0 {
                     beside.are_read(at, bytes)

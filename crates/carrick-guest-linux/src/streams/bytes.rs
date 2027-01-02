@@ -7,7 +7,7 @@
 //! the lock first. Otherwise a `getsockname` would wait for a writer, and that one for memory.
 use super::{
     Family, Had, IfItTakesLong, Is, LimitOf, Place, Socket,
-    rights::{Files, Reading, Ready, Sending},
+    rights::{ItsFiles, Reading, Ready, Sending},
     time::{self, ItsTime},
 };
 use crate::{
@@ -153,7 +153,7 @@ impl<S: Sys> Socket<S> {
     /// Waits for bytes, and takes those that there are, one buffer behind the other, and `len` at most. 0 is the end.
     ///
     /// With `MSG_WAITALL` it goes on until all of it is there, or something else has happened. It always ends behind bytes that came with files, and those
-    /// are in `found` then. Whoever doesn't want them lets go of them.
+    /// are in `finds` then. Whoever doesn't want them lets go of them.
     ///
     /// Bare: a count of bytes.
     pub(crate) fn receives(
@@ -162,7 +162,7 @@ impl<S: Sys> Socket<S> {
         me: &LinuxThread<S>,
         call: Moves<'_, S>,
         (len, buffers): (usize, impl Iterator<Item = UserRange> + Clone),
-        found: &mut Option<Ref<Files<S>>>,
+        finds: &mut ItsFiles<S>,
     ) -> Result<ByteCount, Early> {
         let flags = call.flags();
         if flags.is_urgent() {
@@ -210,15 +210,14 @@ impl<S: Sys> Socket<S> {
                 let mut files = Reading {
                     from: self.comes(),
                     only_looks: flags.only_looks(),
-                    files: None,
+                    finds: &mut *finds,
                 };
                 let both = (&mut to, &mut files);
                 let Moved { bytes, why } =
                     end.reads_both(&mut cx.at, &cx.me, both, how, |at| call.until(at, time));
                 done = done.saturating_add(bytes);
-                *found = files.files;
                 let why = match why {
-                    Why::Done if wants_all && done < len && found.is_none() => {
+                    Why::Done if wants_all && done < len && finds.files.is_none() => {
                         if wrong!(EachByteGivesTimeAgain) {
                             time = self.its_time(cx, LimitOf::Reads)
                         }

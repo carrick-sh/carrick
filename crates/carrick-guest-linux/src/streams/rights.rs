@@ -13,12 +13,12 @@
 //! **Files are taken out in a hold, and let go of after it.** Whoever takes them out takes back their marks, and nobody else does.
 use super::{Socket, owner::TellsItsOwner};
 use crate::{
-    descriptors::{OpenFile, What},
+    descriptors::{OpenFile, Rooms, What},
     linux::Early,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_linux_abi::{Errno, Limit};
-use carrick_mem::{Array, Map, Pooled, Purse, Ref, Share, Sys, Vacant};
+use carrick_mem::{Array, Map, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
 use carrick_net::{Beside, Refused};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, StreamL, Top};
 use carrick_wire::{must, wrong};
@@ -26,7 +26,7 @@ use core::num::NonZeroU32;
 
 /// How many files are on their way in a container, through all of its pairs. They count until a program has them, or until they are closed.
 pub(super) struct OnTheirWay<S: Sys>(Locked<Many, ObjectL, S>);
-/// Bare: a count of files.
+/// So many files.
 #[derive(Default)]
 struct Many(u64);
 impl Law for Many {
@@ -43,6 +43,8 @@ impl<S: Sys> Pooled for OnTheirWay<S> {
 }
 impl<S: Sys> OnTheirWay<S> {
     /// Linux says no once there are more than whoever sends may have open, and not as soon as there would be *(record: `unix_rights_many`)*.
+    ///
+    /// Bare: a count of files.
     fn more<H: Level>(&self, at: &mut At<'_, H>, files: usize, open: Limit) -> Result<(), Refused> {
         self.0.with(at, |many, _| {
             if many.0 > open.0 && !wrong!(AnyCountIsOnItsWay) {
@@ -52,6 +54,7 @@ impl<S: Sys> OnTheirWay<S> {
             Ok(())
         })
     }
+    /// Bare: a count of files.
     fn fewer<H: Level>(&self, at: &mut At<'_, H>, files: usize) {
         (self.0).with(at, |many, _| many.0 = many.0.saturating_sub(files as u64))
     }
@@ -296,32 +299,60 @@ impl<S: Sys> Beside<S> for Sending<'_, S> {
         }
     }
 }
-/// A read, and the files that it finds.
+/// The files that a call finds beside the bytes, with memory for their numbers in its process.
+pub(crate) struct ItsFiles<S: Sys> {
+    /// Its program has room for so many.
+    ///
+    /// Bare: a count of files.
+    fit: usize,
+    pub(crate) rooms: Rooms<S>,
+    pub(crate) files: Option<Ref<Files<S>>>,
+}
+impl<S: Sys> ItsFiles<S> {
+    /// Bare: the program has room for so many.
+    pub(crate) fn new(fit: usize) -> ItsFiles<S> {
+        ItsFiles {
+            fit,
+            rooms: Rooms::new(),
+            files: None,
+        }
+    }
+}
+/// A read, and what it finds.
 pub(crate) struct Reading<'a, S: Sys> {
     pub(super) from: Option<&'a Incoming<S>>,
     /// The bytes stay, and so do the files.
     pub(super) only_looks: bool,
-    pub(super) files: Option<Ref<Files<S>>>,
+    pub(super) finds: &'a mut ItsFiles<S>,
 }
 impl<S: Sys> Beside<S> for Reading<'_, S> {
-    /// It ends behind the first message that has files.
-    fn most(&mut self, at: &mut At<'_, StreamL>) -> usize {
-        let Some(from) = self.from.filter(|_| !wrong!(AReadGoesPastItsFiles)) else {
-            return usize::MAX;
-        };
-        from.0
-            .with(at, |it, _| {
-                let (_, end) = it.first()?;
-                usize::try_from(end.0.saturating_sub(it.read.0)).ok()
+    /// It ends behind the first message that has files. Their numbers need memory, and if there is none, the message stays where it is. Otherwise its files
+    /// would be lost, and nobody could ask for them again.
+    fn most(&mut self, at: &mut At<'_, StreamL>) -> Result<usize, TakeError> {
+        let first = self.from.and_then(|from| {
+            from.0.with(at, |it, _| {
+                let (_, message) = it.messages.first()?;
+                let rest = message.end.0.saturating_sub(it.read.0);
+                Some((message.files.all.len(), rest))
             })
-            .unwrap_or(usize::MAX)
+        });
+        let Some((many, rest)) = first else {
+            return Ok(usize::MAX);
+        };
+        if !wrong!(FilesComeBeforeTheirMemory) {
+            self.finds.rooms.fill(at, many.min(self.finds.fit))?
+        }
+        if wrong!(AReadGoesPastItsFiles) {
+            return Ok(usize::MAX);
+        }
+        Ok(usize::try_from(rest).unwrap_or(usize::MAX))
     }
     fn are_read(&mut self, at: &mut At<'_, StreamL>, bytes: usize) {
         let Some(from) = self.from else {
             return;
         };
         if self.only_looks {
-            self.files = from.0.with(at, |it, _| {
+            self.finds.files = from.0.with(at, |it, _| {
                 let (first, message) = it.messages.first()?;
                 (*first < it.read.and(bytes)).then(|| message.files.clone())
             });
@@ -334,7 +365,7 @@ impl<S: Sys> Beside<S> for Reading<'_, S> {
         });
         if let Some((_place, message)) = out {
             message.files.takes_back(at, from);
-            self.files = Some(message.files)
+            self.finds.files = Some(message.files)
         }
     }
 }

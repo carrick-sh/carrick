@@ -27,8 +27,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Apart, Array, Map, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, Mutex, ObjectL, PositionL, State,
-    Top, Until,
+    At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, MayAllocate, Mutex, ObjectL,
+    PositionL, State, Top, Until,
 };
 use carrick_wire::{InARow, StreamId, check, must, stop};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -668,10 +668,20 @@ impl<S: Sys> Files<S> {
         numbers: Numbers,
         make: impl FnOnce(&mut C, [Fd; N]) -> Result<[Descriptor<S>; N], E>,
     ) -> Result<(), E> {
+        self.open_new_in(&mut Rooms::new(), (cx, at), numbers, make)
+    }
+    /// The same for a call that has brought memory for some numbers before. It takes that first.
+    pub(crate) fn open_new_in<'a, C, E: From<NoChange>, const N: usize>(
+        &self,
+        rooms: &mut Rooms<S>,
+        (cx, at): (&mut C, impl Fn(&mut C) -> &mut At<'a, Top>),
+        numbers: Numbers,
+        make: impl FnOnce(&mut C, [Fd; N]) -> Result<[Descriptor<S>; N], E>,
+    ) -> Result<(), E> {
         let mut reserved = [None; N];
         let mut all = Ok(());
         for place in &mut reserved {
-            match self.reserve(at(cx), numbers) {
+            match self.reserve(at(cx), rooms, numbers) {
                 Ok(fd) => *place = Some(fd),
                 Err(why) => {
                     all = Err(why.into());
@@ -718,8 +728,15 @@ impl<S: Sys> Files<S> {
             }
         }
     }
-    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, NoChange> {
-        self.add(at, numbers, |_| Ok(Entry::Reserved(CloseOnExec(false))))
+    fn reserve(
+        &self,
+        at: &mut At<'_, Top>,
+        rooms: &mut Rooms<S>,
+        numbers: Numbers,
+    ) -> Result<Fd, NoChange> {
+        self.add_in(at, rooms, numbers, |_| {
+            Ok(Entry::Reserved(CloseOnExec(false)))
+        })
     }
     /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
     fn fill(&self, at: &mut At<'_, Top>, all: impl Iterator<Item = (Fd, Descriptor<S>)>) {
@@ -761,12 +778,21 @@ impl<S: Sys> Files<S> {
         numbers: Numbers,
         entry: impl Fn(&Table<S>) -> Result<Entry<S>, Errno>,
     ) -> Result<Fd, NoChange> {
+        self.add_in(at, &mut Rooms::new(), numbers, entry)
+    }
+    fn add_in(
+        &self,
+        at: &mut At<'_, Top>,
+        rooms: &mut Rooms<S>,
+        numbers: Numbers,
+        entry: impl Fn(&Table<S>) -> Result<Entry<S>, Errno>,
+    ) -> Result<Fd, NoChange> {
         let early = if wrong!(NumberBeforeItsRoom) {
             self.table.with(at, |table, _| table.lowest_free(numbers))
         } else {
             None
         };
-        self.change_from(at, 0, |table, rooms| {
+        self.change_in(at, rooms, |table, rooms| {
             let entry = entry(table)?;
             let free = early.or_else(|| table.lowest_free(numbers));
             let fd = free.ok_or(Errno::EMFILE)?;
@@ -784,19 +810,17 @@ impl<S: Sys> Files<S> {
     /// A change that may need memory, in one hold of the lock. The program's own mistakes come before a lack of memory.
     ///
     /// A new number may have to go into the copies of forks as well. Then nothing has changed yet, and `change` is asked
-    /// again with memory for these too. Starts with `initial` rooms before the first hold of the lock.
-    ///
-    /// Bare: a count of rooms.
-    fn change_from<R>(
+    /// again with memory for these too. What `rooms` has already is taken first.
+    fn change_in<R>(
         &self,
         at: &mut At<'_, Top>,
-        initial: usize,
+        rooms: &mut Rooms<S>,
         change: impl Fn(&mut Table<S>, &mut Rooms<S>) -> Result<R, Refused>,
     ) -> Result<R, NoChange> {
-        let (mut rooms, mut missing) = (Rooms::new(), initial);
+        let mut missing = 0;
         loop {
             let memory = rooms.add(at, missing);
-            missing = match self.table.with(at, |table, _| change(table, &mut rooms)) {
+            missing = match self.table.with(at, |table, _| change(table, rooms)) {
                 Ok(done) => return Ok(done),
                 Err(Refused::Mistake(why)) => return Err(why.into()),
                 Err(Refused::TooFewRooms(TooFewRooms { missing })) => missing,
@@ -824,7 +848,7 @@ impl<S: Sys> Files<S> {
             let _closed = self.close(at, new);
             return Err(Errno::ENOMEM.into());
         }
-        let before = self.change_from(at, 0, |table, rooms| {
+        let before = self.change_in(at, &mut Rooms::new(), |table, rooms| {
             let file = early.clone().map_or_else(|| table.file(old), Ok)?;
             if old == new {
                 return Ok(None);
@@ -1050,12 +1074,12 @@ struct TooFewRooms {
     missing: usize,
 }
 /// Memory for new descriptors. Most often it's for one, and that needs no list.
-struct Rooms<S: Sys> {
+pub(crate) struct Rooms<S: Sys> {
     one: Option<Room<S>>,
     more: Array<Room<S>, S>,
 }
 impl<S: Sys> Rooms<S> {
-    fn new() -> Rooms<S> {
+    pub(crate) fn new() -> Rooms<S> {
         let (one, more) = (None, Array::new());
         Rooms { one, more }
     }
@@ -1069,8 +1093,21 @@ impl<S: Sys> Rooms<S> {
             missing => Err(TooFewRooms { missing }),
         }
     }
+    /// Until there are so many.
+    ///
     /// Bare: a count of rooms.
-    fn add(&mut self, at: &mut At<'_, Top>, mut n: usize) -> Result<(), TakeError> {
+    pub(crate) fn fill<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+    ) -> Result<(), TakeError> {
+        match self.has(n) {
+            Ok(()) => Ok(()),
+            Err(TooFewRooms { missing }) => self.add(at, missing),
+        }
+    }
+    /// Bare: a count of rooms.
+    fn add<H: MayAllocate>(&mut self, at: &mut At<'_, H>, mut n: usize) -> Result<(), TakeError> {
         if n > 0 && self.one.is_none() {
             self.one = Some(Room::new(at)?);
             n = n.saturating_sub(1)

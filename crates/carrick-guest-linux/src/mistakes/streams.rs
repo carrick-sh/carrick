@@ -95,6 +95,9 @@ carrick_wire::mistakes! {
     AListForgetsThatItIsOver => ["carrick-guest-linux calls::files_for_an_end_that_has_gone_are_closed" says "the pipe has nobody who writes"];
     /// A read takes the bytes of two messages, and the files of the first one seem to belong to both.
     AReadGoesPastItsFiles => ["carrick-guest-linux calls::files_through_a_pair_leave_nothing_behind" says "three messages"];
+    /// A read takes a message with files, and then there is no memory for their numbers. They are lost, and the program could have tried again.
+    FilesComeBeforeTheirMemory => ["carrick-ladder memory_may_run_out_anywhere_since_slice_5"
+        says "unix_rights at Recvmsg: not as on Linux"];
     /// A program sends files and never reads them. They are as many as there is memory for.
     AnyCountIsOnItsWay => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
     /// Files have arrived, and count for ever. At some point nobody in the container can send any.

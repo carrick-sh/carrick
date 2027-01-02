@@ -1370,7 +1370,7 @@ fn no_hold_is_long() {
                         copied(at, me, &files).expect("memory")
                     });
                     assert_eq!(
-                        child.reserve(at, numbers),
+                        child.reserve(at, &mut Rooms::new(), numbers),
                         Ok(new),
                         "it's free in the child"
                     );

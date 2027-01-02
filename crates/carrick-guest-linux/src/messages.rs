@@ -8,7 +8,7 @@ use crate::{
         puts_first, records_of,
     },
     arguments,
-    descriptors::{Descriptor, OpenFile},
+    descriptors::{Descriptor, OpenFile, Rooms},
     files,
     linux::{Early, LinuxThread},
     pieces_of,
@@ -16,7 +16,7 @@ use crate::{
     streams::{
         Family, Socket,
         bytes::{By, Moves},
-        rights::{Files, Ready},
+        rights::{ItsFiles, Ready},
     },
     write::split,
 };
@@ -145,10 +145,11 @@ pub(crate) fn recvmsg<S: Sys>(
     }
     let fills = to_fill(cx, args.message.read())?;
     let flags: MessageFlags = args.flags.read();
-    let (by, mut found) = (By::Message(flags), None);
+    let by = By::Message(flags);
+    let mut finds = ItsFiles::new(room_for_files(fills.room));
     let to = (fills.len, pieces_of(&fills.all)?);
-    let got = socket.receives(cx, me, Moves { file, by }, to, &mut found)?;
-    says_what_came(cx, me, found, (fills.room, flags.closes()), fills.hears)?;
+    let got = socket.receives(cx, me, Moves { file, by }, to, &mut finds)?;
+    says_what_came(cx, me, finds, (fills.room, flags.closes()), fills.hears)?;
     Ok(got)
 }
 /// The room that a program has for a message.
@@ -177,46 +178,54 @@ fn to_fill<S: Sys>(cx: &mut Cx<'_, S>, at: PlaceOfAMessage) -> Result<ToFill<S>,
 fn says_what_came<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    found: Option<Ref<Files<S>>>,
+    mut finds: ItsFiles<S>,
     (room, closes): (UserRange, CloseOnExec),
     hears: WhatAReceiverHears,
 ) -> Result<(), Early> {
-    let (beside, came) = match found {
-        Some(files) => puts_files(cx, me, files.all(), (room, closes))?,
+    let (beside, came) = match finds.files {
+        Some(files) => {
+            let both = (files.all(), &mut finds.rooms);
+            puts_files(cx, me, both, (room, closes))?
+        }
         None => (0, CameBeside::All),
     };
     hears.puts(cx, Word::from(beside as u64), MessageSays::of(closes, came))
 }
+/// Bare: counts of files.
+fn room_for_files(beside: UserRange) -> usize {
+    let (_, rest) = split(beside, size_of::<BesideHeader>());
+    rest.len()
+        .checked_div(size_of::<FdWord>())
+        .unwrap_or_default()
+}
 /// As many as there is room for, in the program's message and in its table. The others go, and the program hears that. So does whoever has written
 /// nonsense for a place: the bytes are read by now.
+///
+/// The read has brought a room for each number. Only a fork that copies the table at this moment makes it need more.
 ///
 /// Bare: how many bytes stand beside the message now.
 fn puts_files<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    files: &[Ref<OpenFile<S>>],
+    (files, rooms): (&[Ref<OpenFile<S>>], &mut Rooms<S>),
     (room, closes): (UserRange, CloseOnExec),
 ) -> Result<(usize, CameBeside), Early> {
     const HEADER: usize = size_of::<BesideHeader>();
     let all = room;
     let (_, mut rest) = split(room, HEADER);
     let mut done = 0usize;
-    for file in files {
-        if rest.len() < size_of::<FdWord>() {
-            break;
-        }
+    for file in files.iter().take(room_for_files(room)) {
         let (here, behind) = split(rest, size_of::<FdWord>());
         let numbers = files::from(cx, me, Fd::STDIN);
-        let put = me.process.files.open.open_new(
-            cx,
-            |cx| &mut cx.at,
-            numbers,
-            |cx, [fd]| {
-                puts_first(cx, here, FdWord::from(fd))?;
-                let file = file.clone();
-                Ok::<_, Early>([Descriptor { file, closes }])
-            },
-        );
+        let put =
+            me.process
+                .files
+                .open
+                .open_new_in(rooms, (cx, |cx| &mut cx.at), numbers, |cx, [fd]| {
+                    puts_first(cx, here, FdWord::from(fd))?;
+                    let file = file.clone();
+                    Ok::<_, Early>([Descriptor { file, closes }])
+                });
         match put {
             Ok(()) => {}
             Err(Early::Dying) => return Err(Early::Dying),
