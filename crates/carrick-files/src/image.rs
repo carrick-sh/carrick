@@ -433,6 +433,9 @@ impl<S: Sys> Tree<S> for Image {
             .map_err(FileEnd::from)?;
         match (what, writes) {
             (What::File(bytes), MayWrite::No) => Ok(MemObject::of_file(at, self.0, bytes)?),
+            (What::File(bytes), MayWrite::Yes) if wrong!(AnImageMayBeWritten) => {
+                Ok(MemObject::of_file(at, self.0, bytes)?)
+            }
             (What::File(_), MayWrite::Yes) => Err(ChangeEnd::ReadOnly),
             (What::Folder(_) | What::Link(_) | What::Special, _) => Err(FileEnd::OtherKind.into()),
         }
