@@ -12,10 +12,10 @@ use carrick_mem::{
     AccessError, Array, Counted, Held, Ref, Sys, TakeError, Tally, Transfer, UserRange,
 };
 use carrick_sync::{
-    At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, SizeL, Until,
+    At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, StreamL, Until,
 };
 use carrick_wire::{Racy, check, must, wrong};
-use core::{mem::take, ops::Range};
+use core::{convert::Infallible, mem::take, ops::Range};
 
 /// Why a call is over.
 #[derive(Debug)]
@@ -110,7 +110,7 @@ impl From<TakeError> for NoRoom {
 /// Where both sides see what there is for them, and sleep if that is nothing.
 pub trait Shows<S: Sys> {
     /// In the turn. Whoever waits for something in this hears of it, but for the rest of those who watch.
-    fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2];
+    fn shows(&self, at: &mut At<'_, StreamL>, left: Left) -> [Round; 2];
     /// That rest, without the turn.
     fn tells_the_rest<H: MayAllocate>(&self, at: &mut At<'_, H>, rounds: [Round; 2]);
     /// Until there is something for this side, which may be for ever. Only the first in line has a token of this level. Whoever has the turn hasn't, so a
@@ -134,6 +134,10 @@ pub struct Left {
     /// There is room, and there was none, or somebody has set the size.
     pub has_room_again: bool,
 }
+/// Who of both sides hasn't heard yet what a turn has left.
+#[derive(Default)]
+#[must_use]
+pub struct Untold(pub(crate) [Round; 2]);
 /// Those of one side.
 #[derive(Clone, Copy, Debug)]
 pub enum Of {
@@ -152,7 +156,7 @@ impl Of {
 /// The pages, and who may look at them. Whoever has one of its two lines is the first there, and the only one of its side who sleeps to read or write.
 pub struct Half<S: Sys> {
     /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Shows::sleeps`].
-    pub(crate) ring: Mutex<Ring<S>, SizeL, S>,
+    pub(crate) ring: Mutex<Ring<S>, StreamL, S>,
     readers: Mutex<(), PositionL, S>,
     writers: Mutex<(), PositionL, S>,
 }
@@ -176,6 +180,32 @@ pub enum Turn<E> {
     /// The call isn't done, and there is nothing more for it. So long may it wait. `None` is not at all.
     FoundNothing(Option<Until>),
 }
+/// All of a new half that memory may be missing for. A half is large, so whoever has a place for it takes this first, and then makes the half
+/// where it stays (STACK).
+pub struct ItsList<S: Sys>(Ring<S>);
+impl<S: Sys> ItsList<S> {
+    /// What is in the half counts for `by`.
+    pub fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        room: Pages,
+        pieces: Pieces,
+        by: Ref<Tally<S>>,
+    ) -> Result<Self, TakeError> {
+        let ring = match pieces {
+            Pieces::Whole => Ring::new(at, room, Held::nothing(by))?,
+            Pieces::Any => Ring::that_grows(at, room, by)?,
+        };
+        Ok(ItsList(ring))
+    }
+    #[inline(always)]
+    pub fn half(self) -> Half<S> {
+        Half {
+            ring: Mutex::new(self.0),
+            readers: Mutex::new(()),
+            writers: Mutex::new(()),
+        }
+    }
+}
 /// So many bytes go in before a writer pauses. It may never sleep, if somebody reads as fast as it writes. The largest pipe
 /// holds as many. In the model it pauses after each turn, so that others come in between.
 pub const UNTIL_A_PAUSE: usize = if cfg!(test) { 1 } else { 256 * PAGE };
@@ -187,15 +217,7 @@ impl<S: Sys> Half<S> {
         pieces: Pieces,
         by: Ref<Tally<S>>,
     ) -> Result<Self, TakeError> {
-        let ring = match pieces {
-            Pieces::Whole => Ring::new(at, room, Held::nothing(by))?,
-            Pieces::Any => Ring::that_grows(at, room, by)?,
-        };
-        Ok(Half {
-            ring: Mutex::new(ring),
-            readers: Mutex::new(()),
-            writers: Mutex::new(()),
-        })
+        Ok(ItsList::new(at, room, pieces, by)?.half())
     }
     /// Takes turns until the call is done, and sleeps in between, first come, first served. If a turn finds nothing and
     /// mustn't wait, it [hears that](WouldWait).
@@ -207,7 +229,7 @@ impl<S: Sys> Half<S> {
         me: &Current<'_, S>,
         (shows, of): (&impl Shows<S>, Of),
         begins: Begins,
-        mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn<E>, E>,
+        mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, StreamL>) -> Result<Turn<E>, E>,
     ) -> Result<E, E> {
         let until = match begins {
             Begins::GoesOn(until) if !wrong!(WhoGoesOnLooksFirst) => until,
@@ -216,16 +238,12 @@ impl<S: Sys> Half<S> {
                 Turn::FoundNothing(until) => until.ok_or(WouldWait)?,
             },
         };
-        let line = match of {
-            Of::Readers => &self.readers,
-            Of::Writers => &self.writers,
-        };
         let in_line = if wrong!(OnlyTheFirstHearsOfItsTime) {
             Until::default()
         } else {
             until
         };
-        line.with(at, me, in_line, |(), at| {
+        self.line(of).with(at, me, in_line, |(), at| {
             if wrong!(TheNextOneDoesntLook) {
                 shows.sleeps(at, me, of, until)?
             }
@@ -248,10 +266,27 @@ impl<S: Sys> Half<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         shows: &impl Shows<S>,
-        turn: impl FnOnce(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<R, E>,
+        turn: impl FnOnce(&mut Ring<S>, &mut At<'_, StreamL>) -> Result<R, E>,
     ) -> Result<R, E> {
-        let mut rounds = [Round::default(), Round::default()];
-        let end = self.ring.with(at, me, Until::default(), |ring, at| {
+        let mut rest = Untold::default();
+        let end = self.turn_in_another(at, me, shows, &mut rest, turn);
+        if wrong!(AnErrorForgetsTheRest) && end.is_err() {
+            return end;
+        }
+        // Without the turn, and before anything else, because the caller may sleep next. Then it waits for one of these.
+        shows.tells_the_rest(at, rest.0);
+        end
+    }
+    /// The same for whoever has a turn of something else. It leaves that one too, and then it tells the `rest`.
+    pub fn turn_in_another<H: MayWaitForever, R, E: From<Ended>>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        shows: &impl Shows<S>,
+        Untold(rounds): &mut Untold,
+        turn: impl FnOnce(&mut Ring<S>, &mut At<'_, StreamL>) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.ring.with(at, me, Until::default(), |ring, at| {
             #[cfg(carrick_planted)]
             let tracks_turn = carrick_mem::later::Later::<S>::pipe_turn_mistake();
             #[cfg(carrick_planted)]
@@ -278,18 +313,28 @@ impl<S: Sys> Half<S> {
                 has_come: ring.came > heard,
                 has_room_again,
             };
-            rounds = shows.shows(at, left);
+            *rounds = shows.shows(at, left);
             if wrong!(TheRestIsToldInTheTurn) {
-                shows.tells_the_rest(at, take(&mut rounds))
+                shows.tells_the_rest(at, take(rounds))
             }
             end
-        });
-        if wrong!(AnErrorForgetsTheRest) && end.as_ref().map_or(true, Result::is_err) {
-            return end?;
+        })?
+    }
+    /// Stands in line until there is something for this side, and takes nothing. So somebody else may be faster.
+    pub(crate) fn waits<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (shows, of): (&impl Shows<S>, Of),
+        until: Until,
+    ) -> Result<(), Ended> {
+        (self.line(of)).with(at, me, until, |(), at| shows.sleeps(at, me, of, until))?
+    }
+    fn line(&self, of: Of) -> &Mutex<(), PositionL, S> {
+        match of {
+            Of::Readers => &self.readers,
+            Of::Writers => &self.writers,
         }
-        // Without the turn, and before anything else, because the caller may sleep next. Then it waits for one of these.
-        shows.tells_the_rest(at, rounds);
-        end?
     }
 }
 
@@ -297,6 +342,75 @@ impl<S: Sys> Half<S> {
 pub(crate) struct Page<S: Sys> {
     frame: Counted<S>,
     bytes: InPage,
+    grows: Grows,
+}
+/// Whether a short write may go in behind a page's bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grows {
+    Yes,
+    /// It was filled from a file. On Linux it is that file's own page, so nothing else goes there.
+    No,
+}
+/// So many pages has somebody in hand at once. An ordinary pipe has room for as many.
+const IN_HAND: usize = if cfg!(test) { 2 } else { 16 };
+/// Pages that somebody has filled and not yet handed over. They count as those of the pipe do. If nobody takes them, they go back.
+pub struct Hand<S: Sys> {
+    /// Without a gap, and the next one is the first.
+    pages: [Option<Page<S>>; IN_HAND],
+    held: Held<S>,
+}
+impl<S: Sys> Hand<S> {
+    /// An empty one. What comes into it counts for `by`.
+    pub(crate) fn new(by: Ref<Tally<S>>) -> Self {
+        Hand {
+            pages: [const { None }; IN_HAND],
+            held: Held::nothing(by),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.held.here() == Pages(0)
+    }
+    /// Room for so many more.
+    pub fn room(&self) -> Pages {
+        Pages(IN_HAND.saturating_sub(self.held.here().0))
+    }
+    /// One more page, if there's [room](Self::room). `fill` gets a part of it that is so long, and says how many bytes it has put at the front. Of none
+    /// nothing stays.
+    ///
+    /// Bare: counts of bytes.
+    pub fn fills<H: MayAllocate, E: From<TakeError>>(
+        &mut self,
+        at: &mut At<'_, H>,
+        len: usize,
+        fill: impl FnOnce(&mut At<'_, H>, &Racy<'_>) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        let Some(place) = self.pages.iter_mut().find(|page| page.is_none()) else {
+            return Ok(0);
+        };
+        let frame = S::memory().frames.take(at)?;
+        let bytes = InPage(0..len.min(PAGE));
+        let filled = fill(at, &bytes.of(&frame))?.min(bytes.len());
+        if filled > 0 {
+            let (bytes, grows) = (bytes.first(filled), Grows::No);
+            *place = Some(Page {
+                frame,
+                bytes,
+                grows,
+            });
+            if !wrong!(PagesInHandCountForNobody) {
+                self.held.more(Pages(1))
+            }
+        }
+        Ok(filled)
+    }
+    fn next(&mut self) -> Option<Page<S>> {
+        let page = self.pages.first_mut()?.take()?;
+        self.pages.rotate_left(1);
+        if !wrong!(PagesInHandCountForNobody) {
+            self.held.fewer(Pages(1))
+        }
+        Some(page)
+    }
 }
 /// Which bytes of a page.
 struct InPage(Range<usize>);
@@ -520,29 +634,79 @@ impl<S: Sys> Ring<S> {
         Some(page)
     }
 
+    /// How many more pages it takes.
+    pub(crate) fn room(&self) -> Pages {
+        Pages(self.slots.len().saturating_sub(self.len()))
+    }
+    /// Takes as many pages of somebody's hand as there is room for, and says how many bytes that was.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) fn takes(&mut self, hand: &mut Hand<S>) -> usize {
+        let mut bytes = 0usize;
+        while self.has_room()
+            && let Some(mut page) = hand.next()
+        {
+            if wrong!(AFilesPageGrows) {
+                page.grows = Grows::Yes
+            }
+            bytes = bytes.saturating_add(page.bytes.len());
+            if self.len() == 0 || !wrong!(AFilesPageIsNoNews) {
+                self.came.once_more()
+            }
+            self.push(page)
+        }
+        bytes
+    }
+    /// Copies out bytes of the first page, at most so many, and says how many. They leave the pipe only once they are copied. `None` if there are none.
+    ///
+    /// Bare: counts of bytes.
+    fn gives<E>(
+        &mut self,
+        most: usize,
+        copy: impl FnOnce(&Racy<'_>) -> Result<(), E>,
+    ) -> Option<Result<usize, E>> {
+        let page = self.slot(0).as_mut()?;
+        let some = page.bytes.first(most);
+        let copied = copy(&some.of(&page.frame));
+        if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
+            page.bytes.0.start = some.0.end
+        }
+        if page.bytes.len() == 0 {
+            drop(self.pop())
+        }
+        Some(copied.map(|()| some.len()))
+    }
+    /// The same for a part of another page. It fills all of it, or as much as there is, and says how much.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) fn gives_to(&mut self, to: &Racy<'_>) -> usize {
+        let mut done = 0usize;
+        while done < to.len()
+            && let Some(copied) = self.gives(to.len().saturating_sub(done), |bytes| {
+                let to = must(to.part(done, bytes.len()), "no more than was asked for");
+                bytes.move_to(&to);
+                Ok::<_, Infallible>(())
+            })
+        {
+            let Ok(some) = copied;
+            done = done.saturating_add(some)
+        }
+        done
+    }
     /// Copies out as much as there is room for. Bytes leave the pipe only once the program has them.
     ///
     /// Bare: `done` counts bytes.
     pub fn read(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
     ) -> Result<(), Stops> {
         while to.left() > 0
-            && let Some(page) = self.slot(0)
+            && let Some(copied) = self.gives(to.left(), |bytes| to.put(at, me, bytes))
         {
-            let some = page.bytes.first(to.left());
-            let copied = to.put(at, me, &some.of(&page.frame));
-            if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
-                page.bytes.0.start = some.0.end
-            }
-            if page.bytes.len() == 0 {
-                drop(self.pop())
-            }
-            copied?;
-            *done = done.saturating_add(some.len())
+            *done = done.saturating_add(copied?)
         }
         Ok(())
     }
@@ -555,7 +719,7 @@ impl<S: Sys> Ring<S> {
     /// Bare: `done` and `until` count bytes.
     pub fn write(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         (begins, until): (Begins, usize),
@@ -568,7 +732,8 @@ impl<S: Sys> Ring<S> {
         let odd = match self.pieces {
             Pieces::Whole => from.left() % PAGE,
             Pieces::Any => {
-                let free = self.last().map_or(0, |page| page.bytes.room_behind());
+                let last = self.last().filter(|page| page.grows == Grows::Yes);
+                let free = last.map_or(0, |page| page.bytes.room_behind());
                 free.min(from.left())
             }
         };
@@ -579,6 +744,7 @@ impl<S: Sys> Ring<S> {
         if may_join
             && odd > 0
             && let Some(page) = self.last()
+            && page.grows == Grows::Yes
             && let Some(to) = page.bytes.behind(odd)
             && (room || !wrong!(NobodyGoesPast))
         {
@@ -602,7 +768,12 @@ impl<S: Sys> Ring<S> {
             let len = bytes.len();
             let copied = from.get(at, me, &bytes.of(&frame));
             if copied.is_ok() || wrong!(AFailedWriteLeavesAPage) {
-                self.push(Page { frame, bytes })
+                let grows = Grows::Yes;
+                self.push(Page {
+                    frame,
+                    bytes,
+                    grows,
+                })
             }
             copied?;
             self.came.once_more();

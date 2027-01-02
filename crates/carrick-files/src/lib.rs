@@ -29,6 +29,7 @@ mod node;
     expect(dead_code, reason = "only the model has a check of a whole layer")
 )]
 mod over;
+mod piped;
 mod tree;
 
 use carrick_wire::wrong;
@@ -43,4 +44,5 @@ pub use made::*;
 pub use memory::*;
 pub use mounts::*;
 pub use node::*;
+pub use piped::*;
 pub use tree::*;
