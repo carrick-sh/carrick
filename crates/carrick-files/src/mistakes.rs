@@ -108,6 +108,8 @@ carrick_wire::mistakes! {
     TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
     /// A write, or a cut, asks the clock and waits for the file's turn then. Whoever was faster has a later time, and the file's goes backwards.
     TheTimeIsFromBeforeTheTurn => ["carrick-ladder bytes::whoever_is_later_brings_a_later_time" says "the time of whoever came last"];
+    /// Somebody sets a file's times by hand, and a write through a mapping from before that comes back at the next look.
+    ATimeByHandForgetsTheTouch => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the one that was set last"];
     /// A file gets longer than whoever writes to it may make it.
     AWriteForgetsItsEnd => ["carrick-ladder bytes::what_cant_be_written" says "up to the end that it may have"];
     /// A limit that isn't a whole number of pages gives less than somebody asked for.
