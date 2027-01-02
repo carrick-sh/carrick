@@ -11,6 +11,7 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of, pipe,
     signal::{self, Cut, NotYet, waits},
+    streams,
     write_file::{self, Where},
 };
 use carrick_arch::PAGE;
@@ -240,6 +241,11 @@ fn send_all<S: Sys>(
             let end = named.puts().ok_or(Errno::EBADF)?;
             return put_into_a_pipe(cx, me, file, end, len, buffers);
         }
+        What::Socket(socket) => {
+            let by = streams::bytes::By::ReadOrWrite;
+            let call = streams::bytes::Moves { file, by };
+            return socket.sends(cx, me, call, len, buffers);
+        }
         What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
             return Err(Errno::EINVAL.into());
         }
@@ -249,7 +255,6 @@ fn send_all<S: Sys>(
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
-        | What::Socket(_)
         | What::Counter(_) => {
             return Err(Early::Unwritten);
         }

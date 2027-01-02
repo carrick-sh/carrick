@@ -259,6 +259,9 @@ calls! {
     Getpeername,
     Setsockopt,
     Getsockopt,
+    Sendto,
+    Recvfrom,
+    Shutdown,
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.
@@ -322,6 +325,9 @@ pub mod x86_64 {
         SYS_SOCKET = 41 => Socket,
         SYS_CONNECT = 42 => Connect,
         SYS_ACCEPT = 43 => Accept,
+        SYS_SENDTO = 44 => Sendto,
+        SYS_RECVFROM = 45 => Recvfrom,
+        SYS_SHUTDOWN = 48 => Shutdown,
         SYS_BIND = 49 => Bind,
         SYS_LISTEN = 50 => Listen,
         SYS_GETSOCKNAME = 51 => Getsockname,
@@ -597,8 +603,11 @@ pub mod aarch64 {
         SYS_CONNECT = 203 => Connect,
         SYS_GETSOCKNAME = 204 => Getsockname,
         SYS_GETPEERNAME = 205 => Getpeername,
+        SYS_SENDTO = 206 => Sendto,
+        SYS_RECVFROM = 207 => Recvfrom,
         SYS_SETSOCKOPT = 208 => Setsockopt,
         SYS_GETSOCKOPT = 209 => Getsockopt,
+        SYS_SHUTDOWN = 210 => Shutdown,
         SYS_ACCEPT4 = 242 => Accept4,
         SYS_BRK = 214 => Brk,
         SYS_MUNMAP = 215 => Munmap,

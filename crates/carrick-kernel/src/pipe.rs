@@ -35,7 +35,7 @@
 pub use crate::half::{Begins, End, Goes, Hand, Moved, NoRoom, Untold};
 use crate::{
     AllIdle, Finding,
-    half::{Half, Left, Of, Pieces, Ring, Shows, Turn, UNTIL_A_PAUSE},
+    half::{Half, Left, Of, Pieces, Ring, Shows, Takes, Turn, UNTIL_A_PAUSE},
     lookout::{self, Sight, Times},
     rest::{HasARest, Rest},
 };
@@ -651,7 +651,7 @@ impl<S: Sys> Reader<S> {
                 if wrong!(EndBeforeTheBytes) && is_over {
                     return Ok(Turn::Over(End::NobodyWrites));
                 }
-                ring.read(at, me, to, &mut bytes)?;
+                ring.read(at, me, to, Takes::Them, &mut bytes)?;
                 if bytes > 0 {
                     return Ok(Turn::Over(End::Done));
                 }

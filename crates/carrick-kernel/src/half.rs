@@ -338,6 +338,31 @@ impl<S: Sys> Half<S> {
     }
 }
 
+/// What a reader does with the bytes that it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Them,
+    /// It only looks at them, and they stay for the next one.
+    ALook,
+    /// They go unseen, and nothing is written to the program.
+    ThemAway,
+    /// Only how many there are. They stay, and nothing is written.
+    ACount,
+}
+impl Takes {
+    fn copies(self) -> bool {
+        match self {
+            Takes::Them | Takes::ALook => true,
+            Takes::ThemAway | Takes::ACount => false,
+        }
+    }
+    fn leaves_them(self) -> bool {
+        match self {
+            Takes::ALook | Takes::ACount => !wrong!(ALookTakesThem),
+            Takes::Them | Takes::ThemAway => false,
+        }
+    }
+}
 /// One page of a pipe. It has bytes, or it isn't there.
 pub(crate) struct Page<S: Sys> {
     frame: Counted<S>,
@@ -628,7 +653,7 @@ impl<S: Sys> Ring<S> {
     /// How many are in it, in all pages.
     ///
     /// Bare: a count of bytes.
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         let counted = if wrong!(OnlyTheFirstPageIsReady) {
             1
         } else {
@@ -667,18 +692,24 @@ impl<S: Sys> Ring<S> {
         }
         bytes
     }
-    /// Copies out bytes of the first page, at most so many, and says how many. They leave the pipe only once they are copied. `None` if there are none.
+    /// Copies out bytes of a page, at most so many, and says how many. They leave the pipe only once they are copied, and only if somebody [takes](Takes) them:
+    /// those of the first page. `None` if there is no such page.
     ///
     /// Bare: counts of bytes.
     fn gives<E>(
         &mut self,
+        (nth, takes): (usize, Takes),
         most: usize,
         copy: impl FnOnce(&Racy<'_>) -> Result<(), E>,
     ) -> Option<Result<usize, E>> {
-        let page = self.slot(0).as_mut()?;
+        if nth >= self.len() {
+            return None;
+        }
+        let page = self.slot(nth).as_mut()?;
         let some = page.bytes.first(most);
         let copied = copy(&some.of(&page.frame));
-        if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
+        let has_them = copied.is_ok() || wrong!(BytesGoBeforeTheCopy);
+        if has_them && !takes.leaves_them() {
             page.bytes.0.start = some.0.end
         }
         if page.bytes.len() == 0 {
@@ -686,11 +717,14 @@ impl<S: Sys> Ring<S> {
         }
         Some(copied.map(|()| some.len()))
     }
-    /// How long the next packet is, if a packet comes next.
+    /// How long this page's packet is, if it is one.
     ///
-    /// Bare: a count of bytes.
-    fn next_packet(&mut self) -> Option<usize> {
-        let page = self.slot(0).as_ref()?;
+    /// Bare: a place in the ring, and a count of bytes.
+    fn packet(&mut self, nth: usize) -> Option<usize> {
+        if nth >= self.len() {
+            return None;
+        }
+        let page = self.slot(nth).as_ref()?;
         (page.grows == Grows::IsAPacket).then_some(page.bytes.len())
     }
     /// The same for a part of another page. It fills all of it, or as much as there is, and says how much.
@@ -699,11 +733,12 @@ impl<S: Sys> Ring<S> {
     pub(crate) fn gives_to(&mut self, to: &Racy<'_>) -> usize {
         let mut done = 0usize;
         while done < to.len()
-            && let Some(copied) = self.gives(to.len().saturating_sub(done), |bytes| {
-                let to = must(to.part(done, bytes.len()), "no more than was asked for");
-                bytes.move_to(&to);
-                Ok::<_, Infallible>(())
-            })
+            && let Some(copied) =
+                self.gives((0, Takes::Them), to.len().saturating_sub(done), |bytes| {
+                    let to = must(to.part(done, bytes.len()), "no more than was asked for");
+                    bytes.move_to(&to);
+                    Ok::<_, Infallible>(())
+                })
         {
             let Ok(some) = copied;
             done = done.saturating_add(some)
@@ -718,22 +753,36 @@ impl<S: Sys> Ring<S> {
         at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        takes: Takes,
         done: &mut usize,
     ) -> Result<(), Stops> {
+        // How many it has only looked at.
+        let mut nth = 0;
         while to.left() > 0 {
-            let packet = self.next_packet();
-            let Some(copied) = self.gives(to.left(), |bytes| to.put(at, me, bytes)) else {
+            let packet = self.packet(nth);
+            let copied = self.gives((nth, takes), to.left(), |bytes| {
+                if takes.copies() {
+                    return to.put(at, me, bytes);
+                }
+                to.skips(bytes.len());
+                Ok(())
+            });
+            let Some(copied) = copied else {
                 break;
             };
             let some = copied?;
             *done = done.saturating_add(some);
             if let Some(len) = packet {
-                if some < len && !wrong!(TheRestOfAPacketStays) {
+                let has_a_rest = some < len && !takes.leaves_them();
+                if has_a_rest && !wrong!(TheRestOfAPacketStays) {
                     drop(self.pop())
                 }
                 if !wrong!(AReadTakesTwoPackets) {
                     break;
                 }
+            }
+            if takes.leaves_them() {
+                nth = nth.saturating_add(1)
             }
         }
         Ok(())

@@ -22,7 +22,7 @@
 //! The scenarios in `tests/model` run this file.
 use super::{
     Already, By, Change, Claim, Connected, CountsFrom, End, Face, Lets, Network, OneLife, Ours,
-    Phase, Port, QueueSays, Shows, Waits, wrong,
+    Phase, Port, QueueSays, Shows, Unheard, Waits, wrong,
 };
 use carrick_kernel::{
     lookout::{There, Times},
@@ -85,12 +85,12 @@ struct Caller<S: Sys> {
 impl<S: Sys> Caller<S> {
     /// It was in, and nobody will accept it.
     fn breaks_off(self, at: &mut At<'_, Drain>) {
-        self.end.breaks_off_at_a_drain(at)
+        self.end.breaks_off_when_it_goes(at)
     }
-    fn never_was(self, at: &mut At<'_, Drain>, phase: Phase) {
+    fn never_was(self, at: &mut At<'_, Drain>, (phase, unheard): (Phase, Unheard)) {
         self.end.never_was(at);
         let client = self.end.client();
-        client.says_at_a_drain(at, |face| face.isnt_in(phase))
+        client.says_at_a_drain(at, |face| face.isnt_in(phase, unheard))
     }
 }
 /// Somebody who has left the queue or the door. Whoever took it out drops it after the hold.
@@ -291,7 +291,7 @@ impl<S: Sys> Ends<S> for Listener<S> {
             };
             match was {
                 Was::AtTheDoor if !wrong!(TheDoorHearsABreak) => {
-                    caller.never_was(at, Phase::Refused)
+                    caller.never_was(at, (Phase::Refused, Unheard::NobodyListened))
                 }
                 Was::AtTheDoor | Was::InTheQueue => caller.breaks_off(at),
             }
@@ -623,14 +623,14 @@ impl<S: Sys> Listening<S> {
             }
         })?
     }
-    /// If nobody is there, it says so.
+    /// If nobody is there, it says since when: an observer waits for [something newer](Waits::SomebodySince).
     pub fn accepts_at_once<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
-    ) -> Result<Option<Accepted<S>>, No> {
+    ) -> Result<Result<Accepted<S>, Change>, No> {
         Ok(match self.its.takes(at)? {
-            Took::One(it) => Some(it),
-            Took::Nobody(_) => None,
+            Took::One(it) => Ok(it),
+            Took::Nobody(counts) => Err(counts.change),
         })
     }
     /// The queue has another length from now on. Those who are in it stay, also if there are more now.
@@ -673,9 +673,9 @@ impl<S: Sys> Listening<S> {
 
     /// For a system where a close ends the waits, and only with the close of the last number. The port is free when this returns, and each call in here
     /// hears "stopped". If its `listen` hasn't returned yet, that one does both before it does.
-    pub fn ends_waits<H: MayAllocate>(&self, at: &mut At<'_, H>) {
+    pub fn ends_waits(&self, at: &mut At<'_, Drain>) {
         if !wrong!(ACloseLeavesThemAsleep) {
-            self.ends(&mut at.lend())
+            self.ends(at)
         }
     }
     fn ends(&self, at: &mut At<'_, Drain>) {
@@ -774,7 +774,7 @@ pub fn connects<S: Sys, H: MayAllocate>(
         let ready = match makes(at, &face, its.by()) {
             Ok(ready) => ready,
             Err(why) => {
-                face.says(at, |face| face.isnt_in(Phase::New));
+                face.says(at, |face| face.isnt_in(Phase::New, Unheard::Nothing));
                 return Err(No::OutOfMemory(why));
             }
         };
@@ -790,7 +790,7 @@ pub fn connects<S: Sys, H: MayAllocate>(
                 ready.goes(at);
                 match why {
                     NoWay::Full => {
-                        face.says(at, |face| face.isnt_in(Phase::New));
+                        face.says(at, |face| face.isnt_in(Phase::New, Unheard::Nothing));
                         return Err(No::Full);
                     }
                     NoWay::Over if wrong!(AConnectLooksOnlyOnce) => break,
@@ -800,30 +800,36 @@ pub fn connects<S: Sys, H: MayAllocate>(
             }
         }
     }
-    face.says(at, |face| face.isnt_in(Phase::Refused));
+    face.says(at, |face| {
+        face.isnt_in(Phase::Refused, Unheard::NobodyListened)
+    });
     Err(No::NobodyListens)
 }
 impl<S: Sys> Stands<S> {
-    /// Sleeps until somebody has let it in or said no. Whatever else ends the wait, it stands where it stood.
+    /// Sleeps until somebody has let it in or said no. Whatever else ends the wait, it stands where it stood. `None` if its socket connects anew already.
     pub fn waits<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
-    ) -> Result<Shows, Ended> {
-        let ended = self.end.face().waits_for_an_answer(at, me, until);
+    ) -> Result<Option<Shows>, Ended> {
+        let ended = self.end.client().waits_for_an_answer(at, me, until);
         if ended.is_err() && wrong!(ASignalTakesItAway) {
             drop(self.its.queue.with(at, |it, _| it.door.take(&self.nr)))
         }
         ended
+    }
+    /// The client's end. As long as nobody has let it in, nothing can go through.
+    pub fn its_end(&self) -> &Ref<Connected<S>> {
+        &self.end
     }
     /// For a socket that is connected. Nothing of the listener stays.
     pub fn end(self) -> Ref<Connected<S>> {
         self.end
     }
     /// The client closes its socket, or wants no connection any more. At the door it takes itself out. If it isn't there any more, it is an ordinary
-    /// close.
-    pub fn gives_up(self, at: &mut At<'_, Drain>) -> Stood {
+    /// close. Whoever waits for it hears that it's [off](Unheard::CalledOff), and the socket is as good as new.
+    pub fn gives_up(&self, at: &mut At<'_, Drain>) -> Stood {
         let (out, stood) = self.its.queue.with(at, |it, _| {
             if wrong!(WhoGaveUpStaysAtTheDoor) && it.door.get(&self.nr).is_some() {
                 return (None, Stood::AtTheDoor);
@@ -834,7 +840,12 @@ impl<S: Sys> Stands<S> {
             }
         });
         if let Some((_place, caller)) = out {
-            caller.never_was(at, Phase::New)
+            let unheard = if wrong!(WhoeverWatchesACalledOffConnectSleepsOn) {
+                Unheard::Nothing
+            } else {
+                Unheard::CalledOff
+            };
+            caller.never_was(at, (Phase::Stopped, unheard))
         }
         stood
     }

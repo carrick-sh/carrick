@@ -1,6 +1,6 @@
 //! What a thread has let go ends in parts, and it finishes them before it sleeps for long. By then it stands in its queues, so anything may
 //! happen to its wait between two parts.
-use super::{platform::*, scenarios};
+use super::{platform::*, scenarios, stops};
 use crate::*;
 use core::{
     cell::Cell,
@@ -28,6 +28,36 @@ scenarios! {
     a_wake_before_it_rearms_leaves_no_place = a_wake_before_it_rearms(false), Some(3);
     a_wake_before_it_rearms_and_another_wait = a_wake_before_it_rearms(true), Some(3);
     a_drain_and_then_a_long_sleep = a_drain_and_then_a_long_sleep(), Some(3);
+}
+
+stops! {
+    another_cpu_stands_still_from_part_to_part = looks_once_beside_three_parts(3), "parts were done as this CPU looked: 3";
+}
+
+/// What a model must come to without any forced switch: a pause is a place where another CPU may go on for free.
+mod free {
+    macro_rules! tests { ($($mode:ident = $ships:literal;)*) => { $(mod $mode {
+        use crate::model::{platform::whole, rest::looks_once_beside_three_parts};
+        #[test]
+        fn another_cpu_comes_after_the_first_part() {
+            comes("another_cpu_comes_after_the_first_part", "parts were done as this CPU looked: 1", || {
+                whole(|| looks_once_beside_three_parts::<$ships>(1))
+            })
+        }
+        #[test]
+        fn another_cpu_comes_after_the_second_part() {
+            comes("another_cpu_comes_after_the_second_part", "parts were done as this CPU looked: 2", || {
+                whole(|| looks_once_beside_three_parts::<$ships>(2))
+            })
+        }
+        fn comes(name: &str, why: &str, order: fn()) {
+            carrick_model::stops_within(&std::format!("{}::{name}", module_path!()), Some(0), why, order)
+        }
+    })* } }
+    tests! {
+        many = false;
+        ships = true;
+    }
 }
 
 type Last = Box<dyn FnOnce(&mut At<'_, Drain>)>;
@@ -342,4 +372,29 @@ fn a_kill_comes_behind_a_grant<const SHIPS: bool>() {
         u32::from(got.is_err()),
         "I4: a token was lost or made up"
     )
+}
+/// **Not a rule of the kernel, but a question to this model:** does it try the order in which so many of a thread's three parts are done as another CPU
+/// makes its only step? With all of them, that CPU has stood still while the thread went from one part to the next. So a pause may let others go first, and
+/// never has to. With fewer, it came in at a pause.
+fn looks_once_beside_three_parts<const SHIPS: bool>(so_many: u32) {
+    // Loom's own, or it wouldn't know that the two meet here.
+    let done = Arc::new(loom::sync::atomic::AtomicU32::new(0));
+    for _ in 0..3 {
+        let its = done.clone();
+        let (errand, _) = Parts::<SHIPS>::in_so_many(
+            1,
+            Some(Box::new(move |_| {
+                its.fetch_add(1, Relaxed);
+            })),
+        );
+        // SAFETY: it's new, and it stays until its last part.
+        unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(errand)) }
+    }
+    let other = go!([done] {
+        // Not a plain load: that may also show an older count, whenever it comes.
+        let done = done.fetch_add(0, Relaxed);
+        assert!(done != so_many, "parts were done as this CPU looked: {done}")
+    });
+    finishes::<_, Loom<SHIPS>>(&mut top());
+    join(other)
 }
