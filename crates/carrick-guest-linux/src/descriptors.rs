@@ -671,6 +671,8 @@ impl<S: Sys> Files<S> {
         self.open_new_in(&mut Rooms::new(), (cx, at), numbers, make)
     }
     /// The same for a call that has brought memory for some numbers before. It takes that first.
+    ///
+    /// Bare: a count of files.
     pub(crate) fn open_new_in<'a, C, E: From<NoChange>, const N: usize>(
         &self,
         rooms: &mut Rooms<S>,
