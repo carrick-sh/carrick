@@ -121,6 +121,43 @@ find crates/carrick-ladder/programs/std/src -name '*.rs' -exec rustfmt --edition
 current_step="2/5 list tests"
 echo "before-push.sh: [2/5] list tests"
 cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows
+touches_guest_src=$(
+    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
+        /^crates\/carrick-guest-linux\/src\// { print; exit }
+    '
+)
+if [ -n "$touches_guest_src" ]; then
+    current_step="2/5 any_calls source check"
+    echo "before-push.sh: [2/5] any_calls source check (carrick-guest-linux/src changed)"
+    cargo test --locked -p carrick-ladder --test any_calls -- --exact \
+        the_source_says_what_each_call_takes \
+        a_seed_is_a_list_and_no_call_is_left_out
+fi
+touches_calls_or_facts=$(
+    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
+        /^crates\/carrick-guest-linux\/src\// ||
+        /^crates\/carrick-linux-abi\/src\// ||
+        /^crates\/carrick-ladder\/programs\/facts\// ||
+        /^crates\/carrick-ladder\/calls\// ||
+        $0 == "crates/carrick-ladder/src/facts.rs" ||
+        $0 == "crates/carrick-ladder/src/programs.rs" { print; exit }
+    '
+)
+if [ -n "$touches_calls_or_facts" ]; then
+    current_step="2/5 native early list checks"
+    echo "before-push.sh: [2/5] native early list checks (calls or facts changed)"
+    cargo test --locked -p carrick-ladder --test native -- --exact \
+        early::the_lists_are_the_page \
+        early::every_early_case_has_its_program \
+        early::what_must_pass_isnt_only_recorded \
+        early::every_program_of_ours_has_a_case \
+        early::a_record_of_another_runner_is_refused \
+        early::a_lost_call_is_seen \
+        early::a_slice_whose_calls_are_here_isnt_early \
+        early::whoever_has_all_its_calls_has_to_pass \
+        early::a_case_for_later_keeps_no_slice_early \
+        early::every_source_is_on_a_list
+fi
 if [ "$records" = "true" ]; then
     current_step="2/5 records check"
     echo "before-push.sh: [2/5] records check (tier.sh: records=true)"

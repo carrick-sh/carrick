@@ -1,28 +1,25 @@
 //! A file that is a pipe with a name: who makes its pipe, and who takes it away (#5819, 6.7).
 //!
-//! **It runs the library's own `fifo.rs`,** compiled in here by its path, with the kernel's own pipe. That two who wait for each other's end find each
+//! **It runs the library's own `fifo.rs` and `at_file.rs`,** compiled in here by their paths, with the kernel's own pipe. That two who wait for each other's end find each
 //! other in every order is the kernel's to show: `model/named_pipes.rs` there.
 use super::{
+    at_file::AtAFile,
+    fifo::{Ends, Fifo, Fifos, NewPipe, OpenEnd, Opened, OpensTo},
     machine::{beside, join_all, nothing_is_left, runs, start_with},
     platform::{Loom, World, top, whole},
-    wrong,
 };
 use carrick_arch::Pages;
 use carrick_kernel::{
     drain_here, finishes,
     pipe::{Others, Pipes},
 };
-use carrick_mem::{Ref, Tally};
+use carrick_mem::{Pool, Ref, Tally};
 use carrick_sync::{Ended, Until};
-use fifo::{Ends, Fifo, Fifos, NewPipe, OpenEnd, Opened, OpensTo};
-use std::boxed::Box;
-
-#[path = "../../src/fifo.rs"]
-#[expect(dead_code, reason = "no scenario looks why there is no memory")]
-mod fifo;
+use std::{boxed::Box, cell::Cell, rc::Rc};
 
 carrick_kernel::scenarios! {
     one_after_the_other = one_after_the_other::<SHIPS>, None;
+    a_third_one_behind_two_at_once = a_third_one_behind_two_at_once::<SHIPS>, Some(2);
     two_open_at_once = two_open_at_once::<SHIPS>, Some(2);
     one_goes_as_another_comes = one_goes_as_another_comes::<SHIPS>, Some(3);
     one_who_waits_is_killed = one_who_waits_is_killed::<SHIPS>, Some(2);
@@ -30,7 +27,8 @@ carrick_kernel::scenarios! {
 
 /// A file, and a thread for each CPU.
 struct File<const SHIPS: bool> {
-    file: Ref<Fifo<Loom<SHIPS>>>,
+    note: Ref<AtAFile<Loom<SHIPS>>>,
+    from: &'static Fifos<Loom<SHIPS>>,
     pipes: &'static Pipes<Loom<SHIPS>>,
     by: Ref<Tally<Loom<SHIPS>>>,
     world: &'static World<SHIPS>,
@@ -38,7 +36,8 @@ struct File<const SHIPS: bool> {
 impl<const SHIPS: bool> Clone for File<SHIPS> {
     fn clone(&self) -> Self {
         File {
-            file: self.file.clone(),
+            note: self.note.clone(),
+            from: self.from,
             pipes: self.pipes,
             by: self.by.clone(),
             world: self.world,
@@ -53,13 +52,18 @@ impl<const SHIPS: bool> File<SHIPS> {
         // They stay until the next order has begun, as the machine does.
         let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
         runs(world.me(MAIN));
-        let from: &'static Fifos<_> = Box::leak(Box::default());
+        let notes: &'static Pool<_> = Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
         File {
-            file: Fifo::new(&mut top(), from).expect("there is memory"),
+            note: Ref::new(&mut top(), notes, AtAFile::new()).expect("there is memory"),
+            from: Box::leak(Box::default()),
             pipes: Box::leak(Box::default()),
             by: Tally::new(&mut top()).expect("there is memory"),
             world,
         }
+    }
+    /// The first who asks makes it.
+    fn pipe(&self) -> Ref<Fifo<Loom<SHIPS>>> {
+        (self.note.pipe(&mut top(), self.from)).expect("there is memory")
     }
     fn open(&self, who: usize, to: OpensTo, until: Option<Until>) -> Got<SHIPS> {
         let new = NewPipe {
@@ -68,7 +72,7 @@ impl<const SHIPS: bool> File<SHIPS> {
             by: &self.by,
         };
         let me = self.world.me(who);
-        Fifo::opens(&self.file, &mut top(), &me, to, &new, until)
+        Fifo::opens(&self.pipe(), &mut top(), &me, to, &new, until)
     }
     /// It may wait for the other end.
     fn waits(&self, who: usize, to: OpensTo) -> Got<SHIPS> {
@@ -90,7 +94,7 @@ impl<const SHIPS: bool> File<SHIPS> {
     }
     #[track_caller]
     fn is_unused(&self) {
-        let unused = self.file.is_unused(&mut top());
+        let unused = self.pipe().is_unused(&mut top());
         assert!(unused, "nobody has it open, and its pipe is still there")
     }
     fn ends(self) {
@@ -143,6 +147,35 @@ fn one_after_the_other<const SHIPS: bool>() {
     let reader = it.waits(MAIN, OpensTo::Read).expect("somebody writes");
     closes(both);
     assert_eq!(sees(&reader), Others::Gone, "the only writer has gone");
+    let writer = it.waits(MAIN, OpensTo::Write).expect("somebody reads");
+    let both = it
+        .waits(MAIN, OpensTo::ReadAndWrite)
+        .expect("it never waits");
+    closes(reader);
+    closes(both);
+    let Ends::Writes(end) = writer.ends() else {
+        panic!("it only writes")
+    };
+    let sees = end.look(&mut top()).others;
+    assert_eq!(sees, Others::Gone, "both readers have gone");
+    closes(writer);
+    it.ends()
+}
+/// Two open it at once, and neither waits. Both have the same pipe, and so has whoever comes behind them.
+fn a_third_one_behind_two_at_once<const SHIPS: bool>() {
+    let it = File::<SHIPS>::new();
+    let both = |it: &File<SHIPS>, who| it.at_once(who, OpensTo::ReadAndWrite);
+    let other: Rc<Cell<Option<Opened<_>>>> = Rc::default();
+    let keeps = other.clone();
+    it.beside(1, move |it| keeps.set(both(it, 1).ok()));
+    let first = both(&it, MAIN).expect("it never waits");
+    join_all::<SHIPS>();
+    let second = other.take().expect("it never waits");
+    let reader = it.at_once(MAIN, OpensTo::Read).expect("it doesn't wait");
+    closes(first);
+    assert_eq!(sees(&reader), Others::There, "the second has the same pipe");
+    closes(second);
+    assert_eq!(sees(&reader), Others::Gone, "nobody writes any more");
     closes(reader);
     it.ends()
 }

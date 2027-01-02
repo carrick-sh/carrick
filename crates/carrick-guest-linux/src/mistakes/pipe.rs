@@ -1,5 +1,7 @@
 //! What can go wrong in `pipe.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// An open file has both ends of a pipe with a name, and only one of them is looked at.
+    OnlyOneEndIsPolled => ["carrick-guest-linux open::tests::a_pipe_with_a_name_has_the_ends_that_it_was_opened_for" says "an empty one: to write"];
     /// With more than one CPU, whoever writes to a pipe is queued four times for nothing. A byte there and back takes at most six turns
     /// there, and maybe none, so seven more always show. It has two writes, so this makes eight.
     AByteTakesFourMore => ["carrick-ladder a_pipe_costs_exactly_this"

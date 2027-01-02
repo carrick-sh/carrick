@@ -390,6 +390,7 @@ fn put_part<S: Sys>(
             object: file.clone(),
             first: PageNr(from.from().0 / IN_A_PAGE),
             most: ALL,
+            keeps: None,
         };
         let mapped = Mapped::Private(Some(source));
         map_part(space, by, shown, rights, mapped)?;

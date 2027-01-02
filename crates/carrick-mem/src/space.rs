@@ -3,7 +3,7 @@ use crate::{
     About, Counted, Map, Mapped, MemObject, NoMemory, Owners, PageNr, PageRef, Pooled, Ref,
     Singles, StillHas, Sys, TakeError, Tally, Vacant, Whose,
     counts::{self, InAList, Named, Names},
-    file::{Came, Data, NoFilePage},
+    file::{Came, Data, NoFilePage, Touches},
     frames::{Marked, Need, NotAtOnce, Nr},
     gives_soon,
     list::{List, PageSlot, SLOTS, Turn},
@@ -276,6 +276,8 @@ pub type Notes = Option<[UserVa; 3]>;
 pub struct Mark(pub u8);
 type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
 /// Which pages of its own it has is in the [`Front`], by their addresses. So any part of a mapping is one like it.
+///
+/// With its place in the tree it takes all of a piece of 128 bytes. One more word, and each mapping of each program would take 256.
 pub(crate) struct Mapping<S: Sys> {
     pages: Pages,
     /// `None` if nothing may be done there. So it is if there are no pages.
@@ -375,7 +377,12 @@ impl<S: Sys> Mapping<S> {
                 return Err(NotYet::Lacks(*needs));
             }
             Below::Files(file, nr) => {
-                let page = file.touch(at, nr, has.for_everybody());
+                let touches = match access {
+                    Access::Read | Access::Execute => Touches::Reads,
+                    Access::Write if self.what.has_copies() => Touches::Copies,
+                    Access::Write => Touches::Writes,
+                };
+                let page = file.touch(at, nr, touches, has.for_everybody());
                 let (frame, came) = page.map_err(|why| match why {
                     NoFilePage::PastTheEnd => NotYet::Never(TouchError::PastTheEnd),
                     NoFilePage::NoRoom => NotYet::Never(TouchError::NoRoom),

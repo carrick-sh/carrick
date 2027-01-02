@@ -210,7 +210,7 @@ arguments! {
 /// Linux's order: a place below 0 (EINVAL), the descriptor (EBADF), whether it has places at all (ESPIPE), whether it's open for writing (EBADF), and
 /// then as in `write`.
 ///
-/// A socket has no places, and neither `ftruncate` nor `fsync` takes one (EINVAL) *(asked once, 6.12)*.
+/// A socket and a named pipe have no places, and neither `ftruncate` nor `fsync` takes one (EINVAL) *(asked once, 6.12)*.
 pub(crate) fn pwrite64<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -223,6 +223,7 @@ pub(crate) fn pwrite64<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Signals(_)
         | What::Socket(_) => return Err(Errno::ESPIPE.into()),
@@ -285,6 +286,7 @@ pub(crate) fn ftruncate<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Signals(_)
         | What::Device(..)
@@ -358,15 +360,14 @@ fn kept<S: Sys>(
         why.into_early(None)
     })
 }
-/// `O_TRUNC`. Whoever asks for it has the file open to write already.
+/// `O_TRUNC`. Whoever asks for it keeps the file already, and counts as one who writes.
 pub(crate) fn is_cut<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     place: &Place<S>,
     len: Position,
 ) -> Result<(), Early> {
-    let kept = kept(cx, me, place)?;
-    cut(cx, me, &kept, len)
+    cut(cx, me, &place.node(), len)
 }
 /// Also if it stays as long, its times are new *(record: `writes_files`)*.
 fn cut<S: Sys>(
@@ -417,6 +418,7 @@ pub(crate) fn fsync<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Signals(_)
         | What::Device(..)

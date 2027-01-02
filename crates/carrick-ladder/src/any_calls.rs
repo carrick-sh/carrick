@@ -223,7 +223,7 @@ impl Takes {
             | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
             | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
             | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "LinkFlags"
-            | "NewUser" | "NewGroup" | "CopyFlags" | "SpliceFlags" => &[Choice],
+            | "MayReplace" | "NewUser" | "NewGroup" | "CopyFlags" | "SpliceFlags" => &[Choice],
             _ => return None,
         })
     }

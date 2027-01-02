@@ -17,7 +17,7 @@ use crate::{
     linux::{Early, LinuxThread},
     names::written_at,
     node::{NodeEnd, NodeStays, Piece, Piped, Place, Uncopied},
-    pipe::{self, Reading, Writing},
+    pipe,
     read::attr_of,
     signal::{self, Cut, NotYet, waits},
     write_file::{Unwritten, longest, stays},
@@ -25,12 +25,13 @@ use crate::{
 use carrick_files::{ChangeEnd, CopyEnd, FileEnd, PipedEnd, WriteAt, WriteEnd};
 use carrick_kernel::{
     Cx,
-    pipe::{End, Moved},
+    pipe::{End, Moved, Pipe, Reader, Writer},
 };
 use carrick_linux_abi::{ByteCount, CopyFlags, Errno, Fd, Offset, Position, SpliceFlags, ToMove};
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{Mutex, PositionL, Until};
 use carrick_wire::wrong;
+use core::ptr;
 
 /// What an open file is to these calls.
 enum Is<'a, S: Sys> {
@@ -38,13 +39,33 @@ enum Is<'a, S: Sys> {
     /// Somebody makes up what is in it: `/proc`.
     Text,
     Folder,
-    Out(&'a Reading<S>),
-    Into(&'a Writing<S>),
+    Pipe(ItsEnds<'a, S>),
     Device(MemDevice),
     /// The program's own input or output, which is the host's, or a socket. Nobody has written these yet.
     Stream,
     /// An eventfd and its like.
     Other,
+}
+/// Those of its pipe that an open file has. One with a name can have both.
+struct ItsEnds<'a, S: Sys> {
+    reads: Option<&'a Reader<S>>,
+    writes: Option<&'a Writer<S>>,
+}
+impl<'a, S: Sys> ItsEnds<'a, S> {
+    fn to_read(&self) -> Result<&'a Reader<S>, Errno> {
+        self.reads.ok_or(Errno::EBADF)
+    }
+    fn to_write(&self) -> Result<&'a Writer<S>, Errno> {
+        self.writes.ok_or(Errno::EBADF)
+    }
+    fn pipe(&self) -> Option<&'a Pipe<S>> {
+        let writes = self.writes.map(Writer::pipe);
+        self.reads.map(Reader::pipe).or(writes)
+    }
+    fn is_of_the_same(&self, other: &Self) -> bool {
+        let both = self.pipe().zip(other.pipe());
+        both.is_some_and(|(one, other)| ptr::eq(one, other))
+    }
 }
 impl<S: Sys> Is<'_, S> {
     fn of(open: &OpenFile<S>) -> Is<'_, S> {
@@ -53,8 +74,19 @@ impl<S: Sys> Is<'_, S> {
             What::File(_, Reads::Text(_)) => Is::Text,
             // Whoever has only a place has nothing open: see [`opened`].
             What::Folder(..) | What::Place(_) => Is::Folder,
-            What::Reading(pipe) => Is::Out(pipe),
-            What::Writing(pipe) => Is::Into(pipe),
+            What::Reading(pipe) => Is::Pipe(ItsEnds {
+                reads: Some(pipe.takes().end()),
+                writes: None,
+            }),
+            What::Writing(pipe) => Is::Pipe(ItsEnds {
+                reads: None,
+                writes: Some(pipe.puts().end()),
+            }),
+            What::Named(pipe) => Is::Pipe(ItsEnds {
+                reads: pipe.takes().map(|end| end.end()),
+                writes: (pipe.puts().map(|end| end.end()))
+                    .filter(|_| pipe.takes().is_none() || !wrong!(APipeWithANameHasOneEnd)),
+            }),
             What::Device(device, _) => Is::Device(*device),
             What::Input(_) | What::Output(_) | What::Socket(_) => Is::Stream,
             What::Counter(_)
@@ -66,7 +98,7 @@ impl<S: Sys> Is<'_, S> {
     }
     fn is_a_pipe(&self) -> bool {
         match self {
-            Is::Out(_) | Is::Into(_) => true,
+            Is::Pipe(_) => true,
             Is::File(..) | Is::Text | Is::Folder | Is::Device(_) | Is::Stream | Is::Other => false,
         }
     }
@@ -74,7 +106,7 @@ impl<S: Sys> Is<'_, S> {
     fn has_places(&self) -> bool {
         match self {
             Is::File(..) | Is::Text | Is::Folder | Is::Device(_) => true,
-            Is::Out(_) | Is::Into(_) | Is::Stream | Is::Other => false,
+            Is::Pipe(_) | Is::Stream | Is::Other => false,
         }
     }
 }
@@ -92,6 +124,7 @@ fn opened<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
@@ -302,8 +335,7 @@ pub(crate) fn sendfile<S: Sys>(
         Is::Device(MemDevice::Null)
         | Is::Text
         | Is::Folder
-        | Is::Out(_)
-        | Is::Into(_)
+        | Is::Pipe(_)
         | Is::Stream
         | Is::Other => return Err(Errno::EINVAL.into()),
         Is::Device(_) => return Err(Early::Unwritten),
@@ -332,12 +364,14 @@ pub(crate) fn sendfile<S: Sys>(
             goes_to.goes_on(cx, me, bytes)?;
             bytes
         }
-        Is::Into(_) if len == 0 => 0,
-        Is::Into(pipe) => into_a_pipe(cx, me, &piece, |cx| (*pipe, target.waits(&mut cx.at)))?,
+        Is::Pipe(_) if len == 0 => 0,
+        Is::Pipe(ItsEnds {
+            writes: Some(pipe), ..
+        }) => into_a_pipe(cx, me, &piece, |cx| (*pipe, target.waits(&mut cx.at)))?,
         // It takes everything and looks at nothing, so nobody reads the file either.
         Is::Device(MemDevice::Null) => has_behind(cx, me, (&source, file), begins.at)?.min(len),
         // Nobody has asked Linux, or nobody has built it.
-        Is::Device(_) | Is::Text | Is::Folder | Is::Out(_) | Is::Stream | Is::Other => {
+        Is::Device(_) | Is::Text | Is::Folder | Is::Pipe(_) | Is::Stream | Is::Other => {
             return Err(Early::Unwritten);
         }
     };
@@ -383,16 +417,18 @@ pub(crate) fn splice<S: Sys>(
     }
     let how = (len, flags);
     match (&from, &to) {
-        (Is::Out(one), Is::Into(other)) if one.id() == other.id() => Err(Errno::EINVAL.into()),
+        (Is::Pipe(one), Is::Pipe(other)) if one.is_of_the_same(other) => Err(Errno::EINVAL.into()),
         // Nobody has built that yet.
-        (Is::Out(_), Is::Into(_)) => Err(Early::Unwritten),
-        (Is::File(file, _), Is::Into(pipe)) => {
-            fills_a_pipe(cx, me, (&source, file, from_place), (&target, pipe), how)
+        (Is::Pipe(_), Is::Pipe(_)) => Err(Early::Unwritten),
+        (Is::File(file, _), Is::Pipe(pipe)) => {
+            let to = (&*target, pipe.to_write()?);
+            fills_a_pipe(cx, me, (&source, file, from_place), to, how)
         }
-        (Is::Out(pipe), Is::File(file, _)) => {
-            empties_a_pipe(cx, me, (&source, pipe), (&target, file, to_place), how)
+        (Is::Pipe(pipe), Is::File(file, _)) => {
+            let from = (&*source, pipe.to_read()?);
+            empties_a_pipe(cx, me, from, (&target, file, to_place), how)
         }
-        (Is::Device(_) | Is::Stream, Is::Into(_)) | (Is::Out(_), Is::Device(_) | Is::Stream) => {
+        (Is::Device(_) | Is::Stream, Is::Pipe(_)) | (Is::Pipe(_), Is::Device(_) | Is::Stream) => {
             Err(Early::Unwritten)
         }
         // Neither is a pipe, or the other one can't.
@@ -409,7 +445,7 @@ fn fills_a_pipe<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (source, file, place): (&OpenFile<S>, &Place<S>, Given),
-    (target, pipe): (&OpenFile<S>, &Writing<S>),
+    (target, pipe): (&OpenFile<S>, &Writer<S>),
     (len, flags): (ToMove, SpliceFlags),
 ) -> Result<ByteCount, Early> {
     let begins = Begins::of(cx, me, (&Is::of(source), place), |at| len.begins_at(at))?;
@@ -427,7 +463,7 @@ fn fills_a_pipe<S: Sys>(
 fn empties_a_pipe<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (source, pipe): (&OpenFile<S>, &Reading<S>),
+    (source, pipe): (&OpenFile<S>, &Reader<S>),
     (target, file, place): (&OpenFile<S>, &Place<S>, Given),
     (len, flags): (ToMove, SpliceFlags),
 ) -> Result<ByteCount, Early> {
@@ -441,7 +477,7 @@ fn empties_a_pipe<S: Sys>(
     let most = len.in_one_call().get();
     let bytes = waits(cx, me, Cut::Restarts, |cx| {
         let first = may_wait(cx, source, flags);
-        let came = file.takes_from(cx, me, to, (pipe.end(), most), first);
+        let came = file.takes_from(cx, me, to, (pipe, most), first);
         came_through(cx, me, came, longest)
     })?;
     begins.goes_on(cx, me, bytes)?;
@@ -472,11 +508,11 @@ fn into_a_pipe<'a, S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     piece: &Piece<'_, S>,
-    to: impl Fn(&mut Cx<'_, S>) -> (&'a Writing<S>, Option<Until>),
+    to: impl Fn(&mut Cx<'_, S>) -> (&'a Writer<S>, Option<Until>),
 ) -> Result<usize, Early> {
     waits(cx, me, Cut::Restarts, |cx| {
         let (pipe, room) = to(cx);
-        let went = piece.goes_into(cx, me, pipe.end(), room);
+        let went = piece.goes_into(cx, me, pipe, room);
         came_through(cx, me, went, u64::MAX)
     })
 }
