@@ -3,11 +3,11 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Gives,
     Held, Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made,
-    Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd,
-    Removes, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
-    Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node,
+    OwnerBytes, ReadEnd, Removes, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId,
+    TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
     names::{
-        Aim, Another, Begins, Called, Few, File, Files, Full, Inside, Lists, Moves, NO_ENTRY,
+        Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
     },
 };
@@ -432,10 +432,15 @@ impl<S: Sys> MemoryTree<S> {
             Some(_) | None => usize::MAX,
         };
         let share = Purse::one_more(&self.purse, ItsNames::<S>::each_name(), most).ok_or(Full)?;
+        self.has_room()?;
+        Ok(share)
+    }
+    /// Among all files in memory, for what counts there already.
+    fn has_room(&self) -> Result<(), Full> {
         if self.purse.is_over() && !wrong!(ANewNameNeedsNoRoom) {
             return Err(Full);
         }
-        Ok(share)
+        Ok(())
     }
     fn removes<H: Level>(
         &self,
@@ -464,7 +469,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 folders: true,
                 links: true,
                 special: true,
-                ..Makes::NOTHING
+                nameless: true,
             },
             removes_now: Removes::Yes,
             finds: match self.names_by.1 {
@@ -566,7 +571,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: Until,
     ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
         let entry = of.held().0;
-        if entry == NO_ENTRY {
+        let is_the_root = file::<S>(of).nr == FileNr::ROOT || wrong!(ANamelessFileIsTheRoot);
+        if entry == NO_ENTRY && is_the_root {
             return Ok(None);
         }
         if wrong!(OnlyAFolderKnowsItsName) {
@@ -683,6 +689,31 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             Was::There => Made::There(which(is)),
         })
     }
+    fn make_nameless(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        new: NewNameless,
+        _: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        let begins = Begins {
+            kind: Kind::File,
+            runnable: new.runnable,
+            owner: new.owner,
+            stamps: Stamps {
+                folder: NewTimes::default(),
+                node: new.times,
+            },
+        };
+        let folder = folder_to_change::<S>(of)?;
+        let has = self.inside(at, NewKind::File)?;
+        let new = ((begins, new.later), by.whose, has);
+        let room = &|| self.shares(Kind::File);
+        let made = self.names.make_nameless(at, folder, new, room, look)?;
+        Ok(which(made))
+    }
     fn ask(
         &self,
         at: &mut At<'_, PositionL>,
@@ -761,11 +792,10 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             stamps: what.stamps,
             whose: by.whose,
         };
-        let room = &|| {
-            if wrong!(ASecondNameCountsNothing) {
-                return Ok(None);
-            }
-            self.place().map(Some)
+        let room = &|gets| match gets {
+            Gets::ItsFirst if !wrong!(AFirstNameTakesAPlaceToo) => self.has_room().map(|()| None),
+            Gets::OneMore if wrong!(ASecondNameCountsNothing) => Ok(None),
+            Gets::ItsFirst | Gets::OneMore => self.place().map(Some),
         };
         self.names.link(at, another, room, look)
     }
