@@ -146,7 +146,7 @@ const SLICE: [&str; 21] = [
     // And the locks of a whole file (6.7).
     "flock",
     // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
-    "bind listen accept accept4 connect getsockname setsockopt getsockopt",
+    "bind listen accept accept4 connect getsockname setsockopt getsockopt sendto recvfrom shutdown",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 34] = [

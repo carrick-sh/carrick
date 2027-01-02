@@ -493,6 +493,20 @@ carrick_wire::mistakes! {
     /// In the models: the one lock is made by the first CPU that wants it, so all others see what that one did before.
     TheFirstCpuMakesTheLock => ["carrick-sync model::locks::stops::ships::written_before_the_first_hold"
         says "it didn't stop"];
+    /// In the models: a pause is a `yield_now`. So loom never tries what happens if another CPU stands still while this one goes from part to part.
+    APauseWantsAStep => ["carrick-sync model::rest::stops::many::another_cpu_stands_still_from_part_to_part"
+            says "it didn't stop",
+        "carrick-sync model::rest::stops::ships::another_cpu_stands_still_from_part_to_part"
+            says "it didn't stop"];
+    /// The same, but a pause does nothing at all. Every model that has a limit on forced switches tries fewer orders then, and no healthy one says so.
+    APauseDoesNothing => ["carrick-sync model::rest::free::many::another_cpu_comes_after_the_first_part"
+            says "it didn't stop",
+        "carrick-sync model::rest::free::ships::another_cpu_comes_after_the_first_part"
+            says "it didn't stop",
+        "carrick-sync model::rest::free::many::another_cpu_comes_after_the_second_part"
+            says "it didn't stop",
+        "carrick-sync model::rest::free::ships::another_cpu_comes_after_the_second_part"
+            says "it didn't stop"];
     // Objects.
     SettleSkipsAnObject => ["carrick-sync model::objects::many::object_granted_once"
         says "I2: somebody waits for what is there"];

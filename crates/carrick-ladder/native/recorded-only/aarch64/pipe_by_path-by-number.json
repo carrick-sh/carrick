@@ -1,0 +1,38 @@
+{
+  "program": "pipe_by_path",
+  "arch": "aarch64",
+  "program_sha256": "497208a3749758ceabd8922fccebb6349fdaaa8faea7cd996e6f8af95fe6c8e9",
+  "args": [
+    "by-number"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 288,
+  "stdout_sha256": "d15317dfd5ef8f4f2e097a6678940dc5f357b81030be634d8e8fb95705db01ca",
+  "stdout": "by the number of a descriptor, in /proc/self/fd:\n  its name goes, and it's opened to write 1\n  whoever had it open reads 2\na pipe that never had a name:\n  one more end to write 1\n  one more end to read 1\n  it reads 3\n  and hears of the end 0\n  nobody has an end to write, and one comes 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "877364140cee12f35bb2243556ff504a3602668c2dbcac5d4283ab85080c75a5",
+    "noticed": [
+      33,
+      35,
+      49,
+      56,
+      57,
+      59,
+      63,
+      64,
+      134
+    ],
+    "unnoticed": []
+  }
+}

@@ -147,7 +147,7 @@ impl Law for Next {
 pub(crate) struct FileFlags {
     pub(crate) append: bool,
     pub(crate) nonblocking: bool,
-    /// For a file in an image. It changes nothing, because there is no cache that a read could go around.
+    /// At a pipe's writing end: what it writes are packets. For a file it changes nothing, because there is no cache that a read could go around.
     pub(crate) direct: bool,
     /// The same. No read changes a time.
     pub(crate) no_atime: bool,

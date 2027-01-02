@@ -249,7 +249,10 @@ where
         | Call::Getsockname
         | Call::Getpeername
         | Call::Setsockopt
-        | Call::Getsockopt => to_a_socket(cx, me, call, passed),
+        | Call::Getsockopt
+        | Call::Sendto
+        | Call::Recvfrom
+        | Call::Shutdown => to_a_socket(cx, me, call, passed),
 
         Call::ClockGettime
         | Call::ClockGetres
@@ -549,6 +552,9 @@ fn to_a_socket<S: Sys>(
         Call::Getpeername => passed.to(|args| sockets::getpeername(cx, me, args)),
         Call::Setsockopt => passed.to(|args| sockets::setsockopt(cx, me, args)),
         Call::Getsockopt => passed.to(|args| sockets::getsockopt(cx, me, args)),
+        Call::Sendto => passed.to(|args| sockets::sendto(cx, me, args)),
+        Call::Recvfrom => passed.to(|args| sockets::recvfrom(cx, me, args)),
+        Call::Shutdown => passed.to(|args| sockets::shutdown(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }
