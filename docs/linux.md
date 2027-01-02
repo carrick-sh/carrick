@@ -223,7 +223,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fstatfs`:** The same for a descriptor. A pipe is on the file system of all pipes, as on Linux, and so are an input and an output, unless they are the null device.
 
-- **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
+- **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there. In a container's root a list can begin with ENOMEM, if the machine has no memory to keep the folder above for it. It has given no name then, and the next call begins again.
 
 - **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. No two files share blocks, so `FICLONE` is EOPNOTSUPP, and `cp` then copies. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 

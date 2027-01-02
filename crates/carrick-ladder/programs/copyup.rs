@@ -266,7 +266,8 @@ struct Watched<'a> {
     path: &'a CStr,
     then: Stat,
 }
-/// Waits until the clock by which files get their times has gone on. So two changes have two times.
+/// Waits until the clock by which files get their times has gone on. So two changes have two times. It sleeps longer than that clock stands still, so each run
+/// makes as many calls.
 fn the_clock_goes_on() {
     const REALTIME_COARSE: u64 = 5;
     let now = || {
@@ -275,7 +276,10 @@ fn the_clock_goes_on() {
         time
     };
     let before = now();
-    until(|| now() != before)
+    while now() == before {
+        let some = [0i64, 10_000_000];
+        must(call(NANOSLEEP, [some.as_ptr() as u64, 0]));
+    }
 }
 impl Watched<'_> {
     fn new(path: &CStr) -> Watched<'_> {

@@ -39,6 +39,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "copyup-opened",
                 args: &["opened"],
+                files: Files::Of(Image::Small),
                 ..Case::plain("copyup")
             })
         },
@@ -59,6 +60,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "copyup-emptied",
                 args: &["emptied"],
+                files: Files::Of(Image::Small),
                 ..Case::plain("copyup")
             })
         },
