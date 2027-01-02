@@ -57,7 +57,10 @@ fn a_writer() -> (u64, u64) {
     let writer = fork();
     if writer == 0 {
         must(call(CLOSE, [end]));
-        while call(WRITE, [other, b"a".as_ptr() as u64, 1]) == 1 {}
+        // A page each time, so it soon has to wait. With single bytes the other process would do nothing for long but hear of them.
+        let page = Memory([b'a'; PAGE]);
+        let at = page.0.as_ptr() as u64;
+        while call(WRITE, [other, at, PAGE as u64]) > 0 {}
         exit(0)
     }
     must(call(CLOSE, [other]));
