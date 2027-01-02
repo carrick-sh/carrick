@@ -4,7 +4,7 @@
 //! Whether SIGIO may still come once a program has said that it wants no more: fcntl(2) and ioctl(2) (#5840, N5b). `unix_pair_owner` has who gets it at all.
 //!
 //! A process switches it off while another one writes and writes. Then a SIGIO ends this process, for a few calls, and after them it hears again. So one that
-//! comes late ends it. Each round waits until one has come. So there is always somebody who writes just then.
+//! comes late ends it. Only luck finds one: this asks Linux, and `carrick-guest-linux`'s model of `tells` holds the rule. Each round waits until one has come.
 
 mod shared;
 mod shared_signals;
