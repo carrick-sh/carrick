@@ -7,7 +7,7 @@ use carrick_kernel::{
     StreamEnd, finishes,
     half::{self, Half, Left, Of, Pieces, Ring},
     lookout::{self, Times},
-    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Taken, Writer},
 };
 use carrick_ladder::{
     alone::alone,
@@ -15,9 +15,9 @@ use carrick_ladder::{
     fake_cpu::{Fake, Setup},
     one_each::{NOTHING_TO_FINISH, Place, own_errands},
 };
-use carrick_mem::{STEPS_OF_A_LOOK, Space, Tally, Transfer, UserRange};
+use carrick_mem::{STEPS_OF_A_LOOK, Space, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    A_PORTION, Alerts, At, Current, Ended, MayAllocate, ObjectL, PositionL, Round, SizeL, Ticks,
+    A_PORTION, Alerts, At, Current, Ended, MayAllocate, ObjectL, PositionL, Round, StreamL, Ticks,
     Top, Until, Watch, WatchSet, Watched, wait_any_of,
 };
 use carrick_wire::{Count, Racy};
@@ -41,7 +41,7 @@ const FOREVER: Until = Until {
     deadline: None,
     accept: Alerts::NONE,
 };
-fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
     Some(FOREVER)
 }
 
@@ -502,7 +502,7 @@ fn whoever_stands_behind_hears_of_its_time() {
 /// Whoever has a half without any gates. It only says when it is to tell the rest.
 struct Tells<'a>(&'a (dyn Fn() + Sync));
 impl half::Shows<Fake> for Tells<'_> {
-    fn shows(&self, _: &mut At<'_, SizeL>, _: Left) -> [Round; 2] {
+    fn shows(&self, _: &mut At<'_, StreamL>, _: Left) -> [Round; 2] {
         Default::default()
     }
     fn tells_the_rest<H: MayAllocate>(&self, _: &mut At<'_, H>, _: [Round; 2]) {
@@ -523,7 +523,7 @@ impl half::Shows<Fake> for Tells<'_> {
 fn the_rest_is_told_without_the_turn() {
     let (half, comes) = (Mutex::new(None), Barrier::new());
     on("the_rest_is_told_without_the_turn", 2, |program| {
-        let nothing = |_: &mut Ring<Fake>, _: &mut At<'_, SizeL>| Ok::<_, Ended>(());
+        let nothing = |_: &mut Ring<Fake>, _: &mut At<'_, StreamL>| Ok::<_, Ended>(());
         if program.cpu == 0 {
             let by = Tally::new(program.at).expect("there is memory");
             let new = Half::new(program.at, Pages(1), Pieces::Whole, by);
@@ -553,5 +553,27 @@ fn the_rest_is_told_without_the_turn() {
             drop(its);
             meet(&comes)
         }
+    })
+}
+
+/// A page that was filled from a file takes nothing more. So a pipe with such pages is full sooner than its bytes say, as on Linux.
+#[test]
+fn a_short_write_stays_out_of_a_files_page() {
+    on("a_short_write_stays_out_of_a_files_page", 1, |program| {
+        let writer = program.ends().writer;
+        let mut hand = writer.hand();
+        let fill = |_: &mut At<'_, Top>, to: &Racy<'_>| {
+            to.copy_from(b"f");
+            Ok::<_, TakeError>(1)
+        };
+        hand.fills(program.at, 1, fill).expect("there is memory");
+        let taken = writer.takes(program.at, program.me, &mut hand, None);
+        let Taken { bytes, room } = taken.expect("there is room");
+        assert_eq!((bytes, room), (1, Pages(ROOM - 1)));
+        program.writes(Begins::New, b'a', 1);
+        assert_eq!(program.pages(), 2, "it has a page of its own");
+        program.writes(Begins::New, b'b', 1);
+        assert_eq!(program.pages(), 2, "a write's page takes another one");
+        assert_eq!(program.reads(Begins::New, FULL), b"fab")
     })
 }

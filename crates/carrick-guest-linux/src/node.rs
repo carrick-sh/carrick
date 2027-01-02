@@ -25,7 +25,7 @@ use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, NoMemory, Pool, Pooled, Ref, Sys, Transfer,
     UserRange,
 };
-use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, SizeL, Top, TreeL, Until};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, StreamL, Top, TreeL, Until};
 use carrick_wire::{Racy, StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -167,6 +167,27 @@ impl<S: Sys> Place<S> {
                 stamps,
             };
             kept.link(tok, asker, to, until, look)
+        })
+    }
+    /// What has this name in this folder gets another one, there or in another folder of the same tree.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn rename<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        old: Name<'_>,
+        (folder, name, there, stamps): (&Place<S>, Name<'_>, IfThere, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there,
+                stamps,
+            };
+            (self.0.node()).rename(tok, asker, Some(old), to, until, look)
         })
     }
     /// Changes what is known of this file, whatever names it has by now.
@@ -569,7 +590,7 @@ impl<S: Sys, F: Gives<S>> Gives<S> for Notes<F> {
     }
     fn gives(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {

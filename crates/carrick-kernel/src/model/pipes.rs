@@ -12,7 +12,7 @@ use crate::{
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
-use carrick_sync::{At, Current, Ended, SizeL, Until, Watched, wait_any};
+use carrick_sync::{At, Current, Ended, StreamL, Until, Watched, wait_any};
 use carrick_wire::Racy;
 use std::{
     boxed::Box,
@@ -37,7 +37,7 @@ crate::scenarios! {
 type S<const SHIPS: bool> = Loom<SHIPS>;
 
 /// It waits for the other side, however long that takes.
-fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
     Some(Until::default())
 }
 /// A thread with two pages of its own, which it has touched. So no copy waits for memory.

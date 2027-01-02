@@ -1,0 +1,37 @@
+{
+  "program": "names_together",
+  "arch": "x86_64",
+  "program_sha256": "cf4691177c99ecbd8891c790a48e4bf96d2e52355b68798b9e33b4a9b7efa0af",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5162,
+  "stdout_sha256": "1f0e7e65704ae29a9fc74bebf75fad7347d87871ac1a5792dbe561a26c803718",
+  "stdout": "a file in a folder, and a slash, onto\n  its folder -20\n  its folder and a slash -20\n  its folder, which mustn't be there -17\n  an empty folder -20\n  a file -20\n  a name in its folder -20\n  a name below itself -20\n  a dot -16\n  a folder that isn't there -2\n  nothing -2\nthe same file without a slash, onto\n  its folder -39\n  its folder and a slash -20\n  its folder, which mustn't be there -17\n  an empty folder -21\n  a file 0\n  a name in its folder 0\n  a name below itself -20\n  a dot -16\n  a folder that isn't there -2\n  nothing -2\na folder in a folder, and a slash, onto\n  its folder -39\n  its folder and a slash -39\n  its folder, which mustn't be there -17\n  an empty folder 0\n  a file -20\n  a name in its folder 0\n  a name below itself -20\n  a dot -16\n  a folder that isn't there -2\n  nothing -2\na file and a slash, onto\n  its folder -20\n  its folder and a slash -20\n  its folder, which mustn't be there -17\n  an empty folder -20\n  a file -20\n  a name in its folder -20\n  a name below itself -20\n  a dot -16\n  a folder that isn't there -2\n  nothing -2\na link that leads somewhere:\n  a path from nowhere -14\n  an empty path -2\n  a path that is too long -36\n  a name that is too long -36\n  a name that is there -17\n  a folder that isn't there -2\n  a file as a folder -20\n  a new name and a slash -2\n  a folder that isn't open -9\n  a root that can only be read -30\none that leads to nothing:\n  a path from nowhere -2\n  an empty path -2\n  a path that is too long -2\n  a name that is too long -2\n  a name that is there -2\n  a folder that isn't there -2\n  a file as a folder -2\n  a new name and a slash -2\n  a folder that isn't open -2\n  a root that can only be read -2\none whose way is nowhere:\n  a path from nowhere -14\n  an empty path -14\n  a path that is too long -14\n  a name that is too long -14\n  a name that is there -14\n  a folder that isn't there -14\n  a file as a folder -14\n  a new name and a slash -14\n  a folder that isn't open -14\n  a root that can only be read -14\none whose way is too long:\n  a path from nowhere -36\n  an empty path -36\n  a path that is too long -36\n  a name that is too long -36\n  a name that is there -36\n  a folder that isn't there -36\n  a file as a folder -36\n  a new name and a slash -36\n  a folder that isn't open -36\n  a root that can only be read -36\na file gets another name:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 1\n  the folder that it was in:\n    it has been written since 1\n    it has changed since 1\n  the other folder:\n    it has been written since 0\n    it has changed since 0\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\na file goes into another folder:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 1\n  the folder that it was in:\n    it has been written since 1\n    it has changed since 1\n  the other folder:\n    it has been written since 1\n    it has changed since 1\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\na folder gets another name:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 1\n  the folder that it was in:\n    it has been written since 1\n    it has changed since 1\n  the other folder:\n    it has been written since 0\n    it has changed since 0\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\na folder goes into another folder:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 1\n  the folder that it was in:\n    it has been written since 1\n    it has changed since 1\n  the other folder:\n    it has been written since 1\n    it has changed since 1\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\na file takes the place of another:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 1\n  the folder that it was in:\n    it has been written since 1\n    it has changed since 1\n  the other folder:\n    it has been written since 1\n    it has changed since 1\n  the file `other`:\n    it has been written since 0\n    it has changed since 1\na link gets another name:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 1\n  the folder that it was in:\n    it has been written since 1\n    it has changed since 1\n  the other folder:\n    it has been written since 0\n    it has changed since 0\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\na file goes onto its own second name:\n  rename 0\n  itself:\n    it has been written since 0\n    it has changed since 0\n  the folder that it was in:\n    it has been written since 0\n    it has changed since 0\n  the other folder:\n    it has been written since 0\n    it has changed since 0\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\na name that is taken, and it mustn't be:\n  rename -17\n  itself:\n    it has been written since 0\n    it has changed since 0\n  the folder that it was in:\n    it has been written since 0\n    it has changed since 0\n  the other folder:\n    it has been written since 0\n    it has changed since 0\n  the file `other`:\n    it has been written since 0\n    it has changed since 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "641f03711fc0aca312ce37ac7d44672de5fa090cb339f28883f0301e37e80a5a",
+    "noticed": [
+      1,
+      3,
+      5,
+      80,
+      230,
+      257,
+      258,
+      263,
+      265,
+      266,
+      316
+    ],
+    "unnoticed": []
+  }
+}
