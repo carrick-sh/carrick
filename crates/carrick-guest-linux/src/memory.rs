@@ -651,6 +651,7 @@ impl<S: Sys> Wanted<S> {
             | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
+            | What::Named(_)
             | What::Counter(_)
             | What::Timer(_)
             | What::Set(_)
@@ -664,6 +665,7 @@ impl<S: Sys> Wanted<S> {
             What::File(place, _) | What::Folder(place, ..) => {
                 me.process.paths.mounts(&mut cx.at).programs(place)
             }
+            What::Named(named) => me.process.paths.mounts(&mut cx.at).programs(named.place()),
             What::Device(..)
             | What::Input(_)
             | What::Output(_)

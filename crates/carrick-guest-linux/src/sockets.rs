@@ -104,6 +104,7 @@ fn socket_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Socket<S>>, Errno> {
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)

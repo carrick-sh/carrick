@@ -105,6 +105,7 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::proc",
             "carrick_guest_linux::read",
             "carrick_guest_linux::write",
+            "carrick_guest_linux::write_file",
         ],
     },
 ];
