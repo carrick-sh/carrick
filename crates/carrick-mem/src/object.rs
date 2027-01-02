@@ -1,6 +1,6 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, Held, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
+    Counted, Held, ImageBytes, Kept, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     TakeError, Tally, Vacant,
     file::Data,
     frames::{Need, Nr},
@@ -302,10 +302,6 @@ pub enum Whose {
     Shared(ObjectPlace),
 }
 
-/// What a personality keeps for as long as somebody has these pages mapped. On Linux it's the open file that they were mapped from. Nobody
-/// here looks into it, but two mappings that keep different ones never become one.
-pub trait KeptByAMapping: Send + Sync {}
-
 /// Pages of an object, one after the other.
 pub struct Source<S: Sys> {
     pub object: Ref<MemObject<S>>,
@@ -314,8 +310,11 @@ pub struct Source<S: Sys> {
     /// `write`, and one of an image never has it, whatever this says. A private one has all, because whoever writes gets a
     /// copy.
     pub most: Rights,
+    /// What a personality keeps for as long as somebody has these pages mapped. On Linux it's the open file that they were mapped from. Nobody
+    /// here looks into it, but two mappings that keep different ones never become one.
+    ///
     /// Each part of a mapping has a count of its own, and so has each copy in a child. It goes once no CPU uses the mapping any more.
-    pub keeps: Option<Ref<dyn KeptByAMapping>>,
+    pub keeps: Option<Ref<Kept>>,
 }
 impl<S: Sys> Clone for Source<S> {
     fn clone(&self) -> Source<S> {
@@ -374,7 +373,7 @@ impl<S: Sys> Source<S> {
     }
     fn keeps_the_same(&self, next: &Source<S>) -> bool {
         match (&self.keeps, &next.keeps) {
-            (Some(one), Some(other)) => ptr::addr_eq(&raw const **one, &raw const **other),
+            (Some(one), Some(other)) => one.is_the_same(other),
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
         }

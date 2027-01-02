@@ -3,7 +3,7 @@ use super::*;
 use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_mem::{KeptByAMapping, Leaves, Part, Pool, Pooled, Shows, Whose, WriteAt, as_dyn};
+use carrick_mem::{Leaves, Part, Pool, Pooled, Shows, Whose, WriteAt};
 use carrick_sync::{At, Drain, Until};
 use shared_tests::{dares, fork, glances, read, write};
 use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
@@ -589,7 +589,6 @@ struct Opened;
 impl Pooled for Opened {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl KeptByAMapping for Opened {}
 static OPENED: LazyLock<Pool<Opened>> = LazyLock::new(Pool::new::<Fake>);
 fn opens(cx: &mut Cx) -> Ref<Opened> {
     Ref::new(&mut cx.at, &OPENED, Opened).expect("room")
@@ -600,7 +599,7 @@ fn keeps(cx: &mut Cx, space: &Space, file: &Ref<MemObject<Fake>>, nr: u64, opene
         object: file.clone(),
         first: PageNr(nr),
         most: ALL,
-        keeps: Some(as_dyn!(opened.clone(), dyn KeptByAMapping)),
+        keeps: Some(Ref::kept(opened.clone())),
     };
     let new = NewMapping {
         rights: Some(READ),

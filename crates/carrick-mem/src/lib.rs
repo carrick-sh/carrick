@@ -34,9 +34,7 @@ pub use file::{
 pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
-pub use object::{
-    KeptByAMapping, KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose,
-};
+pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use owners::*;
 pub use ref_::*;
 pub use space::*;
