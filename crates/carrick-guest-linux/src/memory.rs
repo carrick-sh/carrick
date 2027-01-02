@@ -657,6 +657,7 @@ impl<S: Sys> Wanted<S> {
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
+            | What::Socket(_)
             | What::Folder(..)
             | What::Place(_) => None,
         };
@@ -675,6 +676,7 @@ impl<S: Sys> Wanted<S> {
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
+            | What::Socket(_)
             | What::Place(_) => Programs::MayRun,
         };
         Ok(Wanted {

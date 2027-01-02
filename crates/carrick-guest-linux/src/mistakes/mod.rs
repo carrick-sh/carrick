@@ -47,12 +47,14 @@ mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod streams;
 mod timers;
 mod told;
 mod turns;
 mod usage;
 mod users;
 mod write;
+mod write_file;
 carrick_wire::mistakes_of!(
     about,
     args,
@@ -102,10 +104,12 @@ carrick_wire::mistakes_of!(
     sleep,
     sockets,
     start,
+    streams,
     timers,
     told,
     turns,
     usage,
     users,
-    write
+    write,
+    write_file
 );

@@ -176,6 +176,32 @@ pub enum Turn<E> {
     /// The call isn't done, and there is nothing more for it. So long may it wait. `None` is not at all.
     FoundNothing(Option<Until>),
 }
+/// All of a new half that memory may be missing for. A half is large, so whoever has a place for it takes this first, and then makes the half
+/// where it stays (STACK).
+pub struct ItsList<S: Sys>(Ring<S>);
+impl<S: Sys> ItsList<S> {
+    /// What is in the half counts for `by`.
+    pub fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        room: Pages,
+        pieces: Pieces,
+        by: Ref<Tally<S>>,
+    ) -> Result<Self, TakeError> {
+        let ring = match pieces {
+            Pieces::Whole => Ring::new(at, room, Held::nothing(by))?,
+            Pieces::Any => Ring::that_grows(at, room, by)?,
+        };
+        Ok(ItsList(ring))
+    }
+    #[inline(always)]
+    pub fn half(self) -> Half<S> {
+        Half {
+            ring: Mutex::new(self.0),
+            readers: Mutex::new(()),
+            writers: Mutex::new(()),
+        }
+    }
+}
 /// So many bytes go in before a writer pauses. It may never sleep, if somebody reads as fast as it writes. The largest pipe
 /// holds as many. In the model it pauses after each turn, so that others come in between.
 pub const UNTIL_A_PAUSE: usize = if cfg!(test) { 1 } else { 256 * PAGE };
@@ -187,15 +213,7 @@ impl<S: Sys> Half<S> {
         pieces: Pieces,
         by: Ref<Tally<S>>,
     ) -> Result<Self, TakeError> {
-        let ring = match pieces {
-            Pieces::Whole => Ring::new(at, room, Held::nothing(by))?,
-            Pieces::Any => Ring::that_grows(at, room, by)?,
-        };
-        Ok(Half {
-            ring: Mutex::new(ring),
-            readers: Mutex::new(()),
-            writers: Mutex::new(()),
-        })
+        Ok(ItsList::new(at, room, pieces, by)?.half())
     }
     /// Takes turns until the call is done, and sleeps in between, first come, first served. If a turn finds nothing and
     /// mustn't wait, it [hears that](WouldWait).

@@ -93,6 +93,7 @@ pub struct Shows {
 - **Bytes that had come before a break stay there.** Linux gives them out first and then says ECONNRESET *(`tcp_breaks`)*. On Windows they are lost *(Windows)*. So whoever reads says which of the two it wants, and the core does both.
 - **Whoever ends its own reading** hears the end as soon as nothing is there. Bytes may still come, and can be read *(`tcp_halves`)*. So "no byte after the end" holds for a sender's end, not for this one.
 - **"Broken" is a state, and never used up.** Linux tells an error once: a read says ECONNRESET, and the next one says the end *(`tcp_breaks`)*. Which calls have told it is kept in Linux's own part of the socket.
+- **Whoever looks and whoever waits ask the same function.** `poll` gives the face what was asked and its own look, and the wait goes by that. When the two were apart, a look found something in a new socket and the wait didn't, and a thread slept for ever beside a refused connect.
 - **Room shows once a third is free,** as on Linux, where `poll` was silent until 0.9 of 2.6 MB had been read *(asked once)*. Whoever writes and doesn't sleep uses any free page. Nobody can sleep for ever by this: a reader that has taken all has freed all.
 - **What is news** *(`tcp_signs`)*: each piece that comes, also if nobody has read the one before, and each connection that gets into the queue. Who watches for both directions then hears of the room as well, because an edge tells all that is so. It's no news that the other side has read something, unless there was no room before. An end or a break is news once, and telling the error makes none.
 
@@ -274,7 +275,7 @@ Each is a sketch that loom runs in every order, first without the kernel's types
 | `a_listener_begins_again` | a stop and a `listen` of one socket, a connect, an accept, a queue that gets longer, the last close | nobody from before is in the new queue, each client is news, and the port is free after the last one |
 | `a_close_beside_a_sleeper` | a close, a reader that sleeps, bytes from the other end | the reader gets them, and only then the connection ends. If the close is to end the waits, the reader comes back once, and no byte is lost in silence |
 | `who_has_the_port` | two binds, a listen, a close, a connect that still looks | at most one gets it. After the close the next bind gets it, always |
-| `a_watcher_from_before` | `epoll` on a new socket, a connect that is let in, bytes | it hears of each change, or sees it when it looks |
+| `a_watcher_from_before` | `epoll` on a new socket; then a connect that is let in, and bytes, or a `listen`, and whoever comes | it hears of each change, or sees it when it looks |
 
 ## 11. The pieces
 
@@ -308,7 +309,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N5b. Done when,** in two steps. After N5: `unix_pair` and `unix_rights` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
 
-**N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect that hears nothing.
+**N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect, or from before the `listen`, that hears nothing.
 
 **N7. Done when** the echo runs with operations only, in the model and with the toy personality, and a cancelled send says how much is in. From the Windows side:
 

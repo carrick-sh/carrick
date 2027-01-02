@@ -100,6 +100,7 @@ fn place_of<S: Sys>(what: &What<S>) -> Option<&Place<S>> {
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::Place(_) => None,
     }
 }

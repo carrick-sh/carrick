@@ -232,6 +232,7 @@ fn bell_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Bell<S>>, Errno> {
         | What::Counter(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::Set(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::EINVAL),

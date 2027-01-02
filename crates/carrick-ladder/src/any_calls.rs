@@ -203,7 +203,9 @@ impl Takes {
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
             | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
-            | "PlaceOfCloneRecord" => &[Record, Length],
+            | "PlaceOfCloneRecord" | "NamedAddress" | "RoomThatIsSaid" | "ValueOfAnOption" => {
+                &[Record, Length]
+            }
             "MaskBytes" => &[Length, Record],
             "Dup3Fds" | "FdRange" => &[Descriptor, Descriptor],
             "WaitsFor" => &[Choice, Whom],
@@ -214,7 +216,8 @@ impl Takes {
             | "Whence" | "Advice" | "MapRights" | "MapFlags" | "NewRights" | "MoveFlags"
             | "StatFlags" | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource"
             | "RseqAsks" | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily"
-            | "SocketKind" | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions"
+            | "SocketKind" | "Protocol" | "AcceptFlags" | "Backlog" | "OptionLevel"
+            | "SocketOption" | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions"
             | "WaitidOptions" | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags"
             | "PidfdSignalFlags" | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags"
             | "TimerFdTime" | "Rights" | "Removes" | "KindAndRights" | "NewDevice"

@@ -442,6 +442,7 @@ fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Behind<S>, Early>, Err
         | What::Signals(_)
         | What::Timer(_)
         | What::Set(_)
+        | What::Socket(_)
         | What::Input(_)
         | What::Output(_) => Ok(Err(Early::Unwritten)),
         What::Device(..) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),

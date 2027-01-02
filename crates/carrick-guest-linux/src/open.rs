@@ -6,7 +6,6 @@ use crate::{
     args::not_copied,
     arguments,
     at_file::Writes,
-    change,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     fifo::{Fifo, OpenEnd, OpensTo},
@@ -21,16 +20,17 @@ use crate::{
     },
     pipe::Named,
     signal::{self, Cut, NotYet},
+    write_file,
 };
 use carrick_arch::Arch;
 use carrick_files::{Data, FileEnd, Kind, Made, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
-    Owner, RelativeTo, Rights,
+    Owner, Position, RelativeTo, Rights,
 };
 use carrick_mem::{Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex};
+use carrick_sync::Mutex;
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -298,7 +298,7 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
     };
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let reads = Reads::InPlace(Locked::new(Next::beginning()));
+    let reads = Reads::InPlace(Mutex::new(Next::beginning()));
     let (now, kept) = remembered(flags);
     let open = OpenFile::opened(What::File(there.place, reads), access, now, kept);
     #[cfg(carrick_planted)]
@@ -316,7 +316,7 @@ fn empties<S: Sys>(
         && place.can().makes.files
         && !wrong!(AnEmptyFileStaysAsOld)
     {
-        change::is_emptied(cx, me, place)?
+        write_file::is_cut(cx, me, place, Position::START)?
     }
     Ok(())
 }
@@ -352,11 +352,13 @@ fn opened<S: Sys, C: Cpu>(
     let kept_attr = there.attr;
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.place), Access::Neither),
-        How::File { access, .. } => {
+        How::File {
+            access, truncate, ..
+        } => {
             // With access 3 it wants both, and gets neither: open(2), "Notes".
             let want = Wanted {
                 read: access != Access::Write,
-                write: access != Access::Read,
+                write: access != Access::Read || truncate,
                 run: false,
             };
             may(Who::Root, &there.attr, want)?;
@@ -390,7 +392,7 @@ fn what_a_file_is<S: Sys>(place: Place<S>) -> What<S> {
             pos: begin,
         }))
     } else {
-        Reads::InPlace(Locked::new(begin))
+        Reads::InPlace(Mutex::new(begin))
     };
     What::File(place, reads)
 }
@@ -706,6 +708,7 @@ fn itself<S: Sys>(
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }

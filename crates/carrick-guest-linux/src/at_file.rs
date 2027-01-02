@@ -6,6 +6,7 @@
 //! | Who counts | From | Until |
 //! |---|---|---|
 //! | an open file that may write | its `open` | its last user has gone |
+//! | `O_TRUNC` of a file that is then only read, and `truncate` by a path | before the first byte goes | the file is as short as it should be |
 //! | a memory and all its copies, for the program that they run | the `execve`, before that reads the first byte | the last of them has ended, or has come to its next `execve` |
 //! | an interpreter, such as `ld.so` | the same | its program has started |
 //!

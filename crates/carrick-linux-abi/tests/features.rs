@@ -107,8 +107,15 @@ fn each_call_is_its_features() {
     // In the order of x86-64's numbers.
     let has_a_place = [
         Call::Socket,
+        Call::Connect,
+        Call::Accept,
+        Call::Bind,
+        Call::Listen,
+        Call::Getsockname,
         Call::Getpeername,
         Call::Flock,
+        Call::Setsockopt,
+        Call::Getsockopt,
         Call::EpollCreate,
         Call::EpollWait,
         Call::EpollCtl,
@@ -118,6 +125,7 @@ fn each_call_is_its_features() {
         Call::Eventfd,
         Call::TimerfdSettime,
         Call::TimerfdGettime,
+        Call::Accept4,
         Call::Signalfd4,
         Call::Eventfd2,
         Call::EpollCreate1,
