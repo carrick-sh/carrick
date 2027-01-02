@@ -1,0 +1,57 @@
+{
+  "program": "tcp_next_connect",
+  "arch": "x86_64",
+  "program_sha256": "e3c8240ad7fec77928222918aba007aff03f19c1fdd898bb106d68f38461bd88",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 936,
+  "stdout_sha256": "7aaf302a67b373b9968ac6559eb27f96b1d04bd8c675590e63ba073ac5ea1f5a",
+  "stdout": "one sleeps in connect, another one calls it off:\n  it hears -104\n  poll 20\n  its error 0\nand it connects anew, which comes about:\n  the first one hears 0\n  poll 4\n  connect -106\n  and again -106\nit comes about, and breaks before it has come back:\n  it hears -104\n  poll 20\n  its error 0\n  read -107\none sleeps in recv, and the other end breaks off:\n  it hears -104\n  its error 0\nanother one connects it anew:\n  the first one hears -32\n  its error 0\n  poll 4\n  read -11\nand a byte comes there:\n  the first one hears -32\n  its error 0\n  poll 5\n  read 1\nSO_ERROR, and its answer can't be written:\n  there is no length -14\n  poll 8221\n  there is no place -14\n  poll 8213\n  its error 0\na program has named its port, and the connect breaks:\n  connect -104\n  it still says that port 1\n  somebody else binds there -98\n  a bind of its own -22\na socket connects to itself:\n  connect 0\n  poll 4\n  send 3\n  read 3\n  shutdown 0\n  poll 8213\n  read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "efc382789e236a6357ac22777673d6f91d194c4e78c529af2992c511527ef7bb",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      16,
+      24,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      54,
+      55,
+      56,
+      61,
+      62,
+      72,
+      144,
+      157,
+      203,
+      204,
+      228,
+      247,
+      257,
+      271,
+      288,
+      293,
+      309
+    ],
+    "unnoticed": []
+  }
+}
