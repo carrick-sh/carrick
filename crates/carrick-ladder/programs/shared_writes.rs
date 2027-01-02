@@ -6,8 +6,8 @@
 //! **What the pages don't say:** which errors come first, when a write through a mapping gives the file a new time ("will be updated … after a write to
 //! the mapped region"), and what happens if the tree has no room for a page that a mapping makes.
 //!
-//! Each process that may end by a fault is a child. Where two times are compared, the program sleeps in between, for longer than the clock of a tree
-//! stands still.
+//! Each process that may end by a fault is a child. A file was last written in 1970 before each question about that time, so the program needn't
+//! sleep for it. It sleeps twice for the time of the last change, which nobody can set, for longer than the clock of a tree stands still.
 
 mod shared;
 mod shared_files;
@@ -225,59 +225,77 @@ fn a_full_tree() {
     unmaps(at, MANY);
     close(file)
 }
-/// Whether the file has other times than before it does this, for `written` and `changed`: 2 if both, and 0 if neither.
-fn say_times(words: &[u8], file: u64, does: impl FnOnce()) {
-    let times = || match Stat::opened(file) {
-        Ok(stat) => (stat.written, stat.changed),
+/// When the file was written, in seconds since 1970.
+fn written(file: u64) -> i64 {
+    match Stat::opened(file) {
+        Ok(stat) => stat.written[0],
+        Err(why) => stop(b"  `fstat` says ", why),
+    }
+}
+/// Says by hand when the file was read and written, in seconds since 1970.
+fn set_times(file: u64, read: i64, written: i64) {
+    let times = [read, 0, written, 0];
+    must(call(UTIMENSAT, [file, 0, times.as_ptr() as u64, 0]));
+}
+/// Whether the file counts as written when it does this: 1 if so. Before that it was last written in 1970, so nobody has to wait for a clock.
+fn say_written(words: &[u8], file: u64, does: impl FnOnce()) {
+    set_times(file, 0, 0);
+    does();
+    say(words, (written(file) != 0).into());
+}
+/// Whether the file counts as changed when it does this: 1 if so. Nobody can set that time, so the program sleeps.
+fn say_changed(words: &[u8], file: u64, does: impl FnOnce()) {
+    let changed = || match Stat::opened(file) {
+        Ok(stat) => stat.changed,
         Err(why) => stop(b"  `fstat` says ", why),
     };
-    let (written, changed) = times();
+    let before = changed();
     let some = [0i64, 20_000_000];
     must(call(NANOSLEEP, [some.as_ptr() as u64, 0]));
     does();
-    let now = times();
-    say(
-        words,
-        i64::from(now.0 > written) + i64::from(now.1 > changed),
-    );
+    say(words, (changed() > before).into());
 }
 fn its_times() {
-    title(b"how many of two times are new:");
+    title(b"whether it has a new time of its last write:");
     let file = new(4);
     let at = mapped(file, 4);
-    say_times(b"  nothing happens ", file, || ());
-    say_times(b"  the first write to a page ", file, || write(at, b'a'));
-    say_times(b"  a hole that is only read ", file, || {
+    say_written(b"  nothing happens ", file, || ());
+    say_written(b"  the first write to a page ", file, || write(at, b'a'));
+    say_written(b"  a hole that is only read ", file, || {
         _ = read(at + 2 * P)
     });
-    say_times(b"  a write by the kernel ", file, || {
+    say_written(b"  a write by the kernel ", file, || {
         must(call(GETRANDOM, [at + 3 * P, 1, 0]));
     });
-    say_times(b"  `msync` ", file, || {
+    say_written(b"  `msync` ", file, || {
         must(call(MSYNC, [at, 4 * P, SYNC]));
     });
-    say_times(b"  `fsync` ", file, || {
+    say_written(b"  `fsync` ", file, || {
         must(call(FSYNC, [file]));
     });
     let own = must(maps(file, 4, READS | WRITES, PRIVATE));
-    say_times(b"  a write to a private mapping ", file, || {
+    say_written(b"  a write to a private mapping ", file, || {
         write(own, b'b')
     });
     let other = mapped(file, 4);
-    say_times(b"  the first write through another mapping ", file, || {
+    say_written(b"  the first write through another mapping ", file, || {
         write(other, b'c')
     });
     write(other + P, b'd');
-    // 1970, and both of them.
-    let times = [5i64, 0, 7, 0];
-    must(call(UTIMENSAT, [file, 0, times.as_ptr() as u64, 0]));
-    let seconds = Stat::opened(file).map_or(-1, |stat| stat.written[0]);
-    say(b"  after a write, a time set by hand is ", seconds);
+    set_times(file, 5, 7);
+    say(b"  after a write, a time set by hand is ", written(file));
     unmaps(at, 4);
-    let seconds = Stat::opened(file).map_or(-1, |stat| stat.written[0]);
-    say(b"  and once a mapping has gone ", seconds);
+    say(b"  and once a mapping has gone ", written(file));
     unmaps(other, 4);
     unmaps(own, 4);
+    close(file);
+
+    title(b"whether it has a new time of its last change:");
+    let file = new(2);
+    let at = mapped(file, 2);
+    say_changed(b"  a hole that is only read ", file, || _ = read(at + P));
+    say_changed(b"  the first write to a page ", file, || write(at, b'a'));
+    unmaps(at, 2);
     close(file)
 }
 fn more_places() {
