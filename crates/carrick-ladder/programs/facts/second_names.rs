@@ -38,6 +38,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "second_names-image",
                 args: &["image"],
+                files: Files::Of(Image::Small),
                 ..Case::plain("second_names")
             })
         },
