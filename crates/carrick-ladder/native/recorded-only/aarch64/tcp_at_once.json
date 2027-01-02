@@ -1,0 +1,50 @@
+{
+  "program": "tcp_at_once",
+  "arch": "aarch64",
+  "program_sha256": "9f570fd6abded563caad8d9ba26ea3fa7fd39a9ff218a6a46c6c579bb91e2ef6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 609,
+  "stdout_sha256": "7f016f221c82fc00627f3fb0fc19e514fcbacc036ea86667dc94f51c1834e1a9",
+  "stdout": "two sleep in connect, and the listener closes:\n  they hear\n    one of them -111\n    the other one -32\n  poll 20\n  its error 0\nand another one ends its sending:\n  they hear\n    one of them -104\n    the other one -32\n  poll 20\n  its error 0\ntwo sleep in recv, and the other end breaks off:\n  they hear\n    one of them -104\n    the other one 0\n  poll 8213\n  its error 0\nand the other end closes:\n  they hear\n    one of them 0\n    the other one 0\n  poll 8197\n  its error 0\ntwo sleep in send, and a third one asks for the name:\n  it has a port 1\n  it has a port 1\n  some of it, or EPIPE 1\n  some of it, or EPIPE 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ebe205e7d356d9c44ec971db58b9ebee5b7f356b841fb1db011b7f8d274377e8",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      122,
+      123,
+      124,
+      168,
+      172,
+      198,
+      200,
+      201,
+      203,
+      204,
+      206,
+      207,
+      208,
+      209,
+      210,
+      220,
+      222,
+      242
+    ],
+    "unnoticed": []
+  }
+}
