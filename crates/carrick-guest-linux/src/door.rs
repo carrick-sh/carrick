@@ -5,7 +5,7 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
+    attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
     machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
     signalfd, sleep, sockets, start, timers, turns, usage, users, write,
@@ -135,6 +135,10 @@ where
         | Call::Rmdir
         | Call::Unlink
         | Call::Unlinkat
+        | Call::Symlink
+        | Call::Symlinkat
+        | Call::Link
+        | Call::Linkat
         | Call::Chmod
         | Call::Fchmod
         | Call::Fchmodat
@@ -366,6 +370,10 @@ where
         Call::Rmdir => passed.to(|args| names::rmdir(cx, me, args)),
         Call::Unlink => passed.to(|args| names::unlink(cx, me, args)),
         Call::Unlinkat => passed.to(|args| names::unlinkat(cx, me, args)),
+        Call::Symlink => passed.to(|args| links::symlink(cx, me, args)),
+        Call::Symlinkat => passed.to(|args| links::symlinkat(cx, me, args)),
+        Call::Link => passed.to(|args| links::link(cx, me, args)),
+        Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
         Call::Chmod => passed.to(|args| change::chmod(cx, me, args)),
         Call::Fchmod => passed.to(|args| change::fchmod(cx, me, args)),
         Call::Fchmodat => passed.to(|args| change::fchmodat(cx, me, args)),
