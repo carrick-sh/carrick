@@ -1,0 +1,44 @@
+{
+  "program": "second_names",
+  "arch": "aarch64",
+  "program_sha256": "b3cbed01f0f28784c03c804b0fb85a43605cf5142cbc765dec341d2839ec8730",
+  "args": [
+    "as-another-user"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 343,
+  "stdout_sha256": "0c5e2db1d5a80f2e8a418fb7c319492d2c3e2d9da8ac32325f1c9a3faba31636",
+  "stdout": "link in ro dir (as uid 1000):\n  taken in ro dir -17\n  free in ro dir -13\nprotected_hardlinks (as uid 1000):\n  sysctl 1\n  own 600 0\n  root 600 -1\n  root 644 -1\n  root 666 0\n  root 4666 setuid -1\n  root symlink -1\nsymlink (as uid 1000):\n  taken in ro dir -17\n  free in ro dir -13\n  mode is 0777 1\n  size is 5 1\n  gid inherited from setgid dir 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4818c6e2fa1b7149c6836ab6601687c4d2564ec0d44b57f59e622015f7ff24d9",
+    "noticed": [
+      34,
+      36,
+      37,
+      49,
+      53,
+      54,
+      56,
+      57,
+      63,
+      64,
+      79,
+      144,
+      146,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

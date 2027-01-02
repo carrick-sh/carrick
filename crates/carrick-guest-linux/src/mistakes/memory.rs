@@ -225,4 +225,6 @@ carrick_wire::mistakes! {
     AnyMountsFilesAreCode => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mmap to run, and programs may run there: false"];
     /// The same with one more step: it maps the file to read, and then asks for the right to run it.
     CodeComesLater => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mprotect to run, and programs may run there: false"];
+    /// `msync` of a range with a hole in it says that all of it is in the file.
+    ASyncPassesOverAHole => ["carrick-guest-linux memory::tests::a_sync_says_whether_there_is_a_hole" says "what `msync` says"];
 }

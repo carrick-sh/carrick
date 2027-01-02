@@ -50,6 +50,7 @@ impl<S: Sys> PipeEnd<S> {
 }
 impl<S: Sys> OpEnd<S> for PipeEnd<S> {
     type Places = Node<Seen, ObjectL, S>;
+    type Asks = ();
     fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight {
         self.sees().look(at).sight(Counts::All)
     }

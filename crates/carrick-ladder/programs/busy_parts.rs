@@ -109,7 +109,7 @@ fn starts(path: &CStr) -> i64 {
 }
 
 // Unmaps so many bytes from there on, says what `munmap` has answered, and waits until it's killed. It has the address, the length, and a place for
-// the number. It stands for itself: it calls nobody, and uses no address of its own.
+// the number. If nobody hears that, it ends. It stands for itself: it calls nobody, and uses no address of its own.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl leaves_its_code",
@@ -123,12 +123,14 @@ core::arch::global_asm!(
     "mov rsi, r12",
     "mov edx, 8",
     "syscall",
+    "cmp eax, 8",
+    "jne 2f",
     "mov eax, 0",
     "mov edi, 41",
     "mov rsi, r12",
     "mov edx, 1",
     "syscall",
-    "mov eax, 231",
+    "2: mov eax, 231",
     "mov edi, 0",
     "syscall",
     ".globl leaves_its_code_end",
@@ -147,12 +149,14 @@ core::arch::global_asm!(
     "mov x2, #8",
     "mov x8, #64",
     "svc #0",
+    "cmp x0, #8",
+    "b.ne 2f",
     "mov x0, #41",
     "mov x1, x19",
     "mov x2, #1",
     "mov x8, #63",
     "svc #0",
-    "mov x0, #0",
+    "2: mov x0, #0",
     "mov x8, #94",
     "svc #0",
     ".globl leaves_its_code_end",

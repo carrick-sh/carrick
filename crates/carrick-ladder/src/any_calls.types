@@ -98,6 +98,7 @@ SocketOption = Choice
 StatFlags = Choice
 StatxFlags = Choice
 StatxMask = Choice
+SyncFlags = Choice
 Text = Path
 TextList = Texts
 Tid = Whom

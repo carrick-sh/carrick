@@ -352,8 +352,9 @@ impl<S: Sys> Place<S> {
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
+        writes: MayWrite,
     ) -> Result<Ref<MemObject<S>>, NodeEnd> {
-        self.node().object(at, me)
+        self.node().object(at, me, writes)
     }
     pub(crate) fn parent_in_tree<W: AtWait<S>>(
         &self,
@@ -688,27 +689,29 @@ impl<S: Sys> Node<S> {
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {
         Node(inner)
     }
-    /// For a mapping that only reads. No program can write to a file yet.
+    /// For a mapping. `writes` says whether its open file is open for that, and then the file has pages of its own already.
     pub(crate) fn object<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
+        writes: MayWrite,
     ) -> Result<Ref<MemObject<S>>, NodeEnd> {
         wait_file(at, me, |tok, asker, until| {
-            self.object_once(tok, asker, until)
+            self.object_once(tok, asker, writes, until)
         })
     }
     /// The same for a program that is being loaded.
     pub(crate) fn object_by(&self, by: &mut impl Loader<S>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        by.file_wait(|at, me, until| self.object_once(at, me, until_for_file(until)))
+        by.file_wait(|at, me, until| self.object_once(at, me, MayWrite::No, until_for_file(until)))
     }
     fn object_once<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
+        writes: MayWrite,
         until: Until,
     ) -> Result<Ref<MemObject<S>>, FileEnd> {
-        let object = self.0.object(at, by, MayWrite::No, until);
+        let object = self.0.object(at, by, writes, until);
         object.map_err(|why| match why {
             ChangeEnd::File(why) => why,
             ChangeEnd::ReadOnly
@@ -722,7 +725,7 @@ impl<S: Sys> Node<S> {
             | ChangeEnd::NotThisKind
             | ChangeEnd::NoRoom
             | ChangeEnd::TooLarge
-            | ChangeEnd::Refused(_) => stop("a mapping that only reads changes nothing"),
+            | ChangeEnd::Refused(_) => stop("whoever has the file open to write could change it, and nobody else maps it to write"),
         })
     }
 

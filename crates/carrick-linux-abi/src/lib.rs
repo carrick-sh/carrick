@@ -108,7 +108,7 @@ pub use lock::{LockAsks, LockKind};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewRights, PageSize, Stretch,
+    MoveFlags, NewRights, PageSize, Stretch, SyncFlags,
 };
 pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
@@ -134,7 +134,8 @@ pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{
     AcceptFlags, AddressLen, AddressOption, AnOption, AnotherFamily, Backlog, EndIpv4, Linger,
     MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WireIpv4, WirePort,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit, WireIpv4,
+    WirePort,
 };
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

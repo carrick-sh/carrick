@@ -670,6 +670,7 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     type A = Cpu;
     const TOLD_AT_ONCE: usize = 1;
     const LOOKS_AT_ONCE: u32 = 1;
+    const LOOKS_ONCE_MORE: bool = true;
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }
