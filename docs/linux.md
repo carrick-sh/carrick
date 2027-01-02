@@ -1017,6 +1017,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
   *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
 
+- **Writing to a program that runs, in a root that can only be read.**
+  Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written *(record: `readonly-running`)*.
+  *Why:* Such a root is the image alone, without a layer of its container. So there is no place for a note that somebody runs the file. Nothing is written either way, and only the error differs.
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.
@@ -1206,9 +1210,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Links in a folder like `/tmp`.**
   Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux.
-
-- **Writing to a program that runs, in a root that can only be read.**
-  Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written.
 
 - **A new file that somebody runs at once.**
   If that happens right after `open` with `O_CREAT` has made it and before `open` is over, its maker hears ETXTBSY, and the file stays there, empty. Nobody has asked Linux what it does then.
