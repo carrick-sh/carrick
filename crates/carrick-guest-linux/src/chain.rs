@@ -13,7 +13,9 @@ use crate::{
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
     node::{Mounts, Node},
-    paths::{self, Found, Last, Location, Path, There, WalkEnd, walk, walk_way},
+    paths::{
+        self, Found, Last, Location, Path, There, WalkEnd, build_way, walk, walk_with_its_step,
+    },
     signal,
 };
 use carrick_arch::Arch;
@@ -50,14 +52,36 @@ pub(crate) struct Ran<S: Sys> {
 /// What a path leads to, if it may be run.
 pub(crate) fn look_up<S: Sys>(
     by: &mut impl Loader<S>,
-    WalkFrom {
-        mounts, at_files, ..
-    }: &WalkFrom<'_, S>,
+    at: &WalkFrom<'_, S>,
     from: Location<S>,
     path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
-    let mut exe = None;
-    let found = walk_way(by, mounts, from, path, Last::Follow, &mut exe)?;
+    let mounts = at.mounts;
+    let root = from.root.clone();
+    let mut step = None;
+    // What the walk found has left the stack by the time that somebody writes its path down: that goes deep (#6012).
+    let (file, runs) = {
+        let found = walk_with_its_step(by, mounts, from, path, Last::Follow, &mut step);
+        runs(by, at, found)?
+    };
+    let exe = step.map(|step| build_way(by, mounts, root, step));
+    let its = ItsProgram {
+        exe: exe.transpose()?,
+        runs,
+    };
+    Ok(Ran { file, its })
+}
+/// The file that a walk has found, if it may run, and who keeps it from being written.
+type Runs<S> = (Node<S>, Option<Ref<Running<S>>>);
+#[inline(never)]
+fn runs<S: Sys>(
+    by: &mut impl Loader<S>,
+    WalkFrom {
+        mounts, at_files, ..
+    }: &WalkFrom<'_, S>,
+    found: Result<Found<S>, WalkEnd>,
+) -> Result<Runs<S>, WalkEnd> {
+    let found = found?;
     // Only a file that may run counts: whoever wants to write to it would hear ETXTBSY of a start that is refused anyway.
     #[cfg(carrick_planted)]
     if wrong!(ARefusedStartCounts)
@@ -67,8 +91,7 @@ pub(crate) fn look_up<S: Sys>(
     }
     let file = may_run(mounts, found)?;
     let runs = file.is_run(by, at_files)?;
-    let its = ItsProgram { exe, runs };
-    Ok(Ran { file, its })
+    Ok((file, runs))
 }
 /// Whatever isn't a file is EACCES, and so is a file in a mount from which no program may run: execve(2).
 #[inline(never)]
@@ -89,6 +112,15 @@ pub(crate) struct WalkFrom<'a, S: Sys> {
     pub(crate) location: &'a Location<S>,
     pub(crate) at_files: &'static AtFiles<S>,
 }
+impl<S: Sys> WalkFrom<'_, S> {
+    fn of_an_interpreter(&self) -> Location<S> {
+        let mut from = self.location.clone();
+        if wrong!(AnInterpreterIsFromTheRoot) {
+            from.folder = from.root.clone()
+        }
+        from
+    }
+}
 
 /// The same for a path that comes from a file, such as a script's first line. An empty one is EACCES, because it leads to the
 /// folder where the caller is.
@@ -99,29 +131,35 @@ fn interpreter_at<S: Sys>(
     from: &WalkFrom<'_, S>,
     path: &[u8],
 ) -> Result<Ran<S>, WalkEnd> {
-    let path = by.with(|at, _| Path::of(at, &[path]))?;
-    let path = path.ok_or(Errno::EACCES)?;
-    let mut loc = from.location.clone();
-    if wrong!(AnInterpreterIsFromTheRoot) {
-        loc.folder = loc.root.clone()
-    }
+    let path = a_path(by, path)?;
     if wrong!(AnyInterpreterWillDo) {
-        return any_interpreter(by, from.mounts, loc, &path);
+        return any_interpreter(by, from, &path);
     }
-    look_up(by, from, loc, &path)
+    look_up(by, from, from.of_an_interpreter(), &path)
+}
+/// Bare: a path without a zero.
+#[inline(never)]
+fn a_path<S: Sys>(by: &mut impl Loader<S>, path: &[u8]) -> Result<Path<S>, WalkEnd> {
+    let path = by.with(|at, _| Path::of(at, &[path]))?;
+    Ok(path.ok_or(Errno::EACCES)?)
 }
 #[inline(never)]
 fn any_interpreter<S: Sys>(
     by: &mut impl Loader<S>,
-    mounts: &Mounts<S>,
-    loc: Location<S>,
+    from: &WalkFrom<'_, S>,
     path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
     Ok(Ran {
-        file: walk(by, mounts, loc, path, Last::Follow)?
-            .there()?
-            .place
-            .into_node(),
+        file: walk(
+            by,
+            from.mounts,
+            from.of_an_interpreter(),
+            path,
+            Last::Follow,
+        )?
+        .there()?
+        .place
+        .into_node(),
         its: ItsProgram::default(),
     })
 }
@@ -398,8 +436,8 @@ where
     let Some(there) = named_by(file)? else {
         return Ok(None);
     };
-    let ran = at_this_place(by, from, node, there)?;
-    let other = Opened::read_node(by, &ran.file)?;
+    let (file, runs) = at_this_place(by, from, node, there)?;
+    let other = Opened::read_node(by, &file)?;
     if other.head().len() < size_of::<FileHeader>() {
         return Err(Errno::EIO.into());
     }
@@ -410,20 +448,40 @@ where
     }
     Ok(Some(Interpreter {
         opened: other,
-        _runs: ran.its.runs,
+        _runs: runs,
     }))
 }
-/// The one whose path stands there in the program's file.
+/// The one whose path stands there in the program's file. Nobody asks later by which path it came, so that isn't written down.
 #[inline(never)]
 fn at_this_place<S: Sys>(
     by: &mut impl Loader<S>,
     from: &WalkFrom<'_, S>,
     node: &Node<S>,
     there: FileRange,
-) -> Result<Ran<S>, NotRun> {
+) -> Result<Runs<S>, NotRun> {
+    let path = path_at(by, node, there)?;
+    if wrong!(AnyInterpreterWillDo) {
+        let any = any_interpreter(by, from, &path)?;
+        return Ok((any.file, None));
+    }
+    let found = walk(
+        by,
+        from.mounts,
+        from.of_an_interpreter(),
+        &path,
+        Last::Follow,
+    );
+    Ok(runs(by, from, found)?)
+}
+#[inline(never)]
+fn path_at<S: Sys>(
+    by: &mut impl Loader<S>,
+    node: &Node<S>,
+    there: FileRange,
+) -> Result<Path<S>, NotRun> {
     let mut path = Array::new();
     piece(by, node, there, &mut path)?;
-    Ok(interpreter_at(by, from, path_of_interpreter(&path)?)?)
+    Ok(a_path(by, path_of_interpreter(&path)?)?)
 }
 /// Nobody has to care, as on Linux.
 fn starts_in_its_code(program: &Program<'_>) -> bool {

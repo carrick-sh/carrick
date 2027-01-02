@@ -157,7 +157,11 @@ pub fn received<T: Record, E>(copy: impl FnOnce(&Racy<'_>) -> Result<(), E>) -> 
 }
 /// The other way: `copy` takes the record from here to somewhere else.
 pub fn sent<T: Record, R>(mut record: T, copy: impl FnOnce(&Racy<'_>) -> R) -> R {
-    copy(&Racy::of(bytes_of_mut(&mut record)))
+    sent_from(&mut record, copy)
+}
+/// The same from where the record is. So a large one needs no second place on a small stack.
+pub fn sent_from<T: Record, R>(record: &mut T, copy: impl FnOnce(&Racy<'_>) -> R) -> R {
+    copy(&Racy::of(bytes_of_mut(record)))
 }
 
 /// Takes typed pieces from the front of some bytes. It can't go back, nor past the end. What doesn't
