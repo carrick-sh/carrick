@@ -28,6 +28,10 @@ impl From<Killed> for Ends {
         Ends::Killed(why)
     }
 }
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the pages have been checked, and `in_portions` wants bytes"
+)]
 fn bring<S: Sys>(cx: &mut Cx<'_, S>, range: VaRange, access: Access) -> Result<(), Ends> {
     let len = must(
         usize::try_from(range.pages.bytes()).ok(),
@@ -41,10 +45,7 @@ fn bring<S: Sys>(cx: &mut Cx<'_, S>, range: VaRange, access: Access) -> Result<(
         let mut rest = part;
         while let Some(page) = rest.first() {
             let done = cx.space.brings(&mut cx.at, &cx.me, page, access);
-            done.map_err(|why| match why {
-                TouchError::Killed(why) => Ends::Killed(why),
-                why => Ends::At(page, why),
-            })?;
+            done.map_err(|why| Ends::At(page, why))?;
             rest = must(rest.split_at(PAGE), "these are whole pages").1
         }
         Ok(())
@@ -60,7 +61,7 @@ pub(super) fn of_a_mapping<S: Sys>(
     access: Access,
 ) -> Result<(), Killed> {
     match bring(cx, range, access) {
-        Err(Ends::Killed(why)) => Err(why),
+        Err(Ends::Killed(why) | Ends::At(_, TouchError::Killed(why))) => Err(why),
         Ok(()) | Err(Ends::At(..)) => Ok(()),
     }
 }

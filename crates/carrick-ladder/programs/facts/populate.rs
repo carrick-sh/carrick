@@ -9,6 +9,15 @@ pub const PROGRAM: Program = Program::manual(
             args: &["advice"],
             ..Case::plain("populate")
         }),
+        Facts {
+            // Nobody may write to a file through a shared mapping yet.
+            due: Due::With(Slice(6)),
+            ..asks(Case {
+                name: "populate-shared",
+                args: &["shared"],
+                ..Case::plain("populate")
+            })
+        },
         asks(Case {
             name: "populate-wiped",
             args: &["wiped"],

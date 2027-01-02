@@ -2,7 +2,8 @@
 #![no_main]
 
 //! `MAP_POPULATE` and `MAP_LOCKED` of mmap(2), and with `populate advice` what madvise(2) has like them: the pages come in the call itself.
-//! mincore(2) says which are there. `populate wiped` is about `MADV_WIPEONFORK`, after the calls that change a mapping.
+//! mincore(2) says which are there. `populate shared` has those of a file that others see, and `populate wiped` is about
+//! `MADV_WIPEONFORK`, after the calls that change a mapping.
 //!
 //! **What the pages don't say:** which kind of touch brings a page. A private page that may be written comes as if somebody had written
 //! there, so it's the program's own at once, also over a file. All others come as if somebody had read them. And it ends at the first
@@ -173,25 +174,10 @@ fn of_a_file() {
     see(b"  for a mapping only to read ", reader, 4);
     see(b"  without POPULATE ", lazy, 4);
 
-    title(b"the same file, shared");
-    let file = new(c"/dev/shm/populate-shared", 4);
-    there(b"  nothing asked ", map(file, 4, READ_WRITE, SHARED), 4);
-    say(b"  its blocks ", blocks(file));
-    there(
-        b"  POPULATE ",
-        map(file, 4, READ_WRITE, SHARED | POPULATE),
-        4,
-    );
-    say(b"  its blocks ", blocks(file));
-
     title(b"two pages more than the file has");
     let file = new(c"/dev/shm/populate-short", 2);
-    there(b"  shared ", map(file, 4, READ_WRITE, SHARED | POPULATE), 2);
-    there(
-        b"  private ",
-        map(file, 4, READ_WRITE, PRIVATE | POPULATE),
-        2,
-    );
+    let at = map(file, 4, READ_WRITE, PRIVATE | POPULATE);
+    there(b"  there is ", at, 2);
 }
 fn by_advice() {
     title(b"each for three pages");
@@ -221,10 +207,10 @@ fn by_advice() {
             say(words, advise(at, 3, advice));
             there(b"    there is ", at, 3)
         }
-        let at = map(new(c"/dev/shm/populate-advice", 2), 4, READ_WRITE, SHARED);
+        let at = map(new(c"/dev/shm/populate-advice", 2), 4, READ_WRITE, PRIVATE);
         say(b"    past the end of a file ", advise(at, 4, advice));
         there(b"    there is ", at, 2);
-        let at = map(new(c"/dev/shm/populate-advice", 2), 2, ONLY_READ, SHARED);
+        let at = map(new(c"/dev/shm/populate-advice", 2), 2, ONLY_READ, PRIVATE);
         say(b"    a file, only to read ", advise(at, 2, advice));
         let file = new(c"/dev/shm/populate-advice", 2);
         let at = map(file, 2, READ_WRITE, PRIVATE);
@@ -241,6 +227,33 @@ fn by_advice() {
     say(b"  WRITE ", advise(at, 2, POPULATE_WRITE));
     say(b"  READ ", advise(at, 2, POPULATE_READ));
     see(b"  there is ", at, 2);
+}
+/// What others see of a file is asked with a mapping that may write to it too.
+fn of_a_shared_file() {
+    title(b"a file of four pages with only the first one, shared");
+    let file = new(c"/dev/shm/populate-shared", 4);
+    there(b"  nothing asked ", map(file, 4, READ_WRITE, SHARED), 4);
+    say(b"  its blocks ", blocks(file));
+    let at = map(file, 4, READ_WRITE, SHARED | POPULATE);
+    there(b"  POPULATE ", at, 4);
+    say(b"  its blocks ", blocks(file));
+    title(b"two pages more than the file has");
+    for (words, advice) in [
+        (&b"  READ "[..], POPULATE_READ),
+        (b"  WRITE ", POPULATE_WRITE),
+    ] {
+        let file = new(c"/dev/shm/populate-shared", 2);
+        let at = map(file, 4, READ_WRITE, SHARED);
+        say(words, advise(at, 4, advice));
+        there(b"    there is ", at, 2);
+        say(b"    its blocks ", blocks(file));
+        protect(at, 4, ONLY_READ);
+        say(b"    only to read ", advise(at, 2, advice))
+    }
+    title(b"what can't be wiped");
+    let at = map(file, 1, READ_WRITE, SHARED);
+    say(b"  the answer ", advise(at, 1, WIPEONFORK));
+    say(b"  KEEPONFORK ", advise(at, 1, KEEPONFORK))
 }
 fn wiped() {
     let letters = |pages: u64| {
@@ -299,9 +312,6 @@ fn wiped() {
         advise(at, 1, WIPEONFORK),
     );
     say(b"  KEEPONFORK ", advise(at, 1, KEEPONFORK));
-    let at = map(file, 1, READ_WRITE, SHARED);
-    say(b"  a file, shared ", advise(at, 1, WIPEONFORK));
-    say(b"  KEEPONFORK ", advise(at, 1, KEEPONFORK));
     title(b"the first of three pages can, and the second is shared");
     let at = letters(3);
     must(call(
@@ -343,6 +353,7 @@ pub fn main(start: Start) {
             of_a_file()
         }
         b"advice" => by_advice(),
+        b"shared" => of_a_shared_file(),
         b"wiped" => wiped(),
         _ => no_such_part(),
     }

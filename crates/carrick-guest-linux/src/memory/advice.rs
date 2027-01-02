@@ -146,9 +146,19 @@ fn before(range: VaRange, part: &Part) -> Option<VaRange> {
 /// Private pages of a file can't be let go for later, not even those that the program has written to *(asked on Linux 6.12)*. And only
 /// where there are zeros below can a child begin with them: madvise(2).
 fn takes(part: &Part, advice: Advice) -> bool {
-    let is_picky = advice == Advice::Free && !wrong!(AnythingMayBeFreed)
-        || advice == Advice::WipeOnFork && !wrong!(AnythingMayBeWiped);
-    !is_picky || part.shows == Shows::Zeros
+    let takes_all = match advice {
+        Advice::Free => wrong!(AnythingMayBeFreed),
+        Advice::WipeOnFork => wrong!(AnythingMayBeWiped),
+        Advice::Hint
+        | Advice::DontNeed
+        | Advice::DontFork
+        | Advice::DoFork
+        | Advice::KeepOnFork
+        | Advice::PopulateRead
+        | Advice::PopulateWrite
+        | Advice::Unwritten => true,
+    };
+    takes_all || part.shows == Shows::Zeros
 }
 /// What a child is to have of one mapping: the four pieces of advice about `fork`. The rights stay as they are, so no page table changes.
 fn says_for_a_child<S: Sys>(
