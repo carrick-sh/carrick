@@ -14,7 +14,8 @@ use carrick_mem::{Pool, Ref};
 use carrick_sync::{Ended, Until};
 pub(crate) use locks::{AllLocks, Locks};
 use locks::{Asked, Lock};
-use std::{boxed::Box, cell::Cell, rc::Rc};
+use loom::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::{boxed::Box, rc::Rc};
 
 #[path = "../../src/file_locks.rs"]
 mod locks;
@@ -30,18 +31,26 @@ carrick_kernel::scenarios! {
     from_alone_to_shared = from_alone_to_shared::<SHIPS>, Some(3);
 }
 
-/// Who may do something with the file just now.
-#[derive(Clone, Copy, Default)]
-struct Inside {
-    alone: u32,
-    shared: u32,
+/// Who does something with the file just now: [`SHARES`] for each that shares it, and [`IS_ALONE`] for each that is alone with it.
+///
+/// **It's loom's, and not a plain cell.** Loom tries two steps in both orders only if both meet at something that it knows. Two who have
+/// different locks meet nowhere else, and that is just what nobody may overlook.
+type Inside = AtomicU32;
+const SHARES: u32 = 1;
+const IS_ALONE: u32 = 1 << 16;
+/// What one of this kind adds to [`Inside`].
+const fn counts(kind: Kind) -> u32 {
+    match kind {
+        Kind::Shared => SHARES,
+        Kind::Alone => IS_ALONE,
+    }
 }
 /// A file, and a thread for each CPU.
 struct File<const SHIPS: bool> {
     from: &'static AllLocks<Loom<SHIPS>>,
     locks: Ref<Locks<Loom<SHIPS>>>,
     world: &'static World<SHIPS>,
-    inside: Rc<Cell<Inside>>,
+    inside: Rc<Inside>,
 }
 impl<const SHIPS: bool> Clone for File<SHIPS> {
     fn clone(&self) -> Self {
@@ -109,13 +118,8 @@ impl<const SHIPS: bool> File<SHIPS> {
     }
     /// From here to [`leaves`](Self::leaves) it does something with the file.
     fn comes_in(&self, kind: Kind) {
-        let mut inside = self.inside.get();
-        match kind {
-            Kind::Shared => inside.shared += 1,
-            Kind::Alone => inside.alone += 1,
-        }
-        self.inside.set(inside);
-        let Inside { alone, shared } = inside;
+        let inside = self.inside.fetch_add(counts(kind), SeqCst) + counts(kind);
+        let (alone, shared) = (inside / IS_ALONE, inside % IS_ALONE);
         let is_right = alone == 0 || (alone, shared) == (1, 0);
         assert!(
             is_right,
@@ -123,12 +127,7 @@ impl<const SHIPS: bool> File<SHIPS> {
         )
     }
     fn leaves(&self, kind: Kind) {
-        let mut inside = self.inside.get();
-        match kind {
-            Kind::Shared => inside.shared -= 1,
-            Kind::Alone => inside.alone -= 1,
-        }
-        self.inside.set(inside)
+        self.inside.fetch_sub(counts(kind), SeqCst);
     }
     fn uses(&self, who: usize, open: &Open<SHIPS>, kind: Kind) {
         self.has(who, open, kind);
