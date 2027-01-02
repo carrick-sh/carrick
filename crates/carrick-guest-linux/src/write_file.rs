@@ -308,9 +308,18 @@ pub(crate) fn truncate<S: Sys>(
         run: false,
     };
     may(Who::Root, &there.attr, wants)?;
-    // First it's kept, so that all the rest is about one file. Then it's written for as long as the cut takes. Linux says that somebody runs it before it
-    // looks at the limit *(asked once, 6.12)*.
-    let kept = kept(cx, me, &there.place)?;
+    is_cut_by_a_writer(cx, me, &there.place, len)
+}
+/// First it's kept, so that all the rest is about one file. Then it's written for as long as the cut takes. Linux says that somebody runs it before it looks
+/// at the limit *(asked once, 6.12)*.
+#[inline(never)]
+fn is_cut_by_a_writer<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &Place<S>,
+    len: Position,
+) -> Result<(), Early> {
+    let kept = kept(cx, me, place)?;
     let notes = &me.process.linux.at_files.notes;
     let writes = kept.is_written(&mut Steps::new(cx, me), notes);
     let writes = match writes.map_err(|why| walk_end(cx, me, why)) {
