@@ -1112,7 +1112,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 | Advice | What we do |
 |---|---|
-| `DONTNEED`, `DONTNEED_LOCKED` | `forget`. There is no `mlock` yet, so nobody refuses |
+| `DONTNEED`, `DONTNEED_LOCKED` | `forget`. What is locked refuses the first (slice 6) |
 | `FREE` | `forget` too, at once: madvise(2) allows it at any time. Anything but private zeros refuses it, also a page of a file that was written to *(asked)*. `Part::shows` says which it is |
 | `DONTFORK`, `DOFORK` | The bit. Every mapping takes them, also shared memory and a file *(asked)* |
 | `KEEPONFORK` | Nothing, and 0. It undoes what nobody can have asked for |
@@ -1173,7 +1173,7 @@ pub fn each_in(&mut self, at: &mut At<'_, ChangeL>, me: &Current<'_, S>, range: 
 
 *Not built:* a row for a `realloc` that grows to 256 MiB, beside Docker on KVM.
 
-*Leaves out:* `msync` (slice 6), `mlock`, huge pages. `mincore` came with 3.11's small calls.
+*Leaves out:* `msync` and `mlock` (slice 6), huge pages. `mincore` came with 3.11's small calls.
 
 *Done when* `remaps`, `remaps limits`, `moves`, `mremapgrow` and `recursionguard` pass for the first part, and `mremap`, `remaps shared` and `rlimitasdata` with 3.4. For the second: `advice`, `advice stays`, `mmapv8align`, `mmaptrimprotect` and `hugepage`, and `advice data` with 3.6.
 

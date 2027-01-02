@@ -194,8 +194,6 @@ impl<C: Cpu> MarkedVa<C> {
     }
 }
 /// A length of which each byte counts, because what it belongs to can begin inside a page.
-///
-/// Bare: a count of bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LengthInBytes(u64);
 impl OnlyHere for LengthInBytes {}

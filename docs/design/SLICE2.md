@@ -598,7 +598,6 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 | `MAP_FIXED_NOREPLACE` right below the stack | Works | EEXIST | The free pages are a mapping |
 | A stack that grows past `RLIMIT_AS` | SIGSEGV | It grows, up to 8 MiB | It's one mapping from the start, and no touch counts all that the process has |
 | A heap that is too long only together with the data in the program's file | `brk` does nothing | It can still shrink | Giving memory back does no harm |
-| More than `RLIMIT_MEMLOCK` in all | EAGAIN | EAGAIN only for a call that wants more by itself | Nobody has less memory for it, and a child doesn't inherit what is locked |
 
 `MAP_HUGETLB` is ENOMEM, as on a Linux where nobody has set large pages aside. With `MAP_NORESERVE` such a Linux gives a mapping, and each touch of it is a SIGBUS. That is an unwritten case. A size that the CPU doesn't have is EINVAL. So is an offset inside a large page, and a length that wraps around once it's in large pages. Linux looks for the pages and at the offset only when it has made room, so what was at a fixed place is gone, although the call fails. The limits for addresses and data come before that: if one of them refuses the mapping, nothing is lost *(record: `orders`)*.
 

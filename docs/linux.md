@@ -297,6 +297,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`mremap`:** All of it.
 
+- **`mlock`, `munlock`:** All of them. `mlock2` and `mlockall` are ENOSYS.
+
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets, and `MADV_WIPEONFORK` and `MADV_KEEPONFORK` whether it finds zeros there. `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE` bring the pages at once *(record: `populate`)*. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_REMOVE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
 
 - **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it. The same goes for a page behind the end of an image's file: here it's there, and on Linux 6.12 whoever could write the file hears that it isn't.
@@ -1078,7 +1080,7 @@ Nobody has chosen these for good. Don't rely on them.
   A program can set one with `prlimit64`, and its stack stays 8 MiB long, also that of a program that it starts. Only how many arguments `execve` takes goes by the limit. On Linux the stack does too.
 
 - **How much a program may lock.**
-  `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not.
+  As on Linux for a program without privileges, which root in Docker is too: `mlock`, `MAP_LOCKED` and a longer `mremap` count all that is locked already *(record: `locks_memory`)*. No page is ever taken away here, locked or not.
 
 - **More pages at once than there is memory.**
   A program asks for a long mapping with `MAP_POPULATE`, and there is no memory for all of it. It gets as many pages as there are, and goes on. Nobody ends for pages that nobody has touched. `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE` answer ENOMEM then. We haven't asked Linux, because that would take a machine's whole memory.
