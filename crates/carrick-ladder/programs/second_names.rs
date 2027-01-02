@@ -139,16 +139,6 @@ fn links_section(base: &CStr, other_file: &CStr, other_free: &CStr) {
     say(b"  cross-mount file ", link(c"f", other_free));
     say(b"  cross-mount dir ", link(c"d", other_free));
 
-    mkdir(c"ro", 0o755);
-    file(c"ro/taken", USER, 0o644);
-    chown(c"ro", USER, USER);
-    chmod(c"ro", 0o555);
-    file(c"ufile", USER, 0o644);
-    as_user(|| {
-        say(b"  taken in ro dir ", link(c"ufile", c"ro/taken"));
-        say(b"  free in ro dir ", link(c"ufile", c"ro/free"));
-    });
-
     say(b"  link of symlink default ", link(c"sym", c"sym_link"));
     say(
         b"    is symlink ",
@@ -219,25 +209,6 @@ fn links_section(base: &CStr, other_file: &CStr, other_free: &CStr) {
     } else {
         say(b"  O_TMPFILE|O_EXCL open ", tmp_excl);
     }
-
-    title(b"protected_hardlinks (as uid 1000):");
-    say(b"  sysctl ", read_protected_hardlinks());
-    mkdir(c"ph", 0o777);
-    must(call(CHDIR, [at(c"ph")]));
-    file(c"own", USER, 0o600);
-    file(c"root_600", 0, 0o600);
-    file(c"root_644", 0, 0o644);
-    file(c"root_666", 0, 0o666);
-    file(c"root_suid", 0, 0o4666);
-    must(symlink(c"root_666", c"root_sym"));
-    as_user(|| {
-        say(b"  own 600 ", link(c"own", c"l_own"));
-        say(b"  root 600 ", link(c"root_600", c"l_600"));
-        say(b"  root 644 ", link(c"root_644", c"l_644"));
-        say(b"  root 666 ", link(c"root_666", c"l_666"));
-        say(b"  root 4666 setuid ", link(c"root_suid", c"l_suid"));
-        say(b"  root symlink ", link(c"root_sym", c"l_sym"));
-    });
     must(call(CHDIR, [at(base)]));
 }
 fn symlinks_section(base: &CStr) {
@@ -271,29 +242,6 @@ fn symlinks_section(base: &CStr) {
     must(symlink(c"nowhere", c"dangling"));
     say(b"  onto dangling symlink ", symlink(c"x", c"dangling"));
     say(b"  slash behind new name ", symlink(c"x", c"new/"));
-
-    mkdir(c"ro", 0o755);
-    file(c"ro/taken", USER, 0o644);
-    chown(c"ro", USER, USER);
-    chmod(c"ro", 0o555);
-    as_user(|| {
-        say(b"  taken in ro dir ", symlink(c"x", c"ro/taken"));
-        say(b"  free in ro dir ", symlink(c"x", c"ro/free"));
-    });
-
-    mkdir(c"sgid", 0o2777);
-    chown(c"sgid", 0, GID2);
-    chmod(c"sgid", 0o2777);
-    as_user(|| {
-        must(symlink(c"hello", c"sgid/sym"));
-    });
-    let st = lstat(c"sgid/sym");
-    say(b"  mode is 0777 ", ((st.mode & 0o7777) == 0o777).into());
-    say(b"  size is 5 ", (st.size == 5).into());
-    say(
-        b"  gid inherited from setgid dir ",
-        (st.group as u64 == GID2).into(),
-    );
 
     title(b"symlink own attributes:");
     file(c"target", 0, 0o644);
@@ -348,8 +296,74 @@ fn symlinks_section(base: &CStr) {
     );
     must(call(CHDIR, [at(base)]));
 }
+fn as_another_user(base: &CStr) {
+    title(b"link in ro dir (as uid 1000):");
+    must(call(CHDIR, [at(base)]));
+    mkdir(c"lu", 0o777);
+    must(call(CHDIR, [at(c"lu")]));
+    mkdir(c"ro", 0o755);
+    file(c"ro/taken", USER, 0o644);
+    chown(c"ro", USER, USER);
+    chmod(c"ro", 0o555);
+    file(c"ufile", USER, 0o644);
+    as_user(|| {
+        say(b"  taken in ro dir ", link(c"ufile", c"ro/taken"));
+        say(b"  free in ro dir ", link(c"ufile", c"ro/free"));
+    });
+
+    title(b"protected_hardlinks (as uid 1000):");
+    say(b"  sysctl ", read_protected_hardlinks());
+    mkdir(c"ph", 0o777);
+    must(call(CHDIR, [at(c"ph")]));
+    file(c"own", USER, 0o600);
+    file(c"root_600", 0, 0o600);
+    file(c"root_644", 0, 0o644);
+    file(c"root_666", 0, 0o666);
+    file(c"root_suid", 0, 0o4666);
+    must(symlink(c"root_666", c"root_sym"));
+    as_user(|| {
+        say(b"  own 600 ", link(c"own", c"l_own"));
+        say(b"  root 600 ", link(c"root_600", c"l_600"));
+        say(b"  root 644 ", link(c"root_644", c"l_644"));
+        say(b"  root 666 ", link(c"root_666", c"l_666"));
+        say(b"  root 4666 setuid ", link(c"root_suid", c"l_suid"));
+        say(b"  root symlink ", link(c"root_sym", c"l_sym"));
+    });
+
+    title(b"symlink (as uid 1000):");
+    must(call(CHDIR, [at(base)]));
+    mkdir(c"su", 0o777);
+    must(call(CHDIR, [at(c"su")]));
+    mkdir(c"ro", 0o755);
+    file(c"ro/taken", USER, 0o644);
+    chown(c"ro", USER, USER);
+    chmod(c"ro", 0o555);
+    as_user(|| {
+        say(b"  taken in ro dir ", symlink(c"x", c"ro/taken"));
+        say(b"  free in ro dir ", symlink(c"x", c"ro/free"));
+    });
+
+    mkdir(c"sgid", 0o2777);
+    chown(c"sgid", 0, GID2);
+    chmod(c"sgid", 0o2777);
+    as_user(|| {
+        must(symlink(c"hello", c"sgid/sym"));
+    });
+    let st = lstat(c"sgid/sym");
+    say(b"  mode is 0777 ", ((st.mode & 0o7777) == 0o777).into());
+    say(b"  size is 5 ", (st.size == 5).into());
+    say(
+        b"  gid inherited from setgid dir ",
+        (st.group as u64 == GID2).into(),
+    );
+    must(call(CHDIR, [at(base)]));
+}
 
 pub fn main(start: Start) {
+    if start.part == b"as-another-user" {
+        as_another_user(c"/a");
+        return;
+    }
     let (base, other_file, other_free) = match start.part {
         b"" => {
             file(c"/a/m/other", 0, 0o644);
