@@ -9,20 +9,32 @@
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Made, Makes, Mark, MayWrite,
-    Name, Named, New, NewKind, Node, ReadEnd, Removes, RowNr, SameNames, Stamps, Takes, TakesNotes,
-    Tree, TreeId, TreeSize, WasRead, What, Which, Whose,
-    memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted},
+    Frozen, Held, Keeps, KeptRoom, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made,
+    Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes,
+    RowNr, SameNames, SaysTimes, SeenCut, Sought, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
+    TreeSize, WasRead, What, Which, Whose, WriteEnd, WriteTo, Written,
+    memory::{
+        FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, keeps_room, reads,
+        writes,
+    },
     names::{Begins, NO_ENTRY, Was},
-    over::{self, Above, Aim, Before, Below, Has, Names, Over, Parts, Place, Removals, Wants},
-    wrong,
+    node::APage,
+    over::{
+        self, Above, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets,
+        Wants,
+    },
+    without_holes, wrong,
 };
+use carrick_arch::Pages;
 use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
-    Array, Bytes, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally, as_dyn,
+    AccessError, Array, Bytes, Maps, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally,
+    TreeRoom, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, StreamL, Top, Until};
-use carrick_wire::must;
+use carrick_sync::{
+    At, Current, Drain, Ended, MayAllocate, NameL, PagesL, PositionL, SizeL, StreamL, Top, Until,
+};
+use carrick_wire::{Racy, check, must};
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
 
 /// The root of the tree below. Only that tree is asked for.
@@ -32,7 +44,19 @@ impl<S: Sys> Under<S> {
         must(self.0.frozen(), "a layer lies over what never changes")
     }
 }
+impl<S: Sys> over::ItsBytes for Ref<MemObject<S>> {
+    fn length_at_a_glance(&self) -> u64 {
+        MemObject::length_at_a_glance(self)
+    }
+    fn mapped(&self) -> Mapped {
+        match self.is_mapped() {
+            Maps::Somebody => Mapped::Yes,
+            Maps::Nobody => Mapped::No,
+        }
+    }
+}
 impl<S: Sys> Below for Under<S> {
+    type Bytes = Ref<MemObject<S>>;
     fn free_numbers(&self) -> Found {
         self.frozen().free_numbers()
     }
@@ -111,13 +135,17 @@ impl<S: Sys> Layers<S> {
             }
             return Err(NoLayer::NotFrozen);
         }
-        let purse = Ref::new(at, &self.purses, Purse::new(new.by))?;
+        // Nobody has set a limit for it, but all files in memory together have one.
+        let room = TreeRoom::new(at, None)?;
+        let purse = Ref::new(at, &self.purses, Purse::new(new.by.clone()))?;
         let (names, root) = self.names(at, new.id, below, purse.clone())?;
         let layer = Layer {
             id: new.id,
             names,
             called: &self.called,
             purse,
+            room,
+            by: new.by,
             secret: new.secret,
         };
         let layer = Ref::new(at, &self.layers, layer)?;
@@ -145,6 +173,10 @@ struct Layer<S: Sys> {
     names: Names<LongName<S>, Under<S>, S>,
     called: &'static Pool<ItsBytes<S>>,
     purse: Ref<Purse<S>>,
+    /// The pages of its files.
+    room: Ref<TreeRoom<S>>,
+    /// Whose memory those are.
+    by: Ref<Tally<S>>,
     secret: Secret,
 }
 impl<S: Sys> Pooled for Layer<S> {
@@ -183,6 +215,12 @@ fn has(of: &Which) -> Has {
         Which::Held(..) => Has::TheFile,
     }
 }
+/// How long a file will be, and who looks at that.
+///
+/// Bare: a file's length in bytes.
+type CutTo<'a, 'b> = (u64, &'a mut LookAtCut<'b>);
+/// How it begins, and the bytes of a file.
+type NewNode<'a, S> = (&'a mut Begins, Option<Ref<MemObject<S>>>);
 /// A name in a folder, and what the tree below says of both.
 struct Asked<'a> {
     folder: FileNr,
@@ -216,6 +254,20 @@ impl<S: Sys> Layer<S> {
     fn is_below(&self, file: FileNr) -> Option<Which> {
         let below = self.below();
         (file < below.free_numbers().file).then(|| below.which(file))
+    }
+    /// The bytes that this layer has for a file that somebody has [open for writing](Tree::for_writing).
+    fn opened_for_writing(
+        &self,
+        at: &mut At<'_, PositionL>,
+        of: &Which,
+    ) -> (FileNr, Ref<MemObject<S>>) {
+        let file = nr::<S>(of);
+        let bytes = self.names.bytes(at, file);
+        let bytes = must(
+            bytes,
+            "somebody writes to a file that nobody has opened for writing",
+        );
+        (file, bytes)
     }
     /// It's the same file, and in another tree.
     fn ours(&self, id: FileId) -> FileId {
@@ -354,6 +406,126 @@ impl<S: Sys> Layer<S> {
         let below = asked.as_ref().map(Asked::place);
         self.names.entry_is_at(at, &Aim::Entry(entry, below))
     }
+    /// Who pays for the pages of its files.
+    fn whose(&self) -> Option<&Ref<Tally<S>>> {
+        Some(&self.by).filter(|_| !wrong!(ALayersBytesCountForNobody))
+    }
+    /// The file has bytes of its own afterwards. If somebody has to copy it, they do to the copy what the cut says.
+    #[inline(never)]
+    fn gets_its_own(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (of, mut cut): (&Which, Option<CutTo<'_, '_>>),
+        times: (Sets, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<Came<Ref<MemObject<S>>>, ChangeEnd> {
+        let (_, keeper) = must(keeper::<S>(of), "whoever changes a file has it open");
+        let file = keeper.file();
+        let below = self.attr_below(at, by, file, until)?;
+        if let Some(below) = &below
+            && below.kind != Kind::File
+        {
+            return Err(FileEnd::OtherKind.into());
+        }
+        let copies = &mut |at: &mut At<'_, NameL>| {
+            let which = must(self.is_below(file), "one of the layer's own has its bytes");
+            let size = must(below.as_ref(), "it's below").size;
+            self.copies(at, by.me, (&which, size), cut.as_mut(), until)
+        };
+        let its = (file, below.as_ref());
+        (self.names).gets_its_own(at, by.me, its, times, until, copies)
+    }
+    /// The file as the tree below has it, in an object that nobody else knows. If that fails, all of it goes, and so does its room. It takes the room page by
+    /// page, as a write does.
+    #[inline(never)]
+    fn copies(
+        &self,
+        at: &mut At<'_, NameL>,
+        me: &Current<'_, S>,
+        (which, size): (&Which, u64),
+        cut: Option<&mut CutTo<'_, '_>>,
+        until: Until,
+    ) -> Result<Ref<MemObject<S>>, ChangeEnd> {
+        let bytes = MemObject::of_bytes(at, self.room.clone(), self.whose())?;
+        let stays = match &cut {
+            Some((to, _)) if !wrong!(ACutCopiesAll) => size.min(*to),
+            Some(_) | None => size,
+        };
+        self.fills(at, me, (&bytes, which, stays), until)?;
+        if let Some((to, look)) = cut {
+            // Whoever looks sees how long the file is, and nobody can have mapped what nobody else knows.
+            let looks =
+                &mut |at: &mut At<'_, PagesL>, seen| look(at, SeenCut { from: size, ..seen });
+            // Its times come with the bytes.
+            cuts(
+                &bytes,
+                at,
+                me,
+                (*to, &NewTimes::default),
+                until,
+                looks,
+                &|_, _| (),
+            )?;
+        }
+        Ok(bytes)
+    }
+    /// Bare: a file's length in bytes.
+    #[inline(never)]
+    fn fills(
+        &self,
+        at: &mut At<'_, NameL>,
+        me: &Current<'_, S>,
+        (bytes, which, size): (&MemObject<S>, &Which, u64),
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        let mut place = 0_u64;
+        let mut ended = Ok(());
+        let gives = &mut |at: &mut At<'_, StreamL>, me: &Current<'_, S>, to: &Racy<'_>| {
+            let mut into = APage { to, done: 0 };
+            let read = self.below().read(at, me, which, place, &mut into, until);
+            place = place.saturating_add(into.done as u64);
+            let end = match read {
+                // The tree below has less than it says.
+                Ok(_) if into.done < to.len() => {
+                    ended = Err(FileEnd::Damaged);
+                    Ok(())
+                }
+                Ok(_) => Ok(()),
+                Err(ReadEnd::Memory(why)) => Err(why),
+                Err(ReadEnd::File(why)) => {
+                    ended = Err(why);
+                    Ok(())
+                }
+            };
+            (into.done, end)
+        };
+        let all = usize::try_from(size).map_err(|_| ChangeEnd::NoRoom)?;
+        let to = (carrick_mem::WriteAt::End, size, all);
+        let written = bytes.turn(at, me, until, |turn, at| {
+            turn.writes(&mut at.lend(), me, to, &mut |_| (), gives)
+        });
+        let written = written.unwrap_or_else(|why| Err(why.into()));
+        ended?;
+        let why = match written {
+            Ok(written) if written.count == all || wrong!(AShortCopyIsACopy) => return Ok(()),
+            // It ends early for a kill, or for want of room.
+            Ok(_) => match me.word().alive() {
+                Err(why) => FileEnd::Ended(Ended::Killed(why)).into(),
+                Ok(()) => ChangeEnd::NoRoom,
+            },
+            Err(carrick_mem::WriteEnd::NoRoom) => ChangeEnd::NoRoom,
+            Err(carrick_mem::WriteEnd::TooLarge) => ChangeEnd::TooLarge,
+            Err(carrick_mem::WriteEnd::Ended(why)) => FileEnd::Ended(why).into(),
+            Err(carrick_mem::WriteEnd::Memory(AccessError::Killed(why))) => {
+                FileEnd::Ended(Ended::Killed(why)).into()
+            }
+            Err(carrick_mem::WriteEnd::Memory(
+                AccessError::NoMemory | AccessError::Fault { .. },
+            )) => FileEnd::NoMemory.into(),
+        };
+        Err(why)
+    }
     /// For a removal at a drain point.
     #[inline(never)]
     fn removal(
@@ -389,7 +561,7 @@ impl<S: Sys> Layer<S> {
         &self,
         at: &mut At<'_, PositionL>,
         asked: &Asked<'_>,
-        (begins, whose): (&mut Begins, Whose),
+        (begins, whose): (NewNode<'_, S>, Whose),
         look: &mut Look<'_>,
     ) -> Result<Made<Which>, ChangeEnd> {
         let new = (self.name(at, asked.name)?, begins, whose);
@@ -587,6 +759,9 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let mut size = self.below().space(at, by, until)?;
         let (made, lost) = self.names.files(at);
         size.files = size.files.saturating_add(made).saturating_sub(lost);
+        let taken = bytes_of(self.room.taken());
+        size.bytes = size.bytes.saturating_add(taken);
+        size.free = free::<S>(at, Pages(usize::MAX));
         Ok(size)
     }
     fn attr(
@@ -599,6 +774,11 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let file = nr::<S>(of);
         let below = self.attr_below(at, by, file, until)?;
         (self.names).attr(at, (file, has(of)), below.as_ref(), by.whose)
+    }
+    /// What the tree below has isn't this one's, and has no holes.
+    fn pages(&self, at: &mut At<'_, PositionL>, of: &Which) -> Option<Pages> {
+        let bytes = self.names.bytes(at, nr::<S>(of))?;
+        Some(bytes.pages(at))
     }
     fn alive(
         &self,
@@ -718,7 +898,9 @@ impl<S: Sys> Tree<S> for Layer<S> {
     }
     /// A new file has nothing yet.
     fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
-        if let Some(which) = self.is_below(nr::<S>(of))
+        let file = nr::<S>(of);
+        if let Some(which) = self.is_below(file)
+            && self.names.bytes(at, file).is_none()
             && !wrong!(ALayerTellsTheHostNothing)
         {
             self.below().wanted_soon(at, &which, from, len)
@@ -728,7 +910,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
     fn was_read(&self, at: &mut At<'_, PositionL>, of: &Which, by: &WasRead<'_>) {
         self.names.was_read(at, nr::<S>(of), by)
     }
-    /// Nothing is in a new file yet.
+    /// It looks once where the bytes are, and goes on with those.
     fn read(
         &self,
         at: &mut At<'_, StreamL>,
@@ -739,16 +921,32 @@ impl<S: Sys> Tree<S> for Layer<S> {
         until: Until,
     ) -> Result<usize, ReadEnd> {
         let file = nr::<S>(of);
-        if let Some(which) = self.is_below(file) {
-            return self.below().read(at, me, &which, from, to, until);
+        if let Some(bytes) = self.names.bytes(at, file) {
+            return reads(&bytes, at, me, (from, to));
         }
-        let attr = (self.names).attr(at, (file, has(of)), None, Whose::First)?;
-        match attr.kind {
-            Kind::File => Ok(0),
-            Kind::Folder | Kind::Link | Kind::Special => Err(FileEnd::OtherKind.into()),
-        }
+        let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
+        self.below().read(at, me, &which, from, to, until)
     }
-    /// The pages are those of the tree below. So all containers over one image share them.
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        until: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        let file = nr::<S>(of);
+        if let Some(bytes) = self.names.bytes(at, file) {
+            if wrong!(ALayerHasNoHoles) {
+                return Ok(without_holes(bytes.len(at), from, sought));
+            }
+            return Ok(bytes.finds(at, by.me, from, sought));
+        }
+        let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
+        (self.below()).finds(at, by, &which, from, sought, until)
+    }
+    /// The file's own, if it has some. Otherwise the pages are those of the tree below, and all containers over one image share them.
     fn object(
         &self,
         at: &mut At<'_, PositionL>,
@@ -757,16 +955,79 @@ impl<S: Sys> Tree<S> for Layer<S> {
         writes: MayWrite,
         until: Until,
     ) -> Result<Ref<MemObject<S>>, ChangeEnd> {
-        let Some(which) = self.is_below(nr::<S>(of)) else {
-            let kind = self.attr(at, by, of, until)?.kind;
-            return Err(match (kind, writes) {
-                (Kind::File, MayWrite::Yes) => ChangeEnd::ReadOnly,
-                (Kind::File | Kind::Folder | Kind::Link | Kind::Special, _) => {
-                    FileEnd::OtherKind.into()
-                }
-            });
-        };
-        self.below().object(at, by, &which, writes, until)
+        let file = nr::<S>(of);
+        if let Some(bytes) = self.names.bytes(at, file)
+            && !wrong!(AMappingTakesTheImagesPages)
+        {
+            return Ok(bytes);
+        }
+        let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
+        let object = self.below().object(at, by, &which, MayWrite::No, until)?;
+        check(
+            writes == MayWrite::No || wrong!(AMappingTakesTheImagesPages),
+            "somebody maps a file to write, and nobody has opened it for writing",
+        );
+        Ok(object)
+    }
+    fn for_writing(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        times: &SaysTimes<'_>,
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        if wrong!(AnOpenForWritingDoesntCopy) {
+            return Ok(());
+        }
+        let sets = (Sets::IfNothingHasChanged, times);
+        self.gets_its_own(at, by, (of, None), sets, until).map(drop)
+    }
+    fn write(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        to: WriteTo<'_>,
+        from: &mut dyn Source<S>,
+        until: Until,
+    ) -> Result<Written, WriteEnd> {
+        let (file, bytes) = self.opened_for_writing(at, of);
+        let stamps = |at: &mut At<'_, StreamL>, times| self.names.stamps(at, file, times);
+        writes(&bytes, at, by.me, (to, from), until, &stamps)
+    }
+    fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        room: (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        let (file, bytes) = self.opened_for_writing(at, of);
+        let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
+        keeps_room(&bytes, at, by.me, room, until, &stamps)
+    }
+    /// The first change of a file may be this. Then only what stays is copied, and the rest happens to the copy.
+    fn cut(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        (to, times): (u64, &SaysTimes<'_>),
+        until: Until,
+        look: &mut LookAtCut<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let cut = Some((to, &mut *look));
+        let sets = (Sets::Always, times);
+        match self.gets_its_own(at, by, (of, cut), sets, until)? {
+            Came::Now => Ok(()),
+            Came::Before(bytes) => {
+                let file = nr::<S>(of);
+                let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
+                cuts(&bytes, at, by.me, (to, times), until, look, &stamps)
+            }
+        }
     }
     fn ask(
         &self,
@@ -813,7 +1074,11 @@ impl<S: Sys> Tree<S> for Layer<S> {
             owner: new.owner,
             stamps: new.stamps,
         };
-        self.makes(at, &asked, (&mut begins, by.whose), look)
+        let bytes = match kind {
+            Kind::File => Some(MemObject::of_bytes(at, self.room.clone(), self.whose())?),
+            Kind::Folder | Kind::Link | Kind::Special => None,
+        };
+        self.makes(at, &asked, ((&mut begins, bytes), by.whose), look)
     }
     fn remove(
         &self,

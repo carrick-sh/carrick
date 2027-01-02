@@ -16,7 +16,9 @@
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
     LookAtMove, Mapped, Mark, MayGetAName, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew,
-    SeenNode, SeenThere, Stamps, Times, TreeId, WallTime, WasRead, Whose, wrong,
+    SeenNode, SeenThere, Stamps, Times, TreeId, WallTime, WasRead, Whose,
+    attributes::{Attributes, Record},
+    wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Bytes, Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
@@ -24,7 +26,7 @@ use carrick_sync::{
     At, AtomU64, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL,
     ObjectL, TreeL, Until,
 };
-use carrick_wire::{must, stop};
+use carrick_wire::{Ticks, must, stop};
 use core::{cmp::Ordering, sync::atomic::Ordering::Relaxed};
 
 /// By which entry a root was opened: none.
@@ -90,6 +92,8 @@ impl<S: Sys> Pooled for Way<S> {
 }
 struct Kept<S: Sys> {
     times: Times,
+    /// The last [touch through a mapping](MemObject::last_touch) that `times` knows of.
+    touched: Ticks,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     links: u32,
     runnable: bool,
@@ -102,6 +106,7 @@ struct Kept<S: Sys> {
     was_in: Option<Opened<S>>,
     /// A folder has it from its first day, because its end can't ask for memory.
     way_up: Option<Ref<WayUp<S>>>,
+    attributes: Option<Ref<Record<S>>>,
     /// It counts for its container until it goes.
     share: Option<Share<S>>,
     /// The place of its last name among the tree's files. Whoever still has the file keeps that place with it *(asked: a tmpfs of Linux 6.12)*. A file
@@ -143,8 +148,19 @@ impl<S: Sys> Kept<S> {
 }
 impl<S: Sys> Pooled for File<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        let (above, way_up) =
-            (self.kept).with(at, |kept, _| (kept.was_in.take(), kept.way_up.take()));
+        let (above, way_up, attributes) = (self.kept).with(at, |kept, _| {
+            (
+                kept.was_in.take(),
+                kept.way_up.take(),
+                kept.attributes.take(),
+            )
+        });
+        // There may be thousands of them.
+        if let Some(attributes) = attributes
+            && !wrong!(AttributesEndAtOnce)
+        {
+            Portions::ends_later(attributes)
+        }
         if let (Some(above), Some(way_up)) = (above, way_up)
             && !wrong!(TheWayUpEndsAtOnce)
         {
@@ -157,12 +173,14 @@ impl<S: Sys> Pooled for File<S> {
 pub struct Files<S: Sys> {
     files: Pool<File<S>>,
     ways_up: Pool<WayUp<S>>,
+    attributes: Attributes<S>,
 }
 impl<S: Sys> Files<S> {
     pub const fn new() -> Self {
         Files {
             files: Pool::new::<S>(),
             ways_up: Pool::new::<S>(),
+            attributes: Attributes::new(),
         }
     }
 }
@@ -183,12 +201,14 @@ impl<S: Sys> File<S> {
     ) -> File<S> {
         let mut kept = Kept {
             times: Times::all(WallTime(0)),
+            touched: Ticks(0),
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
             owners: [OwnerBytes::ZERO; 2],
             notes: Notes::new(),
             was_in: None,
             way_up,
+            attributes: None,
             share: None,
             place: None,
             later: MayGetAName::No,
@@ -216,15 +236,35 @@ impl<S: Sys> File<S> {
             Inside::Way(way) if !wrong!(ANewLinkHasNoSize) => way.way.len() as u64,
             Inside::Bytes(_) | Inside::Way(_) | Inside::Nothing => 0,
         };
-        self.kept.with(at, |kept, _| Attr {
-            id: self.id(tree),
-            kind: self.kind,
-            size,
-            links: kept.links,
-            times: kept.times,
-            runnable: kept.runnable,
-            owner: *kept.owner(whose),
+        self.kept.with(at, |kept, _| {
+            self.hears_of_touches(kept);
+            Attr {
+                id: self.id(tree),
+                kind: self.kind,
+                size,
+                links: kept.links,
+                times: kept.times,
+                runnable: kept.runnable,
+                owner: *kept.owner(whose),
+            }
         })
+    }
+    /// A program that writes through a mapping leaves the time at the file's object, and no more, because its touch has other locks. Whoever looks at
+    /// the record or changes it takes that time over first. So one that is set by hand later stays.
+    fn hears_of_touches(&self, kept: &mut Kept<S>) {
+        let last = match &self.has {
+            Inside::Bytes(data) => data.last_touch(),
+            Inside::Way(_) | Inside::Nothing => return,
+        };
+        if last > kept.touched {
+            kept.touched = last;
+            let then = Some(S::wall_at(last));
+            kept.stamp(NewTimes {
+                written: then,
+                changed: then,
+                ..NewTimes::default()
+            })
+        }
     }
     /// Something in it has changed.
     pub fn stamps<H: Level>(&self, at: &mut At<'_, H>, new: NewTimes) {
@@ -243,6 +283,9 @@ impl<S: Sys> File<S> {
     /// Every change goes this way, so none of them forgets those who read.
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
         let newest = self.kept.with(at, |kept, _| {
+            if !wrong!(ATimeByHandForgetsTheTouch) {
+                self.hears_of_touches(kept)
+            }
             f(kept);
             let newest = as_bits(kept.times.newest_read());
             let is_forgotten = newest == as_bits(None) && wrong!(AChangeForgetsTheReaders);
@@ -255,10 +298,21 @@ impl<S: Sys> File<S> {
             self.newest_read.store(newest, Relaxed)
         }
     }
+    /// Whether a program may have written through a mapping since then. The record may know of that already, so this only says that it must be asked.
+    fn is_touched_since(&self, time: WallTime) -> bool {
+        match &self.has {
+            Inside::Bytes(data) => {
+                let last = data.last_touch();
+                last > Ticks(0) && S::wall_at(last) >= time && !wrong!(AReaderSeesNoTouch)
+            }
+            Inside::Way(_) | Inside::Nothing => false,
+        }
+    }
     /// Somebody has read it. Mostly this is one look at the clock, and one at a number.
     pub fn was_read<H: Level>(&self, at: &mut At<'_, H>, by: &WasRead<'_>) {
         let newest = Some(WallTime(self.newest_read.load(Relaxed).cast_signed()));
-        if !by.moves(newest.filter(|time| *time != NEVER), (by.now)()) {
+        let newest = newest.filter(|time| *time != NEVER && !self.is_touched_since(*time));
+        if !by.moves(newest, (by.now)()) {
             return;
         }
         self.changes(at, |kept| {
@@ -268,6 +322,14 @@ impl<S: Sys> File<S> {
                 kept.stamp(read_at(now))
             }
         })
+    }
+    /// What personalities have written beside its bytes, once there is something.
+    pub fn attributes<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<Record<S>>> {
+        self.kept.with(at, |kept, _| kept.attributes.clone())
+    }
+    /// It had none. Whoever calls has the tree's hold.
+    pub fn gets_attributes(&self, at: &mut At<'_, TreeL>, its: Ref<Record<S>>) {
+        self.changes(at, |kept| kept.attributes = Some(its))
     }
     /// One name less or one more, or for a folder one folder in it.
     fn links<H: Level>(&self, at: &mut At<'_, H>, more: Links, stamp: NewTimes) {
@@ -677,6 +739,12 @@ impl<N: Called, S: Sys> Names<N, S> {
         };
         Ok((names, file))
     }
+    pub fn attributes(&self) -> &'static Attributes<S> {
+        &self.files.attributes
+    }
+    pub fn few(&self) -> Few {
+        self.few
+    }
     /// What a look sees of a file, and of the notes that it may change.
     fn sees<R>(
         &self,
@@ -784,7 +852,10 @@ impl<N: Called, S: Sys> Names<N, S> {
                     *kept.owner(whose) = owner
                 }
             });
-            Ok((Was::Made, all.adds(at, folder, (new_one, name), new.stamps)))
+            Ok((
+                Was::Made,
+                all.adds(at, folder, (new_one, name), new.stamps.folder),
+            ))
         })
     }
     /// Makes a file that is in no folder. This is its only user, and it goes with the last one.
@@ -950,6 +1021,17 @@ impl<N: Called, S: Sys> Names<N, S> {
         whose: Whose,
         look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
+        self.changes(at, (entry, file), whose, look, |_| Ok(()))
+    }
+    /// The same with something else that changes in that hold, once the look has allowed it. If `also` can't, nothing has changed.
+    pub fn changes<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        (entry, file): (EntryNr, &File<S>),
+        whose: Whose,
+        look: &mut LookAtChange<'_>,
+        also: impl FnOnce(&mut At<'_, TreeL>) -> Result<R, ChangeEnd>,
+    ) -> Result<R, ChangeEnd> {
         self.all.with(at, |all, at| {
             // Its entry may have gone by now.
             let has_a_name = all.places.get(&entry).is_some() || wrong!(AnOldEntryIsShown);
@@ -966,13 +1048,17 @@ impl<N: Called, S: Sys> Names<N, S> {
                     },
                 )
             })?;
+            if wrong!(ARefusedChangeSetsTheTime) {
+                file.stamps(at, change.times)
+            }
+            let also = also(at)?;
             file.changes(at, |kept| {
                 kept.runnable = change.runnable.unwrap_or(kept.runnable);
                 let owner = kept.owner(whose);
                 *owner = change.owner.unwrap_or(*owner);
                 kept.stamp(change.times)
             });
-            Ok(())
+            Ok(also)
         })
     }
     /// A name goes. A folder has to be empty.
@@ -1415,13 +1501,13 @@ impl<N: Called, S: Sys> Ends<S> for Names<N, S> {
     }
 }
 impl<N: Called, S: Sys> All<N, S> {
-    /// Something new. Its memory is there, and the name is free.
+    /// Something new. Its memory is there, and the name is free. `stamp` is for its folder.
     fn adds(
         &mut self,
         at: &mut At<'_, TreeL>,
         folder: FileNr,
         (new, its_place): (Needs<N, S>, Option<Share<S>>),
-        stamps: Stamps,
+        stamp: NewTimes,
     ) -> Opened<S> {
         let entry = self.next_entry;
         self.next_entry = EntryNr(entry.0.wrapping_add(1));
@@ -1438,7 +1524,7 @@ impl<N: Called, S: Sys> All<N, S> {
             let its = Folder::new(folder, is.clone());
             self.folders.insert(room, is.file.nr, its);
         }
-        self.gets(at, folder, is.file.kind, stamps.folder);
+        self.gets(at, folder, is.file.kind, stamp);
         // Its mark comes as it goes in.
         let (mark, is_new) = (Mark::FIRST, is.clone());
         let first = Entry {

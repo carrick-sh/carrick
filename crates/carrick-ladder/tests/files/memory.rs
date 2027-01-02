@@ -166,7 +166,7 @@ impl Cx<'_, '_, '_> {
     }
 }
 /// How many pieces of the heap are out.
-fn pieces() -> u64 {
+pub fn pieces() -> u64 {
     let counts = Fake::counts();
     counts[Count::PieceOut as usize] - counts[Count::PieceBack as usize]
 }
@@ -793,6 +793,11 @@ fn a_file_without_a_name_may_get_one() {
             let taken = cx.links(&file, (&root, "dir"));
             let taken = matches!(taken, Err(ChangeEnd::Taken));
             assert!(taken, "a taken name comes first");
+            let by = &Asker::nobody(cx.me);
+            let target = to(&root, b"one", IfThere::Refuse);
+            let refuses = &mut |_: &mut At<'_, TreeL>, _: SeenMove<'_>| Err(Refused);
+            file.link(cx.at, by, target, Until::default(), refuses)
+                .expect_err("the look or the tree says no");
             let end = cx.links(&file, (&root, "one"));
             if later == MayGetAName::No {
                 let refused = matches!(end, Err(ChangeEnd::Missing));
@@ -813,6 +818,28 @@ fn a_file_without_a_name_may_get_one() {
         assert_eq!(changed(cx, &dir), its_folder, "its folder hears nothing");
         cx.settles();
         assert_eq!(by.held(), before, "they go with their last user");
+
+        // Each counts as much as one with a name does, but for that name and its entry. Those take less than 100 bytes.
+        let takes = |cx: &mut Cx<'_, '_, '_>,
+                     makes: &dyn Fn(&mut Cx<'_, '_, '_>, usize) -> Node| {
+            let all: Vec<_> = (0..200).map(|n| makes(cx, n)).collect();
+            let held = by.held().0 - before.0;
+            drop(all);
+            held
+        };
+        let nameless = takes(cx, &|cx, _| {
+            cx.nameless(&root, MayGetAName::Yes).expect("there is room")
+        });
+        cx.settles();
+        let named = takes(cx, &|cx, n| cx.file(&dir, &n.to_string()));
+        assert!(
+            nameless + 200 * 100 / PAGE + 1 >= named,
+            "200 files: {nameless} frames, {named}"
+        );
+        for name in cx.names(&dir) {
+            cx.removes(&dir, Some(&name)).expect("it's there")
+        }
+        cx.settles();
 
         // The folder is only there for the look, so it may have gone.
         cx.removes(&root, Some("dir")).expect("it's empty");
@@ -989,6 +1016,26 @@ impl Gives<Fake> for Zeros {
         Ok(())
     }
 }
+impl Cx<'_, '_, '_> {
+    /// The file grows until all files in memory together have as much as they may.
+    pub fn fills_all(&mut self, large: &Node) {
+        let all = TreeRoom::<Fake>::of_all().0;
+        let by = &Asker::nobody(self.me);
+        loop {
+            let to = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let zeros = &mut Zeros(all * PAGE);
+            match large.write(self.at, by, to, zeros, Until::default()) {
+                Ok(_) => {}
+                Err(WriteEnd::Change(ChangeEnd::NoRoom)) => break,
+                Err(why) => panic!("{why:?}"),
+            }
+        }
+    }
+}
 /// Names and records count among what all files in memory may have together. If that is full, nothing new comes and no name gets longer. What is there
 /// still opens, gets a shorter name, and goes.
 #[test]
@@ -1005,23 +1052,13 @@ fn names_take_room_as_pages_do() {
         let least = empty + MANY * 200 / PAGE;
         assert!(taken() > least, "{MANY} files take room: {}", taken());
         let large = cx.file(&root, "large");
+        let nameless = cx.nameless(&root, MayGetAName::Yes);
+        let nameless = nameless.expect("there is room");
         let by = &Asker::nobody(cx.me);
         // In its own tree only pages count, as a program sees it.
         let size = root.whole_tree(cx.at, by, Until::default());
         assert_eq!(size.expect("it's there").bytes, 0, "names are no bytes");
-        loop {
-            let to = WriteTo {
-                at: WriteAt::End,
-                most: u64::MAX,
-                times: &NewTimes::default,
-            };
-            let zeros = &mut Zeros(all * PAGE);
-            match large.write(cx.at, by, to, zeros, Until::default()) {
-                Ok(_) => {}
-                Err(WriteEnd::Change(ChangeEnd::NoRoom)) => break,
-                Err(why) => panic!("{why:?}"),
-            }
-        }
+        cx.fills_all(&large);
         assert!(taken() <= all && taken() + 2 > all, "it's full");
 
         let more = (0..MANY).map(|n| cx.makes(&root, &format!("new {n}"), NewKind::File));
@@ -1033,6 +1070,10 @@ fn names_take_room_as_pages_do() {
             "{:?}",
             more[made]
         );
+        let end = cx.links(&nameless, (&root, &"n".repeat(250)));
+        let refused = matches!(end, Err(ChangeEnd::NoRoom));
+        assert!(refused, "a first name needs room too: {end:?}");
+        drop(nameless);
         let there = cx.makes(&root, &names[0], NewKind::File);
         assert!(matches!(there, Ok(Made::There(_))), "what is there opens");
         drop(there);
@@ -1540,9 +1581,14 @@ fn without_memory_nothing_changes() {
                     NewKind::Folder
                 };
                 let count = cx.names(&root).len();
-                if let Err(why) = cx.makes(&root, &name, kind) {
-                    assert_eq!(cx.names(&root).len(), count, "half a file");
-                    return Err(file(why));
+                match cx.makes(&root, &name, kind) {
+                    Ok(Made::New(it) | Made::There(it)) => {
+                        cx.has_an_attribute_or_none(&it).map_err(file)?
+                    }
+                    Err(why) => {
+                        assert_eq!(cx.names(&root).len(), count, "half a file");
+                        return Err(file(why));
+                    }
                 }
                 let other = format!("{n} other");
                 let done = cx.renames((&root, &name), (&root, &other), IfThere::Refuse);

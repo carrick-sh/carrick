@@ -9,10 +9,9 @@ use crate::{
     descriptors::{Next, OpenFile, Reads, What},
     files,
     linux::{Early, LinuxThread},
-    load::Steps,
     names,
     node::Place,
-    paths::{There, walk_end},
+    paths::There,
 };
 use carrick_files::MayGetAName;
 use carrick_kernel::Cx;
@@ -62,17 +61,13 @@ fn is_a_name<S: Sys>(cx: &mut Cx<'_, S>, mut name: Text) -> Result<(), Early> {
     }
     Err(Errno::EINVAL.into())
 }
-/// Who has made it may write to it, so nobody runs it meanwhile.
+/// Who has made it may write to it, and all the same it runs meanwhile. So its maker doesn't count as a writer, unlike one of `O_TMPFILE` *(record:
+/// `busy_program`)*. Nobody gets so far yet: that needs `/proc/self/fd` or `execveat`.
 #[inline(never)]
 fn new<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<OpenFile<S>, Early> {
     let place = without_a_name(cx, me)?;
-    let notes = &me.process.linux.at_files.notes;
-    let writes = (place.node()).is_written(&mut Steps::new(cx, me), notes);
-    let writes = writes.map_err(|why| walk_end(cx, me, why))?;
     let reads = Reads::InPlace(Mutex::new(Next::beginning()));
-    let mut file = OpenFile::new(What::File(place, reads), Access::Both);
-    file.writes_to(writes);
-    Ok(file)
+    Ok(OpenFile::new(What::File(place, reads), Access::Both))
 }
 /// Everybody may do everything with it, whatever the program's mask says.
 #[inline(never)]

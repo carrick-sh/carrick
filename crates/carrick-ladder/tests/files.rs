@@ -36,6 +36,8 @@ macro_rules! wrong {
     };
 }
 
+#[path = "files/attributes.rs"]
+mod attributes;
 #[path = "files/bytes.rs"]
 mod bytes;
 #[path = "files/layer.rs"]
@@ -1034,11 +1036,8 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
         }
         let bytes = image.file().metadata().expect("its length").len();
         let files = all.len() as u64;
-        let want = TreeSize {
-            bytes,
-            files,
-            free: 0,
-        };
+        // Nobody can write to an image, and a layer over it has what all files in memory may still have.
+        let may_grow = cx.through != Through::Nothing;
         for path in ["", "folder", "folder/program", "link", "null"] {
             let there = match path {
                 "" => root.clone(),
@@ -1049,9 +1048,14 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
                 &carrick_files::Asker::nobody(cx.me),
                 Until::default(),
             );
+            let TreeSize {
+                bytes: has,
+                files: many,
+                free,
+            } = size.expect("it's whole");
             assert_eq!(
-                size.expect("it's whole"),
-                want,
+                (has, many, free > 0),
+                (bytes, files, may_grow),
                 "how much there is around /{path}"
             );
         }
@@ -1114,8 +1118,9 @@ fn writes(
     op: carrick_files::later::Op,
 ) -> Result<(), FileEnd> {
     use carrick_files::{
-        ChangeEnd, IfThere, Keeps, MayGetAName, New, NewKind, NewNameless, NewTimes, Seen, SeenCut,
-        SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
+        ChangeEnd, Grows, IfThere, Keeps, KeptRoom, MayGetAName, New, NewKind, NewNameless,
+        NewTimes, Seen, SeenCut, SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo,
+        later::Op,
     };
     let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
     let (stamps, times) = (Stamps::default(), NewTimes::default());
@@ -1177,6 +1182,17 @@ fn writes(
             })
         }
         Op::Cut => file.cut(at, by, (0, &|| times), until, look_at_cut),
+        Op::KeepsRoom => {
+            let (from, len, most) = (0, 1, u64::MAX);
+            let end = Grows::No;
+            let room = KeptRoom {
+                from,
+                len,
+                most,
+                end,
+            };
+            file.keeps_room(at, by, (room, &|| times), until)
+        }
         // There is nothing to do.
         Op::Sync => match file.sync(at, by, SyncLevel::Data, until) {
             Ok(()) => Err(ChangeEnd::ReadOnly),
@@ -1192,6 +1208,7 @@ fn writes(
         | Op::LookAt
         | Op::Target
         | Op::Object
+        | Op::Finds
         | Op::WholeTree => panic!("{op:?} only reads"),
     };
     match end {
@@ -1207,7 +1224,7 @@ fn writes(
 fn every_file_op_waits_and_hears_a_kill() {
     use carrick_bare::Meeting;
     use carrick_files::{
-        ChangeEnd, MayWrite,
+        ChangeEnd, MayWrite, Sought,
         later::{self, Op},
     };
     use carrick_ladder::one_each::{OneEach, OwnSeat, Place};
@@ -1217,7 +1234,7 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 21] = [
+    const OPS: [Op; 23] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
@@ -1239,6 +1256,8 @@ fn every_file_op_waits_and_hears_a_kill() {
         Op::Sync,
         Op::Object,
         Op::MakeNameless,
+        Op::Finds,
+        Op::KeepsRoom,
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
@@ -1321,6 +1340,19 @@ fn every_file_op_waits_and_hears_a_kill() {
                         assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }
+                    Op::Finds => {
+                        // All of it is bytes, and the only hole is its end.
+                        for (from, sought, next) in [
+                            (3, Sought::Bytes, Some(3)),
+                            (3, Sought::AHole, Some(11)),
+                            (11, Sought::Bytes, None),
+                            (11, Sought::AHole, None),
+                        ] {
+                            let found = file.finds(at, &asker, from, sought, Until::default())?;
+                            assert_eq!(found, next, "{sought:?} from {from} on");
+                        }
+                        Ok(())
+                    }
                     Op::Object => {
                         let object = file.object(at, &asker, MayWrite::No, Until::default());
                         match object.map(drop) {
@@ -1339,6 +1371,7 @@ fn every_file_op_waits_and_hears_a_kill() {
                     | Op::Write
                     | Op::Cut
                     | Op::MakeNameless
+                    | Op::KeepsRoom
                     | Op::Sync => writes(at, &asker, space, (dir, file), op),
                 }
             };

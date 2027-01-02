@@ -5,11 +5,12 @@ use super::{
     ABOUT, Cx, Node, at as path, folder_of_links, here, in_the_kernel, memory, one_of_each, packed,
     root_of,
 };
+use carrick_arch::{PAGE, Pages};
 use carrick_files::{
-    Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
-    Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless,
-    NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode,
-    Stamps, TakesNotes, Target, TreeId, Whose,
+    Asker, Change, ChangeEnd, FileEnd, FileId, Grows, HasNames, IfThere, Keeps, KeptRoom, Kind,
+    Layers, Limits, Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer,
+    NewNameless, NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen,
+    SeenNode, Sought, Stamps, TakesNotes, Target, TreeId, WallTime, Whose,
 };
 use carrick_kernel::Secret;
 use carrick_ladder::{
@@ -19,6 +20,9 @@ use carrick_ladder::{
 use carrick_mem::{Pool, Pooled, Ref, Tally, as_dyn};
 use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
+
+#[path = "first_open.rs"]
+mod first_open;
 
 static LAYERS: Layers<Fake> = Layers::new();
 /// No image has it, and no other tree here.
@@ -338,14 +342,6 @@ fn all_other_changes_are_still_to_come() {
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
             file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
             file.change(cx.at, by, until, &mut |_, _| Ok(Change::default())),
-            file.cut(
-                cx.at,
-                by,
-                (0, &NewTimes::default),
-                until,
-                &mut |_, _| Ok(()),
-            ),
-            (file.object(cx.at, by, MayWrite::Yes, until)).map(drop),
         ];
         for (which, end) in all.into_iter().enumerate() {
             assert!(
@@ -354,6 +350,57 @@ fn all_other_changes_are_still_to_come() {
             )
         }
         assert_eq!(cx.look_at(&file, 0, 99).expect("a file"), b"some bytes")
+    })
+}
+/// A file has its bytes where the image has them, and a new one has none.
+#[test]
+fn bytes_are_where_the_image_has_them() {
+    in_the_kernel("layer::bytes_are_where_the_image_has_them", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let folder = cx.keeps(&root, Some("a")).expect("it's there");
+        let old = cx.keeps(&folder, Some("file")).expect("it's there");
+        let new = cx.file(&folder, "new");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        // "some bytes"
+        for (file, from, sought, next) in [
+            (&old, 3, Sought::Bytes, Some(3)),
+            (&old, 3, Sought::AHole, Some(10)),
+            (&old, 10, Sought::AHole, None),
+            (&new, 0, Sought::Bytes, None),
+            (&new, 0, Sought::AHole, None),
+        ] {
+            let found = file.finds(cx.at, by, from, sought, until).expect("a file");
+            assert_eq!(found, next, "{sought:?} from {from} on")
+        }
+        let of_a_folder = folder.finds(cx.at, by, 0, Sought::Bytes, until);
+        assert!(matches!(of_a_folder, Err(FileEnd::OtherKind)));
+
+        // Somebody opens it for writing and makes it longer, by room that nobody has written to yet.
+        assert_eq!(old.pages(cx.at), None, "the image's own pages");
+        let times = || NewTimes {
+            written: Some(WallTime(5)),
+            ..NewTimes::default()
+        };
+        (old.for_writing(cx.at, by, &times, until)).expect("there is room");
+        let room = KeptRoom {
+            from: 0,
+            len: 3 * PAGE as u64,
+            most: u64::MAX,
+            end: Grows::Yes,
+        };
+        (old.keeps_room(cx.at, by, (room, &times), until)).expect("there is room");
+        let attr = cx.attr(&old).expect("it's there");
+        assert_eq!(attr.size, 3 * PAGE as u64, "how long it is");
+        assert_eq!(attr.times.written, WallTime(5), "its time");
+        assert_eq!(old.pages(cx.at), Some(Pages(3)), "the pages that it has");
+        for (from, sought, next) in [
+            (0, Sought::Bytes, Some(0)),
+            (0, Sought::AHole, Some(PAGE as u64)),
+            (PAGE as u64, Sought::Bytes, None),
+        ] {
+            let found = old.finds(cx.at, by, from, sought, until).expect("a file");
+            assert_eq!(found, next, "in a layer, {sought:?} from {from} on")
+        }
     })
 }
 /// What lies below has to stay as it is for ever.

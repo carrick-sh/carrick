@@ -85,6 +85,20 @@ carrick_wire::mistakes! {
     ACutIsOneHold => ["carrick-ladder rows::a_long_cut_in_a_block_takes_all" says "pages that a long cut leaves"];
     /// A cut gives the room of its pages back first, and only then are their frames on their way.
     RoomGoesBeforeItsPages => ["carrick-ladder rows::a_cut_gives_room_back_last" says "room while the pages go"];
+    /// There isn't room for all that a program asks for. It hears so, and a part of it is taken.
+    ARefusalKeepsSomeRoom => ["carrick-ladder rows::there_is_room_for_all_or_none" says "what is there after a no"];
+    /// A program asks for more pages than the machine has. Its tree counts all of them but one from then on, and nobody has them.
+    ATreeGetsOnePlaceBack => ["carrick-ladder rows::a_machine_without_room_takes_none_in_a_tree" says "the tree's room after a no"];
+    /// A program writes behind the end of a file that it has mapped, and then `fallocate` makes the file longer. What it wrote is in the file.
+    RoomShowsTheOldRest => ["carrick-ladder rows::a_mapping_ends_with_its_file" says "the old rest in a file with more room"];
+    /// Room that nobody has written to is no hole. So `cp` copies zeros that take no place.
+    KeptRoomIsBytes => ["carrick-ladder rows::a_file_does_what_bytes_do" says "where the next bytes are"];
+    /// Bytes are in, and whoever looks for them finds a hole there, and leaves them out of a copy.
+    WrittenRoomStaysAHole => ["carrick-ladder rows::a_file_does_what_bytes_do" says "where the next hole is"];
+    /// The last page has bytes as far as its middle. The hole begins at its end, where the file has none any more.
+    AHoleMayBeBehindTheEnd => ["carrick-ladder rows::a_file_does_what_bytes_do" says "where the next hole is"];
+    /// A touch brings an entry for the page beside it too, which is only room. The program writes there, and nobody hears of it.
+    ANeighbourMayBeOnlyRoom => ["carrick-ladder rows::a_program_writes_where_only_room_was" says "the room has bytes"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
     ARefusedPageIsNew => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
     /// A page is there, and it may not be used like that. The program hears that nothing is there.
@@ -1188,6 +1202,12 @@ carrick_wire::mistakes! {
         "carrick-ladder objects::whose_a_place_in_a_file_is" says "a file of another image"];
     /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
     LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
+    /// Two CPUs touch a file's pages, and the counter of the second one is a little behind. The file's time goes back.
+    AnOlderTouchComesBack => ["carrick-mem file::tests::the_latest_touch_stays" says "the later one of the two"];
+    /// A program writes into a file through a mapping, and the file keeps its old time.
+    AWriteThroughAMappingHasNoTime => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the first write to a page"];
+    /// A program writes to its own copy of a file's page, and the file gets a new time.
+    ACopyIsAWriteToTheFile => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "only its program sees that"];
     /// Two mappings go on in one file, and keep different things, such as two open files of Linux. They become one, and that keeps only the first.
     WhatTheyKeepIsntCompared => ["carrick-ladder objects::what_two_keep_stays_apart" says "two mappings, and each keeps its own"];
     /// What is left of a mapping after a cut, and a child's copy, don't keep what the whole one kept.

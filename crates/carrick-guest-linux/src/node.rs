@@ -13,12 +13,14 @@ use crate::{
     signal::{self, AtWait},
     write_file::Unwritten,
 };
+use carrick_arch::Pages;
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewNameless, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, WasRead, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, KeptRoom,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
+    MountWord, Name, New, NewNameless, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen,
+    Sought, Stamps, SyncLevel, TakesNotes, Target, TreeSize, WasRead, Writable, WriteAt, WriteEnd,
+    WriteTo, Written,
 };
 use carrick_kernel::{Cx, WaitingIn};
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -101,6 +103,10 @@ impl<S: Sys> Place<S> {
     }
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
+    }
+    /// Whether something there may go by itself, as what is told of a process.
+    pub(crate) fn may_go(&self) -> bool {
+        self.can().nodes == carrick_files::Lasts::MayGo
     }
     /// What its tree can do.
     pub(crate) fn can(&self) -> Can {
@@ -221,6 +227,28 @@ impl<S: Sys> Place<S> {
             kept.change(tok, asker, until, look)
         })
     }
+    /// What a walk gives out may be only a number. This is the file itself, where it was found, and it can't end as long as somebody has it, whatever becomes of its
+    /// names.
+    pub(crate) fn is_kept<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Place<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps(tok, asker, until).map(Place)
+        })
+    }
+    /// For somebody who keeps it and opens it for writing. The file has bytes then that may change. `times` are only for the first time.
+    pub(crate) fn for_writing<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        times: &dyn Fn() -> NewTimes,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.node().for_writing(tok, asker, times, until)
+        })
+    }
     /// The same for whoever changes more than one thing of it.
     pub(crate) fn keeps<W: AtWait<S>>(
         &self,
@@ -319,6 +347,10 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
     ) -> Result<Attr, NodeEnd> {
         self.node().attr(at, me)
+    }
+    /// [`carrick_files::Tree::pages`].
+    pub(crate) fn pages<H: MayWaitForever>(&self, at: &mut At<'_, H>) -> Option<Pages> {
+        self.0.node().pages(at)
     }
     pub(crate) fn whole_tree<W: AtWait<S>>(
         &self,
@@ -907,6 +939,33 @@ impl<S: Sys> Node<S> {
     ) -> Result<(), NodeStays> {
         wait_to_change(at, me, |tok, asker, until| {
             self.0.cut(tok, asker, to, until, look)
+        })
+    }
+    /// [`carrick_files::Node::finds`].
+    ///
+    /// Bare: places in the file.
+    pub(crate) fn finds<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        from: u64,
+        sought: Sought,
+    ) -> Result<Option<u64>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.finds(tok, asker, from, sought, until)
+        })
+    }
+    /// [`carrick_files::Node::keeps_room`].
+    ///
+    /// Bare: what says the file's new times.
+    pub(crate) fn keeps_room<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        room: (KeptRoom, &SaysTimes<'_>),
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps_room(tok, asker, room, until)
         })
     }
     /// [`carrick_files::Node::sync`].

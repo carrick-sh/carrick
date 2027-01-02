@@ -246,7 +246,7 @@ impl SlotWord {
 }
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
-pub(crate) struct PageSlot<S: Sys> {
+pub struct PageSlot<S: Sys> {
     /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
     word: AtomicU64,
     from: PhantomData<fn() -> S>,
@@ -297,6 +297,24 @@ impl<S: Sys> PageSlot<S> {
             *slot.word.get_mut() |= UNUSED
         }
         slot
+    }
+    /// A file's page of zeros that only keeps room: nobody has written there yet. A file's lists have no other page of this kind.
+    pub(crate) fn kept(page: Counted<S>) -> PageSlot<S> {
+        let mut slot = PageSlot::new(PageRef::Everybodys(page));
+        *slot.word.get_mut() |= UNUSED;
+        slot
+    }
+    /// Whether a file has bytes here. Otherwise it's a hole, maybe with room.
+    pub(crate) fn has_bytes(&self) -> bool {
+        let is_kept = self.word().kind() == SlotKind::Unused && !wrong!(KeptRoomIsBytes);
+        self.frame().is_some() && !is_kept
+    }
+    /// Somebody writes to this page of a file, or a program that has it mapped may do so from now on.
+    pub(crate) fn has_bytes_now(&mut self) {
+        if self.may_be_unused() && !wrong!(WrittenRoomStaysAHole) {
+            let word = self.word.get_mut();
+            *word = *word & !UNUSED | EVERYBODYS
+        }
     }
     /// Has nobody looked yet whether it's used?
     pub(crate) fn may_be_unused(&self) -> bool {

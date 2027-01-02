@@ -264,6 +264,9 @@ mod rows {
         the_last_mapping_keeps_its_file: 10;
         a_memory_ends_after_the_cut: 20;
         a_full_tree_says_how_much_is_in: 20;
+        there_is_room_for_all_or_none: 2;
+        a_machine_without_room_takes_none_in_a_tree: 2;
+        a_program_writes_where_only_room_was: 10;
         all_files_leave_some_memory: 1;
         where_a_file_ends: 5;
         bytes_come_before_the_length: 5;

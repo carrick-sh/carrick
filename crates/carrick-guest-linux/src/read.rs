@@ -15,7 +15,7 @@ use crate::{
     signal::{self, AtWait},
     write::{behind, split},
 };
-use carrick_files::Attr;
+use carrick_files::{Attr, Sought};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, Fd, Offset, Position, Whence};
 use carrick_mem::{Sys, Transfer, UserRange};
@@ -481,7 +481,7 @@ arguments! {
 }
 /// lseek(2). Linux's order: the descriptor (EBADF), what it counts from (EINVAL), and then whether there are any places (ESPIPE).
 ///
-/// A file has no holes here, so all of it is data, and the only hole is behind its end. Of a folder nobody knows an end.
+/// In the image no file has a hole but the one at its end. Of a folder nobody knows an end.
 pub(crate) fn lseek<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -509,8 +509,15 @@ pub(crate) fn lseek<S: Sys>(
         What::Socket(_) => Err(Errno::ESPIPE.into()),
         What::File(file, reads) => match reads {
             Reads::InPlace(next) => in_turn(cx, me, next, |next, mut turn| {
-                let end = Position::new(attr(&mut turn, me, &open, file)?.size);
-                Ok(next.moves(whence, by, end)?)
+                let sought = match whence {
+                    Whence::Data => Sought::Bytes,
+                    Whence::Hole => Sought::AHole,
+                    Whence::Start | Whence::Here | Whence::End => {
+                        let end = Position::new(attr(&mut turn, me, &open, file)?.size);
+                        return Ok(next.moves(whence, by, end)?);
+                    }
+                };
+                next.moves_to_what(&mut turn, me, (file, sought), by)
             })?,
             Reads::Text(state) => Ok(in_turn(cx, me, state, |state, _| {
                 state.pos.moves(whence, by, None)
@@ -522,6 +529,23 @@ pub(crate) fn lseek<S: Sys>(
     }
 }
 impl Next {
+    /// To the next bytes from there on, or to the next hole. ENXIO if there are none, and then it stays where it was *(record: `keeps_room`)*.
+    fn moves_to_what<S: Sys, W: AtWait<S>>(
+        &mut self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (file, sought): (&Place<S>, Sought),
+        from: Offset,
+    ) -> Result<Position, Early> {
+        let from = from.as_a_place().ok_or(Errno::ENXIO)?;
+        let found = file.node().finds(at, me, from.get(), sought);
+        let found = found.map_err(|why| why.into_early(Errno::EIO))?;
+        let to = found.and_then(Position::new).ok_or(Errno::ENXIO)?;
+        if !wrong!(WhoeverFindsStaysThere) {
+            self.set(to);
+        }
+        Ok(to)
+    }
     /// `end` is the file's, if anybody knows one.
     fn moves(
         &mut self,
@@ -534,11 +558,8 @@ impl Next {
             Whence::Start => by.as_a_place(),
             Whence::Here => self.at().moved(by),
             Whence::End => end?.moved(by),
-            Whence::Data | Whence::Hole => {
-                let (end, from) = (end?, by.as_a_place());
-                let from = from.filter(|from| *from < end).ok_or(Errno::ENXIO)?;
-                Some(if whence == Whence::Data { from } else { end })
-            }
+            // A folder and a text have neither.
+            Whence::Data | Whence::Hole => return Err(Errno::EINVAL),
         };
         let to = to.ok_or(Errno::EINVAL)?;
         // Whoever goes nowhere from here only asks.

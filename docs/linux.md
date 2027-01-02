@@ -80,7 +80,7 @@ is missing.
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
 | Entries in all `epoll` sets of a container together (`max_user_watches` in epoll(7)) | As many as fit into 4 % of the machine's memory |
-| All files in memory together, with their names and records: behind that it's ENOSPC | 7/8 of the machine's memory |
+| All files in memory together, with their names, records and attributes: behind that it's ENOSPC | 7/8 of the machine's memory |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
@@ -163,7 +163,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
-- **`lseek`:** All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
+- **`lseek`:** All of it. `SEEK_DATA` and `SEEK_HOLE` find the holes of a file in memory, page by page, and room that nobody has written to is one *(record: `keeps_room`)*. A file of an image has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
 
 - **`pread64`:** All of it.
 
@@ -172,6 +172,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fallocate`:** Room in a file in memory, also behind its end with `FALLOC_FL_KEEP_SIZE` *(record: `keeps_room`)*. If the tree hasn't room for all of it, nothing has changed. If the machine or the container then has no memory for the pages, that is ENOSPC too, and the room that is there by then stays until the file is cut or goes. `FALLOC_FL_PUNCH_HOLE` is ENOSYS, and is counted. Every other way is EOPNOTSUPP, as Linux has it for a tree in memory.
 
 - **`memfd_create`:** A file in memory, to read and to write. It's in no folder, and `linkat` gives it no name (EXDEV). What it takes counts as the container's memory. Nobody can seal it, also not with `MFD_ALLOW_SEALING`: `F_ADD_SEALS` and `F_GET_SEALS` are ENOSYS, and are counted (#5825). `MFD_NOEXEC_SEAL` and `MFD_HUGETLB` are ENOSYS, and are counted. Nobody keeps its name, which Linux shows only in `/proc`.
 
@@ -912,6 +914,18 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
   A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
   *Why:* A file has one content.
+
+- **Opening a file of the image for writing with a low `RLIMIT_FSIZE`,** as soon as programs can write files (#5819).
+  It will just open. In Docker the open copies the file, and if that is longer than the limit allows, the program gets SIGXFSZ and the open says EFBIG *(record: `copyup-limited`)*.
+  *Why:* The program writes nothing by that open. On no other file system does an open hear of this limit.
+
+- **A file of the image that a program has open for reading, and that then loses its name,** as soon as programs can write files (#5819).
+  `fstat` will say 0 links, and the file can be opened for writing through `/proc/self/fd/N`. In Docker `fstat` still says 1 link, and that open says EEXIST *(record: `copyup-nameless`)*.
+  *Why:* It's the same as on a tmpfs, and the name has gone.
+
+- **Changing a file of the image when there is no room left,** as soon as programs can write files (#5819).
+  `chmod`, `rename`, `link` and a cut to nothing will copy none of the file's bytes, so they need no room for those. What they say in Docker on a full disk hasn't been asked.
+  *Why:* None of them needs the old bytes.
 
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.

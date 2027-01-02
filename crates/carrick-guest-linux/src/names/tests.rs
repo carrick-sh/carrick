@@ -24,6 +24,7 @@ const O_EXCL: u32 = 0o200;
 const O_NOFOLLOW: u32 = 0o400000;
 const O_TMPFILE: u32 = 0o20200000;
 const RDWR: u32 = 2;
+const F_GETFL: u32 = 3;
 const AT_REMOVEDIR: u32 = 0x200;
 const AT_EMPTY_PATH: u32 = 0x1000;
 const AT_FDCWD: u32 = -100_i32 as u32;
@@ -314,6 +315,12 @@ fn a_file_without_a_name_gets_one() {
             ("in /proc", makes(proc, 0), no(Errno::EOPNOTSUPP)),
             ("in what is no folder", makes(file, 0), missing),
             ("one in a folder", makes(here, 0), 3),
+            // Asked once, on Linux 6.12.
+            (
+                "how it was opened",
+                call(SYS_FCNTL, [3, F_GETFL]),
+                0o20_300_002,
+            ),
             ("it takes bytes", call(SYS_WRITE, [3, DATA, 5]), 5),
             ("and has them", call(SYS_PREAD64, [3, TO, 8, 0]), 5),
             ("no folder has it", call(SYS_ACCESS, [file, 0]), missing),
@@ -346,6 +353,9 @@ fn a_file_without_a_name_gets_one() {
         let (said, _) = runs_in(&mut host, image(), 2, &what);
         let (mode, user, group) = owner_of(&said);
         assert_eq!((mode, user, group), (0o100_744, 0, 0), "its rights");
+        for [seconds, _] in times_of(&said) {
+            assert_ne!(seconds, 0, "it has times of its own")
+        }
         stop(host)
     })
 }

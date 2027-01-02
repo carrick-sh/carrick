@@ -22,7 +22,7 @@ use core::{
 };
 
 /// How many distinct wait kinds one [`Later`] gate can count (`0..KINDS`).
-const KINDS: usize = 22;
+const KINDS: usize = 24;
 const _: () = check(KINDS <= u32::BITS as usize, "each has a bit");
 
 /// Which kind of wait a gate is closed for, or counted under.

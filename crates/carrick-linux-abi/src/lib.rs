@@ -54,6 +54,7 @@ mod pidfd;
 mod prctl;
 mod program;
 mod records;
+mod room;
 mod rseq;
 mod script;
 mod signal;
@@ -127,6 +128,7 @@ pub use program::{
     BadProgram, HEAD, LONGEST_PATH, MOST_SEGMENTS, More, Parsed, Part, Program, path_of_interpreter,
 };
 pub use records::*;
+pub use room::Allocates;
 pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, RseqSignature};
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};

@@ -103,6 +103,18 @@ fn a_full_tree_says_how_much_is_in() {
     passes("a_full_tree_says_how_much_is_in", 500);
 }
 #[test]
+fn there_is_room_for_all_or_none() {
+    passes("there_is_room_for_all_or_none", 50);
+}
+#[test]
+fn a_machine_without_room_takes_none_in_a_tree() {
+    passes("a_machine_without_room_takes_none_in_a_tree", 1);
+}
+#[test]
+fn a_program_writes_where_only_room_was() {
+    passes("a_program_writes_where_only_room_was", 200);
+}
+#[test]
 fn all_files_leave_some_memory() {
     passes("all_files_leave_some_memory", 1);
 }

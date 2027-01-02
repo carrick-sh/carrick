@@ -721,3 +721,61 @@ fn top_level_clippy_toml_change_warns_without_crate_edit() {
         "expected warning for top-level clippy.toml: {said}"
     );
 }
+
+#[test]
+fn guest_linux_src_runs_any_calls_and_native_early_checks() {
+    let (ok, said, calls) = ran(
+        &[("FAKE_DIFF", "M\tcrates/carrick-guest-linux/src/door.rs")],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        calls.contains(
+            "cargo test --locked -p carrick-ladder --test any_calls -- --exact the_source_says_what_each_call_takes a_seed_is_a_list_and_no_call_is_left_out"
+        ),
+        "expected any_calls source check: {calls}"
+    );
+    assert!(
+        calls.contains(
+            "cargo test --locked -p carrick-ladder --test native -- --exact early::the_lists_are_the_page"
+        ) && calls.contains("early::a_slice_whose_calls_are_here_isnt_early"),
+        "expected native early list checks: {calls}"
+    );
+    assert!(
+        !calls.contains("early::the_records_are_what_linux_says")
+            && !calls.contains("early::a_case_ends_as_its_facts_say")
+            && !calls.contains("early::the_early_programs_are_built_from_their_source"),
+        "must not run slow or program-starting native tests: {calls}"
+    );
+}
+
+#[test]
+fn facts_change_runs_native_early_checks_without_any_calls() {
+    let (ok, said, calls) = ran(
+        &[(
+            "FAKE_DIFF",
+            "M\tcrates/carrick-ladder/programs/facts/hello.rs",
+        )],
+        &[],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        !calls.contains("--test any_calls"),
+        "facts-only edit should not run any_calls: {calls}"
+    );
+    assert!(
+        calls.contains("--test native -- --exact")
+            && calls.contains("early::a_slice_whose_calls_are_here_isnt_early"),
+        "facts edit must run native early checks: {calls}"
+    );
+}
+
+#[test]
+fn unrelated_crate_skips_any_calls_and_native_early_checks() {
+    let (ok, said, calls) = ran(&[("FAKE_DIFF", "M\tcrates/carrick-mem/src/lib.rs")], &[]);
+    assert!(ok, "{said}");
+    assert!(
+        !calls.contains("--test any_calls") && !calls.contains("--test native"),
+        "unrelated crate should skip both checks: {calls}"
+    );
+}

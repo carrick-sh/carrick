@@ -1,11 +1,13 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it is a
 //! [`MemObject`] of its own, with its own locks, and the names know nothing of it but its length.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Held,
-    Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
-    Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node, OwnerBytes,
-    ReadEnd, Removes, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
-    TreeSize, WasRead, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Asks, Attr, AttributeName, AttributeNames, AttributeText, Can, ChangeEnd, Custody, Data,
+    Each, EachAttribute, FileEnd, FileId, FileNr, Finds, HasAttributes, Held, Keeps, KeptRoom,
+    Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped,
+    Mark, MayWrite, Move, Name, New, NewAttribute, NewKind, NewNameless, NewTimes, Node,
+    OwnerBytes, ReadEnd, Removes, SaysTimes, SeenCut, Sought, Source, Stamps, Takes, TakesNotes,
+    Tree, TreeId, TreeSize, WasRead, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    attributes::{self, Counts},
     names::{
         Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
@@ -18,9 +20,10 @@ use carrick_mem::{
     TreeRoom, as_dyn,
 };
 use carrick_sync::{
-    At, Current, Drain, Ended, Level, MayAllocate, PagesL, PositionL, SizeL, StreamL, Top, Until,
+    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PagesL, PositionL, SizeL,
+    StreamL, Top, Until,
 };
-use carrick_wire::{Racy, image::LONGEST_TARGET, must, wrong};
+use carrick_wire::{Racy, image::LONGEST_TARGET, must, stop, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
 /// How many names, folders and records one hold or one part goes over. `no_change_of_a_name_is_a_long_hold` counts the steps of that.
@@ -31,6 +34,12 @@ pub(crate) const FEW: Few = Few {
 };
 /// These lie on the stack between the hold and whoever gets them.
 pub(crate) const LISTS: usize = 8;
+
+/// What one file takes of a tree's limit of files. **The attributes of all files together take one for each 1,024 bytes of them,** as on a tmpfs of Linux
+/// *(asked)*. So whoever limits the files of a tree has limited these too.
+///
+/// Bare: a count of bytes.
+const A_FILE: usize = 1024;
 
 /// Which names mean the same. Whoever makes a tree says so, and it holds for everybody who uses that.
 #[derive(Clone, Copy)]
@@ -429,11 +438,8 @@ impl<S: Sys> MemoryTree<S> {
     /// For one more name. Each has a place among the tree's files, and room among all files in memory. What has come before this counts there too: the
     /// name's own bytes, and where a link leads.
     fn place(&self) -> Result<Share<S>, Full> {
-        let most = match self.limits.files {
-            Some(most) if !wrong!(ATreeHasNoLimit) => usize::try_from(most).unwrap_or(usize::MAX),
-            Some(_) | None => usize::MAX,
-        };
-        let share = Purse::one_more(&self.purse, ItsNames::<S>::each_name(), most).ok_or(Full)?;
+        let each = ItsNames::<S>::each_name();
+        let share = Purse::some_more(&self.purse, each, A_FILE, self.most()).ok_or(Full)?;
         self.has_room()?;
         Ok(share)
     }
@@ -443,6 +449,23 @@ impl<S: Sys> MemoryTree<S> {
             return Err(Full);
         }
         Ok(())
+    }
+    /// Its limit of files, as the purse counts it.
+    ///
+    /// Bare: a count of 1,024ths of a file.
+    fn most(&self) -> usize {
+        match self.limits.files {
+            Some(most) if !wrong!(ATreeHasNoLimit) => {
+                usize::try_from(most).map_or(usize::MAX, |most| most.saturating_mul(A_FILE))
+            }
+            Some(_) | None => usize::MAX,
+        }
+    }
+    fn counts(&self) -> Counts<'_, S> {
+        Counts {
+            purse: &self.purse,
+            most: self.most(),
+        }
     }
     fn removes<H: Level>(
         &self,
@@ -480,6 +503,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 }
                 SameNames::Letters(_) | SameNames::Bytes => Finds::TheExactName,
             },
+            attributes: HasAttributes::Yes,
         }
     }
     fn custody(&self) -> Custody {
@@ -500,28 +524,18 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: &Asker<'_, S>,
         _: Until,
     ) -> Result<TreeSize, FileEnd> {
-        let files = self.purse.many().saturating_add(1);
-        let bytes = |Pages(n)| (n as u64).saturating_mul(PAGE as u64);
+        let files = self.purse.many().div_ceil(A_FILE as u64).saturating_add(1);
         let taken = self.room.taken();
         let most = self.room.most();
         // What its own limit leaves, what all files may still have together, and what nobody has yet. The least of them counts.
         let own = most.map_or(usize::MAX, |most| most.0.saturating_sub(taken.0));
-        let files_may = TreeRoom::<S>::of_all().0;
-        let all = files_may.saturating_sub(TreeRoom::<S>::taken_of_all().0);
-        let machine = S::memory().frames.free(&mut at.lend()).0;
-        let mut free = own;
-        if !wrong!(OtherFilesTakeNothing) {
-            free = free.min(all)
-        }
-        if !wrong!(OtherMemoryTakesNothing) {
-            free = free.min(machine)
-        }
+        let free = free::<S>(at, Pages(own));
         Ok(TreeSize {
-            bytes: bytes(taken),
+            bytes: bytes_of(taken),
             files,
             free: match most {
-                Some(Pages(most)) if wrong!(ALimitIsAlwaysFree) => bytes(Pages(most)),
-                Some(_) | None => bytes(Pages(free)),
+                Some(most) if wrong!(ALimitIsAlwaysFree) => bytes_of(most),
+                Some(_) | None => free,
             },
         })
     }
@@ -533,6 +547,12 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: Until,
     ) -> Result<Attr, FileEnd> {
         Ok(file::<S>(of).attr(at, self.names.id, by.whose))
+    }
+    fn pages(&self, at: &mut At<'_, PositionL>, of: &Which) -> Option<Pages> {
+        match &file::<S>(of).has {
+            Inside::Bytes(data) => Some(data.pages(at)),
+            Inside::Way(_) | Inside::Nothing => None,
+        }
     }
     fn alive(
         &self,
@@ -643,12 +663,18 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         to: &mut dyn Takes<S>,
         _: Until,
     ) -> Result<usize, ReadEnd> {
-        let (data, wanted) = (data::<S>(of)?, to.left());
-        let read = data.read(at, me, from, wanted, &mut |at, me, piece| match piece {
-            Piece::Bytes(bytes) => to.takes_racy(at, me, &bytes),
-            Piece::Zeros(zeros) => to.takes(at, me, zeros),
-        });
-        read.map_err(ReadEnd::Memory)
+        reads(data::<S>(of)?, at, me, (from, to))
+    }
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        Ok(data::<S>(of)?.finds(at, by.me, from, sought))
     }
     fn was_read(&self, at: &mut At<'_, PositionL>, of: &Which, by: &WasRead<'_>) {
         file::<S>(of).was_read(at, by)
@@ -814,6 +840,88 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     ) -> Result<(), ChangeEnd> {
         (self.names).change(at, (of.held().0, file(of)), by.whose, look)
     }
+    fn attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        name: AttributeName<'_>,
+        _: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Option<Ref<AttributeText<S>>>, ChangeEnd> {
+        let file = (of.held().0, file(of));
+        self.names.attribute(at, (file, by.whose), name, look)
+    }
+    fn attribute_names(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<AttributeNames, FileEnd> {
+        Ok(file::<S>(of).attribute_names(at, by.whose))
+    }
+    fn attributes(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+        each: &mut EachAttribute<'_>,
+    ) -> Result<ListedEnd<()>, FileEnd> {
+        let mut last = None;
+        loop {
+            let mut some = [const { None }; attributes::LISTS];
+            file::<S>(of).some_attributes(at, by.whose, last.as_ref(), &mut some);
+            for one in some {
+                let Some(one) = one else {
+                    return Ok(ListedEnd::Done);
+                };
+                if let Some(name) = AttributeName::new(&one.bytes)
+                    && let ControlFlow::Break(()) = each(at, name)
+                {
+                    return Ok(ListedEnd::Break(()));
+                }
+                last = Some(one)
+            }
+        }
+    }
+    fn put_attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        new: NewAttribute<'_, S>,
+        _: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let file = ((of.held().0, file(of)), by.whose);
+        let new = (new.name, new.value, new.when);
+        (self.names).puts_attribute(at, file, new, &self.counts(), look)
+    }
+    fn take_attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        name: AttributeName<'_>,
+        _: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let file = (of.held().0, file(of));
+        self.names.takes_attribute(at, (file, by.whose), name, look)
+    }
+    /// Its bytes may change from the first day.
+    fn for_writing(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: &SaysTimes<'_>,
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Ok(())
+    }
     fn write(
         &self,
         at: &mut At<'_, PositionL>,
@@ -824,52 +932,19 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         until: Until,
     ) -> Result<Written, WriteEnd> {
         let data = data::<S>(of).map_err(ChangeEnd::File)?;
-        let place = match to.at {
-            WriteAt::Place(place) => carrick_mem::WriteAt::Place(place),
-            WriteAt::End => carrick_mem::WriteAt::End,
-        };
-        let most = if wrong!(AWriteForgetsItsEnd) {
-            u64::MAX
-        } else {
-            to.most
-        };
-        // Also if nothing gets in, for lack of room or of a program's memory: Linux sets them first.
-        let (late, never) = (wrong!(TheTimesComeAtTheEnd), wrong!(AWriteLeavesTheTimes));
-        let early = wrong!(TheTimeIsFromBeforeTheTurn).then(to.times);
-        let stamps = |at: &mut At<'_, StreamL>| {
-            file::<S>(of).stamps(at, early.unwrap_or_else(to.times));
-        };
-        let begins = &mut |at: &mut At<'_, StreamL>| {
-            if !late && !never {
-                stamps(at)
-            }
-        };
-        let mut written = None;
-        let turn = data.turn(at, by.me, until, |turn, at| {
-            from.in_its_turn(at, by.me, &mut |at, from| {
-                let to_write = (place, most, from.left());
-                let gives =
-                    &mut |at: &mut At<'_, StreamL>, me: &Current<'_, S>, bytes: &Racy<'_>| {
-                        let before = from.left();
-                        let end = from.gives(at, me, bytes);
-                        if late && from.left() == 0 {
-                            stamps(at)
-                        }
-                        (before.saturating_sub(from.left()), end)
-                    };
-                written = Some(turn.writes(at, by.me, to_write, begins, gives))
-            })
-        });
-        let ended = |why: Ended| ChangeEnd::File(FileEnd::Ended(why));
-        turn.map_err(ended)?.map_err(ended)?;
-        let written = must(written, "whoever gives the bytes calls this once");
-        let carrick_mem::Written { end, count } = written.map_err(|why| match why {
-            carrick_mem::WriteEnd::NoRoom => ChangeEnd::NoRoom.into(),
-            carrick_mem::WriteEnd::TooLarge => ChangeEnd::TooLarge.into(),
-            carrick_mem::WriteEnd::Ended(why) => ended(why).into(),
-            carrick_mem::WriteEnd::Memory(why) => WriteEnd::Memory(why),
-        })?;
-        Ok(Written { end, count })
+        let stamps = |at: &mut At<'_, StreamL>, times| file::<S>(of).stamps(at, times);
+        writes(data, at, by.me, (to, from), until, &stamps)
+    }
+    fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        (room, times): (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        let stamps = |at: &mut At<'_, SizeL>, times| file::<S>(of).stamps(at, times);
+        keeps_room(data::<S>(of)?, at, by.me, (room, times), until, &stamps)
     }
     fn cut(
         &self,
@@ -880,22 +955,148 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         until: Until,
         look: &mut LookAtCut<'_>,
     ) -> Result<(), ChangeEnd> {
-        let looks = |at: &mut At<'_, PagesL>, carrick_mem::Cut { from, to, mapped }| {
-            let mapped = match mapped {
-                Maps::Somebody if !wrong!(ACutSeesNoMapping) => Mapped::Yes,
-                Maps::Somebody | Maps::Nobody => Mapped::No,
-            };
-            look(at, SeenCut { from, to, mapped })
-        };
-        let early = wrong!(TheTimeIsFromBeforeTheTurn).then(times);
-        let stamps = |at: &mut At<'_, SizeL>| file::<S>(of).stamps(at, early.unwrap_or_else(times));
-        let cut = data::<S>(of)?.cut(at, by.me, to, until, looks, stamps);
-        cut.map_err(|why| match why {
-            CutEnd::Refused(why) => why.into(),
-            CutEnd::TooLarge => ChangeEnd::TooLarge,
-            CutEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)),
-        })
+        let stamps = |at: &mut At<'_, SizeL>, times| file::<S>(of).stamps(at, times);
+        cuts(data::<S>(of)?, at, by.me, (to, times), until, look, &stamps)
     }
+}
+/// Gives some of a file's own bytes to whoever reads.
+///
+/// Bare: a place in the file, and a count of bytes.
+pub(crate) fn reads<S: Sys>(
+    data: &MemObject<S>,
+    at: &mut At<'_, StreamL>,
+    me: &Current<'_, S>,
+    (from, to): (u64, &mut dyn Takes<S>),
+) -> Result<usize, ReadEnd> {
+    let wanted = to.left();
+    let read = data.read(at, me, from, wanted, &mut |at, me, piece| match piece {
+        Piece::Bytes(bytes) => to.takes_racy(at, me, &bytes),
+        Piece::Zeros(zeros) => to.takes(at, me, zeros),
+    });
+    read.map_err(ReadEnd::Memory)
+}
+/// Sets a file's times. It has its turn then.
+type Stamp<'a, L> = dyn Fn(&mut At<'_, L>, NewTimes) + 'a;
+/// [`Tree::write`] for a file's own bytes.
+pub(crate) fn writes<S: Sys>(
+    data: &MemObject<S>,
+    at: &mut At<'_, PositionL>,
+    me: &Current<'_, S>,
+    (to, from): (WriteTo<'_>, &mut dyn Source<S>),
+    until: Until,
+    stamp: &Stamp<'_, StreamL>,
+) -> Result<Written, WriteEnd> {
+    let place = match to.at {
+        WriteAt::Place(place) => carrick_mem::WriteAt::Place(place),
+        WriteAt::End => carrick_mem::WriteAt::End,
+    };
+    let most = if wrong!(AWriteForgetsItsEnd) {
+        u64::MAX
+    } else {
+        to.most
+    };
+    // Also if nothing gets in, for lack of room or of a program's memory: Linux sets them first.
+    let (late, never) = (wrong!(TheTimesComeAtTheEnd), wrong!(AWriteLeavesTheTimes));
+    let early = wrong!(TheTimeIsFromBeforeTheTurn).then(to.times);
+    let stamps = |at: &mut At<'_, StreamL>| {
+        stamp(at, early.unwrap_or_else(to.times));
+    };
+    let begins = &mut |at: &mut At<'_, StreamL>| {
+        if !late && !never {
+            stamps(at)
+        }
+    };
+    let mut written = None;
+    let turn = data.turn(at, me, until, |turn, at| {
+        from.in_its_turn(at, me, &mut |at, from| {
+            let to_write = (place, most, from.left());
+            let gives = &mut |at: &mut At<'_, StreamL>, me: &Current<'_, S>, bytes: &Racy<'_>| {
+                let before = from.left();
+                let end = from.gives(at, me, bytes);
+                if late && from.left() == 0 {
+                    stamps(at)
+                }
+                (before.saturating_sub(from.left()), end)
+            };
+            written = Some(turn.writes(at, me, to_write, begins, gives))
+        })
+    });
+    let ended = |why: Ended| ChangeEnd::File(FileEnd::Ended(why));
+    turn.map_err(ended)?.map_err(ended)?;
+    let written = must(written, "whoever gives the bytes calls this once");
+    let carrick_mem::Written { end, count } = written.map_err(not_written)?;
+    Ok(Written { end, count })
+}
+fn not_written(why: carrick_mem::WriteEnd) -> WriteEnd {
+    match why {
+        carrick_mem::WriteEnd::NoRoom => ChangeEnd::NoRoom.into(),
+        carrick_mem::WriteEnd::TooLarge => ChangeEnd::TooLarge.into(),
+        carrick_mem::WriteEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)).into(),
+        carrick_mem::WriteEnd::Memory(why) => WriteEnd::Memory(why),
+    }
+}
+/// [`Tree::keeps_room`] for them.
+pub(crate) fn keeps_room<S: Sys>(
+    data: &MemObject<S>,
+    at: &mut At<'_, PositionL>,
+    me: &Current<'_, S>,
+    (room, times): (KeptRoom, &SaysTimes<'_>),
+    until: Until,
+    stamp: &Stamp<'_, SizeL>,
+) -> Result<(), ChangeEnd> {
+    let done = data.keeps_room(at, me, room, until, |at| stamp(at, times()));
+    done.map_err(|why| match not_written(why) {
+        WriteEnd::Change(why) => why,
+        WriteEnd::Memory(_) => stop("nobody gives it bytes"),
+    })
+}
+/// [`Tree::cut`] for them.
+///
+/// Bare: a file's length in bytes.
+pub(crate) fn cuts<S: Sys, H: MayWaitForever>(
+    data: &MemObject<S>,
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    (to, times): (u64, &SaysTimes<'_>),
+    until: Until,
+    look: &mut LookAtCut<'_>,
+    stamp: &Stamp<'_, SizeL>,
+) -> Result<(), ChangeEnd> {
+    let looks = |at: &mut At<'_, PagesL>, carrick_mem::Cut { from, to, mapped }| {
+        let mapped = match mapped {
+            Maps::Somebody if !wrong!(ACutSeesNoMapping) => Mapped::Yes,
+            Maps::Somebody | Maps::Nobody => Mapped::No,
+        };
+        look(at, SeenCut { from, to, mapped })
+    };
+    let early = wrong!(TheTimeIsFromBeforeTheTurn).then(times);
+    let stamps = |at: &mut At<'_, SizeL>| stamp(at, early.unwrap_or_else(times));
+    let cut = data.cut(at, me, to, until, looks, stamps);
+    cut.map_err(|why| match why {
+        CutEnd::Refused(why) => why.into(),
+        CutEnd::TooLarge => ChangeEnd::TooLarge,
+        CutEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)),
+    })
+}
+/// So many bytes are free for whoever may still take `own`. The files of other trees and the programs have taken some.
+///
+/// Bare: a count of bytes.
+pub(crate) fn free<S: Sys>(at: &mut At<'_, PositionL>, Pages(own): Pages) -> u64 {
+    let files_may = TreeRoom::<S>::of_all().0;
+    let all = files_may.saturating_sub(TreeRoom::<S>::taken_of_all().0);
+    let machine = S::memory().frames.free(&mut at.lend()).0;
+    let mut free = own;
+    if !wrong!(OtherFilesTakeNothing) {
+        free = free.min(all)
+    }
+    if !wrong!(OtherMemoryTakesNothing) {
+        free = free.min(machine)
+    }
+    bytes_of(Pages(free))
+}
+/// Bare: a count of bytes.
+pub(crate) fn bytes_of(Pages(n): Pages) -> u64 {
+    (n as u64).saturating_mul(PAGE as u64)
 }
 impl<S: Sys> One<S> {
     #[inline(never)]

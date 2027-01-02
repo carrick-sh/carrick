@@ -35,9 +35,11 @@ pub enum Op {
     Object = 19,
     MakeNameless = 20,
     LastMark = 21,
+    Finds = 22,
+    KeepsRoom = 23,
 }
 /// The gate has room for all of them.
-const _: WaitKind = WaitKind::new(Op::LastMark as u8);
+const _: WaitKind = WaitKind::new(Op::KeepsRoom as u8);
 impl Op {
     fn kind(self) -> WaitKind {
         WaitKind::new(self as u8)
