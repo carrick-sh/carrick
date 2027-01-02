@@ -1,6 +1,6 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, Held, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
+    Counted, Held, ImageBytes, Kept, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     TakeError, Tally, Vacant,
     file::Data,
     frames::{Need, Nr},
@@ -310,6 +310,11 @@ pub struct Source<S: Sys> {
     /// `write`, and one of an image never has it, whatever this says. A private one has all, because whoever writes gets a
     /// copy.
     pub most: Rights,
+    /// What a personality keeps for as long as somebody has these pages mapped. On Linux it's the open file that they were mapped from. Nobody
+    /// here looks into it, but two mappings that keep different ones never become one.
+    ///
+    /// Each part of a mapping has a count of its own, and so has each copy in a child. It goes once no CPU uses the mapping any more.
+    pub keeps: Option<Ref<Kept>>,
 }
 impl<S: Sys> Clone for Source<S> {
     fn clone(&self) -> Source<S> {
@@ -327,6 +332,7 @@ impl<S: Sys> Source<S> {
             object: self.object.clone(),
             first: self.first.behind(skipped),
             most: self.most,
+            keeps: self.keeps.clone().filter(|_| !wrong!(APartKeepsNothing)),
         }
     }
     /// Whether the page behind so many of these is in memory.
@@ -365,10 +371,18 @@ impl<S: Sys> Source<S> {
             within: if wrong!(APageIsOnePlace) { 0 } else { at.bytes },
         }
     }
+    fn keeps_the_same(&self, next: &Source<S>) -> bool {
+        match (&self.keeps, &next.keeps) {
+            (Some(one), Some(other)) => one.is_the_same(other),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first
             && self.object.name() == next.object.name()
-            && (self.most == next.most || wrong!(LimitsArentCompared));
+            && (self.most == next.most || wrong!(LimitsArentCompared))
+            && (self.keeps_the_same(next) || wrong!(WhatTheyKeepIsntCompared));
         is_next || wrong!(StrangersAreJoined)
     }
 }

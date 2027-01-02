@@ -166,6 +166,27 @@ impl<S: Sys> Place<S> {
             kept.link(tok, asker, to, until, look)
         })
     }
+    /// What has this name in this folder gets another one, there or in another folder of the same tree.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn rename<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        old: Name<'_>,
+        (folder, name, there, stamps): (&Place<S>, Name<'_>, IfThere, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there,
+                stamps,
+            };
+            (self.0.node()).rename(tok, asker, Some(old), to, until, look)
+        })
+    }
     /// Changes what is known of this file, whatever names it has by now.
     ///
     /// Bare: `look` is the caller's own code, and nothing in it is a number.
