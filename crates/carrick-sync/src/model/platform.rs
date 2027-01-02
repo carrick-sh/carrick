@@ -171,6 +171,8 @@ impl Seat {
         }
     }
 }
+/// In the story of an order: a thread has let go of its CPU, and waits until somebody lets it go on.
+pub const SLEEPS: &str = "sleeps";
 /// A number that several CPUs see.
 struct Number(AtomicU32);
 impl carrick_wire::Shared for Number {
@@ -279,6 +281,7 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         // SAFETY: loom checks it.
         seat.saved.with_mut(|s| unsafe { *s = Some(current()) });
         if wait() {
+            carrick_model::note(SLEEPS);
             if let Some(desk) = DESK.get() {
                 (desk.sleeps)()
             }

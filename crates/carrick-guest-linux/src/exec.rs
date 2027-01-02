@@ -34,7 +34,7 @@
 //! Others are ENOEXEC here and run on Linux. [`Program`](carrick_linux_abi::Program)'s file lists them.
 use crate::{
     LinuxRegs, Start, Strings, Text, TextList,
-    about::OfTheMemory,
+    about::{ItsProgram, OfTheMemory},
     args::{Texts, not_copied},
     arguments,
     chain::{Chain, Given, NotRun, Ran, WalkFrom, look_up},
@@ -75,13 +75,13 @@ where
         space,
         start,
         name,
-        exe,
+        its,
     } = new_program_for(cx, me, args)?;
     let before = me.about().its_memory(&mut cx.at, |its| *its);
     if !memory::has_only_old_code(&space, cx, before.new_code())? {
         return Err(Errno::EACCES.into());
     }
-    let memory = new_memory(cx, me, &space, exe)?;
+    let memory = new_memory(cx, me, &space, its)?;
     let sole = cx.narrow().map_err(|_| {
         if wrong!(AKilledExecKeepsItsNewSpace) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
@@ -148,20 +148,18 @@ fn new_memory<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     space: &Space<S>,
-    exe: Option<crate::about::ExePath<S>>,
+    mut its: ItsProgram<S>,
 ) -> Result<Ref<OfTheMemory<S>>, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let exe = if wrong!(ExecKeepsOldExe) {
-        me.about().exe(&mut cx.at)
-    } else {
-        exe
-    };
+    if wrong!(ExecKeepsOldExe) {
+        its.exe = me.about().exe(&mut cx.at)
+    }
     let way_back = signal::maps(space, &mut Steps::new(cx, me)).map_err(not_started)?;
     let way_back = way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
     let member = &me.process.family.member;
-    let memory = member.new_memory(&mut cx.at, way_back, exe);
+    let memory = member.new_memory(&mut cx.at, way_back, its);
     if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
         return Err(not_copied(cx, AccessError::NoMemory).into());
     }
@@ -172,7 +170,7 @@ struct New<S: Sys> {
     space: Ref<Space<S>>,
     start: Start,
     name: ThreadName,
-    exe: Option<crate::about::ExePath<S>>,
+    its: ItsProgram<S>,
 }
 /// Up to the new program in its own space. The old one doesn't change.
 fn new_program_for<S: Sys>(
@@ -222,7 +220,12 @@ fn file_at<S: Sys>(
     path: &Path<S>,
 ) -> Result<Ran<S>, Early> {
     let mounts = me.process.paths.mounts(&mut by.cx.at);
-    let file = look_up(by, &mounts, from.clone(), path);
+    let start_from = WalkFrom {
+        mounts: &mounts,
+        location: from,
+        at_files: &me.process.linux.at_files,
+    };
+    let file = look_up(by, &start_from, from.clone(), path);
     file.map_err(|why| walk_end(by.cx, me, why))
 }
 /// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
@@ -247,6 +250,7 @@ where
     let start_from = WalkFrom {
         mounts: &mounts,
         location: from,
+        at_files: &me.process.linux.at_files,
     };
     // It's large, and each `?` would have another copy of it on the kernel's stack.
     let chain = match Chain::of(by, &start_from, file, path, &mut given) {
@@ -258,12 +262,12 @@ where
     }
     let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
     let name = chain.name;
-    let exe = chain.exe;
+    let its = chain.loaded.its;
     Ok(New {
         space,
         start,
         name,
-        exe,
+        its,
     })
 }
 /// The chain in a new space. `told` counts all strings of the new program, and `own` those of its caller.

@@ -6,7 +6,7 @@ use crate::{
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
-use carrick_sync::{At, Current, PositionL, SizeL, Top, Until};
+use carrick_sync::{At, Current, PositionL, StreamL, Top, Until};
 use carrick_wire::{
     Cursor, Record,
     image::{
@@ -378,7 +378,7 @@ impl<S: Sys> Tree<S> for Image {
     /// Straight from where they are in the image.
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
