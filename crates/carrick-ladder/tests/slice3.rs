@@ -86,7 +86,8 @@ fn alone_in_a_machine(
         output.stdout.bytes = talk.join().expect("it listens").expect("a pipe");
     }
     let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
-    Ok((output, counts.expect("every CPU halts")))
+    let counts = counts.map_err(|why| format!("every CPU halts: {why:?}"))?;
+    Ok((output, counts))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {
@@ -128,8 +129,10 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let arch = TargetArch::host().expect("one of our two CPUs");
-        let mut wrong = Vec::new();
+        let until = Instant::now() + LIMIT.time().saturating_sub(HANGS);
         let ours = which(arch);
+        let mut prepared = Vec::new();
+        let mut work = Vec::new();
         for early in SLICES.iter() {
             let is_ours = |case: &&Case| ours.iter().any(|one| one.name == case.name);
             let its: Vec<_> = early.run(arch).filter(is_ours).collect();
@@ -138,24 +141,29 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
             }
             let image = ForCarrick::new(early, arch).expect("its image");
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+            let idx = prepared.len();
+            prepared.push((image, now));
             for case in its {
-                let linux = early_record_of(case, arch, &now).expect("its record");
-                let mut facts = cases();
-                let its = facts.find(|its| its.case.name == case.name);
-                // Whatever isn't written yet is missing on one CPU as on two.
-                let cpus = if RUN_ALREADY.contains(&case.name) {
-                    its.expect("its facts").cpus.counts()
-                } else {
-                    &[2]
-                };
-                for cpus in cpus {
-                    if let Err(why) = looks_at(*cpus, &image, case, &linux, clock) {
-                        wrong.push(format!("{}: {why}", case.name))
-                    }
-                }
+                work.push((case.name, (idx, case)));
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"))
+        named::run_cases(work, until, |_, (idx, case)| {
+            let (image, now) = &prepared[idx];
+            let linux = early_record_of(case, arch, now).expect("its record");
+            let mut facts = cases();
+            let its = facts.find(|its| its.case.name == case.name);
+            // Whatever isn't written yet is missing on one CPU as on two.
+            let cpus = if RUN_ALREADY.contains(&case.name) {
+                its.expect("its facts").cpus.counts()
+            } else {
+                &[2]
+            };
+            for &cpus in cpus {
+                looks_at(cpus, image, case, &linux, clock)
+                    .map_err(|why| named::with_cpus(cpus, why))?;
+            }
+            Ok(())
+        });
     })
 }
 
