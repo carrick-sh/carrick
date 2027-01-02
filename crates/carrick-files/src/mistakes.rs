@@ -202,6 +202,8 @@ carrick_wire::mistakes! {
     ATurnIsLookedAtToo => ["carrick-ladder memory::a_look_comes_once" says "how often a personality is asked"];
     /// The look says whose a new file is, and it stays what it was to be before. So in a folder that gives its group nothing has it.
     ALookDecidesForNobody => ["carrick-ladder memory::a_look_knows_what_is_made" says "whose the look made it"];
+    /// A file has two names, and a look at one of them shows the other one.
+    ALookShowsAnotherNameOfTheFile => ["carrick-ladder memory::a_look_shows_the_name_of_its_entry" says "the name of this entry"];
     /// Somebody makes a file, and the look hears the number of the entry that came before this one.
     ALookHearsTheEntryBefore => ["carrick-ladder memory::a_look_knows_what_is_made" says "what the look heard"];
     /// Something is removed at a drain point, and the look sees the other personality's bytes.
@@ -273,6 +275,8 @@ carrick_wire::mistakes! {
     AnOpenFileComesBackAsANumber => ["carrick-ladder layer::each_file_has_its_own_note" says "who asked once more keeps it too"];
     /// A personality decides by the folder who may take a name away, and a look shows none.
     ALookSeesNoFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
+    /// Somebody looks at a file that is as the image has it, and isn't told what it's called.
+    ALookSeesNoNameOfTheImage => ["carrick-ladder layer::a_look_shows_the_name_of_its_entry" says "the name of this entry"];
     /// The same, and it is the folder of another tree.
     ALookSeesTheImagesFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
     /// Somebody opens a name that isn't there, and hears that nobody can write.

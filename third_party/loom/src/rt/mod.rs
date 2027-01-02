@@ -243,6 +243,29 @@ pub fn yield_now() {
     }
 }
 
+/// Others may go on here, and nobody has to.
+///
+/// That is for a thread that lets go of its CPU in the middle of its work, and doesn't wait for anybody. With
+/// [`yield_now`] it could go on only after a step of another one.
+///
+/// Without a limit on forced switches this does nothing: the others can go on before each step
+/// anyway. With one, a switch here doesn't count. If nobody else can go on, the same holds for the first step
+/// before which somebody can, as after a [`yield_now`].
+pub fn give_way() {
+    let switch = execution(|execution| {
+        if !execution.path.is_limited() {
+            return false;
+        }
+        execution.threads.active_mut().operation = None;
+        execution.threads.active_mut().gives_way = true;
+        execution.schedule()
+    });
+
+    if switch {
+        Scheduler::switch();
+    }
+}
+
 pub(crate) fn execution<F, R>(f: F) -> R
 where
     F: FnOnce(&mut Execution) -> R,

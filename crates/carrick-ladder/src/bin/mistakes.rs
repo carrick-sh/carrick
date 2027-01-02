@@ -18,12 +18,12 @@ fn main() -> ExitCode {
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
         LONGER, Machines, OwnFiles, PrebuiltMode, PrebuiltScope, Ran, Report, SLOW, Schedule,
-        Signer, Told, Took, UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check,
-        check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
-        git_head, left_to_nobody, limit_of, listed, load_manifests, long_no_more,
-        missing_from_compiled, parts_missing, read_own_files, required_prebuilt_extras,
-        resolve_prebuilt_mode, run_built, save_manifest, share, slow_no_more, test_uses_vm,
-        undisturbed_no_more, watch, who_is_close,
+        Signer, Told, Took, UNDISTURBED, WAITS, build_jobs, build_ladder_kernels, build_tests,
+        by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
+        every_mistake, forgotten, git_head, left_to_nobody, limit_of, listed, load_manifests,
+        long_no_more, missing_from_compiled, needed_ladder_kernels, parts_missing, read_own_files,
+        required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest, share,
+        slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
@@ -350,7 +350,7 @@ fn main() -> ExitCode {
         "aarch64-unknown-none-softfloat"
     };
 
-    let (binaries, prep_took) = if let PrebuiltMode::Read(ref manifest_paths) = prebuilt_mode {
+    let (binaries, mut prep_took) = if let PrebuiltMode::Read(ref manifest_paths) = prebuilt_mode {
         let verify_started = Instant::now();
         let commit = match git_head(&root) {
             Ok(commit) => commit,
@@ -467,6 +467,37 @@ fn main() -> ExitCode {
             + new_test_names.len();
         eprintln!("mistakes.sh check: all {checked} witness test(s) exist in the compiled list.");
         return ExitCode::SUCCESS;
+    }
+
+    if !matches!(prebuilt_mode, PrebuiltMode::Read(_)) {
+        let chosen_tests = all
+            .iter()
+            .filter(|m| m.only_on.is_none_or(|only| only == cpu))
+            .flat_map(|m| m.tests)
+            .filter(|w| w.only_on.is_none_or(|only| only == cpu))
+            .map(|w| w.test)
+            .chain(alone.iter().copied())
+            .chain(new_ones.iter().map(|new| new.test));
+        let kernels = needed_ladder_kernels(&binaries, chosen_tests);
+        if !kernels.is_empty() {
+            let kernel_limit = LIMIT.time() * 2;
+            let took =
+                match build_ladder_kernels(&root, &cargo, host_target, &kernels, kernel_limit) {
+                    Ok(took) => took,
+                    Err(why) => {
+                        eprintln!("{why}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            let names: Vec<&str> = kernels.into_iter().collect();
+            println!(
+                "built {} kernel(s) ({}) for {host_target} in {:.2}s",
+                names.len(),
+                names.join(", "),
+                took.as_secs_f64(),
+            );
+            prep_took += took;
+        }
     }
 
     let workers = thread::available_parallelism().map_or(1, usize::from);

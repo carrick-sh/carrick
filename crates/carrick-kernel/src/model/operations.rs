@@ -46,11 +46,15 @@ crate::scenarios! {
     two_reads_and_bytes_for_one = two_reads_and_bytes_for_one::<SHIPS>, Some(2);
     a_second_one_beside_the_first_try = a_second_one_beside_the_first_try::<SHIPS>, Some(1);
     the_last_handle_beside_the_try = the_last_handle_beside_the_try::<SHIPS>, Some(2);
+    the_last_handle_beside_the_try_once = the_last_handle_beside_the_try::<SHIPS>, Some(1);
+    a_call_behind_the_last_handle = a_call_behind_the_last_handle::<SHIPS>, Some(2);
+    a_call_behind_the_last_handle_once = a_call_behind_the_last_handle::<SHIPS>, Some(1);
     two_wait_as_the_last_handle_goes = two_wait_as_the_last_handle_goes::<SHIPS>, Some(1);
     one_side_in_two_programs = one_side_in_two_programs::<SHIPS>, Some(1);
     the_program_ends_beside_the_copy = the_program_ends_beside_the_copy::<SHIPS>, Some(2);
     the_program_ends_as_a_page_is_awaited = the_program_ends_as_a_page_is_awaited::<SHIPS>, Some(2);
     the_place_goes_first = the_place_goes_first::<SHIPS>, Some(2);
+    the_place_goes_first_once = the_place_goes_first::<SHIPS>, Some(1);
     two_first_ones_at_once = two_first_ones_at_once::<SHIPS>, Some(1);
     a_blocked_writer_and_a_second_pipe = a_blocked_writer_and_a_second_pipe::<SHIPS>, Some(1);
     a_long_write_and_another_one = a_long_write_and_another_one::<SHIPS>, Some(1);
@@ -416,47 +420,122 @@ fn the_last_handle_goes<const SHIPS: bool>(side: &Ref<Side<S<SHIPS>>>) {
     Side::the_last_handle_goes(side.clone(), &mut top().lend());
     finishes::<S<SHIPS>>(&mut top().lend())
 }
+/// What the hidden thread finds as it begins.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComesTo {
+    AFullPipe,
+    /// It has less to do beside the others, so there are fewer orders.
+    Room,
+}
+/// A write waits at a full pipe, and then there is room. This is its stage, with the hidden thread about to try it.
+struct ALastWrite<const SHIPS: bool> {
+    stage: Stage<SHIPS>,
+    first: Program<SHIPS>,
+    reader: Arc<Reader<S<SHIPS>>>,
+    writer: Arc<Writer<S<SHIPS>>>,
+    side: Ref<Side<S<SHIPS>>>,
+    its: Its<SHIPS>,
+    place: Ref<Place<S<SHIPS>>>,
+    page: Arc<Gate<Page, ObjectL, S<SHIPS>>>,
+}
+impl<const SHIPS: bool> ALastWrite<SHIPS> {
+    /// The write needs a page of its program, which isn't there yet.
+    fn new(thread: ComesTo) -> Self {
+        let stage = Stage::<SHIPS>::new();
+        let first = stage.program(0);
+        let (reader, writer) = stage.pipe();
+        first.writes(&writer, PAGE);
+        let (side, its, place) = (
+            stage.writes(&writer),
+            stage.operations(&first),
+            stage.place(),
+        );
+        let page = Arc::new(Gate::new(Page { is_there: false }));
+        let op = stage
+            .op(&its, 1, bytes(0, 1), &place)
+            .needs((By::TheThread, page.clone()));
+        first.begins(&its, &side, op).expect(GOES_ON);
+        if thread == ComesTo::AFullPipe {
+            stage.has_a_thread(1, &its, &first)
+        }
+        assert_eq!(first.looks(&reader).bytes, PAGE, "there is room");
+        drains::<SHIPS>();
+        if thread == ComesTo::Room {
+            stage.has_a_thread(1, &its, &first)
+        }
+        ALastWrite {
+            stage,
+            first,
+            reader,
+            writer,
+            side,
+            its,
+            place,
+            page,
+        }
+    }
+    fn its_page_comes(&self) {
+        self.page.with(&mut top(), |page, _| page.is_there = true);
+        drains::<SHIPS>()
+    }
+    /// It ends once. How many of its bytes are in the pipe.
+    fn hears(&self) -> usize {
+        match self.first.hears(&self.place, 1)[..] {
+            [one] if one == done(1, 1) => 1,
+            [one] if one == ended(1, 0, Why::TheLastHandleHasGone) => 0,
+            ref ends => panic!("how it ended: {ends:?}"),
+        }
+    }
+    /// The hidden thread has nothing left to do, and goes. The row of that side has gone before it: a thread that ends takes all rows along, so nobody
+    /// could tell afterwards.
+    fn thread_goes(&self) {
+        assert!(
+            !self.its.has_a_row(&mut top()),
+            "a row stays, and its side has gone"
+        );
+        self.stage.world.word[1].kill(&mut top());
+        join_all::<SHIPS>()
+    }
+    fn over(self) {
+        let rest = (self.first, self.side, self.place);
+        let rest = (rest, self.reader, self.writer, self.page);
+        self.stage.over(1, self.its, rest)
+    }
+}
 /// A write waits at a full pipe. There is room, its try waits for a page of its program, and the last handle on the writing side goes. The write ends
-/// once, and whoever reads hears of the end behind the last byte. Nobody comes to that side any more.
+/// once, and whoever reads hears of the end behind the last byte.
+///
+/// What the program does behind that is [a scenario of its own](a_call_behind_the_last_handle), or there would be more orders than a test has time for.
+///
+/// The planted mistakes ask it `once`, with one forced switch: their job builds the kernel unoptimised, and all orders with two take it minutes.
 fn the_last_handle_beside_the_try<const SHIPS: bool>() {
-    let stage = Stage::<SHIPS>::new();
-    let first = stage.program(0);
-    let (reader, writer) = stage.pipe();
-    first.writes(&writer, PAGE);
-    let (side, its, place) = (
-        stage.writes(&writer),
-        stage.operations(&first),
-        stage.place(),
-    );
-    let page = Arc::new(Gate::new(Page { is_there: false }));
-    let op = stage
-        .op(&its, 1, bytes(0, 1), &place)
-        .needs((By::TheThread, page.clone()));
-    first.begins(&its, &side, op).expect(GOES_ON);
-    stage.has_a_thread(1, &its, &first);
-    assert_eq!(first.looks(&reader).bytes, PAGE, "there is room");
-    drains::<SHIPS>();
-    the_last_handle_goes(&side);
-    let has_ended = matches!(first.looks(&reader).end, End::NobodyWrites);
-    page.with(&mut top(), |page, _| page.is_there = true);
-    drains::<SHIPS>();
-    let all = reads_to_the_end(&first, &reader);
-    let its_bytes = match first.hears(&place, 1)[..] {
-        [one] if one == done(1, 1) => 1,
-        [one] if one == ended(1, 0, Why::TheLastHandleHasGone) => 0,
-        ref ends => panic!("how it ended: {ends:?}"),
-    };
-    let late = first.looks(&reader).bytes;
+    let it = ALastWrite::<SHIPS>::new(ComesTo::AFullPipe);
+    the_last_handle_goes(&it.side);
+    let has_ended = matches!(it.first.looks(&it.reader).end, End::NobodyWrites);
+    it.its_page_comes();
+    let all = reads_to_the_end(&it.first, &it.reader);
+    let its_bytes = it.hears();
+    it.thread_goes();
+    let late = it.first.looks(&it.reader).bytes;
     let is_late = late > 0 || has_ended && its_bytes > 0;
     assert!(!is_late, "bytes come after the end");
     assert_eq!(all, its_bytes, "what the reader has");
-    let refused = first.begins(&its, &side, stage.op(&its, 2, bytes(0, 1), &place));
+    it.over()
+}
+/// The last handle goes beside the try, and the program has heard of its last write. Nobody comes to that side any more, also while the hidden thread is
+/// still busy with it.
+fn a_call_behind_the_last_handle<const SHIPS: bool>() {
+    let it = ALastWrite::<SHIPS>::new(ComesTo::Room);
+    the_last_handle_goes(&it.side);
+    it.its_page_comes();
+    let its_bytes = it.hears();
+    let op = it.stage.op(&it.its, 2, bytes(0, 1), &it.place);
+    let refused = it.first.begins(&it.its, &it.side, op);
     assert!(refused.is_err(), "the last handle has gone");
-    assert!(
-        !its.has_a_row(&mut top()),
-        "a row stays, and its side has gone"
-    );
-    stage.over(1, its, (first, side, place, reader, writer, page))
+    it.thread_goes();
+    let all = reads_to_the_end(&it.first, &it.reader);
+    assert_eq!(all, its_bytes, "what the reader has");
+    it.over()
 }
 /// Two reads wait, and the last handle goes. Both are over at once, in whatever order they are told. The program has nothing left of that side.
 fn two_wait_as_the_last_handle_goes<const SHIPS: bool>() {
@@ -598,6 +677,9 @@ fn a_long_write_and_another_one<const SHIPS: bool>() {
 }
 /// The hidden thread has a long write that is half in, and a read at a second pipe. There is room for the first and a byte for the second. But another
 /// program may take the room, and then sleeps in that pipe's line. Nobody serves that one, and the read at the second pipe ends all the same.
+///
+/// The room goes and the line comes between one look of the hidden thread and its try. So these two can't be scenarios of their own. What can be apart is
+/// the way out: the other program is over before the hidden thread goes, or there would be more orders than a test has time for.
 fn a_blocked_writer_and_a_second_pipe<const SHIPS: bool>() {
     let stage = Stage::<SHIPS>::new();
     let [first, second] = [0, 2].map(|n| stage.program(n));
@@ -613,7 +695,9 @@ fn a_blocked_writer_and_a_second_pipe<const SHIPS: bool>() {
     let to = full.1.clone();
     beside_as::<SHIPS>(stage.world, 2, move || {
         let end = second.writes(&to, PAGE + 1);
-        assert!(matches!(end, End::Ended(_)), "{end:?}")
+        assert!(matches!(end, End::Ended(_)), "{end:?}");
+        drop((to, second));
+        reach::<SHIPS>(1)
     });
     stage.has_a_thread(1, &its, &first);
     let mut ends = vec![];
@@ -621,6 +705,7 @@ fn a_blocked_writer_and_a_second_pipe<const SHIPS: bool>() {
         ends = first.hears(&place, ends.len() + 1)
     }
     stage.world.word[2].kill(&mut top());
+    wait_for::<SHIPS>(1);
     stage.over(1, its, (first, sides, place, full, another))
 }
 /// Another program's thread sleeps for bytes of the same pipe, and one byte comes. One of the two has it, and the other one has the next.
