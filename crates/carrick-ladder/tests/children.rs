@@ -71,10 +71,6 @@ fn try_stop(machine: Machine) -> Result<Counts, String> {
     Ok(counts)
 }
 /// What holds for every machine's whole life, with any number of CPUs, and whoever is faster.
-#[track_caller]
-fn tells_nobody_twice(counts: &Counts) {
-    try_tells_nobody_twice(counts).unwrap_or_else(|why| panic!("{why}"))
-}
 fn try_tells_nobody_twice(counts: &Counts) -> Result<(), String> {
     let count = |what: Count| counts.kernel[what as usize];
     // A CPU is woken for a thread that has just joined the queue. Whichever CPU takes that one out has switched to it, and a
