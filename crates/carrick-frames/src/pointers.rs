@@ -18,9 +18,10 @@ use std::{
 /// Behind how it goes, its size and its alignment.
 pub const FIRST_FUNCTION: usize = 3;
 const ALIGNMENT: u64 = 16;
-/// Where an object with a count has that, and then its pool: `carrick_mem::ref_::Inner`.
+/// An object with a count has its pool in the word behind that: `carrick_mem::ref_::Inner`. The count is 16 bytes behind the object's beginning, but the
+/// compiler may have another address at hand, and then it's further.
 const COUNT: u64 = 16;
-const POOL: u64 = 24;
+const WORD: u64 = 8;
 
 /// One type's functions behind a `dyn`.
 pub struct Table {
@@ -124,14 +125,17 @@ struct Registers<'a> {
     all: [Value; 32],
     /// What it keeps on its stack, by the distance.
     kept: BTreeMap<u64, Value>,
-    numbers: usize,
+    /// The next value's number. It goes by the instruction that makes the value, so it's the same one in each round.
+    next: usize,
     /// Those whose alignment somebody has read.
     counted: BTreeSet<usize>,
-    /// Those whose count has gone up or down, and the pools of these.
-    let_go: BTreeSet<usize>,
+    /// Those whose count has gone up or down, and how far behind them that is. And the pools of these.
+    let_go: BTreeSet<(usize, u64)>,
     pools: BTreeSet<usize>,
 }
 const SP: usize = 31;
+/// So many values may one instruction make.
+const AT_ONCE: usize = 2;
 impl Registers<'_> {
     fn get(&self, register: usize) -> Value {
         self.all.get(register).copied().unwrap_or_default()
@@ -144,8 +148,8 @@ impl Registers<'_> {
         }
     }
     fn new_one(&mut self, is: Is) -> Value {
-        self.numbers += 1;
-        let number = self.numbers;
+        let number = self.next;
+        self.next += 1;
         Value { number, is }
     }
     fn set(&mut self, register: usize, is: Is) {
@@ -175,7 +179,8 @@ impl Registers<'_> {
             self.counted.insert(from.number);
         }
         let value = self.new_one(Is::Read(from.number, far));
-        if far == POOL && self.let_go.contains(&from.number) {
+        let count = far.checked_sub(WORD);
+        if count.is_some_and(|count| self.let_go.contains(&(from.number, count))) {
             self.pools.insert(value.number);
         }
         value
@@ -200,29 +205,94 @@ fn signed(number: u32, len: u32) -> i64 {
     i64::from((number << up).cast_signed() >> up)
 }
 
-/// It goes through the code once, from its first instruction to its last, and a jump changes nothing. So it may take a register for what
-/// another way through the function has put there. No other value takes the place of an address, so that gives a call too many at most.
+/// Where a jump leads, if this instruction is one. Arm DDI 0487, C4.1.65: with a condition, on a register, on one bit of it, and always.
+///
+/// Bare: an instruction, and how many of them it goes on.
+fn jumps(word: u32) -> Option<i64> {
+    match (bits(word, 24, 8), bits(word, 25, 6), bits(word, 26, 6)) {
+        (0x54, ..) | (_, 0b01_1010, _) => Some(signed(bits(word, 5, 19), 19)),
+        (_, 0b01_1011, _) => Some(signed(bits(word, 5, 14), 14)),
+        (_, _, 0b00_0101) => Some(signed(bits(word, 0, 26), 26)),
+        _ => None,
+    }
+}
+/// Whether nobody comes from this instruction to the one behind it: `b`, `br` and `ret`.
+fn leads_away(word: u32) -> bool {
+    bits(word, 26, 6) == 0b00_0101
+        || word & 0xffdf_fc1f == 0xd61f_0000 && bits(word, 21, 1) == 0
+        || word & 0xffff_fc1f == 0xd65f_0000
+}
+
+/// What a jump takes along: the registers, and what is kept on the stack.
+type Along = ([Value; 32], BTreeMap<u64, Value>);
+
+/// It goes through the code from its first instruction to its last, twice. Behind one that always leads away, the registers have what they had at the first
+/// jump that leads there. That may be one from further down, as in a loop, and only the second round knows of those.
+///
+/// Where several ways meet, it takes one of them. So it may still take a register for what another way through the function has put there. Mostly that gives a
+/// call too many. But a wrong register may also pass for a [pool](Whose::APool) or a [struct](Whose::AStruct), which lead to less than a loan. Then it's one too
+/// few.
 pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
+    // What its caller has put there: each something of its own.
+    let begin = array::from_fn(|number| Value {
+        number,
+        is: Is::Anything,
+    });
     let mut registers = Registers {
         file,
-        // What its caller has put there: each something of its own.
-        all: array::from_fn(|number| Value {
-            number,
-            is: Is::Anything,
-        }),
+        all: begin,
         kept: BTreeMap::new(),
-        numbers: 32,
+        next: 0,
         counted: BTreeSet::new(),
         let_go: BTreeSet::new(),
         pools: BTreeSet::new(),
     };
+    let mut from_below = BTreeMap::new();
+    goes_through(at, code, &mut registers, &mut from_below);
+    if wrong!(NobodyJumpsBack) {
+        from_below.clear()
+    }
+    (registers.all, registers.kept) = (begin, BTreeMap::new());
+    goes_through(at, code, &mut registers, &mut from_below)
+}
+/// One round. It adds the jumps that lead back to `from_below`, for the next one.
+fn goes_through(
+    at: u64,
+    code: &[u8],
+    registers: &mut Registers<'_>,
+    from_below: &mut BTreeMap<u64, Along>,
+) -> Pointers {
     let mut found = Pointers::default();
     let mut through = Vec::new();
+    // What the registers have where somebody jumps to, and it hasn't come there yet.
+    let mut from_above: BTreeMap<u64, Along> = BTreeMap::new();
+    let mut led_away = false;
     let mut left = Cursor::new(code);
     let words = iter::from_fn(|| left.take::<u32>());
     for (n, word) in words.enumerate() {
         let here = at.wrapping_add(n as u64 * 4);
+        registers.next = registers.all.len() + n * AT_ONCE;
         let (to, base, other) = (register(word, 0), register(word, 5), register(word, 10));
+        let above = from_above.remove(&here);
+        if led_away
+            && !wrong!(AJumpChangesNothing)
+            && let Some(came) = above.or_else(|| from_below.get(&here).cloned())
+        {
+            (registers.all, registers.kept) = came
+        }
+        led_away = leads_away(word);
+        if let Some(far) = jumps(word) {
+            let there = here.wrapping_add_signed(far.wrapping_mul(4));
+            let jumps = if there > here {
+                &mut from_above
+            } else {
+                &mut *from_below
+            };
+            jumps
+                .entry(there)
+                .or_insert_with(|| (registers.all, registers.kept.clone()));
+            continue;
+        }
         // blr and br
         if word & 0xffdf_fc1f == 0xd61f_0000 {
             let instead = bits(word, 21, 1) == 0;
@@ -253,12 +323,17 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
             // adr and adrp
             _ if bits(word, 24, 5) == 0b10000 => {
                 let far = signed(bits(word, 5, 19) << 2 | bits(word, 29, 2), 21);
-                let at = if word >> 31 == 1 {
+                let is_a_page = word >> 31 == 1;
+                let at = if is_a_page {
                     (here & !0xfff).wrapping_add_signed(far << 12)
                 } else {
                     here.wrapping_add_signed(far)
                 };
-                found.makes.insert(at);
+                // adrp makes only the first half of an address, and an add brings the rest, even if that is 0. A table may lie at the page's beginning, and
+                // whoever wants something else in that page doesn't lend it.
+                if !is_a_page || wrong!(EveryPageIsATable) {
+                    found.makes.insert(at);
+                }
                 registers.set(to, Is::Known(at))
             }
             // add, with a number
@@ -277,8 +352,10 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
             }
             // ldadd, 64 bits, in each order
             _ if word & 0xff20_fc00 == 0xf820_0000 => {
-                if let Is::Behind(object, COUNT) = registers.get(base).is {
-                    registers.let_go.insert(object);
+                if let Is::Behind(object, far) = registers.get(base).is
+                    && (far == COUNT || !wrong!(ACountHasOnePlace))
+                {
+                    registers.let_go.insert((object, far));
                 }
                 registers.set(to, Is::Anything)
             }
@@ -393,12 +470,21 @@ mod tests {
             "it's in the file"
         );
         assert!(found.makes.contains(&0x3040), "the table's address");
+        assert!(!found.makes.contains(&0x3000), "only its page");
         let all = [
             through(3, Whose::ARef, false),
             through(4, Whose::Lent, true),
             through(15, Whose::ARef, false),
         ];
         assert_eq!(found.through, BTreeSet::from(all));
+    }
+    #[test]
+    fn a_table_at_the_beginning_of_a_page_is_made_too() {
+        let file = Contents::new(Vec::new());
+        // adrp x8, 0x3000; add x8, x8, #0
+        let code = [0xd000_0008_u32, 0x9100_0108];
+        let found = in_arm64(0x1000, &bytes(&code), &file);
+        assert_eq!(found.makes, BTreeSet::from([0x3000]));
     }
     fn through(place: usize, whose: Whose, instead: bool) -> Through {
         Through {
@@ -426,6 +512,77 @@ mod tests {
         let found = in_arm64(0x1000, &bytes(&all[3..]), &file).through;
         let loan = through(5, Whose::Lent, false);
         assert_eq!(found, BTreeSet::from([loan]), "nobody has counted");
+    }
+    /// The compiler puts another way through the function between the count and what buries the object, and that one uses the register for
+    /// something else.
+    #[test]
+    fn a_jump_takes_its_registers_along() {
+        let file = Contents::new(Vec::new());
+        let code = [
+            // add x8, x20, #16; ldaddl x9, x8, [x8]; b.eq to the third from the end
+            0x9100_4288_u32,
+            0xf869_0108,
+            0x5400_0060,
+            // ldr x20, [x19, #24]; ret
+            0xf940_0e74,
+            0xd65f_03c0,
+            // ldr x8, [x20, #24]; ldr x8, [x8, #40]; blr x8
+            0xf940_0e88,
+            0xf940_1508,
+            0xd63f_0100,
+        ];
+        let found = in_arm64(0x1000, &bytes(&code), &file).through;
+        let pool = through(5, Whose::APool, false);
+        assert_eq!(
+            found,
+            BTreeSet::from([pool]),
+            "its count went down before the jump"
+        );
+        // The other three jumps: cbz x0, tbz w0 #0, and b.
+        for jump in [0xb400_0060, 0x3600_0060, 0x1400_0003] {
+            let code = code.map(|word| if word == 0x5400_0060 { jump } else { word });
+            let found = in_arm64(0x1000, &bytes(&code), &file).through;
+            assert_eq!(found, BTreeSet::from([pool]), "{jump:#x}");
+        }
+    }
+    #[test]
+    fn a_jump_back_takes_them_along_too() {
+        let file = Contents::new(Vec::new());
+        // As in a loop over many of them: whatever buries one stands above the place where its count goes down.
+        let code = [
+            // b to the sixth
+            0x1400_0005_u32,
+            // ldr x8, [x20, #24]; ldr x8, [x8, #40]; blr x8; ret
+            0xf940_0e88,
+            0xf940_1508,
+            0xd63f_0100,
+            0xd65f_03c0,
+            // ldr x20, [x19, #24]; add x8, x20, #16; ldaddl x9, x8, [x8]; b.eq to the second; ret
+            0xf940_0e74,
+            0x9100_4288,
+            0xf869_0108,
+            0x54ff_ff20,
+            0xd65f_03c0,
+        ];
+        let found = in_arm64(0x1000, &bytes(&code), &file).through;
+        let pool = through(5, Whose::APool, false);
+        assert_eq!(found, BTreeSet::from([pool]), "the jump is further down");
+    }
+    #[test]
+    fn a_pool_is_the_word_behind_a_count() {
+        let file = Contents::new(Vec::new());
+        // add x8, x20, #32; ldaddl x9, x8, [x8]; ldr x8, [x20, #40]; ldr x8, [x8, #40]; blr x8
+        let code = [
+            0x9100_8288_u32,
+            0xf869_0108,
+            0xf940_1688,
+            0xf940_1508,
+            0xd63f_0100,
+        ];
+        let found = in_arm64(0x1000, &bytes(&code), &file).through;
+        let pool = through(5, Whose::APool, false);
+        let what = "its object begins 16 bytes behind the register";
+        assert_eq!(found, BTreeSet::from([pool]), "{what}");
     }
     #[test]
     fn what_is_done_with_a_part_is_no_closure() {
