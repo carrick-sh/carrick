@@ -193,6 +193,12 @@ impl<S: Sys> Its<S> {
             return Err(why);
         }
         if let Some(there) = there {
+            // A shorter one always goes, as with names.
+            let longer = new.value.bytes.len() > there.text.bytes.len();
+            if longer && counts.purse.is_over() && !wrong!(ALongerValueNeedsNoRoom) {
+                *needs = Some(new);
+                return Err(ChangeEnd::NoRoom);
+            }
             let most = if wrong!(ANewValueNeedsRoomBesideTheOld) {
                 counts.most.saturating_sub(weight)
             } else {
@@ -207,7 +213,10 @@ impl<S: Sys> Its<S> {
             return Ok(Some(old));
         }
         let entry = Vacant::<Key<S>, Value<S>, S>::LEN;
-        let Some(counts) = Purse::some_more(counts.purse, entry, weight, counts.most) else {
+        let share = Purse::some_more(counts.purse, entry, weight, counts.most);
+        // Its name and its value count already, so this comes last.
+        let full = counts.purse.is_over() && !wrong!(ANewAttributeNeedsNoRoom);
+        let Some(counts) = share.filter(|_| !full) else {
             *needs = Some(new);
             return Err(ChangeEnd::NoRoom);
         };

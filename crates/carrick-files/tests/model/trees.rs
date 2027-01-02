@@ -207,7 +207,10 @@ impl<const SHIPS: bool> Tree<SHIPS> {
             whose: WE,
         };
         let until = Default::default();
-        let done = (self.names).rename(&mut top(), &me, &what, until, &mut |_, _| Ok(()));
+        let done =
+            (self.names).rename(&mut top(), &me, (&what, &|_| Ok(())), until, &mut |_, _| {
+                Ok(())
+            });
         drains::<SHIPS>();
         Ok(done?)
     }
