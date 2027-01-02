@@ -3,7 +3,8 @@
 
 //! linkat(2), symlinkat(2), and a symlink's own attributes: sections 3, 4 and 5 of the plan for
 //! 6.5 (#5819). Asks in `/a` (a tmpfs with `/a/m` mounted inside it) or with `root` in
-//! `/second_names` on the container's own root.
+//! `/second_names` on the container's own root. `image` asks about files that came with the container's image: these are
+//! copied as they get another name, if they lie in a layer below.
 //!
 //! No signals and no threads. Unprivileged checks run in a forked child with uid/gid 1000.
 //! `/proc/sys/fs/protected_hardlinks` is read and never written.
@@ -349,7 +350,83 @@ fn symlinks_section(base: &CStr) {
     must(call(CHDIR, [at(base)]));
 }
 
+const PWRITE64: u64 = number(18, 68);
+
+fn remove(path: &CStr) -> i64 {
+    call(UNLINKAT, [AT_FDCWD, at(path), 0])
+}
+/// The byte at the beginning, or the error.
+fn first(file: u64) -> i64 {
+    let mut byte = 0u8;
+    match call(PREAD64, [file, &raw mut byte as u64, 1, 0]) {
+        1 => byte.into(),
+        other => other,
+    }
+}
+fn by_name(path: &CStr) -> i64 {
+    let file = must(open(path, 0));
+    let byte = first(file);
+    must(call(CLOSE, [file]));
+    byte
+}
+fn links_of(file: u64) -> i64 {
+    match Stat::opened(file) {
+        Ok(stat) => stat.links as i64,
+        Err(error) => error,
+    }
+}
+/// The file has these names. Are they one file, and the one that it was? And how many does it say that it has?
+fn are_one(before: &Stat, names: &[&CStr]) {
+    for name in names {
+        let now = lstat(name);
+        let same = now.inode == before.inode && now.device == before.device;
+        say(b"    the file that it was ", same.into());
+        say(b"      so many names ", now.links as i64)
+    }
+}
+fn of_the_image() {
+    let (old, second, third) = (c"/etc/passwd", c"/second", c"/third");
+    title(b"a file of the image gets two more names, and somebody has it open:");
+    let before = lstat(old);
+    let reader = must(open(old, 0));
+    say(b"  it has so many names ", before.links as i64);
+    say(b"  one more ", link(old, second));
+    say(b"  and one by that ", link(second, third));
+    are_one(&before, &[old, second, third]);
+    say(b"  whoever has it open finds so many ", links_of(reader));
+    let writer = must(open(third, O_RDWR));
+    must(call(PWRITE64, [writer, b"N".as_ptr() as u64, 1, 0]));
+    say(b"  written by one name, it begins with ", by_name(old));
+    say(b"    and for whoever had it open ", first(reader));
+    title(b"its names go, the one from the image first:");
+    say(b"  the first ", remove(old));
+    are_one(&before, &[second, third]);
+    say(b"  nobody finds that one ", opens(open(old, 0)));
+    say(b"  it gets it back ", link(second, old));
+    are_one(&before, &[old]);
+    for name in [second, old] {
+        say(b"  one goes ", remove(name));
+        say(b"    so many are left ", links_of(writer))
+    }
+    say(b"  the last ", remove(third));
+    say(b"    so many are left ", links_of(writer));
+    say(b"    it begins with ", first(writer));
+    say(
+        b"    it gets no name any more ",
+        link_as(writer, c"", AT_FDCWD, c"/late", AT_EMPTY_PATH),
+    );
+    title(b"only its second name goes:");
+    let (old, second) = (c"/bin/true", c"/bin/second");
+    let before = lstat(old);
+    say(b"  one more ", link(old, second));
+    say(b"  it goes ", remove(second));
+    are_one(&before, &[old])
+}
+
 pub fn main(start: Start) {
+    if start.part == b"image" {
+        return of_the_image();
+    }
     let (base, other_file, other_free) = match start.part {
         b"" => {
             file(c"/a/m/other", 0, 0o644);
