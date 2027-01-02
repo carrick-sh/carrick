@@ -1,7 +1,7 @@
 {
   "program": "renames",
   "arch": "x86_64",
-  "program_sha256": "931c71af4f61fa2e53491dd3c4de5c6be1970585ac2a8dc082e682d00a0459d0",
+  "program_sha256": "4ce2e70d089376e3c1a2c72d2eb99e934b54a13ed2969ac639314978dfb35cc4",
   "args": [
     "root"
   ],
@@ -14,22 +14,18 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 2021,
-  "stdout_sha256": "e6c0579b5d71d7799cee025e6cc20aad8587d6731f528f8a0f7f67b1ef68679f",
-  "stdout": "flags and walk basics:\n  unknown flag -22\n  noreplace+exchange -22\n  missing parent -2\n  non-dir parent -20\n  unsearchable parent -13\n  cross-mount file -18\n  cross-mount missing -18\n  cross-mount target dot -18\n  dot source -16\n  dot target -16\n  dotdot target -16\n  dot target noreplace -17\n  dotdot target noreplace -17\n  root source -16\n  root target -16\n  missing source -2\n  noreplace onto self -17\n  symlink to dir with slash -20\n  dir onto non-empty dir -39\npairs of rows 6 to 14 (as uid 1000):\n  8+10 dir into self, parent ro -22\n  8+10 onto parent, parent ro -39\n  7+8 into self, slash, missing -2\n  6+8 noreplace onto parent -17\n  6+7 noreplace, taken, file slash -17\n  6+10 noreplace, taken, target ro -17\n  7+10 file slash, parent ro -20\n  7+9 same file, source slash -20\n  7+9 same file, target slash -20\n  9+10 same file, both ro 0\n  9+10 same file, sticky, other 0\n  10+11 dir onto file, src ro -13\n  10+11 dir onto file, dst ro -13\n  10+11 file onto dir, dst ro -13\n  10+11 dir onto sticky file -1\n  10+11 file onto sticky dir -1\n  10+10 src sticky, dst ro -1\n  10+10 src ro, dst sticky -13\n  11+12 other dir onto file elsewhere -20\n  12 other dir 755 elsewhere -13\n  12+14 other dir onto full elsewhere -13\n  12 other dir 777 elsewhere 0\n  12 own dir 555 elsewhere -13\n  12 other dir 755 same parent 0\n  10+14 dir onto full, dst ro -13\n  10+14 dir onto sticky full -1\n  8+11 file onto its own dir -39\n  6+8 noreplace into self, taken -17\n  8 into self, taken by file -22\n  8+10 file onto grandparent, ro -39\n  8+10 dir onto grandparent, ro -39\n  8+10 file onto parent, ro -39\n  9 two names of one file 0\n    both stay 1\n  9+6 two names, noreplace -17\n  7 target slash, file, free -20\n  7+10 target slash, file, src ro -20\ntimes and link counts:\n  rename onto self 0\n    ctime unchanged 1\n    mtime unchanged 1\n  rename replacing victim 0\n    file mtime stays 1\n    victim links now 1 1\n    old dir mtime newer 1\n    new dir mtime newer 1\n  move dir 0\n    old parent links -1 1\n    new parent links +1 1\n",
+  "stdout_bytes": 721,
+  "stdout_sha256": "7cafb139d35f48de2443c4208b00c5473be649d919c6ba236f63325823ba1202",
+  "stdout": "flags and walk basics:\n  unknown flag -22\n  noreplace+exchange -22\n  missing parent -2\n  non-dir parent -20\n  cross-mount file -18\n  cross-mount missing -18\n  cross-mount target dot -18\n  dot source -16\n  dot target -16\n  dotdot target -16\n  dot target noreplace -17\n  dotdot target noreplace -17\n  root source -16\n  root target -16\n  missing source -2\n  noreplace onto self -17\n  symlink to dir with slash -20\n  dir onto non-empty dir -39\ntimes and link counts:\n  rename onto self 0\n    ctime unchanged 1\n    mtime unchanged 1\n  rename replacing victim 0\n    file mtime stays 1\n    victim links now 1 1\n    old dir mtime newer 1\n    new dir mtime newer 1\n  move dir 0\n    old parent links -1 1\n    new parent links +1 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "df355d2f0b934e153848f0334ed070cc1c79578a78f21d7d3292c989e97450cc",
+    "by_sha256": "e3baf7cf11c5c165bf2ffa07180d5db9a6d753472276a98c02985366bd88f012",
     "noticed": [
       1,
       3,
-      56,
-      61,
       80,
-      105,
-      106,
       257,
       258,
       260,

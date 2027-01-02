@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod address;
+mod ends;
 mod face;
 mod listener;
 #[cfg(carrick_planted)]
@@ -18,6 +19,7 @@ mod way;
 use carrick_wire::wrong;
 
 pub use address::*;
+pub use ends::*;
 pub use face::*;
 pub use listener::*;
 pub use ports::*;
