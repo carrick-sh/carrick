@@ -2973,8 +2973,8 @@ impl<S: Sys> Space<S> {
     /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
     /// waits until the fork is over. So it never sees a write without those that came before.
     ///
-    /// `goes` hears of each mapping once. If one goes [otherwise](Goes::As), it's asked about mappings of the copy too, and has to say the
-    /// same of them.
+    /// `goes` hears of each mapping once. If one goes [otherwise](Goes::As), it's asked about mappings of the copy too. So it has to say the
+    /// same of them, and mustn't change anything.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,

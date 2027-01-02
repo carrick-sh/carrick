@@ -1,0 +1,39 @@
+{
+  "program": "populate",
+  "arch": "x86_64",
+  "program_sha256": "439a34628526fda24f943db42fbfaf46e888a6878fe53847ec22248ba5137d9c",
+  "args": [
+    "shared"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 337,
+  "stdout_sha256": "025838276c7b9e9d5715906e3c70ce4d61237048b0bf8ed00cbf38ad2dd41b54",
+  "stdout": "a file of four pages with only the first one, shared\n  nothing asked 1000\n  its blocks 8\n  POPULATE 1111\n  its blocks 32\ntwo pages more than the file has\n  READ -14\n    there is 11\n    its blocks 16\n    only to read 0\n  WRITE -14\n    there is 11\n    its blocks 16\n    only to read -22\nwhat can't be wiped\n  the answer -22\n  KEEPONFORK 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4eeb66e7d9cabf5284c01ba5a9c8f28afa0ad417d3a04f035eaac3572c57e520",
+    "noticed": [
+      1,
+      5,
+      9,
+      10,
+      18,
+      27,
+      28,
+      77,
+      257,
+      263
+    ],
+    "unnoticed": []
+  }
+}
