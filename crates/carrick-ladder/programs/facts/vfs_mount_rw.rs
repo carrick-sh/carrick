@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::old(
     "std-slice6-files-5",
     "vfs_mount_rw",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         container: Some(Container::WithARootToWrite(
             "it asks for a new name in another file system, and that is its root",
         )),

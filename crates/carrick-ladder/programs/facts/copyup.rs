@@ -33,7 +33,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: ITS_IMAGE,
             after: AFTER,
             ..Facts::of(Case {
@@ -53,7 +53,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: ITS_IMAGE,
             after: AFTER,
             ..Facts::of(Case {

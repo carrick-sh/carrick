@@ -390,6 +390,12 @@ fn have_to_pass_now(
     }
     now
 }
+/// It does what it does on Linux, renames in its container's root included. But it also makes calls that nobody has written yet, such as `sendfile`, and gets
+/// along without them. Of a case that runs already, `tests/slice3.rs` wants that it makes none. **Whoever writes the last of them takes this away,** and then
+/// these cases are [`RUN_ALREADY`](early::RUN_ALREADY).
+fn asks_for_more_than_it_needs(case: &Case) -> bool {
+    ["debian-writes", "alpine-writes"].contains(&case.name)
+}
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
     use carrick_linux_abi::{aarch64, x86_64};
@@ -420,7 +426,14 @@ fn a_slice_whose_calls_are_here_isnt_early() {
                 false => refused.noticed,
             })
         };
-        let have_to = have_to_pass_now(&SLICES[..], TRIED, arch, &ours, calls_of, |_| false);
+        let have_to = have_to_pass_now(
+            &SLICES[..],
+            TRIED,
+            arch,
+            &ours,
+            calls_of,
+            asks_for_more_than_it_needs,
+        );
         assert!(
             have_to.is_empty(),
             "carrick has every call of these on {}. They have to pass now: move them to `programs::SLICE_N`: {have_to:#?}",
