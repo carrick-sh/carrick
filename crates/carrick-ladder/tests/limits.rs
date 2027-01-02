@@ -307,6 +307,66 @@ fn only_a_quick_run_leaves_jobs_out() {
     }
 }
 
+/// A batch-only job (such as `official-images`) may be skipped on non-batch runs, and must succeed
+/// on `batch/` runs.
+#[test]
+fn only_a_batch_runs_batch_jobs() {
+    let ours = "  official-images:\n    if: needs.what.outputs.batch == 'true'\n    timeout-minutes: 30\n  limits:";
+    let workflow = WORKFLOW.replacen("  limits:", ours, 1);
+    let workflow = workflow.replacen("[miri,", "[what, official-images, miri,", 1);
+    let what = "jobs:\n  what:\n    timeout-minutes: 5\n";
+    let workflow = workflow.replacen("jobs:\n", what, 1);
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("limits-batch.yml");
+    fs::write(&file, workflow).expect("our own directory");
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
+    let path = format!("{}:{}", stand_in.display(), env::var("PATH").expect("PATH"));
+
+    let run = |outputs: &str, official: &str| {
+        let res = results([
+            ("official-images", official),
+            ("miri", "success"),
+            ("miri-jobs", "success"),
+        ]);
+        let what = format!(
+            "{{\n  \"what\": {{\n    \"result\": \"success\",\n    \"outputs\": {{\n{outputs}\n    }}\n  }},\n"
+        );
+        let res = res.replacen("{\n", &what, 1);
+        let mut sh = limits(&[Path::new("17"), &file]);
+        let out = sh
+            .env("PATH", &path)
+            .env("GITHUB_JOB", "limits")
+            .env("RESULTS", res)
+            .output()
+            .expect("sh");
+        (
+            String::from_utf8(out.stdout).expect("text"),
+            out.status.success(),
+        )
+    };
+
+    // Non-batch: skipped is allowed.
+    let (said, good) = run("      \"batch\": \"false\"", "skipped");
+    assert!(good && !said.contains("::error::"), "{said}");
+
+    // Batch: success passes; skipped/failure/cancelled are errors.
+    let (said, good) = run("      \"batch\": \"true\"", "success");
+    assert!(good && !said.contains("::error::"), "{said}");
+    for bad in ["skipped", "failure", "cancelled"] {
+        let (said, good) = run("      \"batch\": \"true\"", bad);
+        let error = format!("::error::official-images did not pass: {bad}\n");
+        assert!(!good && said.contains(&error), "{bad}: {said}");
+    }
+
+    // Missing or invalid `batch` output is refused.
+    for outputs in ["      \"code\": \"true\"", "      \"batch\": \"maybe\""] {
+        let (said, good) = run(outputs, "skipped");
+        assert!(
+            !good && said.contains("::error::nobody says whether this was a batch\n"),
+            "{outputs}: {said}"
+        );
+    }
+}
+
 /// `scripts/checks.sh` in this folder. Here `cargo` runs nothing, and says what it was asked for.
 fn checks(folder: &Path, part: &str) -> Command {
     let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");

@@ -224,7 +224,7 @@ fn main() -> std::process::ExitCode {
     }
 
     // Before all else, so the line is there whatever happens. Nothing runs without it.
-    if let Some(key) = key {
+    if let Some(key) = &key {
         match first_number(key.as_ref()) {
             Ok((first, line)) => {
                 println!("{line}");
@@ -252,13 +252,13 @@ fn main() -> std::process::ExitCode {
     let mut total = 0u64;
     let mut checked = 0u64;
     let mut both_hung = 0u64;
-    let mut discarded_seeds: Vec<u64> = Vec::new();
+    let mut discarded_seeds: Vec<String> = Vec::new();
     let mut runner_errors = 0usize;
     let mut rules = RuleCounts::default();
     let mut total_diffs = 0usize;
     let mut distinct = BTreeSet::new();
 
-    let mut log = Log::new(reader);
+    let mut log = Log::new(reader, key.map(Into::into));
     let mut seed = start_seed;
     loop {
         if let Some(end) = deadline {
@@ -273,11 +273,11 @@ fn main() -> std::process::ExitCode {
         let seq = generate_pipes(seed, arch);
         match runner.run_native_checked(&seq) {
             NativeResult::NonDeterministic => {
-                discarded_seeds.push(seed);
+                discarded_seeds.push(log.name(seed));
             }
             NativeResult::Error(e) => {
                 runner_errors += 1;
-                eprintln!("ERROR seed={seed}: native runner failed: {e}");
+                eprintln!("ERROR seed={}: native runner failed: {e}", log.name(seed));
                 break;
             }
             NativeResult::Ok(linux) => {
@@ -325,16 +325,17 @@ fn main() -> std::process::ExitCode {
 
     print!("{}", log.ends());
     let linux_nondet = discarded_seeds.len() as u64;
+    let discarded_seeds = discarded_seeds.join(", ");
     let stopped_early = rules.total_stopped_early();
     eprintln!(
-        "done in {:.2?}: total={total} checked={checked} (both_hung={both_hung}) diffs={total_diffs} (distinct={}) discarded={linux_nondet} (linux_nondet={linux_nondet}, seeds={discarded_seeds:?}) {rules}",
+        "done in {:.2?}: total={total} checked={checked} (both_hung={both_hung}) diffs={total_diffs} (distinct={}) discarded={linux_nondet} (linux_nondet={linux_nondet}, seeds=[{discarded_seeds}]) {rules}",
         started.elapsed(),
         distinct.len()
     );
     let too_many_discarded = carrick_ladder::random::exceeds_discard_limit(linux_nondet, total);
     if too_many_discarded {
         eprintln!(
-            "ERROR: discarded {linux_nondet}/{total} (> 1%, seeds={discarded_seeds:?}) — generator defect"
+            "ERROR: discarded {linux_nondet}/{total} (> 1%, seeds=[{discarded_seeds}]) — generator defect"
         );
     }
     let too_many_stopped =
@@ -342,7 +343,18 @@ fn main() -> std::process::ExitCode {
     if too_many_stopped {
         eprintln!("ERROR: not compared to end {stopped_early}/{total} (> 1%)");
     }
-    if total_diffs > 0 || too_many_discarded || too_many_stopped || runner_errors > 0 {
+    let seeds = log.seeds();
+    match &seeds {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => (),
+        Err(why) => eprintln!("the seeds can't be encrypted, so nobody reads them: {why}"),
+    }
+    if total_diffs > 0
+        || too_many_discarded
+        || too_many_stopped
+        || runner_errors > 0
+        || seeds.is_err()
+    {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
