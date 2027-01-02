@@ -353,6 +353,7 @@ carrick_wire::mistakes! {
         "carrick-files a_folder_over_another::ships::a_list_beside_a_name_that_is_made_again" says "a name that came later is before the last mark"];
     /// A program that lists a folder and renames each file it gets is never done.
     AListOverAnImageHasNoEnd => [
+        "carrick-guest-linux mounting::tests::root::a_list_of_a_root_has_an_end" says "what was there by then",
         "carrick-files a_folder_over_another::many::a_list_that_renames_what_it_gets" says "a list has a name that it has given itself",
         "carrick-files a_folder_over_another::ships::a_list_that_renames_what_it_gets" says "a list has a name that it has given itself",
         "carrick-files a_folder_over_another::many::a_list_beside_a_name_that_is_made_again" says "a name that came later is before the last mark",

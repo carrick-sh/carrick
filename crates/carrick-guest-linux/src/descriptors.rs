@@ -82,7 +82,7 @@ pub(crate) enum What<S: Sys> {
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
     /// on Linux: [`in_turn`](crate::folders::in_turn).
-    Folder(Place<S>, Mutex<Next, PositionL, S>),
+    Folder(Place<S>, Mutex<List, PositionL, S>),
     /// Only a place in the tree: `O_PATH` in open(2). It can be a link too.
     Place(Place<S>),
 }
@@ -137,6 +137,25 @@ impl Next {
 }
 impl Law for Next {
     /// It may be behind the end, wherever that is now.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// How far a folder's names have been read.
+pub(crate) struct List {
+    pub(crate) next: Next,
+    /// The place behind the last name that it shows, as its first read has found it. Without that a program that renames each name that it gets would
+    /// never be done, because a new name comes last.
+    pub(crate) end: Option<Position>,
+}
+impl List {
+    pub(crate) fn beginning() -> List {
+        List {
+            next: Next::beginning(),
+            end: None,
+        }
+    }
+}
+impl Law for List {
+    /// Its folder may have changed since, or be gone.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// What `F_SETFL` can change: fcntl(2).

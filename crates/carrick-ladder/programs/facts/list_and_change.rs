@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
     "list_and_change",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             after: AFTER,
 
             ..Facts::of(Case::plain("list_and_change"))
@@ -26,7 +26,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             after: AFTER,
 
             ..Facts::of(Case {

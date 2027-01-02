@@ -274,7 +274,7 @@ fn a_mount_goes_into_another_one() {
             group: 0,
         };
         assert_eq!(a, made, "the folder on the way");
-        assert_eq!(b.mode, 0o040_755, "the folder that was made for a mount");
+        assert_eq!(b.mode, 0o041_777, "the folder that was made for a mount");
         assert_ne!(b.device, a.device, "the mount in it");
         let (begins, said) = said.split_at(64);
         assert!(begins.starts_with(b"/folder/a/b\0"), "where it begins");

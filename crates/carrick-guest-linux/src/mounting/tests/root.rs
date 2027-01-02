@@ -299,6 +299,39 @@ fn what_gets_bytes_of_its_own() {
         stop(host)
     })
 }
+/// A list of a folder in the image ends at the name that was last when it began, also if a program makes another one there meanwhile *(record: `list_places`,
+/// in a folder that only the container has)*. The next list has both the image's names and the new one.
+#[test]
+fn a_list_of_a_root_has_an_end() {
+    alone("mounting::tests::root::a_list_of_a_root_has_an_end", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let [here, new] = [".", "new"].map(|path| texts.at(path));
+        // A head of 19 bytes, a name with a zero behind it, and up to 8 bytes together. First come a folder's own two.
+        const SHORT: u32 = 24;
+        const OWN: u32 = 2 * SHORT;
+        const COVERED: u32 = 32;
+        let reads = |len| call(SYS_GETDENTS64, [3, TO, len]);
+        let rows = [
+            ("the list", call(SYS_OPEN, [here, 0]), 3),
+            ("up to the folder itself", reads(SHORT), SHORT),
+            ("up to the one above it", reads(SHORT), SHORT),
+            ("a new name", call(SYS_MKDIR, [new, 0o755]), 0),
+            ("what was there by then", reads(512), COVERED),
+            ("no more", reads(512), 0),
+            ("the beginning", call(SYS_LSEEK, [3, 0, 0]), 0),
+            ("all of them", reads(512), OWN + COVERED + SHORT),
+        ];
+        let steps = rows.map(|(_, step, _)| step);
+        let what = with_a_root((RootIs::Writable, &[]), c"/other", &steps, &texts);
+        let (_, answers) = runs_in(&mut host, image(), 1, &what);
+        assert!(answers.len() >= rows.len(), "{answers:?}");
+        for ((what, _, wants), is) in rows.iter().zip(answers) {
+            assert_eq!(is, i64::from(*wants), "{what}")
+        }
+        stop(host)
+    })
+}
 /// A folder that a mount needs is made, and so is the one where the program begins, each with all that is missing above it. They are root's. If a file is in the
 /// way, or the root can only be read, nobody makes one.
 #[test]
