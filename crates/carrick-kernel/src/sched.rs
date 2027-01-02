@@ -545,7 +545,7 @@ impl<A: Arch> Sys for Real<A> {
         ThisCpu::<Self>::mine().ground.memory
     }
     fn wall_at(then: Ticks) -> WallTime {
-        Desk::<A>::here().times.at(then).wall
+        Desk::<A>::here().one.times.at(then).wall
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         // SAFETY: only its own CPU ever borrows it, and `f` neither sleeps nor borrows it again.
@@ -854,7 +854,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
     fn fast_path_check() {
         if cfg!(debug_assertions) {
             let desk = Desk::<A>::here();
-            desk.checker.lets_go_on(desk);
+            desk.one.checker.lets_go_on(desk);
         }
     }
 }
@@ -872,19 +872,19 @@ impl<A: Arch, L: Spin> KernelLock<A, L> {
         }
         let desk = Desk::<A>::here();
         if Self::ONE || !wrong!(AnObjectsLockSkipsTheChecker) {
-            desk.checker.lets_go_on(desk)
+            desk.one.checker.lets_go_on(desk)
         }
         let has_a_note = Self::ONE || wrong!(AnObjectsHoldClearsTheNote);
         let has_noted = Cell::new(!Self::ONE);
         let relax = |_| {
             if !has_noted.get() {
-                has_noted.set(desk.checker.notes_who_has_it(desk))
+                has_noted.set(desk.one.checker.notes_who_has_it(desk))
             }
             spin_loop()
         };
         let f = || {
             if has_a_note {
-                desk.checker.takes_it(desk)
+                desk.one.checker.takes_it(desk)
             }
             A::has_the_lock(match Self::ONE {
                 true => LockOf::TheKernel,
@@ -906,7 +906,7 @@ impl<A: Arch, L: Spin> KernelLock<A, L> {
                 desk.steps.set(outer.saturating_add(steps))
             }
             if has_a_note {
-                desk.checker.lets_go_of_it()
+                desk.one.checker.lets_go_of_it()
             }
             r
         };
@@ -2955,13 +2955,20 @@ impl Lengths {
         }
     }
 }
+/// There is one of each, and every CPU reads it.
+pub(crate) struct OneForAll {
+    /// Zeros will do.
+    checker: Checker,
+    /// For [`Sys::wall_at`]. The [`Kernel`](crate::Kernel) has the same, but a CPU doesn't know where that is.
+    pub(crate) times: Times,
+}
 /// What the scheduler keeps for one CPU.
 #[repr(C)]
 pub(crate) struct Desk<A: Arch> {
     /// First, so that [`CpuHead::kernel`](carrick_arch::CpuHead::kernel) points at both.
     cpu: ThisCpu<Real<A>>,
     queue: &'static Locked<RunQueue, CpuL, Real<A>>,
-    checker: &'static Checker,
+    one: &'static OneForAll,
     /// It has woken, and takes the lock only to ask whether it may go on. Nobody else may have it during a check.
     asks: Cell<bool>,
     /// What this CPU's [`DrainList::enrolled`] was when the run queue last heard of it.
@@ -2983,8 +2990,6 @@ pub(crate) struct Desk<A: Arch> {
     ///
     /// Bare: a count of locks.
     objects: Cell<u32>,
-    /// For [`Sys::wall_at`].
-    times: Times,
     /// Length of one 3 ms time slice in counter ticks.
     slice_ticks: Ticks,
 }
@@ -2997,15 +3002,15 @@ impl<A: Arch> Desk<A> {
     #[inline(always)]
     fn new(
         ground: Ground<Real<A>>,
-        (queue, checker): (&'static Locked<RunQueue, CpuL, Real<A>>, &'static Checker),
+        queue: &'static Locked<RunQueue, CpuL, Real<A>>,
+        one: &'static OneForAll,
         crash: &'static CrashRecord,
-        times: Times,
         lengths: Lengths,
     ) -> Desk<A> {
         Desk {
             cpu: ThisCpu::new(A::now(), ground, lengths),
             queue,
-            checker,
+            one,
             asks: Cell::new(false),
             told: Cell::new(0),
             crash,
@@ -3014,7 +3019,6 @@ impl<A: Arch> Desk<A> {
             left: Cell::new(None),
             steps: Cell::new(0),
             objects: Cell::new(0),
-            times,
             slice_ticks: lengths.slice,
         }
     }
@@ -3023,15 +3027,15 @@ impl<A: Arch> Desk<A> {
     pub(crate) unsafe fn install(
         place: *mut Desk<A>,
         ground: Ground<Real<A>>,
-        (queue, checker): (&'static Locked<RunQueue, CpuL, Real<A>>, &'static Checker),
+        queue: &'static Locked<RunQueue, CpuL, Real<A>>,
+        one: &'static OneForAll,
         crash: &'static CrashRecord,
-        times: Times,
         lengths: Lengths,
     ) -> &'static Desk<A> {
         // SAFETY: the caller's.
         unsafe {
             // Written where it's made: it's too large to lie on the stack twice.
-            place.write(Desk::new(ground, (queue, checker), crash, times, lengths));
+            place.write(Desk::new(ground, queue, one, crash, lengths));
             A::cpu().set_kernel(place.cast());
         }
         Self::here()
@@ -3257,7 +3261,7 @@ impl<A: Arch> Desk<A> {
             queue.all
         });
         // Now the others may go on, and halt.
-        self.checker.end();
+        self.one.checker.end();
         let others = each(all).filter(|cpu| *cpu != self.cpu.id());
         others.for_each(A::wake);
         A::halt(HaltCode::DONE)
@@ -3366,7 +3370,7 @@ impl<A: Arch> Desk<A> {
                     self.told.set(enrolled)
                 }
                 if matches!(rest, Rest::Last(_) | Rest::ForEver(_)) {
-                    self.checker.begin(id)
+                    self.one.checker.begin(id)
                 }
                 rest
             });
@@ -3375,7 +3379,7 @@ impl<A: Arch> Desk<A> {
                 Rest::Sleep => {}
                 Rest::Last(waiting) => {
                     self.look_at_everything(at, kernel, waiting);
-                    self.checker.end()
+                    self.one.checker.end()
                 }
                 Rest::ForEver(waiting) => {
                     self.look_at_everything(at, kernel, waiting);
@@ -3401,7 +3405,7 @@ impl<A: Arch> Desk<A> {
         let mut may = false;
         while !may {
             // Without the lock, which the check needs again and again.
-            while self.checker.at_work() && !wrong!(LeavesDuringTheCheck) {
+            while self.one.checker.at_work() && !wrong!(LeavesDuringTheCheck) {
                 spin_loop()
             }
             // The check may have begun just now. Then it thinks that we sleep.
@@ -3410,13 +3414,13 @@ impl<A: Arch> Desk<A> {
                 // Until a check has begun, but not for ever, because none may come.
                 let _ = (0..1_000_000).any(|_| {
                     spin_loop();
-                    self.checker.at_work()
+                    self.one.checker.at_work()
                 });
                 looks_again = false
             }
             self.asks.set(true);
             may = self.queue.with(at, |queue, _| {
-                let may = !(looks_again && self.checker.at_work());
+                let may = !(looks_again && self.one.checker.at_work());
                 if may && !wrong!(AnAwakeCpuCountsAsAsleep) {
                     queue.awake(self.cpu.id())
                 }
