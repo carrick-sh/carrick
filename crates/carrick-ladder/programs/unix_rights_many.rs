@@ -10,7 +10,6 @@ use shared::*;
 use shared_signals::limit;
 
 const SETUID: u64 = number(105, 146);
-const GETRANDOM: u64 = number(318, 278);
 const SOCKETPAIR: u64 = number(53, 199);
 const SENDMSG: u64 = number(46, 211);
 const IOCTL: u64 = number(16, 29);
@@ -20,21 +19,21 @@ const MSG_DONTWAIT: u64 = 0x40;
 /// So many may be open.
 const MOST: u64 = 20;
 
-/// A control message with seven descriptors: cmsg(3).
+/// A control message with up to twelve descriptors: cmsg(3).
 #[repr(C)]
 struct Rights {
     len: usize,
     level: i32,
     kind: i32,
-    fds: [i32; 8],
+    fds: [i32; 12],
 }
-/// Linux may count together what all of a user's programs have on their way, and root has many of them on a machine. So this becomes a user that nobody else
-/// is. Where it may not, it says nothing: then it stays who it is, and is alone there.
+/// Linux counts together what all programs of a user have on their way, and root has others on a machine *(one of them made it 20 and not 21 once)*. So this becomes
+/// a user that nobody else is.
 fn is_a_user_of_its_own() {
     let mut some = [0u8; 4];
     must(call(GETRANDOM, [some.as_mut_ptr() as u64, 4, 0]));
     let user = 0x1000_0000 | u32::from_ne_bytes(some) >> 4;
-    call(SETUID, [user.into()]);
+    must(call(SETUID, [user.into()]));
 }
 #[track_caller]
 fn pair() -> [u64; 2] {
@@ -48,7 +47,7 @@ fn sends(through: u64, of: u64, many: usize) -> i64 {
         len: 16 + 4 * many,
         level: 1,
         kind: 1,
-        fds: [of as i32; 8],
+        fds: [of as i32; 12],
     };
     let data = [b"a".as_ptr() as u64, 1];
     let control = &raw mut rights as u64;
@@ -96,11 +95,19 @@ fn fills(title_of: &[u8], many: usize) {
 }
 
 fn main(start: Start) {
-    if !start.part.is_empty() {
-        no_such_part()
+    match start.part {
+        // A few files that somebody else has on their way change nothing here.
+        b"" => {
+            limit(RLIMIT_NOFILE, MOST);
+            fills(b"seven in each message:", 7);
+            fills(b"eleven in each message:", 11)
+        }
+        // Here a single one would.
+        b"one-by-one" => {
+            is_a_user_of_its_own();
+            limit(RLIMIT_NOFILE, MOST);
+            fills(b"one in each message:", 1)
+        }
+        _ => no_such_part(),
     }
-    is_a_user_of_its_own();
-    limit(RLIMIT_NOFILE, MOST);
-    fills(b"one in each message:", 1);
-    fills(b"seven in each message:", 7)
 }
