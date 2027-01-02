@@ -13,7 +13,7 @@ use carrick_ladder::{
     hosted::{Slow, launch_linux_in, stop},
 };
 use carrick_linux_abi::{Errno, MountAt, Programs, x86_64::*};
-use carrick_wire::bytes_of;
+use carrick_wire::{Request, bytes_of};
 use core::mem;
 use std::vec;
 
@@ -383,9 +383,9 @@ fn a_program_that_runs_keeps_its_bytes() {
         },
     )
 }
-/// One writes and has the file's turn. Another one only reads, but empties the file first, and stands behind it. It may only run on one CPU,
-/// and somebody else has that by then, so it can't go on when the turn is free. The writer closes the file and starts it: ETXTBSY. If the other one didn't
-/// count any more, the file would run and then be emptied.
+/// One writes and has the file's turn. Another one only reads, but empties the file first, and stands behind it. It may only run on one CPU.
+/// Once it waits there, somebody else gets that CPU, so it can't go on when the turn is free. The writer closes the file and starts it: ETXTBSY. If the
+/// other one didn't count any more, the file would run and then be emptied.
 #[test]
 fn whoever_empties_a_file_counts_until_its_empty() {
     const O_TRUNC: u32 = 0o1000;
@@ -403,7 +403,9 @@ fn whoever_empties_a_file_counts_until_its_empty() {
             let bytes = DATA + PAGE as u32;
             let [empties, busy] = [1024, 1032].map(|at| DATA + at);
             let opens = [call(SYS_OPEN, [file, O_TRUNC])];
-            let other = forks(&[Step::Load(busy.into())], &opens);
+            // It sleeps until the host gives it a byte.
+            let waits = [call(SYS_READ, [0, DATA + 1040, 1]), Step::Load(busy.into())];
+            let other = forks(&waits, &opens);
             let begins = [
                 only_on(1),
                 call(SYS_CLOSE, [FILE]),
@@ -426,10 +428,15 @@ fn whoever_empties_a_file_counts_until_its_empty() {
                 host.hold(at.into())
             }
             let mut slow = Slow::new(ROOM);
-            launch_linux_in(&mut host, image(), 1, [0; 3], &what);
+            launch_linux_in(&mut host, image(), 1, [1, 0, 0], &what);
             slow.serve(&mut host, |_, _| ());
             both_are_at(&host, [empties, bytes]);
             host.let_go(empties.into());
+            let input = slow.keep(&mut host, |_, it| matches!(it, Request::Recv { .. }));
+            let [input] = <[_; 1]>::try_from(input).expect("one of them reads");
+            let held = host.held().into_iter().map(|(_, at)| at);
+            assert!(held.eq([u64::from(bytes)]), "the one that empties waits");
+            host.brings(input, &[1]);
             slow.serve(&mut host, |_, _| ());
             both_are_at(&host, [busy, bytes]);
             ANSWERS.lock().unwrap().clear();

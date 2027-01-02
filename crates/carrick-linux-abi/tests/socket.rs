@@ -261,8 +261,9 @@ fn an_option_has_a_level_and_a_number() {
     for (raw, level) in [
         (1, OptionLevel::Socket),
         (1 << 32 | 1, OptionLevel::Socket),
-        (0, OptionLevel::Another),
-        (6, OptionLevel::Another),
+        (0, OptionLevel::Address),
+        (6, OptionLevel::Stream),
+        (7, OptionLevel::Another),
         (u64::MAX, OptionLevel::Another),
     ] {
         assert_eq!(OptionLevel::from_any_arg(raw), level, "level {raw:#x}");
@@ -271,6 +272,7 @@ fn an_option_has_a_level_and_a_number() {
         (2, Some(SocketOption::ReuseAddress)),
         (3, Some(SocketOption::Kind)),
         (4, Some(SocketOption::Error)),
+        (9, Some(SocketOption::KeepAlive)),
         (13, Some(SocketOption::Linger)),
         (30, Some(SocketOption::Listens)),
         (38, Some(SocketOption::Protocol)),
@@ -345,6 +347,7 @@ fn arg(raw: i32) -> u64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_numbers_are_those_of_the_headers() {
+    use carrick_linux_abi::{AddressOption, AnOption, StreamOption};
     use core::mem::{offset_of, size_of};
     use libc::{sockaddr_in, sockaddr_storage};
     assert_eq!(size_of::<SockaddrIn>(), size_of::<sockaddr_in>());
@@ -362,6 +365,7 @@ fn the_numbers_are_those_of_the_headers() {
     assert!(flag(libc::MSG_NOSIGNAL).has_no_signal());
     for (raw, option) in [
         (libc::SO_REUSEADDR, SocketOption::ReuseAddress),
+        (libc::SO_KEEPALIVE, SocketOption::KeepAlive),
         (libc::SO_TYPE, SocketOption::Kind),
         (libc::SO_ERROR, SocketOption::Error),
         (libc::SO_LINGER, SocketOption::Linger),
@@ -373,6 +377,26 @@ fn the_numbers_are_those_of_the_headers() {
     }
     let level = OptionLevel::from_any_arg(arg(libc::SOL_SOCKET));
     assert_eq!(level, OptionLevel::Socket);
+    let level = OptionLevel::from_any_arg(arg(libc::IPPROTO_TCP));
+    assert_eq!(level, OptionLevel::Stream);
+    let level = OptionLevel::from_any_arg(arg(libc::IPPROTO_IP));
+    assert_eq!(level, OptionLevel::Address);
+    for (raw, option) in [
+        (0, AnOption::Nobodys),
+        (1, AnOption::Ours(StreamOption::NoDelay)),
+        (2, AnOption::Unwritten),
+        (999, AnOption::Unwritten),
+        (1 << 32 | 999, AnOption::Unwritten),
+        (1000, AnOption::Nobodys),
+        (u64::MAX, AnOption::Nobodys),
+    ] {
+        assert_eq!(AnOption::from_any_arg(raw), option, "option {raw:#x}");
+    }
+    let option = AnOption::<AddressOption>::from_any_arg(arg(libc::IP_TOS));
+    assert_eq!(option, AnOption::Unwritten);
+    let option = StreamOption::from_arg(arg(libc::TCP_NODELAY));
+    assert_eq!(option, Some(StreamOption::NoDelay));
+    assert_eq!(StreamOption::from_arg(arg(libc::TCP_MAXSEG)), None);
     let family = SocketFamily::from_arg(arg(libc::AF_INET));
     assert_eq!(family, Some(SocketFamily::Ipv4));
     let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;

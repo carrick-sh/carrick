@@ -14,8 +14,8 @@ fn main() -> std::process::ExitCode {
         programs::TargetArch,
         shell_session::{
             ImageName, LineId, LineRun, NightReport, RunStatus, SessionLine,
-            check_docker_consistency, diff_nights, format_public_log, lines_for, should_write_kept,
-            summarize, timeout_status,
+            check_docker_consistency, diff_nights, extract_unknown_calls, format_public_log,
+            lines_for, should_write_kept, snapshot_trace_marks, summarize, timeout_status,
         },
     };
     use carrick_linux::Container;
@@ -304,6 +304,8 @@ fn main() -> std::process::ExitCode {
                         stdout: String::new(),
                         stderr: String::new(),
                         unknown_calls: 0,
+                        unknown_by_call: BTreeMap::new(),
+                        unknown_missing_from_ring: 0,
                     },
                 );
                 continue;
@@ -318,6 +320,8 @@ fn main() -> std::process::ExitCode {
                             stdout,
                             stderr,
                             unknown_calls: 0,
+                            unknown_by_call: BTreeMap::new(),
+                            unknown_missing_from_ring: 0,
                         },
                     );
                 }
@@ -334,6 +338,8 @@ fn main() -> std::process::ExitCode {
                             stdout,
                             stderr,
                             unknown_calls: 0,
+                            unknown_by_call: BTreeMap::new(),
+                            unknown_missing_from_ring: 0,
                         },
                     );
                 }
@@ -498,6 +504,8 @@ fn main() -> std::process::ExitCode {
                                 stdout: String::new(),
                                 stderr: String::new(),
                                 unknown_calls: 0,
+                                unknown_by_call: BTreeMap::new(),
+                                unknown_missing_from_ring: 0,
                             },
                         );
                         continue;
@@ -507,6 +515,7 @@ fn main() -> std::process::ExitCode {
 
             let m = machine.as_ref().expect("machine");
             let before_unknown = m.count_so_far(Count::UnknownCall);
+            let before_marks = snapshot_trace_marks(&m.trace());
             let (_, stdin, rx, out_buf, err_buf) = sh_state.as_mut().expect("sh started");
             let write_ok = write_wrapped_line(stdin, line).is_ok();
             let outcome = if write_ok {
@@ -516,6 +525,11 @@ fn main() -> std::process::ExitCode {
             };
             let after_unknown = m.count_so_far(Count::UnknownCall);
             let unknown_calls = after_unknown.saturating_sub(before_unknown);
+            let (unknown_by_call, unknown_missing_from_ring) = if unknown_calls > 0 {
+                extract_unknown_calls(&before_marks, &m.trace(), unknown_calls, arch)
+            } else {
+                (BTreeMap::new(), 0)
+            };
 
             match outcome {
                 Ok((rc, stdout, stderr)) => {
@@ -526,6 +540,8 @@ fn main() -> std::process::ExitCode {
                             stdout,
                             stderr,
                             unknown_calls,
+                            unknown_by_call,
+                            unknown_missing_from_ring,
                         },
                     );
                 }
@@ -544,6 +560,8 @@ fn main() -> std::process::ExitCode {
                             stdout: out_buf,
                             stderr: err_buf,
                             unknown_calls,
+                            unknown_by_call,
+                            unknown_missing_from_ring,
                         },
                     );
                 }
@@ -565,6 +583,8 @@ fn main() -> std::process::ExitCode {
                             stdout: out_buf,
                             stderr: err_buf,
                             unknown_calls,
+                            unknown_by_call,
+                            unknown_missing_from_ring,
                         },
                     );
                 }
