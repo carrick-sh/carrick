@@ -1,0 +1,37 @@
+{
+  "program": "file_attributes",
+  "arch": "x86_64",
+  "program_sha256": "a7f58a46bb7e74b57000b5632ba9a72c94146fdc65fb464fc5ef4b55227ed50f",
+  "args": [
+    "capability-goes"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 291,
+  "stdout_sha256": "b41819d29c14dea95ad994b6730b3510d3cc79f70df1cb7c730d7edda472729b",
+  "stdout": "nothing:\n  it says 0\n  get 20\na write of nothing:\n  it says 0\n  get 20\na write:\n  it says 1\n  get -61\nit gets shorter:\n  it says 0\n  get -61\nanother owner:\n  it says 0\n  get -61\nno other owner:\n  it says 0\n  get -61\nother rights:\n  it says 0\n  get 20\nanother attribute:\n  it says 0\n  get 20\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9da12fb69dc22f46edde44c859183570c0e95bdc83f51d39d4715eeeaddf8105",
+    "noticed": [
+      1,
+      77,
+      80,
+      188,
+      191,
+      257,
+      260,
+      268
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "program": "file_attributes",
+  "arch": "aarch64",
+  "program_sha256": "6f5a00b5d35ad64d21ec47ade69f84f2b3690f07dbabd604084042759892efba",
+  "args": [
+    "capability"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1260,
+  "stdout_sha256": "b15849b8f7e3b4b83791f7a237bcb2416c92d7a08f0d17568396cd1065404828",
+  "stdout": "version 1:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nversion 2:\n  set 0\n  get 20\n    the flag 0\n    the version 2\n    the first set 32\n  how long it is 20\n  remove 0\nversion 2, at once:\n  set 0\n  get 20\n    the flag 1\n    the version 2\n    the first set 32\n  how long it is 20\n  remove 0\nversion 2, another flag:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nversion 2, a flag far up:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nversion 2, with a user:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nversion 3 without a user:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nversion 3 of user 0:\n  set 0\n  get 20\n    the flag 0\n    the version 2\n    the first set 32\n  how long it is 20\n  remove 0\nversion 3 of user 0, at once:\n  set 0\n  get 20\n    the flag 1\n    the version 2\n    the first set 32\n  how long it is 20\n  remove 0\nversion 3 of user 5:\n  set 0\n  get 24\n    the flag 1\n    the version 3\n    the first set 32\n    the user 5\n  how long it is 24\n  remove 0\nversion 3, too long:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nversion 4:\n  set -22\n  get -61\n  how long it is -61\n  remove -61\nan empty one:\n  set 0\n  get -22\n  how long it is -22\n    security.capability\n    how long it is 20\n  remove 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0addad439bbd2345ca75432b560754f2ada9d88bb08ae0936873afe5f5ec3088",
+    "noticed": [
+      5,
+      8,
+      12,
+      14,
+      49,
+      56,
+      57,
+      64
+    ],
+    "unnoticed": []
+  }
+}
