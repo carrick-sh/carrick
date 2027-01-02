@@ -122,21 +122,19 @@ impl<S: Sys> WalkFrom<'_, S> {
     }
 }
 
-/// The same for a path that comes from a file, such as a script's first line. An empty one is EACCES, because it leads to the
-/// folder where the caller is.
-///
-/// Bare: a path without a zero.
+/// The same for a path that comes from a file, such as a script's first line.
 fn interpreter_at<S: Sys>(
     by: &mut impl Loader<S>,
     from: &WalkFrom<'_, S>,
-    path: &[u8],
+    path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
-    let path = a_path(by, path)?;
     if wrong!(AnyInterpreterWillDo) {
-        return any_interpreter(by, from, &path);
+        return any_interpreter(by, from, path);
     }
-    look_up(by, from, from.of_an_interpreter(), &path)
+    look_up(by, from, from.of_an_interpreter(), path)
 }
+/// A path that comes from a file. An empty one is EACCES, because it leads to the folder where the caller is.
+///
 /// Bare: a path without a zero.
 #[inline(never)]
 fn a_path<S: Sys>(by: &mut impl Loader<S>, path: &[u8]) -> Result<Path<S>, WalkEnd> {
@@ -182,6 +180,12 @@ impl Given {
             Some(_) | None => Ok(()),
         }
     }
+}
+/// What is in a file that somebody wants to run.
+enum Read<S: Sys> {
+    Program(Opened<S>),
+    /// A script, and this is the path of the one that runs it.
+    ScriptOf(Path<S>),
 }
 /// What a script puts in the place of its caller's first argument: the interpreter, the argument in its first line if there is
 /// one, and its own path. If the interpreter is a script too, what that puts there comes before all this.
@@ -243,30 +247,50 @@ where
             if scripts > most {
                 return Err(Errno::ELOOP.into());
             }
-            let opened = Opened::read_node(by, file)?;
-            let Some(script) = Script::read(opened.head())? else {
-                return Ok(Loaded {
-                    its,
-                    program: opened,
-                    interpreter: None,
-                });
-            };
-            if scripts == 0 {
-                // Without any argument there is an empty one, and that counts.
-                if let Some(room) = &mut given.room {
-                    room.gets_back(given.first.max(1))
+            let own = (scripts == 0).then_some(path);
+            let interpreter = match self.reads(by, file, own, given)? {
+                Read::Program(program) => {
+                    return Ok(Loaded {
+                        its,
+                        program,
+                        interpreter: None,
+                    });
                 }
-                self.puts(by, given, path.to_bytes())?;
-            }
-            self.runs(by, given, &script)?;
+                Read::ScriptOf(interpreter) => interpreter,
+            };
             if wrong!(NobodyLooksBehindTheSixth) && scripts == MOST_SCRIPTS {
                 return Err(Errno::ELOOP.into());
             }
-            let next = interpreter_at(by, from, script.interpreter)?;
+            let next = interpreter_at(by, from, &interpreter)?;
             *file = next.file;
             its = next.its;
             scripts = scripts.saturating_add(1);
         }
+    }
+    /// What is in one file of the way. If that is a script, what it puts in front is there after this. `own` is the path of the first file.
+    ///
+    /// All of this has left the stack by the time that somebody looks for the next file: that goes deep (#6012).
+    #[inline(never)]
+    fn reads(
+        &mut self,
+        by: &mut impl Loader<S>,
+        file: &Node<S>,
+        own: Option<&CStr>,
+        given: &mut Given,
+    ) -> Result<Read<S>, NotRun> {
+        let opened = Opened::read_node(by, file)?;
+        let Some(script) = Script::read(opened.head())? else {
+            return Ok(Read::Program(opened));
+        };
+        if let Some(path) = own {
+            // Without any argument there is an empty one, and that counts.
+            if let Some(room) = &mut given.room {
+                room.gets_back(given.first.max(1))
+            }
+            self.puts(by, given, path.to_bytes())?;
+        }
+        self.runs(by, given, &script)?;
+        Ok(Read::ScriptOf(a_path(by, script.interpreter)?))
     }
     /// What the program gets is this, and then what is left of the caller's strings.
     fn replaces(&mut self, given: &mut Given) {
