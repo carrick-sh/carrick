@@ -13,4 +13,6 @@ carrick_wire::mistakes! {
     AReadIsAWrite => ["carrick-guest-linux attributes::tests::stat_tells_the_times_apart" says "each time in its place"];
     /// `access` treats a writable mount such as `/proc` as read-only and returns EROFS for `W_OK`.
     AccessIgnoresWritable => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "faccessat2 AT_EMPTY_PATH W_OK on /proc"];
+    /// `access` says that one may run a file, and `execve` says that nobody runs anything from its mount.
+    AccessIgnoresItsMount => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "access to a file, and programs may run there: false"];
 }
