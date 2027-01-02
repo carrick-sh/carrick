@@ -14,12 +14,12 @@
 //!
 //! `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
-    Arg, CpuOf, LinuxRegs, arguments,
+    Arg, CpuOf, LinuxRegs, Place, arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     fifo::{Ends, NewPipe, Opened},
     files,
     linux::{Early, LinuxThread},
-    node::{Node, Place},
+    node::{self, Node},
     signal::{self, NotYet},
     write,
 };
@@ -357,20 +357,20 @@ impl<'a, S: Sys> Puts<'a, S> {
 
 /// An open file of a pipe with a name: fifo(7). [`fifo`](crate::fifo) says when its pipe is there.
 pub(crate) struct Named<S: Sys> {
-    place: Place<S>,
+    place: node::Place<S>,
     opened: Opened<S>,
     /// As long as this is here, the file keeps its record, and that keeps the pipe.
     _file: Node<S>,
 }
 impl<S: Sys> Named<S> {
-    pub(crate) fn new(place: Place<S>, opened: Opened<S>, file: Node<S>) -> Self {
+    pub(crate) fn new(place: node::Place<S>, opened: Opened<S>, file: Node<S>) -> Self {
         Named {
             place,
             opened,
             _file: file,
         }
     }
-    pub(crate) fn place(&self) -> &Place<S> {
+    pub(crate) fn place(&self) -> &node::Place<S> {
         &self.place
     }
     /// `None` if it only writes.
@@ -472,7 +472,7 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
 
 arguments! {
     pub(crate) struct PipeArgs {
-        to: crate::Place<[FdWord; 2]>,
+        to: Place<[FdWord; 2]>,
     }
 }
 /// pipe(2). The same as `pipe2` without a flag.
@@ -491,7 +491,7 @@ pub(crate) fn pipe<S: Sys>(
 }
 arguments! {
     pub(crate) struct Pipe2Args<C: Cpu> {
-        to: crate::Place<[FdWord; 2]>,
+        to: Place<[FdWord; 2]>,
         flags: PipeFlags<C> | EINVAL,
     }
 }
@@ -520,7 +520,7 @@ where
 fn new_pipe<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    to: crate::Place<[FdWord; 2]>,
+    to: Place<[FdWord; 2]>,
     closes: CloseOnExec,
     both: FileFlags,
 ) -> Result<(), Early> {
