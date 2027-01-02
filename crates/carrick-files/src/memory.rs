@@ -151,6 +151,9 @@ impl<S: Sys> Called for LongName<S> {
         let ItsBytes { bytes, same, .. } = &*self.bytes;
         (asked.hash.cmp(&self.hash)).then_with(|| same.compare::<S>(asked.name.bytes(), bytes))
     }
+    fn shown(&self) -> Option<Name<'_>> {
+        Name::new(&self.bytes.bytes).ok()
+    }
     fn has_letters(&self) -> bool {
         match self.bytes.same {
             SameNames::Bytes => false,

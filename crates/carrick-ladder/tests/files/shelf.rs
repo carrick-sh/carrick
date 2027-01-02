@@ -7,9 +7,9 @@ use carrick_files::{
     Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
     Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused,
-    Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel,
-    Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose,
-    WriteAt, WriteEnd, WriteTo, Written,
+    Removes, RowNr, SaysTimes, Seen, SeenCut, SeenEntry, SeenMove, SeenNode, SeenThere, Stamps,
+    SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which,
+    Whose, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -206,7 +206,7 @@ fn place_of(names: &Names, what: What<'_>) -> Option<usize> {
 /// What a look sees of a file, by this entry of it.
 fn seen<R>(
     at: &mut At<'_, TreeL>,
-    (file, entry): (&Record, Option<EntryNr>),
+    (file, entry): (&Record, Option<&Entry>),
     whose: Whose,
     look: impl FnOnce(&mut At<'_, TreeL>, SeenNode<'_>) -> R,
 ) -> R {
@@ -215,7 +215,8 @@ fn seen<R>(
     let attr = kept.attr(whose);
     let node = SeenNode {
         attr: &attr,
-        entry,
+        entry: entry.map(|its| its.nr),
+        name: entry.map(|its| name(&its.name)),
         names: HasNames::No,
         mapped: Mapped::No,
         notes: Some(&mut kept.notes),
@@ -382,7 +383,7 @@ impl Tree<Fake> for Shelf {
                 (What::Opened(of), _) => of.clone(),
             };
             let folder = entry.map(|_| self.attr_of_the_root(by.whose));
-            let it = (self.record(&of), entry.map(|entry| entry.nr));
+            let it = (self.record(&of), entry);
             seen(at, it, by.whose, |at, node| {
                 let (folder, node) = (folder.as_ref(), Some(node));
                 look(
@@ -418,22 +419,17 @@ impl Tree<Fake> for Shelf {
             let folder_seen = Some(&root);
             if let Some(place) = place_of(names, What::Name(folder, new.name)) {
                 let entry = &names.entries[place];
-                seen(
-                    at,
-                    (entry.record(), Some(entry.nr)),
-                    by.whose,
-                    |at, node| {
-                        let (folder, node) = (folder_seen, Some(node));
-                        look(
-                            at,
-                            Seen {
-                                folder,
-                                node,
-                                new: None,
-                            },
-                        )
-                    },
-                )?;
+                seen(at, (entry.record(), Some(entry)), by.whose, |at, node| {
+                    let (folder, node) = (folder_seen, Some(node));
+                    look(
+                        at,
+                        Seen {
+                            folder,
+                            node,
+                            new: None,
+                        },
+                    )
+                })?;
                 return Ok(Made::There(which(entry)));
             }
             let free = Seen {
@@ -524,19 +520,21 @@ impl Tree<Fake> for Shelf {
             let (one, other) = (&names.entries[from], there.map(|at| &names.entries[at]));
             seen(
                 at,
-                (one.record(), Some(one.nr)),
+                (one.record(), Some(one)),
                 by.whose,
                 |at, node| match other {
                     Some(other) if self.id(&which(other)) == self.id(&which(one)) => {
-                        let there = Some(SeenThere::ItIsTheSame(other.nr));
+                        let there = Some(SeenThere::ItIsTheSame(SeenEntry {
+                            nr: other.nr,
+                            name: Some(name(&other.name)),
+                        }));
                         look(at, moves(root, node, there))
                     }
-                    Some(other) => seen(
-                        at,
-                        (other.record(), Some(other.nr)),
-                        by.whose,
-                        |at, there| look(at, moves(root, node, Some(SeenThere::Another(there)))),
-                    ),
+                    Some(other) => {
+                        seen(at, (other.record(), Some(other)), by.whose, |at, there| {
+                            look(at, moves(root, node, Some(SeenThere::Another(there))))
+                        })
+                    }
                     None => look(at, moves(root, node, None)),
                 },
             )?;
@@ -606,7 +604,7 @@ impl Tree<Fake> for Shelf {
         let it = self.record(of);
         let mut looks = |at: &mut At<'_, TreeL>, names: &Names| {
             let entry = place_of(names, What::Opened(of));
-            let entry = entry.map(|place| names.entries[place].nr);
+            let entry = entry.map(|place| &names.entries[place]);
             seen(at, (it, entry), by.whose, |at, node| {
                 let (folder, node) = (None, Some(node));
                 look(
@@ -760,7 +758,7 @@ impl Shelf {
             let place = place_of(names, what).ok_or(ChangeEnd::Missing)?;
             let root = self.attr_of_the_root(whose);
             let entry = &names.entries[place];
-            seen(at, (entry.record(), Some(entry.nr)), whose, |at, node| {
+            seen(at, (entry.record(), Some(entry)), whose, |at, node| {
                 let (folder, node) = (Some(&root), Some(node));
                 look(
                     at,
@@ -1125,10 +1123,10 @@ fn two_names_of_a_file_are_two_entries() {
         // One of its names on the other: only the personality knows what that means, so the look hears it.
         let mut theirs = None;
         let refuses = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
-            let Some(SeenThere::ItIsTheSame(entry)) = seen.there else {
+            let Some(SeenThere::ItIsTheSame(its)) = seen.there else {
                 panic!("it's the same file")
             };
-            theirs = Some(entry);
+            theirs = Some(its.nr);
             Err(Refused)
         };
         let replace = || to(&root, b"two", IfThere::Replace);
