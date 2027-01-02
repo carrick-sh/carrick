@@ -18,4 +18,6 @@ carrick_wire::mistakes! {
     AScriptIsCalledAsWhoRunsIt => ["carrick-guest-linux chain::tests::a_new_program_has_a_name_of_its_own" says "what /script is called"];
     /// Whoever runs a script finds the name that its caller gave it among its arguments, behind the script's path.
     AScriptKeepsItsFirstArgument => ["carrick-guest-linux chain::tests::a_script_is_run_by_another_file" says "\"/plain\", \"zero\", \"more\""];
+    /// A program starts from a mount, and whoever has mounted that has said that none may.
+    AnyMountRunsPrograms => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "execve, and programs may run there: false"];
 }

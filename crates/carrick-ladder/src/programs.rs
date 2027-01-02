@@ -1508,11 +1508,6 @@ const NEVER_ON_LINUX: &[(&str, &str)] = &[
 /// one without this question: may it run here? Only [GitHub's machines](directly::is_possible) do that (AGENTS.md), and even there not a program
 /// that could touch its machine. Whoever hears no asks Docker, or says that nothing was checked: [`NotHere::says_so`].
 pub fn starts_here(spec: &Spec, arch: TargetArch) -> Result<Command, NotHere> {
-    if !directly::is_possible() && !wrong!(AnybodyStartsAProgram) {
-        return Err(NotHere(
-            "only GitHub's machines run a program without a container".to_owned(),
-        ));
-    }
     if let Some((_, why)) = NEVER_ON_LINUX.iter().find(|(its, _)| *its == spec.name) {
         return Err(NotHere(format!(
             "{} never runs on real Linux: {why}",
@@ -1544,6 +1539,12 @@ pub fn starts_here(spec: &Spec, arch: TargetArch) -> Result<Command, NotHere> {
             "Linux can't start the file of {}",
             spec.name
         )));
+    }
+    // The last question, so that whatever is about the program itself is said on any machine.
+    if !directly::is_possible() && !wrong!(AnybodyStartsAProgram) {
+        return Err(NotHere(
+            "only GitHub's machines run a program without a container".to_owned(),
+        ));
     }
     Ok(Command::new(committed_path(spec, arch)))
 }

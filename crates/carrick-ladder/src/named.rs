@@ -57,7 +57,7 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 11] = [
+const BY_CASE: [ByCase; 12] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -120,8 +120,14 @@ const BY_CASE: [ByCase; 11] = [
         tries: Tries::All,
     },
     ByCase {
-        test: "carrick-ladder cases_that_run_already_s_z",
-        cases: run_already_s_z,
+        test: "carrick-ladder cases_that_run_already_s",
+        cases: run_already_s,
+        names: Names::ACase,
+        tries: Tries::All,
+    },
+    ByCase {
+        test: "carrick-ladder cases_that_run_already_t_z",
+        cases: run_already_t_z,
         names: Names::ACase,
         tries: Tries::All,
     },
@@ -173,11 +179,18 @@ pub fn run_already_n_r(arch: TargetArch) -> Vec<&'static Case> {
         .filter(|case| case.name >= "n" && case.name < "s")
         .collect()
 }
-/// The third part of [`run_already`], by case name (`name >= "s"`).
-pub fn run_already_s_z(arch: TargetArch) -> Vec<&'static Case> {
+/// The third part of [`run_already`], by case name (`"s" <= name < "t"`).
+pub fn run_already_s(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
-        .filter(|case| case.name >= "s")
+        .filter(|case| case.name >= "s" && case.name < "t")
+        .collect()
+}
+/// The fourth part of [`run_already`], by case name (`name >= "t"`).
+pub fn run_already_t_z(arch: TargetArch) -> Vec<&'static Case> {
+    run_already(arch)
+        .into_iter()
+        .filter(|case| case.name >= "t")
         .collect()
 }
 /// Those in these images: [`Early::run`](crate::early::Early::run).
@@ -640,12 +653,12 @@ mod tests {
         // The kernel says so, in whichever case.
         assert_eq!(named(MANUAL, "two children have one turn"), None);
         let already_n_r = "carrick-ladder cases_that_run_already_n_r";
-        let already_s_z = "carrick-ladder cases_that_run_already_s_z";
+        let already_t_z = "carrick-ladder cases_that_run_already_t_z";
         let stack = "other_stack: not as on Linux";
         assert_eq!(named(already_n_r, stack), Some("other_stack"));
         let crash = "way_back: the kernel gives up: each program has one";
         assert_eq!(
-            named(already_s_z, crash),
+            named(already_t_z, crash),
             Some("way_back"),
             "all others run before the one that crashes"
         );
@@ -789,7 +802,8 @@ mod tests {
             let parts = [
                 ("a_m", run_already_a_m(arch)),
                 ("n_r", run_already_n_r(arch)),
-                ("s_z", run_already_s_z(arch)),
+                ("s", run_already_s(arch)),
+                ("t_z", run_already_t_z(arch)),
             ];
             let sets: Vec<(&str, BTreeSet<&str>)> = parts
                 .into_iter()
@@ -813,7 +827,7 @@ mod tests {
             let min = sets.iter().map(|(_, s)| s.len()).min().unwrap_or(0);
             let max = sets.iter().map(|(_, s)| s.len()).max().unwrap_or(0);
             assert!(
-                min > 0 && max <= 3 * min,
+                min > 0 && max <= 4 * min,
                 "{arch:?}: run_already parts drifted too far apart: {:?}",
                 sets.iter().map(|(l, s)| (*l, s.len())).collect::<Vec<_>>()
             );

@@ -84,7 +84,8 @@ impl Does {
             | Event::FlushDone
             | Event::RequestSent
             | Event::ReplySeen
-            | Event::WaitsForLock => Does::IsInTheKernel,
+            | Event::WaitsForLock
+            | Event::UnknownCall => Does::IsInTheKernel,
         }
     }
     fn words(self) -> &'static str {

@@ -44,6 +44,7 @@ mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod moving;
 mod open;
 mod owner;
 mod payload;
@@ -107,6 +108,7 @@ pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
     MoveFlags, NewRights, PageSize, Stretch,
 };
+pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, Told, TreeLimit};
