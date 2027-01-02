@@ -361,6 +361,18 @@ impl<S: Sys> Layer<S> {
         let name = self.below().called(entry)?;
         self.asks(at, by, (folder, name), until).map(Some)
     }
+    /// `None` if the tree below says it.
+    #[inline(never)]
+    fn above_one_of_its_own(
+        &self,
+        at: &mut At<'_, PositionL>,
+        folder: FileNr,
+    ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
+        let Some((above, name)) = self.names.called(at, folder)? else {
+            return Ok(None);
+        };
+        Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)))
+    }
     #[inline(never)]
     fn above_a_folder(
         &self,
@@ -369,9 +381,20 @@ impl<S: Sys> Layer<S> {
         folder: FileNr,
         until: Until,
     ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
-        if let Some((above, name)) = self.names.called(at, folder)? {
-            return Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)));
+        match self.above_one_of_its_own(at, folder) {
+            Ok(None) => self.above_as_below(at, by, folder, until),
+            above => above,
         }
+    }
+    /// What the tree below says of it.
+    #[inline(never)]
+    fn above_as_below(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        folder: FileNr,
+        until: Until,
+    ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
         let which = must(self.is_below(folder), "the layer knows where its own are");
         let above = self.below().above(at, by, &which, until)?;
         Ok(above.map(|(which, name)| (key(FileNr(self.below().id(&which).nr)), name)))
@@ -562,13 +585,20 @@ impl<S: Sys> Layer<S> {
     fn asks_by_name(
         &self,
         at: &mut At<'_, PositionL>,
-        whose: Whose,
-        (asked, keeps): (&Asked<'_>, Keeps),
+        by: &Asker<'_, S>,
+        (place, keeps): ((FileNr, Name<'_>), Keeps),
+        until: Until,
         look: &mut Look<'_>,
     ) -> Result<Which, ChangeEnd> {
+        // As in `asks_open`.
+        let asked = self.asks_to_change(at, by, place, until);
+        let asked = match asked {
+            Ok(ref asked) => asked,
+            Err(why) => return Err(why),
+        };
         let needs = self.removal(at, asked, keeps)?;
         let wants = Wants::Name(asked.place());
-        let (entry, keeper) = Over::ask(&self.names, at, &wants, whose, look)?;
+        let (entry, keeper) = Over::ask(&self.names, at, &wants, by.whose, look)?;
         keeper.removes_later(at, entry, needs);
         Ok(which(entry, keeper))
     }
@@ -669,13 +699,17 @@ impl<S: Sys> Layer<S> {
         let Some((entry, keeper)) = keeper::<S>(of) else {
             return Ok(());
         };
-        let asked = self.asks_entry(at, by, of, until)?;
-        let needs = match &asked {
+        // It's large, and a `?` would have a copy of its own here (#6012).
+        let asked = self.asks_entry(at, by, of, until);
+        let asked = match asked {
+            Ok(ref asked) => asked.as_ref(),
+            Err(why) => return Err(why.into()),
+        };
+        let needs = match asked {
             Some(asked) => self.removal(at, asked, keeps)?,
             None => Array::new(),
         };
-        let place = asked.as_ref().map(Asked::place::<S>);
-        self.looks_at_open(at, by, (entry, keeper, place), until, look)?;
+        self.looks_at_open(at, by, (entry, keeper, asked), until, look)?;
         keeper.removes_later(at, entry, needs);
         Ok(())
     }
@@ -684,13 +718,13 @@ impl<S: Sys> Layer<S> {
         &self,
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
-        (entry, keeper, place): (EntryNr, &Keeper<S>, Option<Place<'_, LongName<S>>>),
+        (entry, keeper, asked): (EntryNr, &Keeper<S>, Option<&Asked<'_>>),
         until: Until,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         let file = keeper.file();
         let below = self.attr_below(at, by, file, until)?;
-        let aim = Aim::Entry(entry, place);
+        let aim = Aim::Entry(entry, asked.map(Asked::place::<S>));
         (self.names).ask_open(at, (file, below.as_ref()), &aim, by.whose, look)
     }
     /// The same, and they say what becomes of the attributes.
@@ -1083,8 +1117,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
                 return Ok(of.clone());
             }
         };
-        let asked = self.asks_to_change(at, by, (folder, name), until)?;
-        self.asks_by_name(at, by.whose, (&asked, keeps), look)
+        self.asks_by_name(at, by, ((folder, name), keeps), until, look)
     }
     fn make(
         &self,

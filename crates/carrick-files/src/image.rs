@@ -185,6 +185,12 @@ fn kind_of(what: What) -> Kind {
     }
 }
 impl Image {
+    /// The folder above, and the name there. On a stack frame of its own: what it reads is large, and a copy of the name may have to wait for memory (#6012).
+    #[inline(never)]
+    fn named_by(&self, of: &Which) -> Result<Option<(NodeNr, Name<'static>)>, FileEnd> {
+        let (reader, folder) = self.folder(of)?;
+        Ok(reader.above(folder)?)
+    }
     pub fn with_root(image: ImageBytes) -> Result<Image, BadImage> {
         match Reader::new(image)?.node(NodeNr::ROOT) {
             Ok((_, What::Folder(_))) => Ok(Image(image)),
@@ -309,8 +315,7 @@ impl<S: Sys> Tree<S> for Image {
         of: &Which,
         _: Until,
     ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
-        let (reader, folder) = self.folder(of)?;
-        let Some((above, name)) = reader.above(folder)? else {
+        let Some((above, name)) = self.named_by(of)? else {
             return Ok(None);
         };
         Ok(Some((key(above), Bytes::new(at, name.bytes())?)))
