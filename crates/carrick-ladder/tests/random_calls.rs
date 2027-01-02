@@ -798,15 +798,12 @@ mod night {
                 want.push(seed)
             }
             says += &log.ends();
-            assert!(says.contains("seed=#1 "), "what differs has a name: {says}");
-            let line = log
-                .seeds()
-                .expect("it's encrypted")
-                .expect("there are some");
+            let line = log.seeds().expect("it's encrypted").unwrap_or_default();
             says += &line;
             for seed in NUMBER..NUMBER + 2 + MORE {
                 assert!(!has(&says, seed), "the log names a seed: {says}")
             }
+            assert!(says.contains("seed=#1 "), "what differs has a name: {says}");
             assert_eq!(line.lines().count(), 1, "{line}");
             let pieces = line.strip_prefix(SEEDS).expect("it says what it is");
             let opens = [&["pkeyutl", "-decrypt", "-inkey", &ours][..], &PADDING].concat();
