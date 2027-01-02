@@ -11,14 +11,14 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     names,
-    node::{NodeEnd, NodeStays, Place},
+    node::{NodeEnd, Place},
     paths::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{ChangeEnd, Data, FileEnd, Kind, Made, NewTimes, Writable};
+use carrick_files::{Data, FileEnd, Kind, Made, NewTimes, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
@@ -168,31 +168,7 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     if makes(cx, me, &mut found, how, rights)? {
         return Ok((new_file(found.there()?, how, flags), Came::New));
     }
-    let changes = found.makes_files;
-    let mut file = opened(found, how, flags)?;
-    if changes {
-        keeps(cx, me, &mut file)?
-    }
-    Ok((file, Came::WasThere))
-}
-/// From here on the file can't end before its descriptor does. That comes after all checks, and only once for each open: whoever has to ask the tree something else
-/// about a file that it opens asks it here.
-#[inline(never)]
-fn keeps<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    file: &mut OpenFile<S>,
-) -> Result<(), Early> {
-    if let Some(place) = file.place_mut() {
-        *place = place.keeps(cx, me).map_err(|why| {
-            if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
-                // Its last name has gone since the walk.
-                return Errno::ENOENT.into();
-            }
-            why.into_early(None)
-        })?
-    }
-    Ok(())
+    Ok((opened(found, how, flags)?, Came::WasThere))
 }
 /// Whether open(2) has made the file.
 #[derive(Clone, Copy, PartialEq, Eq)]

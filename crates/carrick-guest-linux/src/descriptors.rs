@@ -204,22 +204,6 @@ impl<S: Sys> OpenFile<S> {
     pub(crate) fn what(&self) -> &What<S> {
         &self.what
     }
-    /// Where it is in a tree, for whoever is still opening it.
-    pub(crate) fn place_mut(&mut self) -> Option<&mut Place<S>> {
-        match &mut self.what {
-            What::Device(_, place) => place.as_mut(),
-            What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place),
-            What::Input(_)
-            | What::Output(_)
-            | What::Reading(_)
-            | What::Writing(_)
-            | What::Counter(_)
-            | What::Timer(_)
-            | What::Set(_)
-            | What::Somebody(_)
-            | What::Signals(_) => None,
-        }
-    }
     pub(crate) fn watchers(&self) -> &Watchers<S> {
         &self.watchers
     }
