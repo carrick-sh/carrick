@@ -1,0 +1,37 @@
+{
+  "program": "populate",
+  "arch": "aarch64",
+  "program_sha256": "586d15f57af37c9ccceb3841fef98f7eaf1f31ac481c489822cd243da890439f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 728,
+  "stdout_sha256": "36aa2b1c9aa02553b28a4665580fb14ad03c88243d261417520933caa6295115",
+  "stdout": "new memory of this program's own\n  nothing asked 000\n  POPULATE 111\n  POPULATE and NORESERVE 111\n  POPULATE and NONBLOCK 000\n  NONBLOCK alone 000\n  POPULATE, only to read 111\n  POPULATE, without any right 000\n  LOCKED 111\n  LOCKED and NONBLOCK 111\n  LOCKED, POPULATE and NONBLOCK 111\nand with a child afterwards\n  a child's pages 111\n  they hold 000\n  its parent's 111\nshared memory\n  nothing asked 000\n  POPULATE 111\n  POPULATE, only to read 111\nover the second of three pages\n  there is 010\na file of four pages with only the first one, mapped for this program alone\n  POPULATE 1111\n  the file changes, and there is f000\n  for a mapping only to read g000\n  without POPULATE g000\ntwo pages more than the file has\n  there is 11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "684b43b4fca70624ea98d753b72add68a81eb93416baa1d2da22e40d9555b7c2",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      59,
+      64,
+      68,
+      220,
+      222,
+      232,
+      260
+    ],
+    "unnoticed": []
+  }
+}

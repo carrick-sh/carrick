@@ -1,0 +1,41 @@
+{
+  "program": "populate",
+  "arch": "aarch64",
+  "program_sha256": "586d15f57af37c9ccceb3841fef98f7eaf1f31ac481c489822cd243da890439f",
+  "args": [
+    "advice"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 837,
+  "stdout_sha256": "d1cb682cd5f028b6253c1fbeaa635a9af9e4c5117b6206e00e10713f27aa8d4e",
+  "stdout": "each for three pages\n  READ 0\n    there is 111\n    a length of 0 0\n    the kernel's half -12\n    shared 0\n    there is 111\n    over a hole -12\n    there is 1-0\n    one without any right -22\n    there is 100\n    one only to read 0\n    there is 111\n    past the end of a file -14\n    there is 11\n    a file, only to read 0\n    a file, for this program alone 0\n    the file changes, and there is g0\n  WRITE 0\n    there is 111\n    a length of 0 0\n    the kernel's half -12\n    shared 0\n    there is 111\n    over a hole -12\n    there is 1-0\n    one without any right -22\n    there is 100\n    one only to read -22\n    there is 100\n    past the end of a file -14\n    there is 11\n    a file, only to read -22\n    a file, for this program alone 0\n    the file changes, and there is f0\nwhat already is there stays\n  WRITE 0\n  READ 0\n  there is a0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4c4b7f641057173dc2cc9b70b6d4ec8dede30a348494307944cd3c2c83ceb47c",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      59,
+      64,
+      68,
+      215,
+      222,
+      226,
+      232,
+      233
+    ],
+    "unnoticed": []
+  }
+}

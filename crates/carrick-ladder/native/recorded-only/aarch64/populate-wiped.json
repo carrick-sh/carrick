@@ -1,0 +1,43 @@
+{
+  "program": "populate",
+  "arch": "aarch64",
+  "program_sha256": "586d15f57af37c9ccceb3841fef98f7eaf1f31ac481c489822cd243da890439f",
+  "args": [
+    "wiped"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 854,
+  "stdout_sha256": "9cf1a1c0ccdf106a265b87fa0f8abccd3163b086624861383696b20d407a539f",
+  "stdout": "WIPEONFORK for the second of three pages\n  the answer 0\n  a child's pages 101\n  they hold a0c\n  its parent's 111\n  they hold abc\nand then other rights\n  a child's pages 101\n  they hold a0c\nwithout any right, until the child has some again\n  it finds a0c\nit moves, and gets longer\n  the answer 0\n  there is ab0\n  a child's pages 000\n  they hold 000\nDONTFORK too\n  WIPEONFORK for the first two 0\n  DONTFORK for the last two 0\n  a child's pages 0--\n  they hold 0--\n  DOFORK for all 0\n  a child's pages 001\n  they hold 00c\n  KEEPONFORK for the first 0\n  a child's pages 101\n  they hold a0c\nwhat can't be wiped\n  a file, for this program alone -22\n  KEEPONFORK 0\nthe first of three pages can, and the second is shared\n  the answer -22\n  a child's pages 011\n  they hold 0bc\nmore pages than lie in one page table\n  the answer 0\n  so many still hold something 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3fa3fb1704af3c139db8db5210802a3d324f1eaa8b9f218bc5fdee52bd97c8e5",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      59,
+      64,
+      68,
+      216,
+      220,
+      222,
+      226,
+      232,
+      233,
+      260
+    ],
+    "unnoticed": []
+  }
+}
