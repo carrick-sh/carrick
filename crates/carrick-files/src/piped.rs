@@ -166,7 +166,7 @@ fn fills<S: Sys>(
     (to, waits): (&Writer<S>, Waits),
     done: &mut usize,
 ) -> Result<(), PipedEnd> {
-    let size = from.file.size_to_copy(at, by, waits.file);
+    let size = from.of.size(at, by, waits.file);
     let size = size.map_err(|why| PipedEnd::File(CopyEnd::Source(why)))?;
     let mut left = Part {
         len: if wrong!(ALongFileNeverPauses) {
@@ -177,7 +177,7 @@ fn fills<S: Sys>(
         ..from
     };
     if left.at < size {
-        left.file.wanted_soon(at, left.at, left.len)
+        left.of.wanted_soon(at, left.at, left.len)
     }
     let mut hand = to.hand();
     loop {
@@ -232,8 +232,8 @@ fn fills_a_page<S: Sys>(
     }
     let filled = hand.fills(at, len, |at, to| {
         let mut page = APage { to, done: 0 };
-        let read = (left.file).read_in_a_turn(at, by.me, left.at, &mut page, until);
-        read.map(|_| page.done).map_err(NoPage::File)
+        let read = (left.of).fills(at, by.me, left.at, &mut page, until);
+        read.map(|()| page.done).map_err(NoPage::File)
     })?;
     left.at = left.at.saturating_add(filled as u64);
     left.len = left.len.saturating_sub(filled);

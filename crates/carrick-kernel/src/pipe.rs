@@ -33,10 +33,10 @@
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few, and `model/named_pipes.rs` the ends that
 //! come and go.
 mod between;
-pub use crate::half::{Begins, End, Hand, Moved, NoRoom, Untold};
+pub use crate::half::{Begins, End, Goes, Hand, Moved, NoRoom, Untold};
 use crate::{
     AllIdle, Finding,
-    half::{Half, Left, Of, Pieces, Ring, Shows, Takes, Turn, UNTIL_A_PAUSE},
+    half::{Half, Left, Of, Pieces, Ring, Shows, Stops, Takes, Turn, UNTIL_A_PAUSE},
     lookout::{self, Sight, Times},
     rest::{HasARest, Rest},
 };
@@ -640,11 +640,43 @@ impl<S: Sys> Reader<S> {
         begins: Begins,
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
-        let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         if to.left() == 0 {
-            let end = End::Done;
+            let (bytes, end) = (0, End::Done);
             return Moved { bytes, end };
         }
+        self.moves(at, me, begins, until, |ring, at, bytes| {
+            ring.read(at, me, to, Takes::Them, bytes)
+        })
+    }
+    /// The same for somebody who has no use for them: at most `most` leave the pipe, and nobody gets them. With 0 there is nothing to wait for.
+    ///
+    /// Bare: a count of bytes.
+    pub fn throws_away<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        most: usize,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
+        if most == 0 {
+            let (bytes, end) = (0, End::Done);
+            return Moved { bytes, end };
+        }
+        self.moves(at, me, Begins::New, until, |ring, _, bytes| {
+            *bytes = ring.loses(most);
+            Ok(())
+        })
+    }
+    /// `takes` says how many bytes it has taken. Of none it has to be asked again.
+    fn moves<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        begins: Begins,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+        mut takes: impl FnMut(&mut Ring<S>, &mut At<'_, StreamL>, &mut usize) -> Result<(), Stops>,
+    ) -> Moved {
+        let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         let all = pipe
             .half
             .call(at, me, (pipe, Of::Readers), begins, |ring, at| {
@@ -653,7 +685,7 @@ impl<S: Sys> Reader<S> {
                 if wrong!(EndBeforeTheBytes) && is_over {
                     return Ok(Turn::Over(End::NobodyWrites));
                 }
-                ring.read(at, me, to, Takes::Them, &mut bytes)?;
+                takes(ring, at, &mut bytes)?;
                 if bytes > 0 {
                     return Ok(Turn::Over(End::Done));
                 }
@@ -783,6 +815,17 @@ impl<S: Sys> Writer<S> {
         begins: Begins,
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
+        self.write_as(at, me, from, (begins, Goes::AsBytes), until)
+    }
+    /// The same, and its bytes may be [packets](Goes::AsPackets).
+    pub fn write_as<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        (begins, goes): (Begins, Goes),
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
         let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         if from.left() == 0 {
             let end = End::Done;
@@ -795,7 +838,7 @@ impl<S: Sys> Writer<S> {
                     return Err(End::NobodyReads);
                 }
                 let before = bytes;
-                let wrote = ring.write(at, me, from, (begins, usize::MAX), &mut bytes);
+                let wrote = ring.write(at, me, from, (begins, goes, usize::MAX), &mut bytes);
                 #[cfg(carrick_planted)]
                 if wrong!(AWatcherIsBlindAfterAFailedWrite) && wrote.is_err() {
                     let seen = &pipe.readers.seen;

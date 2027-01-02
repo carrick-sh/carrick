@@ -104,6 +104,12 @@ carrick_wire::mistakes! {
     PagesInHandAskNobody => ["carrick-ladder piped::the_last_reader_goes_while_pages_are_filled" says "nobody reads any more"];
     /// A page of a file goes into a pipe that has bytes already. Whoever waits for news hears nothing of it.
     AFilesPageIsNoNews => ["carrick-ladder piped::a_files_page_is_news" says "the second page is news too"];
+    /// Somebody writes packets, and a read takes them for bytes.
+    PacketsAreBytes => ["carrick-ladder a_read_ends_behind_a_packet" says "nothing goes in behind a packet"];
+    /// A read takes a packet, and has room for more. It goes on with the next one.
+    AReadTakesTwoPackets => ["carrick-ladder a_read_ends_behind_a_packet" says "one read takes one packet"];
+    /// A read has no room for all of a packet, and the next one gets the rest.
+    TheRestOfAPacketStays => ["carrick-ladder a_read_ends_behind_a_packet" says "what a read has no room for is lost"];
     /// A short write goes in behind a file's bytes, into their page. On Linux that page is the file's.
     AFilesPageGrows => ["carrick-ladder a_short_write_stays_out_of_a_files_page" says "it has a page of its own"];
     /// Bytes go from one pipe into another, and only the first one shows what that has left.
@@ -118,6 +124,8 @@ carrick_wire::mistakes! {
     ItLooksAgainWithoutASleep => [
         "carrick-kernel model::pipes::many::a_splice_sleeps_at_a_full_pipe" says "exceeded maximum number of branches",
         "carrick-kernel model::pipes::ships::a_splice_sleeps_at_a_full_pipe" says "exceeded maximum number of branches"];
+    /// A splice or a tee cuts a packet in two, and its first part is only bytes in the other pipe.
+    APartOfAPacketIsBytes => ["carrick-ladder a_part_of_a_packet_is_one" says "what came"];
     /// Two pipes share a page, and a short write goes in behind what both of them have.
     ASharedPageGrows => ["carrick-ladder nobody_writes_into_a_shared_page" says "what stayed"];
     /// Somebody waits in `open` for the other side, and one comes there and goes at once. The open sees only that nobody is there.

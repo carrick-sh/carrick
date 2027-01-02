@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "filetopipe",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: Some(Container::WithMounts(
                 &[Mounted::new("/a", Mib(1)), Mounted::new("/b", Mib(1))],
                 "it copies between a tree in memory and pipes, and fills another one",

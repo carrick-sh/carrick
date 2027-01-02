@@ -331,3 +331,95 @@ fn bytes_go_from_pipe_to_pipe() {
         stop(host)
     })
 }
+
+/// A device gives as much as is asked for, or nothing at all, and takes everything, or nothing at all. A place for it stays what the program has said.
+///
+/// The ladder's `devices_between` has every answer of Linux's. What isn't in it was asked on Linux 6.12: `/dev/random`, and `O_APPEND`.
+#[test]
+fn devices_give_and_take() {
+    alone("between::tests::devices_give_and_take", || {
+        const FILE: u32 = ONE;
+        const ZERO: u32 = TWO;
+        const FULL: u32 = THREE;
+        const NULL: u32 = FOUR;
+        const RANDOM: u32 = 7;
+        const FOLDER: u32 = 8;
+        const OUT: u32 = 9;
+        const INTO: u32 = 10;
+        const LOG: u32 = 11;
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        // At the front, where a number of 64 bits may be.
+        let nine = texts.at("\u{9}\0\0\0\0\0\0");
+        let ends = texts.at(PLACES);
+        let paths = [
+            "file",
+            "/dev/zero",
+            "/dev/full",
+            "/dev/null",
+            "/dev/random",
+            "/folder",
+            "abcdef",
+        ];
+        let [file, zero, full, null, random, folder, text] = paths.map(|text| texts.at(text));
+        let sends = |from, to, len| call(SYS_SENDFILE, [to, from, 0, len]);
+        let goes = |from, to, len| moves(SYS_SPLICE, [from, 0], [to, 0], len, DOESNT_WAIT);
+        let refused = no(Errno::EINVAL);
+        let rows = [
+            &[
+                opens(file, O_CREAT | RDWR, FILE),
+                opens(zero, RDWR, ZERO),
+                opens(full, RDWR, FULL),
+                opens(null, RDWR, NULL),
+                opens(random, RDWR, RANDOM),
+                opens(folder, 0, FOLDER),
+                ("pipe", call(SYS_PIPE, [ends]), 0),
+                opens(null, O_APPEND | RDWR, LOG),
+                writes("six bytes", FILE, text, 6),
+                goes_to(FILE, 1),
+                // Into a file, at a place that the program gives, which stays.
+                ("zeros", call(SYS_SENDFILE, [FILE, ZERO, nine, 2]), 2),
+                writes("the place", 1, nine, 8),
+                ("zeros of the full one", sends(FULL, FILE, 1), 1),
+                ("null gives nothing", sends(NULL, FILE, 1), refused),
+                (
+                    "null gives nothing, also to a pipe",
+                    goes(NULL, INTO, 1),
+                    refused,
+                ),
+                ("nothing of a folder", sends(FOLDER, FILE, 0), 0),
+                ("one byte of a folder", sends(FOLDER, FILE, 1), refused),
+                ("random bytes", sends(RANDOM, NULL, 5_000), 5_000),
+                // Through the pipe, and into nowhere.
+                ("two pages and a bit", goes(ZERO, INTO, 9_000), 9_000),
+                ("random bytes too", goes(RANDOM, INTO, 9), 9),
+                ("full takes nothing", goes(OUT, FULL, 9), refused),
+                ("a log takes nothing", goes(OUT, LOG, 9), refused),
+                ("null takes some", goes(OUT, NULL, 5_000), 5_000),
+                (
+                    "zero takes some, at a place",
+                    moves(SYS_SPLICE, [OUT, 0], [ZERO, nine], 1_000, 0),
+                    1_000,
+                ),
+                writes("the place again", 1, nine, 8),
+                ("random takes the rest", goes(OUT, RANDOM, 9_999), 3_009),
+                ("it's empty", goes(OUT, NULL, 9), no(Errno::EAGAIN)),
+                // From a file it's as much as that has.
+                goes_to(FILE, 1),
+                ("into the full one", sends(FILE, FULL, 9), refused),
+                ("nothing into the full one", sends(FILE, FULL, 0), 0),
+                ("into the other one", sends(FILE, ZERO, 9), 5),
+                stands("the file's position", FILE, 6),
+                ("nobody writes", call(SYS_CLOSE, [INTO]), 0),
+                ("its end", goes(OUT, NULL, 9), 0),
+            ][..],
+            &shows(FILE, 6),
+        ]
+        .concat();
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        let nine = [9, 0, 0, 0, 0, 0, 0, 0];
+        let want = [&nine[..], &nine, b"a\0\0\0ef"].concat();
+        assert_eq!(said, want, "the place, twice, and what is in the file");
+        stop(host)
+    })
+}

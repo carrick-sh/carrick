@@ -415,16 +415,17 @@ pub(crate) struct Page<S: Sys> {
 }
 impl<S: Sys> Page<S> {
     /// The first so many bytes of it, for another pipe. Both have the frame. Here somebody may still write behind all of them, and there nobody may.
+    /// A part of a [packet](Goes::AsPackets) is one too, as on Linux.
     ///
     /// Bare: a count of bytes.
     fn part(&self, most: usize) -> Result<Page<S>, NoMemory> {
         Ok(Page {
             frame: self.frame.for_one_more()?,
             bytes: self.bytes.first(most),
-            grows: if wrong!(ASharedPageGrows) {
-                Grows::Yes
-            } else {
-                Grows::No
+            grows: match self.grows {
+                Grows::IsAPacket if !wrong!(APartOfAPacketIsBytes) => Grows::IsAPacket,
+                Grows::IsAPacket | Grows::Yes | Grows::No if wrong!(ASharedPageGrows) => Grows::Yes,
+                Grows::IsAPacket | Grows::Yes | Grows::No => Grows::No,
             },
         })
     }
@@ -435,6 +436,16 @@ enum Grows {
     Yes,
     /// It was filled from a file. On Linux it is that file's own page, so nothing else goes there.
     No,
+    /// Nor here: it's a [packet](Goes::AsPackets).
+    IsAPacket,
+}
+/// What a write puts into a pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goes {
+    AsBytes,
+    /// Each page that it takes is one packet. A read ends behind a packet, and what it has no room for is lost. What goes in behind somebody's bytes,
+    /// into their page, is part of those: Linux does the same.
+    AsPackets,
 }
 /// So many pages has somebody in hand at once. An ordinary pipe has room for as many.
 const IN_HAND: usize = if cfg!(test) { 2 } else { 16 };
@@ -810,6 +821,16 @@ impl<S: Sys> Ring<S> {
         }
         Some(copied.map(|()| some.len()))
     }
+    /// How long this page's packet is, if it is one.
+    ///
+    /// Bare: a place in the ring, and a count of bytes.
+    fn packet(&mut self, nth: usize) -> Option<usize> {
+        if nth >= self.len() {
+            return None;
+        }
+        let page = self.slot(nth).as_ref()?;
+        (page.grows == Grows::IsAPacket).then_some(page.bytes.len())
+    }
     /// The same for a part of another page. It fills all of it, or as much as there is, and says how much.
     ///
     /// Bare: a count of bytes.
@@ -828,7 +849,22 @@ impl<S: Sys> Ring<S> {
         }
         done
     }
-    /// Copies out as much as there is room for. Bytes leave the pipe only once the program has them.
+    /// At most so many leave the pipe, and nobody gets them. A packet is only bytes here, as for a file: what isn't asked for stays. It says how many.
+    ///
+    /// Bare: counts of bytes.
+    pub(crate) fn loses(&mut self, most: usize) -> usize {
+        let mut done = 0usize;
+        while done < most
+            && let Some(gone) = self.gives((0, Takes::ThemAway), most.saturating_sub(done), |_| {
+                Ok::<_, Infallible>(())
+            })
+        {
+            let Ok(some) = gone;
+            done = done.saturating_add(some)
+        }
+        done
+    }
+    /// Copies out as much as there is room for, up to the end of a [packet](Goes::AsPackets). Bytes leave the pipe only once the program has them.
     ///
     /// Bare: `done` counts bytes.
     pub fn read(
@@ -841,16 +877,29 @@ impl<S: Sys> Ring<S> {
     ) -> Result<(), Stops> {
         // How many it has only looked at.
         let mut nth = 0;
-        while to.left() > 0
-            && let Some(copied) = self.gives((nth, takes), to.left(), |bytes| {
+        while to.left() > 0 {
+            let packet = self.packet(nth);
+            let copied = self.gives((nth, takes), to.left(), |bytes| {
                 if takes.copies() {
                     return to.put(at, me, bytes);
                 }
                 to.skips(bytes.len());
                 Ok(())
-            })
-        {
-            *done = done.saturating_add(copied?);
+            });
+            let Some(copied) = copied else {
+                break;
+            };
+            let some = copied?;
+            *done = done.saturating_add(some);
+            if let Some(len) = packet {
+                let has_a_rest = some < len && !takes.leaves_them();
+                if has_a_rest && !wrong!(TheRestOfAPacketStays) {
+                    drop(self.pop())
+                }
+                if !wrong!(AReadTakesTwoPackets) {
+                    break;
+                }
+            }
             if takes.leaves_them() {
                 nth = nth.saturating_add(1)
             }
@@ -869,7 +918,7 @@ impl<S: Sys> Ring<S> {
         at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        (begins, until): (Begins, usize),
+        (begins, goes, until): (Begins, Goes, usize),
         done: &mut usize,
     ) -> Result<(), Stops> {
         if wrong!(AWriteTakesASpare) {
@@ -915,7 +964,10 @@ impl<S: Sys> Ring<S> {
             let len = bytes.len();
             let copied = from.get(at, me, &bytes.of(&frame));
             if copied.is_ok() || wrong!(AFailedWriteLeavesAPage) {
-                let grows = Grows::Yes;
+                let grows = match goes {
+                    Goes::AsPackets if !wrong!(PacketsAreBytes) => Grows::IsAPacket,
+                    Goes::AsPackets | Goes::AsBytes => Grows::Yes,
+                };
                 self.push(Page {
                     frame,
                     bytes,

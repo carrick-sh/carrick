@@ -3,7 +3,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "packets_between",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         container: Some(Container::WithMounts(
             &[Mounted::new("/a", Mib(1))],
             "it moves bytes between a file in a tree in memory and pipes",

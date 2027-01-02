@@ -28,8 +28,8 @@ use carrick_kernel::{
     AllIdle, Cx, Finding, StreamEnd,
     lookout::{self, Saw},
     pipe::{
-        self, Awaits, Begins, Counts, End, Moved, NoRoom, Others, Reader, Seen, Sees, There, View,
-        Writer,
+        self, Awaits, Begins, Counts, End, Goes, Moved, NoRoom, Others, Reader, Seen, Sees, There,
+        View, Writer,
     },
 };
 use carrick_linux_abi::{
@@ -308,7 +308,7 @@ impl<'a, S: Sys> Puts<'a, S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        done: &mut usize,
+        (done, goes): (&mut usize, Goes),
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
         nobody_reads: impl Fn(&mut At<'_, H>),
     ) -> Result<Option<usize>, PipeEnd> {
@@ -319,7 +319,7 @@ impl<'a, S: Sys> Puts<'a, S> {
         } else {
             Begins::GoesOn(signal::until_a_signal())
         };
-        let Moved { bytes, end } = self.0.write(at, me, from, begins, until);
+        let Moved { bytes, end } = self.0.write_as(at, me, from, (begins, goes), until);
         *done = done.saturating_add(bytes);
         match end {
             End::Pause => return Ok(None),
@@ -514,13 +514,10 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let flags = args.flags.read()?.flags();
-    // A pipe of packets.
-    if flags.has(OpenFlag::DIRECT) && !wrong!(PacketsAreBytes) {
-        return Err(Early::Unwritten);
-    }
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
     let both = FileFlags {
         nonblocking: flags.has(OpenFlag::NONBLOCK) && !wrong!(PipeForgetsItsFlags),
+        direct: flags.has(OpenFlag::DIRECT),
         ..FileFlags::default()
     };
     new_pipe(cx, me, args.to.read(), closes, both)
@@ -552,7 +549,11 @@ fn new_pipe<S: Sys>(
             };
             let mut end = |what, access| {
                 let forgets = wrong!(AWriterForgetsItsFlags) && matches!(access, Access::Write);
-                let both = if forgets { FileFlags::default() } else { both };
+                let mut both = if forgets { FileFlags::default() } else { both };
+                // Only who writes makes packets, and only that end says so.
+                if matches!(access, Access::Read) && !wrong!(BothEndsSayPackets) {
+                    both.direct = false
+                }
                 let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
                 file.change_flags(&mut cx.at, |flags| *flags = both);
                 Ok::<_, Early>(Descriptor { file, closes })

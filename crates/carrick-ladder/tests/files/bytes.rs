@@ -8,7 +8,7 @@ use super::{
 use carrick_arch::{Arch, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
     Asker, Change, ChangeEnd, CopyEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes,
-    Part, Refused, SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd,
+    Origin, Part, Refused, SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd,
     WriteTo, Written,
 };
 use carrick_ladder::{
@@ -217,9 +217,17 @@ impl Cx<'_, '_, '_> {
     /// Copies into `to`, from a place in `from` on.
     fn copies(
         &mut self,
-        (to, place, times): (&Node, WriteAt, NewTimes),
+        to: (&Node, WriteAt, NewTimes),
         (file, at): (&Node, u64),
         len: usize,
+    ) -> Result<Written, CopyEnd> {
+        let of = Origin::File(file);
+        self.copies_part(to, Part { of, at, len })
+    }
+    fn copies_part(
+        &mut self,
+        (to, place, times): (&Node, WriteAt, NewTimes),
+        from: Part<'_, Fake>,
     ) -> Result<Written, CopyEnd> {
         let to_write = WriteTo {
             at: place,
@@ -227,7 +235,6 @@ impl Cx<'_, '_, '_> {
             times: &|| times,
         };
         let by = &Asker::nobody(self.me);
-        let from = Part { file, at, len };
         to.copies(self.at, by, to_write, from, Until::default())
     }
     fn holds(&mut self, file: &Node, want: &[u8]) {
@@ -275,6 +282,32 @@ fn a_file_gets_another_ones_bytes() {
         let done = cx.copies((&from, END.0, END.1), (&from, 0), 3 * LONG);
         assert_eq!(done.expect("there is room").count, 3 * LONG);
         cx.holds(&from, &text.repeat(4));
+    })
+}
+/// Somebody makes the bytes up, page by page, and they have no end.
+#[test]
+fn made_up_bytes_go_into_a_file() {
+    in_the_kernel("bytes::made_up_bytes_go_into_a_file", |cx| {
+        const LONG: usize = 2 * PAGE + 9;
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by, NO_LIMIT).expect("there is memory");
+        let file = cx.file(&root, "file");
+        let sevens = |_: &mut At<'_, _>, to: &Racy<'_>| to.copy_from(&vec![7; to.len()]);
+        // Also from the last place there is.
+        for (at, from) in [(5, 0), (LONG as u64, i64::MAX as u64)] {
+            let part = Part {
+                of: Origin::Made(&sevens),
+                at: from,
+                len: LONG,
+            };
+            let done = cx.copies_part((&file, WriteAt::Place(at), END.1), part);
+            let done = done.expect("there is room").count;
+            assert_eq!(done, LONG, "what somebody makes up")
+        }
+        let want = [&[0; 5][..], &[7; 2 * LONG - 5]].concat();
+        let got = cx.look_at(&file, 0, want.len() + 9);
+        let got = got.expect("it isn't damaged");
+        assert!(got == want, "what somebody makes up")
     })
 }
 /// An image's file is copied like any other. A folder is none, on either side, and whoever copies hears on which.

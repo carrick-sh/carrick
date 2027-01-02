@@ -761,7 +761,7 @@ impl<S: Sys> Node<S> {
         crate::later::wait(at, by.me, crate::later::Op::Write, until).map_err(ChangeEnd::File)?;
         self.ask_its_tree(|tree, which| tree.write(&mut at.lend(), by, which, to, from, until))
     }
-    /// Copies bytes out of another file into this one, in this one's turn, and says how much is in. Less than was asked for is in if the other file ends
+    /// Copies bytes out of another file, or of somebody who makes them up, into this one, in this one's turn, and says how much is in. Less than was asked for is in if the other file ends
     /// before, or if something came in the way. An error only if nothing is in. The two may be one file. Each byte is copied once.
     ///
     /// The other one's turn nobody asks for. So it may change meanwhile, and a copy to a file's own end goes on through what it has just written.
@@ -775,22 +775,18 @@ impl<S: Sys> Node<S> {
         from: Part<'_, S>,
         until: Until,
     ) -> Result<Written, CopyEnd> {
-        let Part {
-            file,
-            at: place,
-            len,
-        } = from;
-        let size = file.size_to_copy(at, by, until).map_err(CopyEnd::Source)?;
+        let Part { of, at: place, len } = from;
+        let size = of.size(at, by, until).map_err(CopyEnd::Source)?;
         let left = if place >= size && !wrong!(ACopyOfNothingSetsTheTimes) {
             0
         } else {
             len
         };
         if !wrong!(ACopyTellsTheHostNothing) {
-            file.wanted_soon(at, place, left)
+            of.wanted_soon(at, place, left)
         }
-        let mut from = FromAFile {
-            file,
+        let mut from = FromAPart {
+            of,
             place,
             left,
             until,
@@ -803,22 +799,6 @@ impl<S: Sys> Node<S> {
             }
             (written, _) => written.map_err(CopyEnd::Target),
         }
-    }
-    /// How long it is, if it has bytes that somebody can copy. A text belongs to whoever has the file open, and here nobody has.
-    ///
-    /// Bare: a count of bytes.
-    pub(crate) fn size_to_copy(
-        &self,
-        at: &mut At<'_, Top>,
-        by: &Asker<'_, S>,
-        until: Until,
-    ) -> Result<u64, FileEnd> {
-        let is = self.attr(at, by, until)?;
-        let in_place = is.kind == Kind::File && self.can().data == Data::InPlace;
-        if !in_place && !wrong!(AFolderIsCopiedAsAnEmptyFile) {
-            return Err(FileEnd::OtherKind);
-        }
-        Ok(is.size)
     }
     /// [`Tree::cut`].
     ///
@@ -862,9 +842,76 @@ pub struct Target<'a, S: Sys> {
     pub stamps: Stamps,
 }
 
-/// Which bytes of a file.
+/// Who has the bytes that are copied.
+pub enum Origin<'a, S: Sys> {
+    File(&'a Node<S>),
+    /// Somebody makes them up, as many as are asked for, and never comes to an end. Nobody waits for them.
+    Made(&'a MakesUp<'a>),
+}
+/// Fills all of it.
+pub type MakesUp<'a> = dyn Fn(&mut At<'_, StreamL>, &Racy<'_>) + 'a;
+impl<S: Sys> Clone for Origin<'_, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<S: Sys> Copy for Origin<'_, S> {}
+impl<S: Sys> Origin<'_, S> {
+    /// How long it is, if it has bytes that somebody can copy. A text belongs to whoever has the file open, and here nobody has.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) fn size(
+        self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<u64, FileEnd> {
+        let file = match self {
+            Origin::File(file) => file,
+            Origin::Made(_) => return Ok(u64::MAX),
+        };
+        let is = file.attr(at, by, until)?;
+        let in_place = is.kind == Kind::File && file.can().data == Data::InPlace;
+        if !in_place && !wrong!(AFolderIsCopiedAsAnEmptyFile) {
+            return Err(FileEnd::OtherKind);
+        }
+        Ok(is.size)
+    }
+    /// [`Node::wanted_soon`], if somebody has to bring them.
+    ///
+    /// Bare: a place, and a count of bytes.
+    pub(crate) fn wanted_soon(self, at: &mut At<'_, Top>, from: u64, len: usize) {
+        match self {
+            Origin::File(file) => file.wanted_soon(at, from, len),
+            Origin::Made(_) => {}
+        }
+    }
+    /// The bytes from this place on go into a part of a page.
+    ///
+    /// Bare: a place.
+    pub(crate) fn fills<H: MayWaitForever>(
+        self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: u64,
+        page: &mut APage<'_, '_>,
+        until: Until,
+    ) -> Result<(), ReadEnd> {
+        match self {
+            Origin::File(file) => file.read_in_a_turn(at, me, from, page, until).map(|_| ()),
+            Origin::Made(makes) => {
+                if !wrong!(WhatIsMadeUpNeverComes) {
+                    makes(&mut at.lend(), page.to)
+                }
+                page.done = page.to.len();
+                Ok(())
+            }
+        }
+    }
+}
+/// Which bytes, and where they are in what has them.
 pub struct Part<'a, S: Sys> {
-    pub file: &'a Node<S>,
+    pub of: Origin<'a, S>,
     /// Bare: a place in the file.
     pub at: u64,
     /// Bare: a count of bytes. There may be fewer.
@@ -891,9 +938,9 @@ impl<S: Sys> Source<S> for AsTheyAre<'_, S> {
         Ok(())
     }
 }
-/// A file's bytes, for a write to another one.
-struct FromAFile<'a, S: Sys> {
-    file: &'a Node<S>,
+/// A part's bytes, for a write to a file.
+struct FromAPart<'a, S: Sys> {
+    of: Origin<'a, S>,
     /// Bare: a place in the file.
     place: u64,
     /// Bare: a count of bytes.
@@ -902,7 +949,7 @@ struct FromAFile<'a, S: Sys> {
     /// Why it gives no more. A write only hears that there is no more.
     failed: Option<FileEnd>,
 }
-impl<S: Sys> Gives<S> for FromAFile<'_, S> {
+impl<S: Sys> Gives<S> for FromAPart<'_, S> {
     fn left(&self) -> usize {
         self.left
     }
@@ -913,14 +960,14 @@ impl<S: Sys> Gives<S> for FromAFile<'_, S> {
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
         let mut page = APage { to, done: 0 };
-        let read = (self.file).read_in_a_turn(at, me, self.place, &mut page, self.until);
+        let read = (self.of).fills(at, me, self.place, &mut page, self.until);
         let done = page.done;
         self.left = self.left.saturating_sub(done);
         if !wrong!(ACopyReadsOnePlace) {
             self.place = self.place.saturating_add(done as u64)
         }
         match read {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(ReadEnd::Memory(why)) => Err(why),
             Err(ReadEnd::File(why)) => {
                 self.failed = Some(why);

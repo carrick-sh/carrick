@@ -7,7 +7,7 @@ use carrick_kernel::{
     StreamEnd, finishes,
     half::{self, Half, Left, Of, Pieces, Ring},
     lookout::{self, Times},
-    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Stay, Taken, Writer},
+    pipe::{Awaits, Begins, Counts, End, Goes, Moved, Pipes, Reader, Seen, Stay, Taken, Writer},
 };
 use carrick_ladder::{
     alone::alone,
@@ -73,6 +73,15 @@ impl<'a> Program<'a, '_> {
     }
     /// Writes `len` bytes. The program has only the first `good` of them.
     fn writes_into_a_hole(&mut self, begins: Begins, letter: u8, good: usize, len: usize) -> Moved {
+        self.writes_as(begins, Goes::AsBytes, (letter, good), len)
+    }
+    fn writes_as(
+        &mut self,
+        begins: Begins,
+        goes: Goes,
+        (letter, good): (u8, usize),
+        len: usize,
+    ) -> Moved {
         let from = PAGES * PAGE - good;
         let mut own = vec![letter; good];
         let mut its = self.memory(from, good);
@@ -80,7 +89,7 @@ impl<'a> Program<'a, '_> {
         put.expect("there is memory");
         let mut its = self.memory(from, len);
         let writer = self.ends().writer;
-        writer.write(&mut *self.at, self.me, &mut its, begins, forever)
+        writer.write_as(&mut *self.at, self.me, &mut its, (begins, goes), forever)
     }
     fn writes(&mut self, begins: Begins, letter: u8, len: usize) {
         let Moved { bytes, end } = self.writes_into_a_hole(begins, letter, len, len);
@@ -556,6 +565,46 @@ fn the_rest_is_told_without_the_turn() {
     })
 }
 
+/// pipe(7), and `pipe_packets` has the same from real Linux. What goes in behind somebody's bytes is no packet, whatever it was written as.
+#[test]
+fn a_read_ends_behind_a_packet() {
+    const SHORT: usize = 3;
+    on("a_read_ends_behind_a_packet", 1, |program| {
+        let writes = |program: &mut Program, goes, letter, len| {
+            let Moved { bytes, end } = program.writes_as(Begins::New, goes, (letter, len), len);
+            assert!(bytes == len && matches!(end, End::Done), "{bytes}: {end:?}")
+        };
+        let gets = |program: &mut Program, most| {
+            let all = program.reads(Begins::New, most);
+            String::from_utf8(all).expect("letters")
+        };
+        for letter in *b"ab" {
+            writes(program, Goes::AsPackets, letter, SHORT)
+        }
+        assert_eq!(program.pages(), 2, "nothing goes in behind a packet");
+        // The program has no memory there, and the packet stays.
+        let hole = PAGES * PAGE - 2;
+        let mut its = program.memory(hole, SHORT);
+        let reader = program.ends().reader;
+        let refused = reader.read(program.at, program.me, &mut its, Begins::New, forever);
+        assert_eq!(refused.bytes, 0, "the packet doesn't fit into its memory");
+        assert_eq!(gets(program, FULL), "aaa", "one read takes one packet");
+        writes(program, Goes::AsBytes, b'c', SHORT);
+        assert_eq!(program.pages(), 2, "and no bytes do");
+        assert_eq!(gets(program, 2), "bb");
+        let next = gets(program, FULL);
+        assert_eq!(next, "ccc", "what a read has no room for is lost");
+        writes(program, Goes::AsBytes, b'd', SHORT);
+        writes(program, Goes::AsPackets, b'e', SHORT);
+        writes(program, Goes::AsBytes, b'f', SHORT);
+        assert_eq!(program.pages(), 1, "they go in behind the bytes");
+        assert_eq!(gets(program, FULL), "dddeeefff", "and are bytes too");
+        // Each page of a long one is a packet.
+        writes(program, Goes::AsPackets, b'g', PAGE + 1);
+        assert_eq!(gets(program, FULL).len(), PAGE);
+        assert_eq!(gets(program, FULL), "g")
+    })
+}
 /// A page that was filled from a file takes nothing more. So a pipe with such pages is full sooner than its bytes say, as on Linux.
 #[test]
 fn a_short_write_stays_out_of_a_files_page() {
@@ -622,5 +671,43 @@ fn nobody_writes_into_a_shared_page() {
                 "what stayed: {stay:?}"
             )
         }
+    })
+}
+
+/// Packets go into another pipe, and a length cuts one of them in two. Both parts are packets, and so is what `tee` shows. Real Linux says so in the record
+/// of `packets_between`.
+#[test]
+fn a_part_of_a_packet_is_one() {
+    on("a_part_of_a_packet_is_one", 1, |program| {
+        let reads_all = |program: &mut Program| {
+            let mut all = Vec::new();
+            while program.pages() > 0 {
+                all.push(String::from_utf8(program.reads(Begins::New, FULL)).expect("letters"))
+            }
+            all
+        };
+        let first = program.ends();
+        program.has_a_pipe();
+        let second = program.ends();
+        *program.ends.lock().unwrap() = Some(first.clone());
+        for letter in *b"ab" {
+            let done = program.writes_as(Begins::New, Goes::AsPackets, (letter, 3), 3);
+            assert_eq!(done.bytes, 3)
+        }
+        // The pipes here have room for two pages.
+        let parts = [(4, Stay::Gone, &["aaa", "b"][..]), (1, Stay::There, &["b"])];
+        for (most, stay, comes) in parts {
+            *program.ends.lock().unwrap() = Some(second.clone());
+            let what = (&*second.writer, most, stay);
+            let Moved { bytes, end } = first.reader.goes_into(program.at, program.me, what, None);
+            assert!(
+                bytes == most && matches!(end, End::Done),
+                "{bytes}: {end:?}"
+            );
+            assert_eq!(reads_all(program), comes, "what came")
+        }
+        *program.ends.lock().unwrap() = Some(first);
+        program.writes(Begins::New, b'd', 1);
+        assert_eq!(reads_all(program), ["bb", "d"], "what stayed")
     })
 }
