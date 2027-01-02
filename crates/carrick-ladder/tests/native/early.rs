@@ -361,15 +361,19 @@ fn a_lost_call_is_seen() {
 
 /// Once carrick has written every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
 /// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
-/// A slice in `tried` has a test that runs its cases, and that knows better.
+/// A slice in `tried` has a test that runs its cases, and that knows better. `needs_more` is a case that calls alone don't help.
 fn have_to_pass_now(
     all: &[Early],
     tried: &[u8],
     arch: TargetArch,
     ours: &BTreeSet<u32>,
     calls_of: impl Fn(&Case) -> Vec<u32>,
+    needs_more: impl Fn(&Case) -> bool,
 ) -> Vec<String> {
     let all_are_here = |cases: &[&Case]| {
+        if cases.iter().any(|case| needs_more(case)) {
+            return false;
+        }
         let mut calls = cases.iter().flat_map(|case| calls_of(case));
         calls.all(|call| ours.contains(&call))
     };
@@ -386,6 +390,11 @@ fn have_to_pass_now(
     }
     now
 }
+/// It gives files in its container's root other names, and a layer over an image can't do that yet (#5819). **Whoever brings that takes this away,** and then
+/// these cases have to pass.
+fn renames_in_its_root(case: &Case) -> bool {
+    ["debian-writes", "alpine-writes"].contains(&case.name)
+}
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
     use carrick_linux_abi::{aarch64, x86_64};
@@ -401,7 +410,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             .into_iter()
             .map(|(case, now)| (case.name, now))
             .collect();
-        let have_to = have_to_pass_now(&SLICES[..], TRIED, arch, &ours, |case| {
+        let calls_of = |case: &Case| {
             let record = early_record_of(case, arch, &taken[case.name]).expect("its record");
             // Of a case that nobody hears no one knows the calls. The others of its slice decide then.
             let refused = record.refused;
@@ -415,7 +424,15 @@ fn a_slice_whose_calls_are_here_isnt_early() {
                 // It makes others too, and gets along without them.
                 false => refused.noticed,
             })
-        });
+        };
+        let have_to = have_to_pass_now(
+            &SLICES[..],
+            TRIED,
+            arch,
+            &ours,
+            calls_of,
+            renames_in_its_root,
+        );
         assert!(
             have_to.is_empty(),
             "carrick has every call of these on {}. They have to pass now: move them to `programs::SLICE_N`: {have_to:#?}",
@@ -479,13 +496,18 @@ fn whoever_has_all_its_calls_has_to_pass() {
     ];
     for &(ours, want) in HAVE_TO {
         let has: BTreeSet<u32> = ours.iter().copied().collect();
-        let now = have_to_pass_now(TWO, &[], TargetArch::X86_64, &has, calls_of);
+        let now = have_to_pass_now(TWO, &[], TargetArch::X86_64, &has, calls_of, |_| false);
         assert_eq!(now, want, "carrick has {ours:?}");
         // A test runs all of slice 3, but for the cases that wait.
-        let now = have_to_pass_now(TWO, &[3], TargetArch::X86_64, &has, calls_of);
+        let now = have_to_pass_now(TWO, &[3], TargetArch::X86_64, &has, calls_of, |_| false);
         let rest: Vec<_> = want.iter().filter(|name| **name != THREE).collect();
         assert_eq!(now.iter().collect::<Vec<_>>(), rest, "carrick has {ours:?}");
     }
+    // Calls alone don't help this one, and its slice waits for it.
+    let has = BTreeSet::from([1, 2, 3]);
+    let more = |case: &Case| case.name == "hugepage";
+    let now = have_to_pass_now(TWO, &[], TargetArch::X86_64, &has, calls_of, more);
+    assert_eq!(now, [THREE, "mapfixed"], "one needs more than calls");
 }
 
 /// The check above looks at the calls of a slice's own cases, and at those of a case that waits only in the slice that it waits for.

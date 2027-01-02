@@ -536,6 +536,7 @@ fn says_whether_it_is_mapped(cx: &mut Cx<'_, '_, '_>, root: &Node) {
             write: true,
             execute: false,
         },
+        keeps: None,
     });
     let (rights, mark) = (None, Mark::default());
     let new = NewMapping { rights, mark, what };

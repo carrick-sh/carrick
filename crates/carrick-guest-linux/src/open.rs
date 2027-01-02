@@ -186,6 +186,9 @@ fn opens<S: Sys, C: Cpu>(
         })??;
     }
     let file = file.has_a_place(&mut cx.at, &me.process.linux.files)?;
+    if wrong!(WhoeverEmptiesStopsCountingFirst) {
+        writes = None
+    }
     if !wrong!(TheRecordComesLast) {
         may_write(cx, me, (&file, made), how)?
     }

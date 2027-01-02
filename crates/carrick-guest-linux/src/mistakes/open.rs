@@ -34,4 +34,7 @@ carrick_wire::mistakes! {
     AnOpenAsksForNoBytes => ["carrick-guest-linux mounting::tests::root::an_open_for_writing_changes_a_file" says "when it has changed"];
     /// An open for writing counts as a write, so `make` builds again what nobody has touched.
     AnOpenSetsTheTimeOfWriting => ["carrick-guest-linux mounting::tests::root::an_open_for_writing_changes_a_file" says "when it was written"];
+    /// A program empties a file and only reads it. It counts as a writer until it begins to cut, and then somebody can start the file and has it emptied.
+    WhoeverEmptiesStopsCountingFirst => ["carrick-guest-linux write_file::tests::whoever_empties_a_file_counts_until_its_empty"
+        says "somebody is about to empty it"];
 }

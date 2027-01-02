@@ -1,0 +1,36 @@
+{
+  "program": "opened_twice",
+  "arch": "aarch64",
+  "program_sha256": "18b4521bd9cc53cdd4f38213b7ccfd5df02bd7c08ba7c34d749aa68a6701ca29",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 635,
+  "stdout_sha256": "d9af24ecfba4e9079350e9bc8b2f8ddd49509e84ae637a5d46a4d48d63903b01",
+  "stdout": "private\n  from one open file 0\n  from it and its `dup` 0\n  from two open files -14\n  the second one first -14\n  its number is given again 1\n  closed, and opened again -14\n  one may be read, the other one not -14\n  closed after both 0\n  a child goes on where its parent was 0\n  its parent takes the other open file -14\nshared\n  from one open file 0\n  from it and its `dup` 0\n  from two open files -14\n  the second one first -14\n  its number is given again 1\n  closed, and opened again -14\n  one may be read, the other one not -14\n  closed after both 0\n  a child goes on where its parent was 0\n  its parent takes the other open file -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "340916ef0e3178b6c88d5a91aac7a65d62773e68b768f19ed1f4a9c9b77c893d",
+    "noticed": [
+      23,
+      56,
+      57,
+      64,
+      215,
+      216,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

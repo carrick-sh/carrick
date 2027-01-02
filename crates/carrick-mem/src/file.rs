@@ -49,7 +49,8 @@ use core::{
 ///
 /// **All files in memory together take at most seven eighths of the machine's memory,** also if their trees have no limit. So there is always some
 /// left to run a program that removes one. Here the lists of their pages count too, each as a page, and in a tree they don't: a program sees that
-/// number, and expects one for each page. The few bytes that a file needs beside both count nowhere.
+/// number, and expects one for each page. The names and records of a tree count here as well, as the frames that they would fill:
+/// [`Purse::of_files`](crate::Purse::of_files).
 pub struct TreeRoom<S: Sys> {
     taken: S::U64,
     /// `None` if nobody has set a limit.

@@ -31,7 +31,7 @@ mod stands;
 pub(crate) struct By<'a, 'b, 'c> {
     pub(crate) at: &'a mut At<'b, Top>,
     pub(crate) me: &'a Current<'c, Fake>,
-    steps: usize,
+    pub(crate) steps: usize,
 }
 impl Loader<Fake> for By<'_, '_, '_> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, Fake>) -> R) -> R {
@@ -93,7 +93,12 @@ impl By<'_, '_, '_> {
         }
     }
     /// A folder below that one, by its plain names.
-    fn below(&mut self, mounts: &Mounts<Fake>, above: &Place<Fake>, path: &str) -> Place<Fake> {
+    pub(crate) fn below(
+        &mut self,
+        mounts: &Mounts<Fake>,
+        above: &Place<Fake>,
+        path: &str,
+    ) -> Place<Fake> {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.fold(above.clone(), |here, name| {
             let name = Name::new(name.as_bytes()).expect("a name");

@@ -668,6 +668,7 @@ fn something(
                 object,
                 first: PageNr(0),
                 most: ALL,
+                keeps: None,
             });
             (what, true, (0..len).map(|n| What::Shared(nr, n)).collect())
         }
@@ -678,6 +679,7 @@ fn something(
                 object: file.clone(),
                 first: PageNr(first as u64),
                 most: ALL,
+                keeps: None,
             };
             let pages = (0..len).map(|n| first + n);
             if kind > 4 {
@@ -694,6 +696,7 @@ fn something(
                 object: files.object(cx, name),
                 first: PageNr(first as u64),
                 most: ALL,
+                keeps: None,
             };
             let shows = (0..len).map(|n| What::File(name, first + n)).collect();
             if kind == 2 {

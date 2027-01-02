@@ -101,6 +101,7 @@ pub fn private(cx: &mut Cx, space: &Space, at: UserVa, file: &File, pages: usize
         object: file.clone(),
         first: PageNr(0),
         most: ALL,
+        keeps: None,
     };
     let what = Mapped::Private(Some(source));
     let (rights, mark) = (Some(WRITE), Mark::default());
@@ -459,6 +460,7 @@ fn a_cut_takes_pages_from_programs(cx: &mut Cx) {
         object: file.clone(),
         first: PageNr(1),
         most: ALL,
+        keeps: None,
     };
     let again = NewMapping {
         rights: Some(READ),
