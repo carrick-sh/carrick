@@ -1607,7 +1607,8 @@ carrick_wire::mistakes! {
     /// A thing without parts comes to an owner that has things with parts. It's refused for parts that it doesn't bring.
     WhoBringsNoPartsAsksForThem => ["carrick-ladder whoever_brings_no_parts_has_no_limit_there" says "one without parts is refused"];
     /// Something goes, and its parts count for good.
-    PartsStayCounted => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "there is room again"];
+    PartsStayCounted => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "there is room again",
+        "carrick-ladder a_list_counts_with_all_its_room" says "a purse has gone, and some parts still count there"];
     /// One of them has gone, and still counts there. Then there is never room for another one.
     AShareStaysCounted => ["carrick-ladder a_program_has_so_many_operations" says "there is room again"];
     /// A container may have one more, and two CPUs both see that. Each takes it.

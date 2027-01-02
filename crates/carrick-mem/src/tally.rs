@@ -303,6 +303,10 @@ impl<S: Sys> Pooled for Purse<S> {
         check(
             self.bytes.load(Relaxed) == 0,
             "a purse has gone, and something still counts there",
+        );
+        check(
+            self.parts.load(Relaxed) == 0,
+            "a purse has gone, and some parts still count there",
         )
     }
 }

@@ -107,6 +107,8 @@ carrick_wire::mistakes! {
     ATryBeginsWithTheFirstPiece => ["carrick-ladder a_write_goes_on_inside_of_a_piece" says "the bytes come in their order"];
     /// An operation may have any number of pieces.
     PiecesWithoutEnd => ["carrick-ladder an_operation_has_so_many_pieces" says "one too many"];
+    /// A program brings lists with room for a thousand pieces and one piece in each. They count as if they were as short as that.
+    AnEmptyListCountsForNothing => ["carrick-ladder a_list_counts_with_all_its_room" says "a list with one piece in it"];
     /// Operations take the kernel's memory, and the container never pays for it.
     AnOperationCountsForNobody => ["carrick-ladder a_program_has_so_many_operations" says "one counts"];
     /// The last handle goes, and everybody else waits until all that waited there is over.

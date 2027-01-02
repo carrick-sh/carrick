@@ -34,7 +34,7 @@ use carrick_sync::{
     At, Current, Drain, Gate, Killed, Law, Level, Locked, MayAllocate, NextPart, Node, ObjectL,
     SizeL, State, Top, Until, WatchL,
 };
-use carrick_wire::{must, stop, wrong};
+use carrick_wire::{index, must, stop, wrong};
 use core::{
     any::Any,
     marker::PhantomData,
@@ -237,6 +237,8 @@ pub struct OpNr(Nr);
 /// list, and nobody looks at the program's own a second time.
 pub struct Pieces<S: Sys> {
     all: Array<UserRange, S>,
+    /// So many may be in it, and for so many it counts.
+    room: Parts,
     /// Bare: a count of bytes, in all of them.
     len: usize,
 }
@@ -260,9 +262,10 @@ impl<S: Sys> Pieces<S> {
         if many > Self::MOST && !wrong!(PiecesWithoutEnd) {
             return Err(NotBegun::TooManyPieces);
         }
+        let room = Parts(u32::try_from(many).map_err(|_| NotBegun::TooManyPieces)?);
         let mut all = Array::new();
         all.reserve(at, many)?;
-        Ok(Pieces { all, len: 0 })
+        Ok(Pieces { all, room, len: 0 })
     }
     /// There is room for one, and so for a list of one.
     pub fn one<H: MayAllocate>(at: &mut At<'_, H>, piece: UserRange) -> Result<Self, NotBegun> {
@@ -271,6 +274,9 @@ impl<S: Sys> Pieces<S> {
         Ok(pieces)
     }
     pub fn adds(&mut self, piece: UserRange) -> Result<(), TooManyPieces> {
+        if self.all.len() >= index(self.room.0.into()) {
+            return Err(TooManyPieces);
+        }
         self.all.push(piece).map_err(|_| TooManyPieces)?;
         self.len = self.len.saturating_add(piece.len());
         Ok(())
@@ -1219,7 +1225,13 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         memory: Pieces<S>,
         ends: Ref<dyn Ends<S>>,
     ) -> Result<NewOperation<S>, NotBegun> {
-        let list = memory.all.len().saturating_mul(size_of::<UserRange>());
+        // Its room is taken, whatever is in it.
+        let parts = if wrong!(AnEmptyListCountsForNothing) {
+            Parts(u32::try_from(memory.all.len()).unwrap_or(u32::MAX))
+        } else {
+            memory.room
+        };
+        let list = index(parts.0.into()).saturating_mul(size_of::<UserRange>());
         let bytes = Room::<S>::LEN
             .saturating_add(size_of::<Pieces<S>>())
             .saturating_add(list);
@@ -1228,8 +1240,7 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         } else {
             bytes
         };
-        let parts = u32::try_from(memory.all.len()).map_err(|_| NotBegun::TooManyPieces)?;
-        let one = Purse::one_more_of(&self.purse, bytes, Parts(parts), A_PROGRAM_MAY_HAVE)?;
+        let one = Purse::one_more_of(&self.purse, bytes, parts, A_PROGRAM_MAY_HAVE)?;
         let memory = Ref::new(at, &self.from.pools.pieces, memory)?;
         let room = Vacant::new(at)?;
         let op = Operation {

@@ -352,6 +352,44 @@ fn a_programs_pieces_have_a_limit_too() {
         other.close(&mut program.at.lend());
     })
 }
+/// A list counts with the room that it has taken, and not with what is in it: for its program's limit, and for the container. No more goes into it than
+/// it counts for. Then all of it is gone.
+#[test]
+fn a_list_counts_with_all_its_room() {
+    const MANY: usize = Pieces::<Fake>::MOST;
+    const LISTS: usize = A_PROGRAM_MAY_HAVE.parts.0 as usize / MANY;
+    once("a_list_counts_with_all_its_room", 32 << 20, |program| {
+        let all = program.operations();
+        let name = program.hears(0);
+        let with_one = |program: &mut Program, room| {
+            let mut memory = Pieces::with_room_for(program.at, room).expect("there is memory");
+            memory.adds(program.range(0, 1)).expect("there is room");
+            memory
+        };
+        let mut short = with_one(program, 1);
+        let more = short.adds(program.range(1, 1));
+        assert!(more.is_err(), "more than it counts for");
+        let empty = program.held();
+        let mut kept = Vec::new();
+        for _ in 0..LISTS {
+            let memory = with_one(program, MANY);
+            let new = all.operation(program.at, memory, name.clone());
+            kept.push(new.expect("it may have them"))
+        }
+        let (held, list) = (program.held() - empty, MANY * size_of::<UserRange>());
+        assert!(
+            held * PAGE >= LISTS * list,
+            "a list with one piece in it counts less than it takes: {held} frames"
+        );
+        let more = all.operation(program.at, short, name.clone()).err();
+        assert!(
+            matches!(more, Some(NotBegun::TooManyPiecesTogether)),
+            "a list with one piece in it: {more:?}"
+        );
+        drop((kept, name));
+        program.ends(all)
+    })
+}
 /// An owner has one thing with parts, and as many parts as it may have. One without any still gets its place, and the limit on things is there as before.
 #[test]
 fn whoever_brings_no_parts_has_no_limit_there() {
