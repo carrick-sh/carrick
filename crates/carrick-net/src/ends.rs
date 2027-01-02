@@ -198,6 +198,7 @@ impl<S: Sys> OpEnd<S> for NetEnd<S> {
                 }
             }
             Over::TheLastHandleHasGone => match asked {
+                NetAsks::Sends(_) if wrong!(ASendIsCutOffInSilence) => {}
                 NetAsks::Receives(end, _) | NetAsks::Sends(end) => {
                     if !wrong!(NobodySaysThatOneWasCutOff) {
                         end.breaks_off_when_it_goes(at)
@@ -242,11 +243,11 @@ fn so_far(why: Why, over: SoFar) -> SoFar {
 /// The try of a receive of 0 bytes. It takes none, and is over once some are there. So several may end on the same byte.
 fn looks_for_bytes(shows: &Shows, before: BeforeABreak) -> SoFar {
     let is_broken = shows.comes == Direction::Broken;
-    if is_broken && before == BeforeABreak::AreLost {
+    if is_broken && before == BeforeABreak::AreLost && !wrong!(ALookFindsLostBytes) {
         SoFar::Broken
     } else if shows.bytes == There::Something {
         SoFar::Done
-    } else if is_broken && !shows.reads_no_more {
+    } else if is_broken && !shows.reads_no_more && !wrong!(ALookTakesABreakForTheEnd) {
         SoFar::Broken
     } else if shows.reads_to_an_end() {
         SoFar::NobodyIsThere

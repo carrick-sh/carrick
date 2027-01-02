@@ -3,13 +3,14 @@
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
 use super::{
-    Direction, Phase, Question, Shows, Unheard, Waits,
+    BrokenBy, Direction, Phase, Question, Shows, Unheard, Waits,
     way::{BeforeABreak, By, Connected, Moved, Ways, Why},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
     drain_here, finishes,
     half::{Begins, Of, Takes},
+    lookout::There,
     model::{
         machine::{beside, have_pages, join_all, nothing_is_left, runs, start_with},
         platform::{Loom, World, top, whole},
@@ -27,6 +28,8 @@ use std::{
 
 carrick_kernel::scenarios! {
     a_close_beside_a_write = a_close_beside_a_write::<SHIPS>, None, None;
+    an_empty_write_beside_a_close = || a_write_beside_a_close_with_a_byte::<SHIPS>(0), None, None;
+    a_byte_beside_a_close_with_a_byte = || a_write_beside_a_close_with_a_byte::<SHIPS>(1), None, None;
     a_write_beside_an_end = a_write_beside_an_end::<SHIPS>, None, None;
     a_reader_beside_the_last_byte = a_reader_beside_the_last_byte::<SHIPS>, Some(3), Some(3);
     one_watches_for_an_end_alone = || watches_for_one::<SHIPS>(Sign::NoMoreBytes), Some(2), Some(2);
@@ -154,20 +157,65 @@ fn with<const SHIPS: bool>(
 
 /// One end closes as the other one writes. Nobody can ever read that byte, whichever comes first. So the connection is broken, and in no order does
 /// the writer hear "broken" from one direction and "go on" from the other.
+///
+/// Who has broken it goes by what was there first. If the byte was there before the close, the close has left it unread. If the close had been heard of before the write, the
+/// write went to nobody.
 fn a_close_beside_a_write<const SHIPS: bool>() {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        let seen = Arc::new(Mutex::new(There::Nothing));
+        let there = seen.clone();
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            *there.lock().unwrap() = looks(&other).bytes;
+            goes_back::<SHIPS>((second, other))
+        });
+        let before = looks(&one).comes;
+        let why = first.writes(&one, 1);
+        assert!(matches!(why, Why::Done), "a write beside a close: {why:?}");
+        join_all::<SHIPS>();
+        let Shows {
+            comes,
+            goes,
+            broken_by,
+            ..
+        } = looks(&one);
+        let is_over = comes != Direction::Open && goes == Direction::Broken;
+        assert!(is_over, "a byte that nobody can read: {comes:?}, {goes:?}");
+        if *seen.lock().unwrap() == There::Something {
+            let by = BrokenBy::TheOtherEnd;
+            assert_eq!(broken_by, by, "it had seen the byte before it closed")
+        } else if before == Direction::Ended {
+            let by = BrokenBy::ASendToNobody;
+            assert_eq!(broken_by, by, "it had closed before the byte came")
+        } else {
+            assert_ne!(broken_by, BrokenBy::Nothing, "it's broken")
+        }
+        let why = first.writes(&one, 1);
+        assert!(matches!(why, Why::Broken), "the next write: {why:?}");
+        goes_back::<SHIPS>((first, third, one))
+    });
+    nothing_is_left::<SHIPS>()
+}
+/// One end closes with an unread byte as the other one is in a write, of nothing or of one more byte. That write may find the break before the close has said it. The first byte was
+/// there before anybody went, so in no order has this end broken the connection.
+fn a_write_beside_a_close_with_a_byte<const SHIPS: bool>(len: usize) {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        let why = first.writes(&one, 1);
+        assert!(matches!(why, Why::Done), "a byte that stays: {why:?}");
         beside::<SHIPS>(move || {
             runs(world.me(1));
             goes_back::<SHIPS>((second, other))
         });
-        let why = first.writes(&one, 1);
-        assert!(matches!(why, Why::Done), "a write beside a close: {why:?}");
+        let why = first.writes(&one, len);
+        let is_over = matches!(why, Why::Done | Why::Broken);
+        assert!(is_over, "a write beside a close: {why:?}");
         join_all::<SHIPS>();
-        let Shows { comes, goes, .. } = looks(&one);
-        let is_over = comes != Direction::Open && goes == Direction::Broken;
-        assert!(is_over, "a byte that nobody can read: {comes:?}, {goes:?}");
-        let why = first.writes(&one, 1);
-        assert!(matches!(why, Why::Broken), "the next write: {why:?}");
+        let Shows {
+            goes, broken_by, ..
+        } = looks(&one);
+        assert_eq!(goes, Direction::Broken, "a byte that nobody can read");
+        let by = BrokenBy::TheOtherEnd;
+        assert_eq!(broken_by, by, "the close broke it, and no write");
         goes_back::<SHIPS>((first, third, one))
     });
     nothing_is_left::<SHIPS>()

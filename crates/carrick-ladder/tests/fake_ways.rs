@@ -14,7 +14,9 @@ use carrick_ladder::{
     one_each::{Place, own_errands},
 };
 use carrick_mem::{Array, Pool, Purse, Ref, Space, TakeError, Tally, Transfer, UserRange};
-use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Unheard, Ways, Why};
+use carrick_net::{
+    BeforeABreak, BrokenBy, By, Connected, Direction, Moved, Shows, Unheard, Ways, Why,
+};
 use carrick_sync::{Alerts, At, Current, StreamL, Top, Until};
 use carrick_wire::{Count, Racy};
 use std::{
@@ -559,6 +561,44 @@ fn what_went_wrong_is_heard_once() {
         one.breaks_off_when_it_goes(&mut program.at.lend());
         program.lets_go(one);
         assert_eq!(hears(program, &other), Unheard::Nothing, "both had ended");
+        program.lets_go(other)
+    })
+}
+/// After an end both look the same: the other one closes with unread bytes, or this one sends when it has gone. Who has broken the connection is told all the same.
+#[test]
+fn a_lost_send_isnt_any_break() {
+    on("a_lost_send_isnt_any_break", 1, |program| {
+        let by = |program: &mut Program, end: &End| program.looks(end).broken_by;
+        // It has sent all, and is still there to read. Then it goes, and hasn't.
+        let [one, other] = program.connects(4);
+        program.writes(&one, b"last");
+        program.ends_sending(&one);
+        program.writes(&other, b"unread");
+        assert_eq!(by(program, &other), BrokenBy::Nothing, "after an end");
+        program.lets_go(one);
+        assert_eq!(program.looks(&other).goes, Direction::Broken);
+        assert_eq!(by(program, &other), BrokenBy::TheOtherEnd, "it was there");
+        // Nothing goes in any more, so this changes nothing.
+        let Moved { bytes, .. } = program.sends(&other, 1, Waits::Never);
+        assert_eq!(bytes, 0);
+        assert_eq!(by(program, &other), BrokenBy::TheOtherEnd, "it stays");
+        program.lets_go(other);
+        // It has read all and gone. The next byte breaks the connection.
+        let [one, other] = program.connects(4);
+        program.writes(&one, b"last");
+        program.lets_go(one);
+        assert_eq!(by(program, &other), BrokenBy::Nothing, "a clean close");
+        program.writes(&other, b"lost");
+        assert_eq!(program.looks(&other).goes, Direction::Broken);
+        assert_eq!(by(program, &other), BrokenBy::ASendToNobody, "a lost send");
+        program.lets_go(other);
+        // Both have ended, so nothing was open that could break.
+        let [one, other] = program.connects(4);
+        program.ends_sending(&one);
+        program.ends_sending(&other);
+        one.breaks_off_when_it_goes(&mut program.at.lend());
+        program.lets_go(one);
+        assert_eq!(by(program, &other), BrokenBy::Nothing, "both had ended");
         program.lets_go(other)
     })
 }

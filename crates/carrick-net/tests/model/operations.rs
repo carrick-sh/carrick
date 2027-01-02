@@ -42,6 +42,7 @@ carrick_kernel::scenarios! {
     a_cancel_of_half_a_send = a_cancel_of_half_a_send::<SHIPS>, Some(1);
     a_byte_a_break_and_a_cancel = a_byte_a_break_and_a_cancel::<SHIPS>, Some(1);
     the_last_handle_cuts_off_a_receive = the_last_handle_cuts_off_a_receive::<SHIPS>, Some(1);
+    the_last_handle_cuts_off_a_send = the_last_handle_cuts_off_a_send::<SHIPS>, Some(1);
     two_each_way_as_the_last_handle_goes = two_each_way_as_the_last_handle_goes::<SHIPS>, Some(1);
     the_last_handle_beside_half_a_send = the_last_handle_beside_half_a_send::<SHIPS>, Some(1);
     one_is_over_and_nobody_is_told = one_is_over_and_nobody_is_told::<SHIPS>, Some(1);
@@ -624,6 +625,26 @@ fn the_last_handle_cuts_off_a_receive<const SHIPS: bool>() {
         let comes = hears_of_what_comes(&other);
         assert_eq!(comes, Direction::Broken, "a receive was cut off");
         goes_back::<SHIPS>((in_its_hand, its, first, place, other))
+    })
+}
+/// A send alone waits for room, with a page in, and the last handle goes. It says how much is in. The other end gets just that, and then it hears that the rest is missing.
+fn the_last_handle_cuts_off_a_send<const SHIPS: bool>() {
+    Stage::<SHIPS>::with(|stage| {
+        let [first, second] = [0, 0].map(|n| stage.program(n));
+        let [one, other] = stage.here.pair();
+        let (socket, its, place) = (stage.socket(one), stage.operations(&first), stage.place());
+        let op = stage.op(&its, 1, socket.send(0, PAGE + 1), &place);
+        first.begins(&its, &socket.sends, op).expect(GOES_ON);
+        stage.has_a_thread(1, &its, &first);
+        socket.closes();
+        let ends = first.hears(&place, 1);
+        let want = [ended(1, PAGE, Why::TheLastHandleHasGone)];
+        assert_eq!(ends, want, "how it ended");
+        stage.over(&[1], (its, first, place));
+        assert_eq!(second.takes_what_is_there(&other).bytes, PAGE);
+        let comes = hears_of_what_comes(&other);
+        assert_eq!(comes, Direction::Broken, "a send was cut off");
+        goes_back::<SHIPS>((second, other))
     })
 }
 /// Two receives and two sends wait as the last handle goes. All four are over, and the other end hears one break.
