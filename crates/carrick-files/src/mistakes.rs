@@ -269,6 +269,8 @@ carrick_wire::mistakes! {
     AnOpenFileComesBackAsANumber => ["carrick-ladder layer::each_file_has_its_own_note" says "who asked once more keeps it too"];
     /// A personality decides by the folder who may take a name away, and a look shows none.
     ALookSeesNoFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
+    /// Somebody looks at a file that is as the image has it, and isn't told what it's called.
+    ALookSeesNoNameOfTheImage => ["carrick-ladder layer::a_look_shows_the_name_of_its_entry" says "the name of this entry"];
     /// The same, and it is the folder of another tree.
     ALookSeesTheImagesFolder => ["carrick-ladder layer::a_look_sees_the_folder" says "the folder that a look sees"];
     /// Somebody opens a name that isn't there, and hears that nobody can write.

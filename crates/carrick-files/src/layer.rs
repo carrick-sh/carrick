@@ -39,6 +39,9 @@ impl<S: Sys> Below for Under<S> {
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd> {
         self.frozen().count(folder)
     }
+    fn called(&self, entry: EntryNr) -> Option<Name<'_>> {
+        self.frozen().called(entry).ok()
+    }
 }
 type Keeper<S> = over::Keeper<LongName<S>, Under<S>, S>;
 type ItsNames<S> = Over<LongName<S>, Under<S>, S>;
