@@ -8,6 +8,8 @@ carrick_wire::mistakes! {
     ACancelForgetsTheBytes => [
         "carrick-kernel model::operations::many::a_cancel_beside_the_try" says "a byte is lost, or there twice",
         "carrick-kernel model::operations::ships::a_cancel_beside_the_try" says "a byte is lost, or there twice",
+        "carrick-kernel model::operations::many::a_cancel_at_a_drain" says "a byte is lost, or there twice",
+        "carrick-kernel model::operations::ships::a_cancel_at_a_drain" says "a byte is lost, or there twice",
         "carrick-kernel model::operations::many::a_cancel_of_half_a_write" says "how much is in",
         "carrick-kernel model::operations::ships::a_cancel_of_half_a_write" says "how much is in",
         "carrick-ladder a_cancel_beside_the_try" says "the program has heard"];
@@ -141,4 +143,8 @@ carrick_wire::mistakes! {
     AGoingProgramCutsOff => [
         "carrick-net operations::many::a_program_goes_beside_its_try" says "another program had it still",
         "carrick-net operations::ships::a_program_goes_beside_its_try" says "another program had it still"];
+    /// Somebody calls off an operation as its program ends. The hidden thread has let go of all ends by then, and one more comes.
+    AnEndOutlivesItsProgram => [
+        "carrick-kernel model::operations::many::a_cancel_at_a_drain_beside_the_way_out" says "an operation stays, and its program has gone",
+        "carrick-kernel model::operations::ships::a_cancel_at_a_drain_beside_the_way_out" says "an operation stays, and its program has gone"];
 }

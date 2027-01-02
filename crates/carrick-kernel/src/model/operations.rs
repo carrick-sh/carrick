@@ -30,8 +30,8 @@ use crate::{
     shown::Rests,
 };
 use carrick_arch::{PAGE, Pages};
-use carrick_mem::{Pool, Ref, Space, Tally, UserRange, as_dyn};
-use carrick_sync::{At, Gate, ObjectL, Top, Until};
+use carrick_mem::{Pool, Pooled, Ref, Space, Tally, UserRange, as_dyn};
+use carrick_sync::{At, Drain, Gate, ObjectL, Top, Until};
 pub use parts::{Its as OpNr, NeedsPage, waits_for};
 use parts::{Page, Place, Tells, Told};
 use std::{any::Any, boxed::Box, cell::RefCell, rc::Rc, sync::Arc, vec, vec::Vec};
@@ -42,6 +42,8 @@ crate::scenarios! {
     news_before_the_entry = news_before_the_entry::<SHIPS>, Some(1);
     a_read_of_nothing = a_read_of_nothing::<SHIPS>, Some(1);
     a_cancel_beside_the_try = a_cancel_beside_the_try::<SHIPS>, Some(2);
+    a_cancel_at_a_drain = a_cancel_at_a_drain::<SHIPS>, Some(2);
+    a_cancel_at_a_drain_beside_the_way_out = a_cancel_at_a_drain_beside_the_way_out::<SHIPS>, Some(2);
     a_cancel_of_half_a_write = a_cancel_of_half_a_write::<SHIPS>, Some(2);
     two_reads_and_bytes_for_one = two_reads_and_bytes_for_one::<SHIPS>, Some(2);
     a_second_one_beside_the_first_try = a_second_one_beside_the_first_try::<SHIPS>, Some(1);
@@ -323,6 +325,79 @@ fn a_cancel_beside_the_try<const SHIPS: bool>() {
     let left = first.looks(&reader).bytes;
     assert_eq!(has + left, 1, "a byte is lost, or there twice");
     stage.over(1, its, (first, side, place, reader, writer))
+}
+/// Something that belongs to another program, and an operation is for it. Its last count goes at a drain point, where nobody may sleep, and calls that off.
+struct IsFor<const SHIPS: bool> {
+    its: Its<SHIPS>,
+    side: Ref<Side<S<SHIPS>>>,
+    nr: crate::operations::OpNr,
+}
+impl<const SHIPS: bool> Pooled for IsFor<SHIPS> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        // It may be over by now.
+        let _ = self.its.calls_off(at, &self.side, self.nr);
+    }
+}
+impl<const SHIPS: bool> IsFor<SHIPS> {
+    fn new(its: &Its<SHIPS>, side: &Ref<Side<S<SHIPS>>>, nr: crate::operations::OpNr) -> Ref<Self> {
+        let from: &'static Pool<Self> = Box::leak(Box::new(Pool::new::<S<SHIPS>>()));
+        let (its, side) = (its.clone(), side.clone());
+        Ref::new(&mut top(), from, IsFor { its, side, nr }).expect("there is memory")
+    }
+}
+/// As above, and the cancel comes from a drain point, for a program that isn't this CPU's.
+fn a_cancel_at_a_drain<const SHIPS: bool>() {
+    let stage = Stage::<SHIPS>::new();
+    let first = stage.program(0);
+    let (reader, writer) = stage.pipe();
+    let (side, its, place) = (
+        stage.reads(&reader),
+        stage.operations(&first),
+        stage.place(),
+    );
+    let op = stage.op(&its, 1, bytes(0, 1), &place);
+    let is_for = IsFor::new(&its, &side, op.nr());
+    first.begins(&its, &side, op).expect(GOES_ON);
+    stage.has_a_thread(1, &its, &first);
+    a_byte_comes(&first, &writer);
+    drop(is_for);
+    drains::<SHIPS>();
+    let ends = first.hears(&place, 1);
+    let has = match ends[..] {
+        [one] if one == done(1, 1) => 1,
+        [one] if one == ended(1, 0, Why::Cancelled) => 0,
+        _ => panic!("how it ended: {ends:?}"),
+    };
+    let left = first.looks(&reader).bytes;
+    assert_eq!(has + left, 1, "a byte is lost, or there twice");
+    stage.over(1, its, (first, side, place, reader, writer))
+}
+/// The same as the program ends. Its hidden thread takes all that waits, and the cancel one of them. Each goes once, nobody is told, and nothing stays.
+fn a_cancel_at_a_drain_beside_the_way_out<const SHIPS: bool>() {
+    let stage = Stage::<SHIPS>::new();
+    let first = stage.program(0);
+    let (reader, writer) = stage.pipe();
+    let (side, its, place) = (
+        stage.reads(&reader),
+        stage.operations(&first),
+        stage.place(),
+    );
+    let [op, other] = [1, 2].map(|nr| stage.op(&its, nr, bytes(0, 1), &place));
+    let is_for = IsFor::new(&its, &side, op.nr());
+    for op in [op, other] {
+        first.begins(&its, &side, op).expect(GOES_ON)
+    }
+    stage.has_a_thread(1, &its, &first);
+    stage.world.word[1].kill(&mut top());
+    drop(is_for);
+    drains::<SHIPS>();
+    join_all::<SHIPS>();
+    let heard = heard(&place);
+    assert!(
+        heard.is_empty(),
+        "a program that has ended hears of an operation: {heard:?}"
+    );
+    stage.ends_with([its], (first, side, place, reader, writer))
 }
 /// Half of a long write is in the pipe, and the program wants no more of it. It hears how much is in.
 fn a_cancel_of_half_a_write<const SHIPS: bool>() {

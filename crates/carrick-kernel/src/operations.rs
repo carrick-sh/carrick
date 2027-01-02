@@ -530,7 +530,7 @@ impl<S: Sys, E: OpEnd<S>> Ended<S, E> {
     fn gets<H: Level>(&self, at: &mut At<'_, H>, over: Placed<S, E>) {
         // It's dropped after the hold, if nobody wants it.
         let _late = self.list.with(at, |list, _| {
-            if list.is_over {
+            if list.is_over && !wrong!(AnEndOutlivesItsProgram) {
                 return Some(over);
             }
             let Placed { room, op } = over;
@@ -776,7 +776,7 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
         })
     }
     /// Nobody wants this one any more. What waits is over at once. Whoever tries it just now decides after that. False if it isn't here.
-    fn cancels(&self, at: &mut At<'_, Top>, nr: OpNr) -> bool {
+    fn cancels(&self, at: &mut At<'_, Drain>, nr: OpNr) -> bool {
         let (is_here, over) = self.line.with(at, |line, _| {
             if let Some(first) = line.first.as_mut().filter(|first| first.op.nr == nr) {
                 if first.op.stands == Stands::Waits {
@@ -1532,15 +1532,22 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
     /// The program wants this one no more. It's told of the end all the same, and maybe that it was done: it doesn't wait for that here. False if
     /// it's over by now, or was never at this side.
     pub fn cancels(&self, here: &mut Here<'_, '_, S>, side: &Ref<Side<S, E>>, nr: OpNr) -> bool {
-        let row = self.ended.finds(here.at, side.nr());
-        let is_here = row.as_ref().is_some_and(|row| row.cancels(here.at, nr));
+        let is_here = self.calls_off(&mut here.at.lend(), side, nr);
         #[cfg(carrick_planted)]
         if wrong!(ACancelIsNoNewsForTheThread)
-            && let Some(row) = &row
+            && let Some(row) = self.ended.finds(here.at, side.nr())
         {
-            self.asks(here, row)
+            self.asks(here, &row)
         }
         is_here
+    }
+    /// The same for whoever is at a drain point, perhaps in another program: what the operation was for has gone with its last handle.
+    ///
+    /// **It has no lock between two of its holds, and in them it neither allocates nor sleeps.** They are the program's list of rows, the row, and the list of
+    /// ends. Between the last two, [`OpEnd::is_left_by`] may have some of its own. If the program goes meanwhile, nobody is told, and the operation is dropped.
+    pub fn calls_off(&self, at: &mut At<'_, Drain>, side: &Ref<Side<S, E>>, nr: OpNr) -> bool {
+        let row = self.ended.finds(at, side.nr());
+        row.is_some_and(|row| row.cancels(at, nr))
     }
 
     // ---- the thread --------------------------------------------------------------------------------
@@ -1643,7 +1650,9 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
     pub(crate) fn is_empty(&self, at: &mut At<'_, Top>) -> bool {
         let first = |rows: &Rows<S, E>| rows.all.first().map(|(_, row)| row.clone());
         let first = self.ended.rows.with(at, |rows, _| first(rows));
+        let is_told = |list: &List<S, E>| list.all.first().is_none();
         first.is_none_or(|row| row.is_empty(at))
+            && self.ended.list.with(at, |list, _| is_told(list))
     }
     /// For a test: does the program know of any side?
     #[doc(hidden)]
