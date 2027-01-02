@@ -158,9 +158,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`lseek`:** All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
 
-- **`pread64`:** All of it.
+- **`pread64`:** All of it *(record: `pieces_at`)*.
 
-- **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
+- **`preadv`:** Same as `pread64` with a list of pieces *(records: `preadvwronly`, `pieces_at`)*.
+
+- **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(records: `writes_files`, `pieces_at`)*. Timerfd, signalfd, epoll set, socket, and `/proc` files are ESPIPE; pidfd is EINVAL.
+
+- **`pwritev`:** Same as `pwrite64` with a list of pieces *(records: `zerolenio`, `hostreadunmap`, `pieces_at`)*.
 
 - **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
 
@@ -169,6 +173,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
 
 - **`fdatasync`:** The same.
+
+- **`sync_file_range`:** Nothing waits to be written anywhere, so after checking the descriptor, flags (low 32 bits), range, and kind of file (ESPIPE for devices, pipes, eventfd, timerfd, signalfd, epoll, sockets; 0 for files, folders, pidfd), there is nothing to do *(records: `pieces_at`, `syncfilerange`)*.
 
 - **`chdir`:** All of it.
 
@@ -234,7 +240,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
-- **`timerfd_create`:** `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, which are one clock here, with both flags. The timer works with `read`, `readv`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl` and `close`, and a child has the same one. A `write` is EINVAL, and so is a `writev`, before anybody looks at its list. A `read` says how often its time has come since the last one, also if the interval is a nanosecond, and the clock wakes nobody for a timer that nobody reads. ENOSYS, and counted, for what isn't there yet: `CLOCK_REALTIME`, because no timer would hear that somebody has set that clock (#5692), and for what nobody has asked real Linux: `fstat`, `fstatfs`, `fadvise64`, `FIONREAD`, `lseek` and `pread64`. The two clocks whose name ends in `_ALARM` are EPERM, as timerfd_create(2) has it for a program without `CAP_WAKE_ALARM`.
+- **`timerfd_create`:** `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, which are one clock here, with both flags. The timer works with `read`, `readv`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl` and `close`, and a child has the same one. A `write` is EINVAL, and so is a `writev`, before anybody looks at its list. A `read` says how often its time has come since the last one, also if the interval is a nanosecond, and the clock wakes nobody for a timer that nobody reads. ENOSYS, and counted, for what isn't there yet: `CLOCK_REALTIME`, because no timer would hear that somebody has set that clock (#5692), and for what nobody has asked real Linux: `fstat`, `fstatfs`, `fadvise64`, `FIONREAD` and `lseek`. The two clocks whose name ends in `_ALARM` are EPERM, as timerfd_create(2) has it for a program without `CAP_WAKE_ALARM`.
 
 - **`timerfd_settime`:** All of it, for these timers. `TFD_TIMER_CANCEL_ON_SET` is taken and does nothing, as for any clock that nobody can set. As on Linux, a bad address for the old setting is EFAULT, and the new one counts all the same *(record: `timerfd_create`)*.
 
@@ -242,7 +248,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`epoll_create`, only on x86-64:** The same as `epoll_create1` without a flag. Its size has to be above 0, and says nothing else.
 
-- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, `read`, `readv`, `write` and `writev` answer EINVAL, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
+- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, `read`, `readv`, `write` and `writev` answer EINVAL, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
 
 - **`epoll_ctl`:** Pipes and eventfds, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for a timerfd, a signalfd, a pidfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits"). An entry that wants both sides of an eventfd asks for one after the other. So if other threads read and write in between, one answer may name both sides although they were never there together, or neither. We haven't seen on Linux whether that can happen there.
 
@@ -394,7 +400,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`waitid`:** The same, and for a child by its descriptor. With `PIDFD_NONBLOCK` it's EAGAIN while the child lives, and with `WNOHANG` it's 0 all the same. ECHILD if the descriptor stands for somebody else's child, or for a thread that isn't the first *(records: `pidfd_open`, `clone-pidfd`)*.
 
-- **`pidfd_open`:** All of it, also for one thread (`PIDFD_THREAD`). A number of a thread that isn't the first is ENOENT without that flag, as on Linux 7.0. Linux 6.12 says EINVAL. The descriptor closes at an `execve`. `poll` says POLLIN once the process has ended, and POLLHUP too once nobody can wait for it any more. For a thread both come at once. After an `execve` by another thread, the descriptor of the first thread stands for the new program *(records: `pidfd_open`, `pidfd_wakes`, `pidfd_execs`, `first_thread-pidfd`)*. `read` and `write` are EINVAL. ENOSYS, and counted, for what nobody has asked Linux 7.0 yet: `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+- **`pidfd_open`:** All of it, also for one thread (`PIDFD_THREAD`). A number of a thread that isn't the first is ENOENT without that flag, as on Linux 7.0. Linux 6.12 says EINVAL. The descriptor closes at an `execve`. `poll` says POLLIN once the process has ended, and POLLHUP too once nobody can wait for it any more. For a thread both come at once. After an `execve` by another thread, the descriptor of the first thread stands for the new program *(records: `pidfd_open`, `pidfd_wakes`, `pidfd_execs`, `first_thread-pidfd`)*. `read` and `write` are EINVAL. ENOSYS, and counted, for what nobody has asked Linux 7.0 yet: `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
 - **`pidfd_send_signal`:** To whoever the descriptor stands for, also with a `siginfo_t`. If that names another signal, it's EINVAL. Otherwise it has the rules of `rt_sigqueueinfo`. A signal never goes to somebody new with the same number: it's ESRCH *(records: `pidfd_open-signals`, `pidfd_execs`, `clone3pidfdsig`)*. ENOSYS, and counted, for the flags that say who gets it: `PIDFD_SIGNAL_THREAD`, `PIDFD_SIGNAL_THREAD_GROUP` and `PIDFD_SIGNAL_PROCESS_GROUP`.
 

@@ -4,8 +4,8 @@
 //! without a place of its own has the open file's position meanwhile. So two of them that share one stand behind each other, and whoever reads next begins
 //! behind both.
 use crate::{
-    ReadOrWriteBuffer, Text,
-    args::not_copied,
+    PieceList, ReadOrWriteBuffer, Text,
+    args::{list_of_pieces, not_copied},
     arguments,
     descriptors::{Next, OpenFile, Reads, What},
     devices,
@@ -15,6 +15,7 @@ use crate::{
     names::written_at,
     node::{Node, NodeStays, Place},
     paths::{Last, Wanted, Who, find_there, may, path_of, walk_end},
+    pieces_of,
     signal::{self, AtWait},
     write::split,
 };
@@ -22,7 +23,9 @@ use carrick_files::{
     ChangeEnd, FileEnd, Kind, Refused, SeenCut, SyncLevel, Writable, WriteAt, Written,
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{ByteCount, Errno, Fd, Offset, Position, RelativeTo, Resource, Signal};
+use carrick_linux_abi::{
+    ByteCount, Errno, Fd, Offset, Position, RelativeTo, Resource, Signal, SyncFileRangeFlags,
+};
 use carrick_mem::{AccessError, NoMemory, Space, Sys, Transfer, UserRange};
 use carrick_sync::{Mutex, PositionL};
 use carrick_wire::{WallTime, wrong};
@@ -213,8 +216,12 @@ pub(crate) fn pwrite64<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
         | What::Signals(_)
-        | What::Socket(_) => return Err(Errno::ESPIPE.into()),
+        | What::Socket(_)
+        | What::File(_, Reads::Text(_)) => return Err(Errno::ESPIPE.into()),
+        What::Somebody(_) => return Err(Errno::EINVAL.into()),
         What::File(..) | What::Folder(..) | What::Device(..) | What::Place(_)
             if !open.access().writes() =>
         {
@@ -227,12 +234,7 @@ pub(crate) fn pwrite64<S: Sys>(
             return devices::write(cx, me, *device, all.len(), iter::once(all));
         }
         // Nobody has asked Linux yet.
-        What::File(_, Reads::Text(_))
-        | What::Folder(..)
-        | What::Timer(_)
-        | What::Set(_)
-        | What::Somebody(_)
-        | What::Place(_) => return Err(Early::Unwritten),
+        What::Folder(..) | What::Place(_) => return Err(Early::Unwritten),
     };
     let whole = args.data.read()?;
     let (all, _) = split(whole, ByteCount::MAX);
@@ -245,6 +247,87 @@ pub(crate) fn pwrite64<S: Sys>(
         lens,
         iter::once(all),
     )
+}
+
+arguments! {
+    pub(crate) struct PwritevArgs {
+        fd: Fd | EBADF,
+        list(at, count): PieceList,
+        to: Offset,
+    }
+}
+/// pwritev(2). Same order as [`pwrite64`], writing a list of pieces without moving the open position.
+#[inline(never)]
+pub(crate) fn pwritev<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PwritevArgs,
+) -> Result<ByteCount, Early> {
+    let to = args.to.read().as_a_place().ok_or(Errno::EINVAL)?;
+    let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    match open.what() {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Signals(_)
+        | What::Socket(_)
+        | What::File(_, Reads::Text(_)) => return Err(Errno::ESPIPE.into()),
+        What::Somebody(_) => return Err(Errno::EINVAL.into()),
+        What::File(..) | What::Folder(..) | What::Device(..) | What::Place(_)
+            if !open.access().writes() =>
+        {
+            return Err(Errno::EBADF.into());
+        }
+        What::File(_, Reads::InPlace(_)) | What::Device(..) => {}
+        What::Folder(..) | What::Place(_) => return Err(Early::Unwritten),
+    }
+    let at = args.list.read()?;
+    let all = list_of_pieces(cx, at)?;
+    pwritev_pieces(cx, me, &open, to, &all)
+}
+
+/// Separate frame so `pwritev` keeps its stack frame below the bare-metal limit alongside `Pieces`.
+#[inline(never)]
+fn pwritev_pieces<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    open: &OpenFile<S>,
+    to: Position,
+    all: &crate::args::Pieces<S>,
+) -> Result<ByteCount, Early> {
+    let len: usize = pieces_of(all)?.map(UserRange::len).sum();
+    to.behind(len as u64).ok_or(Errno::EINVAL)?;
+    if len == 0 {
+        return Ok(ByteCount::capped(0));
+    }
+    match open.what() {
+        What::Device(device, _) => devices::write(cx, me, *device, len, pieces_of(all)?),
+        What::File(file, Reads::InPlace(next)) => bytes(
+            cx,
+            me,
+            (open, file, next),
+            Where::At(to),
+            (len, len),
+            pieces_of(all)?,
+        ),
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Signals(_)
+        | What::Socket(_)
+        | What::File(_, Reads::Text(_))
+        | What::Folder(..)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Place(_) => Err(Early::Unwritten),
+    }
 }
 
 arguments! {
@@ -413,6 +496,45 @@ pub(crate) fn fsync<S: Sys>(
         | What::Set(_)
         | What::Somebody(_)
         | What::Socket(_) => Err(Errno::EINVAL.into()),
+    }
+}
+
+arguments! {
+    pub(crate) struct SyncFileRangeArgs {
+        fd: Fd | EBADF,
+        from: Offset,
+        len: Offset,
+        flags: SyncFileRangeFlags | EINVAL,
+    }
+}
+/// sync_file_range(2). Nothing waits to be written anywhere, so after checking the descriptor,
+/// flags, range, and kind of file, there is nothing to do *(record: `pieces_at`)*.
+pub(crate) fn sync_file_range<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SyncFileRangeArgs,
+) -> Result<(), Early> {
+    let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    if matches!(open.what(), What::Place(_)) {
+        return Err(Errno::EBADF.into());
+    }
+    let _flags = args.flags.read()?;
+    let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
+    let len = args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
+    from.behind(len.get()).ok_or(Errno::EINVAL)?;
+    match open.what() {
+        What::File(..) | What::Folder(..) | What::Somebody(_) => Ok(()),
+        What::Device(..)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Signals(_)
+        | What::Socket(_) => Err(Errno::ESPIPE.into()),
+        What::Place(_) => Err(Errno::EBADF.into()),
     }
 }
 

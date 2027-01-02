@@ -4,14 +4,15 @@
 //! file in one short turn and moves that place behind it, before it copies anything. So two of them never get the same
 //! bytes, nobody waits for a long copy, and each gets as much as it would alone.
 use crate::{
-    ReadOrWriteBuffer,
-    args::not_copied,
+    PieceList, ReadOrWriteBuffer,
+    args::{list_of_pieces, not_copied},
     arguments,
     descriptors::{Next, OpenFile, Reads, TextState, What},
     devices,
     folders::in_turn,
     linux::{Early, LinuxThread},
     node::{NodeReadEnd, Place},
+    pieces_of,
     signal::{self, AtWait},
     write::{behind, split},
 };
@@ -344,14 +345,15 @@ pub(crate) fn pread64<S: Sys>(
     | What::Reading(_)
     | What::Writing(_)
     | What::Counter(_)
+    | What::Timer(_)
+    | What::Set(_)
     | What::Signals(_)
     | What::Socket(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }
-    // EINVAL on Linux 6.12, and there is no record of it yet.
     if let What::Somebody(_) = open.what() {
-        return Err(Early::Unwritten);
+        return Err(Errno::EINVAL.into());
     }
     if !open.access().reads() {
         return Err(Errno::EBADF.into());
@@ -382,8 +384,98 @@ pub(crate) fn pread64<S: Sys>(
     };
     let (all, _) = split(whole, ByteCount::MAX);
     match reads {
-        Reads::InPlace(next) => pread_in_place(cx, me, (&open, file, next), from, whole.len(), all),
-        Reads::Text(state) => pread_text(cx, me, file, state, from, whole.len(), all),
+        Reads::InPlace(next) => pread_in_place(
+            cx,
+            me,
+            (&open, file, next),
+            from,
+            (whole.len(), all.len()),
+            iter::once(all),
+        ),
+        Reads::Text(state) => pread_text(cx, me, file, state, from, whole.len(), iter::once(all)),
+    }
+}
+
+arguments! {
+    pub(crate) struct PreadvArgs {
+        fd: Fd | EBADF,
+        list(at, count): PieceList,
+        from: Offset,
+    }
+}
+/// preadv(2). Same order as [`pread64`], reading into a list of pieces without moving the open position.
+#[inline(never)]
+pub(crate) fn preadv<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PreadvArgs,
+) -> Result<ByteCount, Early> {
+    let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
+    let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    if let What::Input(_)
+    | What::Output(_)
+    | What::Reading(_)
+    | What::Writing(_)
+    | What::Counter(_)
+    | What::Timer(_)
+    | What::Set(_)
+    | What::Signals(_)
+    | What::Socket(_) = open.what()
+    {
+        return Err(Errno::ESPIPE.into());
+    }
+    if let What::Somebody(_) = open.what() {
+        return Err(Errno::EINVAL.into());
+    }
+    if !open.access().reads() {
+        return Err(Errno::EBADF.into());
+    }
+    let at = args.list.read()?;
+    let all = list_of_pieces(cx, at)?;
+    preadv_pieces(cx, me, &open, from, &all)
+}
+
+/// Separate frame so `preadv` keeps its stack frame below the bare-metal limit alongside `Pieces`.
+#[inline(never)]
+fn preadv_pieces<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    open: &OpenFile<S>,
+    from: Position,
+    all: &crate::args::Pieces<S>,
+) -> Result<ByteCount, Early> {
+    let len: usize = pieces_of(all)?.map(UserRange::len).sum();
+    from.behind(len as u64).ok_or(Errno::EINVAL)?;
+    let (file, reads) = match open.what() {
+        What::File(file, reads) => (file, reads),
+        What::Device(device, _) => {
+            return devices::read(cx, me, *device, pieces_of(all)?);
+        }
+        What::Folder(..) => return Err(Errno::EISDIR.into()),
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_)
+        | What::Socket(_)
+        | What::Place(_) => {
+            return Err(Early::Unwritten);
+        }
+    };
+    match reads {
+        Reads::InPlace(next) => pread_in_place(
+            cx,
+            me,
+            (open, file, next),
+            from,
+            (len, len),
+            pieces_of(all)?,
+        ),
+        Reads::Text(state) => pread_text(cx, me, file, state, from, len, pieces_of(all)?),
     }
 }
 
@@ -400,7 +492,7 @@ fn pread_text<S: Sys>(
     state: &Mutex<TextState<S>, PositionL, S>,
     from: Position,
     asked: usize,
-    all: UserRange,
+    buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     if asked == 0 {
         return Ok(ByteCount::capped(0));
@@ -414,31 +506,25 @@ fn pread_text<S: Sys>(
                 .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
-        Ok::<_, Early>(copy_text_slice(
-            &mut turn,
-            slice,
-            from,
-            asked,
-            iter::once(all),
-        ))
+        Ok::<_, Early>(copy_text_slice(&mut turn, slice, from, asked, buffers))
     })??;
     so_far(done, end.map_err(|why| not_copied(cx, why).into()))
 }
 
 /// Positional read of an in-place (image) file, cutting the stretch at `attr.size`.
 ///
-/// Bare: `asked` is the requested byte count.
+/// Bare: `(asked, len)` are the requested and capped byte counts.
 fn pread_in_place<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (open, file, next): (&OpenFile<S>, &Place<S>, &Mutex<Next, PositionL, S>),
     from: Position,
-    asked: usize,
-    all: UserRange,
+    (asked, len): (usize, usize),
+    buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     let attr = attr(cx, me, open, file)?;
-    let stretch = Stretch::of(&attr, from, asked, all.len())?;
-    let (done, end) = copy(cx, me, file, stretch, iter::once(all));
+    let stretch = Stretch::of(&attr, from, asked, len)?;
+    let (done, end) = copy(cx, me, file, stretch, buffers);
     if wrong!(PreadMovesThePosition) {
         in_turn(cx, me, next, |next, _| {
             next.set(stretch.after(done));
