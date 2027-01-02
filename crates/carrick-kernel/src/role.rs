@@ -279,7 +279,12 @@ impl<S: Sys> Kinds<S> {
         };
         let place = self.kinds.iter_mut().find(|place| place.is_none());
         let place = must(place, "a kernel file has too many personalities");
-        let personality = S::memory().keep(at, made?)?;
+        if let Err(why) = made {
+            return Err(why);
+        }
+        // Its place comes first, and then the answer goes there as it is. To take the personality out of it would need the room once more.
+        let kept = S::memory().place(at)?.gets(made);
+        let personality = must(kept.as_ref().ok(), "nothing has failed");
         *place = Some(Kind { name, personality });
         Ok(())
     }

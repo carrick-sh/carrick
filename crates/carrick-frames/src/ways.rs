@@ -20,6 +20,7 @@ use crate::{
 };
 use carrick_elf::{Elf, Machine};
 use carrick_wire::{Cursor, index, wrong};
+use iced_x86::{Decoder, DecoderOptions};
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
@@ -27,7 +28,7 @@ use std::{
 };
 
 /// The ways that have a limit. Each was too deep once.
-pub const WAYS: [Way; 2] = [A_FORK, ANY_CALL];
+pub const WAYS: [Way; 3] = [A_FORK, A_PLACE, ANY_CALL];
 /// A fork, from where its call makes a process down to whatever asks for memory. Most of the tests have a program that forks. If there is no
 /// memory, whoever asks there goes about 3 KiB deeper.
 ///
@@ -44,6 +45,25 @@ pub const A_FORK: Way = Way {
     with_mistakes: Most {
         x86_64: 6_144,
         arm64: 6_144,
+    },
+};
+/// A personality gets its place as a kernel begins, down to whatever asks for memory. It can have more than 4 KiB by itself. So it isn't on the
+/// stack once more while somebody looks for its place.
+///
+/// This had 1,920 bytes in the kernel of our tests, where Linux is the largest. In another one, with a larger personality, CPU 0 had used
+/// 12,344 bytes of its stack by then, and each machine stops above 12,288 (STACK).
+pub const A_PLACE: Way = Way {
+    what: "a personality's place",
+    from: "carrick_kernel::role::Kinds<S>::keep",
+    until: "somebody asks for memory",
+    to: ASKS_FOR_MEMORY,
+    ships: Most {
+        x86_64: 1_024,
+        arm64: 1_024,
+    },
+    with_mistakes: Most {
+        x86_64: 1_024,
+        arm64: 1_024,
     },
 };
 /// The deepest of all calls, down to whatever gives its CPU away: an execve, a fork, names, links, an open, a write, a mount and the rest.
@@ -79,6 +99,9 @@ const A_ROLE: &str = " as carrick_kernel::role::";
 const A_TREE: &str = " as carrick_files::tree::Tree<";
 /// What a pool does with an object whose last `Ref` has gone. Each pool has the same one.
 const BURIES: &str = "carrick_mem::ref_::bury";
+/// Who asks a pool for an object's memory, through a pointer, and where that one leads. Each pool has the same one.
+const ASKS_A_POOL: &str = "carrick_mem::ref_::Common::piece";
+const A_POOL_TAKES: &str = "carrick_mem::ref_::takes";
 /// A tree that has others below it, and is never below one itself.
 const OVER_OTHERS: &str = "carrick_files::layer::";
 /// So many ways are kept from each function on, the deepest first. The deepest one may have a function twice, with what is above it.
@@ -180,7 +203,8 @@ impl Calls {
             });
         }
         for (&at, (name, code)) in &codes {
-            let mut named = named(at, code);
+            let mut named = named(at, code)
+                .ok_or_else(|| format!("{name} has something in it that is no instruction"))?;
             let mut by_pointer = pointers::Pointers::default();
             if follows {
                 by_pointer = pointers::in_arm64(at, code, &contents);
@@ -198,6 +222,7 @@ impl Calls {
             calls.all.insert(at, function);
         }
         calls.knows_trees();
+        calls.knows_pools()?;
         let buries = calls.all.iter().filter(|(_, its)| its.name == BURIES);
         calls.buries = buries.map(|(&at, _)| at).collect();
         let mut through = calls.all.values().flat_map(|its| &its.through);
@@ -205,6 +230,26 @@ impl Calls {
             return Err(format!("objects end, and nothing is called {BURIES}"));
         }
         Ok(calls)
+    }
+    /// Nothing in the code of whoever asks a pool says where its pointer leads, on neither CPU.
+    fn knows_pools(&mut self) -> Result<(), String> {
+        let named = |name| {
+            let found = self.all.iter().find(|(_, its)| its.name == name);
+            found.map(|(&at, _)| at)
+        };
+        let (Some(asks), Some(takes)) = (named(ASKS_A_POOL), named(A_POOL_TAKES)) else {
+            return Err(format!("nothing is called {ASKS_A_POOL} or {A_POOL_TAKES}"));
+        };
+        if let Some(asks) = self.all.get_mut(&asks)
+            && !wrong!(APoolHasItsMemory)
+        {
+            asks.through.clear();
+            asks.calls.insert(Called {
+                at: takes,
+                instead: false,
+            });
+        }
+        Ok(())
     }
     fn knows_trees(&mut self) {
         let names = |table: &Table, part: &str| {
@@ -417,7 +462,7 @@ fn keep(ends: &mut Ends, end: End, way: Deep) {
     ways.truncate(WAYS_KEPT)
 }
 /// `bl` and `b`: Arm DDI 0487, C6.2. Each instruction is a word, and the place is in words from there, in 26 bits with a sign.
-fn aarch64(at: u64, code: &[u8]) -> Vec<Called> {
+fn aarch64(at: u64, code: &[u8]) -> Option<Vec<Called>> {
     let mut left = Cursor::new(code);
     let words = iter::from_fn(|| left.take::<u32>());
     let calls = words.enumerate().filter_map(|(n, word)| {
@@ -431,24 +476,28 @@ fn aarch64(at: u64, code: &[u8]) -> Vec<Called> {
         let at = here.wrapping_add_signed(far.into());
         Some(Called { at, instead })
     });
-    calls.collect()
+    Some(calls.collect())
 }
-/// `call` and `jmp`: Intel SDM Vol. 2, one byte and how far it is from its end, in 32 bits. Nobody here knows where an instruction begins. So
-/// this looks at each byte, and only a place where a function begins counts. Hardly any other four bytes say one.
-fn x86_64(at: u64, code: &[u8]) -> Vec<Called> {
-    let calls = code.windows(5).enumerate().filter_map(|(n, bytes)| {
-        let mut left = Cursor::new(bytes);
-        let instead = match left.take::<u8>()? {
-            0xe8 => false,
-            0xe9 => true,
-            _ => return None,
-        };
-        let far = left.take::<u32>()?.cast_signed();
-        let end = at.wrapping_add(n as u64 + 5);
-        let at = end.wrapping_add_signed(far.into());
-        Some(Called { at, instead })
-    });
-    calls.collect()
+/// `call`, `jmp`, and a jump that only some take. `None` if something in there is no instruction.
+fn x86_64(at: u64, code: &[u8]) -> Option<Vec<Called>> {
+    let mut decoder = Decoder::with_ip(64, code, at, DecoderOptions::NONE);
+    let mut calls = Vec::new();
+    while decoder.can_decode() {
+        let (from, here) = (decoder.position(), decoder.ip());
+        let one = decoder.decode();
+        let instead = one.is_jmp_short_or_near() || one.is_jcc_short_or_near();
+        if one.is_call_near() || instead {
+            let at = one.near_branch_target();
+            calls.push(Called { at, instead })
+        }
+        if wrong!(AnInstructionBeginsAnywhere) {
+            decoder.set_position(from + 1).ok()?;
+            decoder.set_ip(here + 1)
+        } else if one.is_invalid() {
+            return None;
+        }
+    }
+    Some(calls)
 }
 impl<'a> Sections<'a> {
     /// Each function with its name and its code, by its address.
@@ -609,10 +658,21 @@ mod tests {
         assert_eq!(names(&depth), ["a", "b", BURIES, "end"]);
     }
     #[test]
+    fn a_new_object_asks_for_memory() {
+        let mut all = calls(&[
+            ("a", 10, &[1]),
+            (ASKS_A_POOL, 20, &[]),
+            (A_POOL_TAKES, 30, &[3]),
+            ("end", 7, &[]),
+        ]);
+        assert_eq!(all.knows_pools(), Ok(()));
+        let depth = all.deepest(WAY);
+        let bytes = depth.map(|depth| depth.bytes);
+        assert_eq!(bytes, Ok(10 + 20 + 30 + 7), "a pool asks the heap");
+        assert!(calls(&[("a", 10, &[])]).knows_pools().is_err());
+    }
+    #[test]
     fn calls_are_read_from_the_code() {
-        let found = |all: Vec<Called>| -> Vec<_> {
-            all.iter().map(|call| (call.at, call.instead)).collect()
-        };
         // nop; bl .+8; b .-8; ret
         let words = [0xd503_201f_u32, 0x9400_0002, 0x17ff_fffe, 0xd65f_03c0];
         let code: Vec<_> = words
@@ -626,5 +686,18 @@ mod tests {
         let code = [0x90, 0xe8, 11, 0, 0, 0, 0xe9, 0xfa, 0xff, 0xff, 0xff];
         let x86 = found(x86_64(0x1000, &code));
         assert_eq!(x86, [(0x1011, false), (0x1005, true)])
+    }
+    /// From a kernel whose sum had a wait in it that isn't there, below a spinlock (#6012).
+    #[test]
+    fn a_call_is_an_instruction() {
+        // mov ecx, ebp; mov r8d, 1; je .+16
+        let code = [0x89, 0xe9, 0x41, 0xb8, 1, 0, 0, 0, 0x0f, 0x84, 10, 0, 0, 0];
+        let calls = found(x86_64(0x1000, &code));
+        assert_eq!(calls, [(0x1018, true)], "no jump before the last one");
+        assert!(x86_64(0x1000, &code[..7]).is_none(), "half an instruction");
+    }
+    fn found(all: Option<Vec<Called>>) -> Vec<(u64, bool)> {
+        let all = all.expect("these are instructions");
+        all.iter().map(|call| (call.at, call.instead)).collect()
     }
 }

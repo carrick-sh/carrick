@@ -330,7 +330,7 @@ fn custom_base_uses_merge_base_and_runs_all_expected_checks() {
         "missing rustfmt for programs/std/src: {calls}"
     );
     assert!(
-        calls.contains("cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows"),
+        calls.contains("cargo test --locked -p carrick-ladder --test facts --test layers --test soft_arm64 --test plant --test workflows"),
         "{calls}"
     );
     assert!(

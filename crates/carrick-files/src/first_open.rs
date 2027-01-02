@@ -159,9 +159,10 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             let old = own.bytes.replace(bytes);
             #[cfg(carrick_planted)]
             if wrong!(TheCopyBringsBackWhatWas) {
-                own.links = before.links
+                (own.links, own.runnable) = (before.links, before.runnable)
             }
-            if sets == Sets::Always || is_first {
+            let always = sets == Sets::Always && !wrong!(ACutOfAChangedFileHasNoTime);
+            if always || is_first {
                 own.stamp(times())
             }
             (turn, old)
@@ -171,10 +172,13 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     fn was_before(&self, at: &mut At<'_, NameL>, file: FileNr, below: Option<&Attr>) -> Before {
         self.all.with(at, |all, _| {
             let own = all.own.get(&file);
-            let links = own.map(|own| own.links).or(below.map(|it| it.links));
+            let its = own.map(|own| (own.links, own.runnable));
+            let its = its.or(below.map(|it| (it.links, it.runnable)));
+            let (links, runnable) = must(its, super::BELOW);
             Before {
                 is_first: own.is_none(),
-                links: must(links, super::BELOW),
+                links,
+                runnable,
             }
         })
     }
@@ -186,4 +190,5 @@ struct Before {
     is_first: bool,
     /// Bare: as in [`Attr`].
     links: u32,
+    runnable: bool,
 }
