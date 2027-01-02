@@ -4,7 +4,8 @@
 //! `pipetopipe`)*. How the bytes go is the same: [`Place::copies`], [`Piece::goes_into`] and [`Place::takes_from`].
 //!
 //! **A call looks at a file's position when it begins, and sets it once the bytes have gone,** to where it began and so many bytes further. Nobody has
-//! the position meanwhile, so whoever reads the same open file while a call sleeps at a full pipe isn't kept waiting. Linux does the same there.
+//! the position meanwhile, so whoever reads the same open file while a call sleeps at a full pipe isn't kept waiting. In the end
+//! the position is where this call says, as if nobody else had read. Linux does the same there *(record: `filetopipe`)*.
 //!
 //! What nobody has asked Linux about, or nobody has built yet, is ENOSYS, and the door counts it: the host's streams, and every
 //! device but the null device as a place to send to.
