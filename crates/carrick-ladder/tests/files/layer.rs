@@ -7,10 +7,10 @@ use super::{
     one_of_each, packed, root_of,
 };
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits, Made, Mark,
-    MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless, NewTimes,
-    NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode, Stamps,
-    TakesNotes, Target, TreeId, Whose,
+    Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
+    Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless,
+    NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode,
+    Stamps, TakesNotes, Target, TreeId, Whose,
 };
 use carrick_kernel::Secret;
 use carrick_ladder::{
@@ -696,6 +696,45 @@ fn an_open_file_knows_its_name() {
             cx.removes(folder, Some(called)).expect("it's there")
         }
         assert!(is_gone(&cx.called(&open)), "its folder has gone too")
+    })
+}
+/// A file of the image has two names, and the layer has one of its own. A look sees the name of the very entry that is meant, also if an open file is removed.
+#[test]
+fn a_look_shows_the_name_of_its_entry() {
+    in_the_kernel("layer::a_look_shows_the_name_of_its_entry", |cx| {
+        let owned = |name: Option<Name<'_>>| name.map(|it| it.bytes().escape_ascii().to_string());
+        let image = root_of(&packed(|packer| {
+            let one = path("/one");
+            packer.file(&one, ABOUT, here(b"bytes")).expect("new");
+            packer.same_file(&path("/other"), &one).expect("new")
+        }));
+        let root = over(cx, &image);
+        drop(cx.file(&root, "new"));
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        for called in ["one", "other", "new"] {
+            let is = Some(called.to_owned());
+            let saw = cx.sees(&root, called, |node| owned(node.name));
+            assert_eq!(saw, is, "the name of this entry");
+            let open = cx.keeps(&root, Some(called)).expect("it's there");
+            let mut saw = Vec::new();
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                saw.push(seen.node.and_then(|node| owned(node.name)));
+                Ok(())
+            };
+            open.ask(cx.at, by, None, Keeps::File, until, look)
+                .expect("it's open");
+            let change = &mut |at: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                look(at, seen)?;
+                Ok(Change::default())
+            };
+            open.change(cx.at, by, until, change).expect("it's there");
+            open.remove(cx.at, by, (None, memory::at(20, 30)), until, look)
+                .expect("it's there");
+            open.ask(cx.at, by, None, Keeps::File, until, look)
+                .expect("it's open");
+            let all = [is.clone(), is.clone(), is, None];
+            assert_eq!(saw, all, "before, as it changes, as it goes, and then")
+        }
     })
 }
 /// Somebody has a file of the image open. Its name goes, and then its folder, which takes along that the name has gone. By the entry nobody finds it all the

@@ -22,6 +22,16 @@ fn lock_comes_first() -> bool {
     !crate::wrong!(TheFirstCpuMakesTheLock)
 }
 
+/// Whoever pauses goes on only after a step of another CPU, as if it waited for that.
+fn a_pause_wants_a_step() -> bool {
+    crate::wrong!(APauseWantsAStep)
+}
+
+/// Whoever pauses goes on at once, and nobody else gets a turn for it.
+fn a_pause_does_nothing() -> bool {
+    crate::wrong!(APauseDoesNothing)
+}
+
 /// A test in each mode, for each scenario.
 macro_rules! scenarios { ($($name:ident = $f:ident($($arg:expr),*), $limit:expr;)*) => {
     /// One order of each.

@@ -88,6 +88,7 @@ impl<const SHIPS: bool> File<SHIPS> {
             let mut node = SeenNode {
                 attr: &attr,
                 entry: None,
+                name: None,
                 names: HasNames::No,
                 mapped: Mapped::No,
                 notes: Some(notes),
