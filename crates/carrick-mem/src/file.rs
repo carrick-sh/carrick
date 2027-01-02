@@ -350,10 +350,10 @@ impl<N: AtomU64> Latest<N> {
 /// Why somebody asks for the file's own page.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Touches {
-    ToRead,
+    Reads,
     /// Also for a copy that only its program sees.
-    ToCopy,
-    ToWrite,
+    Copies,
+    Writes,
 }
 struct Has<S: Sys> {
     all: Map<BlockNr, List<S>, S>,
@@ -873,9 +873,9 @@ impl<S: Sys> Data<S> {
     /// In a hold of `has`, so two CPUs never do this at once.
     fn hears_of(&self, touches: Touches) {
         let writes = match touches {
-            Touches::ToRead => false,
-            Touches::ToCopy => wrong!(ACopyIsAWriteToTheFile),
-            Touches::ToWrite => !wrong!(AWriteThroughAMappingHasNoTime),
+            Touches::Reads => false,
+            Touches::Copies => wrong!(ACopyIsAWriteToTheFile),
+            Touches::Writes => !wrong!(AWriteThroughAMappingHasNoTime),
         };
         if !writes {
             return;
