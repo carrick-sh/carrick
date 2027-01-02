@@ -25,9 +25,11 @@ use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
     half::{
-        self, Begins, Goes, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait,
+        self, Begins, Goes, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, Unread,
+        WouldWait,
     },
     lookout::There,
+    parts::Portions,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
@@ -73,6 +75,7 @@ pub struct Ways<S: Sys> {
     faces: Faces<S>,
     ways: Pool<Way<S>>,
     ends: Pool<Connected<S>>,
+    unread: Pool<Portions<Unread<S>, S>>,
 }
 impl<S: Sys> Default for Ways<S> {
     fn default() -> Self {
@@ -80,6 +83,7 @@ impl<S: Sys> Default for Ways<S> {
             faces: Faces::default(),
             ways: Pool::new::<S>(),
             ends: Pool::new::<S>(),
+            unread: Pool::new::<S>(),
         }
     }
 }
@@ -151,10 +155,12 @@ impl<S: Sys> Ways<S> {
         let shares = by
             .each_ref()
             .map(|by| Purse::also(by.itself, Way::<S>::HALF));
+        let unread = Ref::new(at, &self.unread, Portions::new(Unread::default()))?;
         lists(at, room, &by).map(|lists| Parts {
             lists,
             faces,
             closes,
+            unread,
             shares,
         })
     }
@@ -174,6 +180,7 @@ struct Parts<S: Sys> {
     lists: [ItsList<S>; 2],
     faces: Each<OneLife<S>>,
     closes: AClose,
+    unread: Ref<Portions<Unread<S>, S>>,
     shares: [Share<S>; 2],
 }
 impl<S: Sys> Parts<S> {
@@ -183,6 +190,7 @@ impl<S: Sys> Parts<S> {
             halves: Each(first.half(), second.half()),
             faces: self.faces,
             closes: self.closes,
+            unread: self.unread,
             _shares: self.shares,
         }
     }
@@ -193,16 +201,25 @@ struct Way<S: Sys> {
     halves: Each<Half<S>>,
     faces: Each<OneLife<S>>,
     closes: AClose,
+    /// For its end.
+    unread: Ref<Portions<Unread<S>, S>>,
     _shares: [Share<S>; 2],
 }
 impl<S: Sys> Pooled for Way<S> {
-    /// What nobody has read goes with it.
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    /// What nobody has read goes with it. However much that is, it goes in parts.
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if wrong!(AConnectionEndsInOnePart) {
+            return;
+        }
+        let Each(first, second) = &mut self.halves;
+        Unread::goes(self.unread.clone(), at, [first, second])
+    }
 }
 impl<S: Sys> Way<S> {
     /// What each end counts for, without its bytes. It shares its frames with others, and so does a short list of pages.
     const HALF: usize = size_of::<Self>()
         .div_ceil(2)
+        .wrapping_add(size_of::<Portions<Unread<S>, S>>().div_ceil(2))
         .wrapping_add(size_of::<Board<Shows, S>>())
         .wrapping_add(size_of::<Connected<S>>());
     fn ends_both(&self) -> bool {
