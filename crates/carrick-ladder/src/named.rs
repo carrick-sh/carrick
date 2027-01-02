@@ -17,7 +17,7 @@ use crate::{
 };
 use carrick_linux_abi::{aarch64, x86_64};
 use carrick_wire::{Planted, Witness, wrong};
-use std::{collections::BTreeMap, env, fmt};
+use std::{collections::BTreeMap, env, fmt, time::Instant};
 
 /// So the runner tells it to the test.
 pub const CASE: &str = "CARRICK_CASE";
@@ -553,8 +553,12 @@ pub fn plants_one() -> bool {
 }
 
 /// Summarizes failing cases, keeping the first failure for each case name (in sorted order),
-/// showing up to [`MOST_WRONG`] cases with their first words and counting the rest.
-pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<String> {
+/// showing up to [`MOST_WRONG`] cases with their first words and counting the rest. If `untried`
+/// is non-zero, notes how many cases were skipped because no time was left.
+pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(
+    wrong: &[(N, W)],
+    untried: usize,
+) -> Option<String> {
     let mut by_case: BTreeMap<&str, &str> = BTreeMap::new();
     for (name, why) in wrong {
         let name = name.as_ref();
@@ -581,6 +585,11 @@ pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<Str
     if total > MOST_WRONG {
         lines.push(format!("... and {} more", total - MOST_WRONG));
     }
+    if untried > 0 && !wrong!(UntriedCasesGoUnmentioned) {
+        lines.push(format!(
+            "and {untried} cases were not tried: no time was left"
+        ));
+    }
     let noun = if total == 1 { "case" } else { "cases" };
     let rest = if total > MOST_WRONG {
         format!(", +{} more", total - MOST_WRONG)
@@ -592,6 +601,62 @@ pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<Str
         names.join(", "),
         lines.join("\n")
     ))
+}
+
+/// Runs `each` for every case in `cases`. When no mistake is planted (`!plants_one()`), continues
+/// past failing cases until `until` is reached (after at least one failure), then panics with a
+/// summary of all failing cases and any untried count. When a mistake is planted, stops at the
+/// first failure and panics with its full output.
+pub fn run_cases<T>(
+    cases: impl IntoIterator<Item = (&'static str, T)>,
+    until: Instant,
+    each: impl FnMut(&'static str, T) -> Result<(), String>,
+) {
+    if let Err(why) = try_run_cases(cases, plants_one(), until, each) {
+        panic!("{why}");
+    }
+}
+
+fn try_run_cases<T>(
+    cases: impl IntoIterator<Item = (&'static str, T)>,
+    stops_at_first: bool,
+    until: Instant,
+    mut each: impl FnMut(&'static str, T) -> Result<(), String>,
+) -> Result<(), String> {
+    let cases: Vec<_> = cases.into_iter().collect();
+    let total = cases.len();
+    let mut wrong: Vec<(&'static str, String)> = Vec::new();
+    let mut untried = 0;
+    for (i, (name, item)) in cases.into_iter().enumerate() {
+        if !wrong.is_empty() {
+            if wrong!(RunCasesStopsAtFirst) {
+                break;
+            }
+            if Instant::now() >= until {
+                untried = total - i;
+                break;
+            }
+        }
+        if let Err(why) = each(name, item) {
+            if stops_at_first {
+                return Err(if why.starts_with(name) {
+                    why
+                } else {
+                    format!("{name}: {why}")
+                });
+            }
+            if why.starts_with(name) {
+                println!("{why}");
+            } else {
+                println!("{name}: {why}");
+            }
+            wrong.push((name, why));
+        }
+    }
+    match wrong_cases(&wrong, untried) {
+        Some(summary) => Err(summary),
+        None => Ok(()),
+    }
 }
 fn chosen(
     all: Vec<&'static Case>,
@@ -1119,30 +1184,91 @@ mod tests {
     }
 
     #[test]
-    fn wrong_cases_names_all_up_to_ten() {
-        let none: [(&str, &str); 0] = [];
-        assert_eq!(wrong_cases(&none), None);
+    fn run_cases_reports_all_failures_and_untried() {
+        use std::time::Duration;
 
-        let one = [("last", "last hasn't ended after 60s\nstack")];
-        let single = wrong_cases(&one).expect("a single failing case still fails the test");
-        assert_eq!(single, "1 case failed (last):\nlast hasn't ended after 60s");
+        let future = Instant::now() + Duration::from_secs(60);
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
 
-        let two = [
-            ("second", "second on 1 CPUs: first line\nsecond line"),
-            ("first", "not as on Linux: status\ndetails"),
-            ("first", "ignored duplicate"),
-        ];
+        // All green.
         assert_eq!(
-            wrong_cases(&two).as_deref(),
-            Some(
-                "2 cases failed (first, second):\nfirst: not as on Linux: status\nsecond on 1 CPUs: first line"
-            )
+            try_run_cases([("a", ()), ("b", ())], false, future, |_, _| Ok(())),
+            Ok(())
         );
 
+        // Single failing case (the last one) still fails the test.
+        let single = try_run_cases(
+            [("first", true), ("last", false)],
+            false,
+            future,
+            |_, ok| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err("on 1 CPUs: last hasn't ended after 60s\nstack".into())
+                }
+            },
+        )
+        .expect_err("a single failing case still fails the test");
+        assert_eq!(
+            single,
+            "1 case failed (last):\nlast: on 1 CPUs: last hasn't ended after 60s"
+        );
+
+        // Without a planted mistake, continues past the first failing case and names both.
+        let both = try_run_cases(
+            [("second", false), ("first", false), ("ok", true)],
+            false,
+            future,
+            |name, ok| {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(format!("on 2 CPUs: {name} failed\ndetails"))
+                }
+            },
+        )
+        .expect_err("both failures are reported");
+        assert!(
+            both.contains("first") && both.contains("second"),
+            "run_cases runs past the first failure: {both}"
+        );
+
+        // With a planted mistake (`stops_at_first = true`), stops immediately with full output.
+        let mut ran = 0;
+        let planted = try_run_cases([("first", ()), ("second", ())], true, future, |_, _| {
+            ran += 1;
+            Err("line 1\nline 2".into())
+        })
+        .expect_err("planted run fails");
+        assert_eq!(ran, 1, "planted run stops at first failure");
+        assert_eq!(planted, "first: line 1\nline 2");
+
+        // When `until` has passed after a failure, stops and counts untried cases.
+        let mut ran = 0;
+        let timed_out = try_run_cases(
+            [("first", ()), ("second", ()), ("third", ())],
+            false,
+            past,
+            |_, _| {
+                ran += 1;
+                Err("hung".into())
+            },
+        )
+        .expect_err("timed out run still fails");
+        assert_eq!(ran, 1, "expired budget stops after first failure");
+        assert!(
+            timed_out.contains("and 2 cases were not tried: no time was left"),
+            "untried cases are counted in the summary: {timed_out}"
+        );
+
+        // Cap at 10 cases with remainder count.
         let twelve: Vec<(String, String)> = (0..12)
             .map(|i| (format!("case_{i:02}"), format!("reason {i}\nmore")))
             .collect();
-        let summary = wrong_cases(&twelve).expect("twelve failures");
+        let summary = wrong_cases(&twelve, 0).expect("twelve failures");
         assert!(
             summary.starts_with("12 cases failed (case_00, "),
             "{summary}"

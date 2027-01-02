@@ -1642,8 +1642,11 @@ fn each_stumbles(
             together.only
         );
         let wrong = side_by_side(&all, |i, &(who, cpus)| {
-            if !together.runs(who.name()) || together.stops() {
-                return (who.name(), Vec::new());
+            if !together.runs(who.name()) {
+                return (who.name(), false, false, Vec::new());
+            }
+            if together.stops() {
+                return (who.name(), false, true, Vec::new());
             }
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
@@ -1659,7 +1662,7 @@ fn each_stumbles(
                     spot.as_ref(),
                 )
             });
-            (who.name(), its)
+            (who.name(), true, false, its)
         });
         for (cpus, Went { tried, missed }) in &*together.went.lock().expect("nobody panics with it")
         {
@@ -1677,18 +1680,28 @@ fn each_stumbles(
         let (deepest, who) = &*together.deepest.lock().expect("nobody panics with it");
         println!("the deepest stack: {deepest} bytes, in {who}");
         if together.stops_at_first {
-            let mut wrong: Vec<_> = wrong.into_iter().flat_map(|(_, its)| its).collect();
+            let mut wrong: Vec<_> = wrong.into_iter().flat_map(|(_, _, _, its)| its).collect();
             // If somebody has gone wrong, the others have stopped, and then these aren't all.
             if wrong.is_empty() {
                 wrong.extend(together.says_of_all().err())
             }
             assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
         } else {
-            let failed: Vec<_> = wrong
-                .into_iter()
-                .flat_map(|(name, its)| its.into_iter().map(move |why| (name, why)))
-                .collect();
-            if let Some(summary) = named::wrong_cases(&failed) {
+            let mut ran = BTreeSet::new();
+            let mut skipped = BTreeSet::new();
+            let mut failed = Vec::new();
+            for (name, did_run, was_skipped, its) in wrong {
+                if did_run {
+                    ran.insert(name);
+                } else if was_skipped {
+                    skipped.insert(name);
+                }
+                for why in its {
+                    failed.push((name, why));
+                }
+            }
+            let untried = skipped.difference(&ran).count();
+            if let Some(summary) = named::wrong_cases(&failed, untried) {
                 panic!("{summary}");
             }
             if let Err(why) = together.says_of_all() {
@@ -2539,7 +2552,7 @@ fn a_failing_program_does_not_stop_the_others() {
         wrong.push((name, why));
         together.any_wrong.store(true, Relaxed);
     }
-    let summary = named::wrong_cases(&wrong).expect("both failures are reported");
+    let summary = named::wrong_cases(&wrong, 0).expect("both failures are reported");
     assert!(
         summary.contains("first") && summary.contains("second"),
         "after one program fails, the others still run: {summary}"

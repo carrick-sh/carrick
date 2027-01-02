@@ -128,11 +128,11 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let arch = TargetArch::host().expect("one of our two CPUs");
-        let stops_at_first = named::plants_one();
         let until = Instant::now() + LIMIT.time().saturating_sub(HANGS);
-        let mut wrong: Vec<(&'static str, String)> = Vec::new();
         let ours = which(arch);
-        'slices: for early in SLICES.iter() {
+        let mut prepared = Vec::new();
+        let mut work = Vec::new();
+        for early in SLICES.iter() {
             let is_ours = |case: &&Case| ours.iter().any(|one| one.name == case.name);
             let its: Vec<_> = early.run(arch).filter(is_ours).collect();
             if its.is_empty() {
@@ -140,35 +140,29 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
             }
             let image = ForCarrick::new(early, arch).expect("its image");
             let now = Linux::taken(arch, early.image).expect("the runner's files are committed");
+            let idx = prepared.len();
+            prepared.push((image, now));
             for case in its {
-                let linux = early_record_of(case, arch, &now).expect("its record");
-                let mut facts = cases();
-                let its = facts.find(|its| its.case.name == case.name);
-                // Whatever isn't written yet is missing on one CPU as on two.
-                let cpus = if RUN_ALREADY.contains(&case.name) {
-                    its.expect("its facts").cpus.counts()
-                } else {
-                    &[2]
-                };
-                for cpus in cpus {
-                    if let Err(why) = looks_at(*cpus, &image, case, &linux, clock) {
-                        println!("{}: {why}", case.name);
-                        wrong.push((case.name, why));
-                        if stops_at_first || Instant::now() >= until {
-                            break 'slices;
-                        }
-                        break;
-                    }
-                }
+                work.push((case.name, (idx, case)));
             }
         }
-        if stops_at_first {
-            if let Some((name, why)) = wrong.first() {
-                panic!("{name}: {why}");
+        named::run_cases(work, until, |_, (idx, case)| {
+            let (image, now) = &prepared[idx];
+            let linux = early_record_of(case, arch, now).expect("its record");
+            let mut facts = cases();
+            let its = facts.find(|its| its.case.name == case.name);
+            // Whatever isn't written yet is missing on one CPU as on two.
+            let cpus = if RUN_ALREADY.contains(&case.name) {
+                its.expect("its facts").cpus.counts()
+            } else {
+                &[2]
+            };
+            for &cpus in cpus {
+                looks_at(cpus, image, case, &linux, clock)
+                    .map_err(|why| format!("on {cpus} CPUs: {why}"))?;
             }
-        } else if let Some(summary) = named::wrong_cases(&wrong) {
-            panic!("{summary}");
-        }
+            Ok(())
+        });
     })
 }
 

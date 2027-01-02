@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{ANSWERS, beside_the_code, launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, beside_the_code, gives_up, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -62,34 +62,43 @@ fn machine(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
+    try_stop(machine).unwrap_or_else(|why| panic!("{why}"))
+}
+fn try_stop(machine: Machine) -> Result<Counts, String> {
     let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
-    let counts = stopped.expect("every CPU halts");
-    tells_nobody_twice(&counts);
-    counts
+    let counts = stopped.map_err(|why| format!("every CPU halts: {why:?}"))?;
+    try_tells_nobody_twice(&counts)?;
+    Ok(counts)
 }
 /// What holds for every machine's whole life, with any number of CPUs, and whoever is faster.
 #[track_caller]
 fn tells_nobody_twice(counts: &Counts) {
+    try_tells_nobody_twice(counts).unwrap_or_else(|why| panic!("{why}"))
+}
+fn try_tells_nobody_twice(counts: &Counts) -> Result<(), String> {
     let count = |what: Count| counts.kernel[what as usize];
     // A CPU is woken for a thread that has just joined the queue. Whichever CPU takes that one out has switched to it, and a
     // machine doesn't end before its queue is empty. A CPU that is still awake needs no wake, so there may be far fewer.
     // `a_sleeping_cpu_is_woken_once` has the exact number, for a CPU that surely sleeps.
     let (wakes, switches) = (count(Count::Wake), count(Count::Switch));
-    assert!(
-        wakes <= switches,
-        "{wakes} wakes, and only {switches} times a CPU has taken a thread"
-    );
+    if wakes > switches {
+        return Err(format!(
+            "{wakes} wakes, and only {switches} times a CPU has taken a thread"
+        ));
+    }
     // The host counts for itself how often it's called. So a call that the kernel forgets to count shows.
     let (rings, requests) = (count(Count::Doorbell), count(Count::Request));
-    assert_eq!(
-        rings, counts.doorbells,
-        "how often the kernel says that it has called the host, and how often the host was called"
-    );
+    if rings != counts.doorbells {
+        return Err(format!(
+            "how often the kernel says that it has called the host ({rings}), and how often the host was called ({})",
+            counts.doorbells
+        ));
+    }
     // Several requests may go together, and nobody calls for less than one.
-    assert!(
-        rings <= requests,
-        "{rings} calls to the host for {requests} requests"
-    )
+    if rings > requests {
+        return Err(format!("{rings} calls to the host for {requests} requests"));
+    }
+    Ok(())
 }
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -108,7 +117,7 @@ fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
 fn try_as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Result<Counts, String> {
     let machine = machine(cpus, memory);
     match try_does_as(&record(case), &machine, case, &[], || ()) {
-        Ok(()) => Ok(stop(machine)),
+        Ok(()) => try_stop(machine),
         Err((why, gave_up)) => {
             if !gave_up {
                 let _ = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
@@ -142,13 +151,18 @@ fn try_does_as(
     places: &[Place],
     mut meanwhile: impl FnMut(),
 ) -> Result<(), (String, bool)> {
-    let running = machine.run(launch_case(case)).expect("a launch");
+    let running = machine
+        .run(launch_case(case))
+        .map_err(|why| (format!("{}: it doesn't start: {why:?}", case.name), false))?;
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
     let since = Instant::now();
     let output = loop {
         match ended.recv_timeout(Duration::from_micros(200)) {
-            Ok(output) => break output.expect("it runs"),
+            Ok(output) => {
+                break output
+                    .map_err(|why| (format!("{}: {}", case.name, gives_up(&why)), false))?;
+            }
             Err(RecvTimeoutError::Timeout) if since.elapsed() < HANGS.time() => meanwhile(),
             Err(RecvTimeoutError::Timeout) => {
                 let mut latest = Meetings::default();
@@ -160,7 +174,12 @@ fn try_does_as(
                     true,
                 ));
             }
-            Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err((
+                    format!("{}: nobody waits for it any more", case.name),
+                    false,
+                ));
+            }
         }
     };
     waits.join().expect("it has told us").expect("we listen");
@@ -419,28 +438,17 @@ fn the_first_child() {
 #[test]
 fn programs_that_only_need_children() {
     alone(|| {
-        let stops_at_first = named::plants_one();
         let until = Instant::now() + LIMIT.time().saturating_sub(HANGS.time());
-        let mut wrong: Vec<(&'static str, String)> = Vec::new();
-        'cases: for case in named::asked(named::only_need_children(host())) {
+        let cases = named::asked(named::only_need_children(host()))
+            .into_iter()
+            .map(|case| (case.name, case));
+        named::run_cases(cases, until, |_, case| {
             for cpus in [1, 2] {
-                if let Err(why) = try_as_on_linux_with(cpus, 64 << 20, case) {
-                    println!("{why}");
-                    wrong.push((case.name, why));
-                    if stops_at_first || Instant::now() >= until {
-                        break 'cases;
-                    }
-                    break;
-                }
+                try_as_on_linux_with(cpus, 64 << 20, case)
+                    .map_err(|why| format!("on {cpus} CPUs: {why}"))?;
             }
-        }
-        if stops_at_first {
-            if let Some((_, why)) = wrong.first() {
-                panic!("{why}");
-            }
-        } else if let Some(summary) = named::wrong_cases(&wrong) {
-            panic!("{summary}");
-        }
+            Ok(())
+        });
     })
 }
 /// What `against-docker` times with memory in use fits into the machine that it has there, 512 MiB too. All of that is written to
@@ -938,10 +946,11 @@ fn storm() {
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {
-        let stops_at_first = named::plants_one();
         let until = Instant::now() + LIMIT.time().saturating_sub(HANGS.time());
-        let mut wrong: Vec<(&'static str, String)> = Vec::new();
-        'cases: for case in named::asked(named::from_the_manuals(host())) {
+        let cases = named::asked(named::from_the_manuals(host()))
+            .into_iter()
+            .map(|case| (case.name, case));
+        named::run_cases(cases, until, |_, case| {
             let cpus_of = carrick_ladder::facts::cases()
                 .find(|its| its.case.name == case.name)
                 .map_or(carrick_ladder::facts::Cpus::Any, |its| its.cpus);
@@ -951,34 +960,18 @@ fn programs_from_the_manuals() {
                 carrick_ladder::facts::Cpus::Two(_) => &[2],
             };
             for &cpus in counts_of_cpus {
-                let res = try_as_on_linux_with(cpus, 128 << 20, case).and_then(|counts| {
-                    let (name, without) = (case.name, programs::does_without(case, host()));
-                    let got = gaps(&counts);
-                    if got == without {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "what {name} does without: got {got:?}, want {without:?}"
-                        ))
-                    }
-                });
-                if let Err(why) = res {
-                    println!("{why}");
-                    wrong.push((case.name, why));
-                    if stops_at_first || Instant::now() >= until {
-                        break 'cases;
-                    }
-                    break;
+                let counts = try_as_on_linux_with(cpus, 128 << 20, case)
+                    .map_err(|why| format!("on {cpus} CPUs: {why}"))?;
+                let (name, without) = (case.name, programs::does_without(case, host()));
+                let got = gaps(&counts);
+                if got != without {
+                    return Err(format!(
+                        "on {cpus} CPUs: what {name} does without: got {got:?}, want {without:?}"
+                    ));
                 }
             }
-        }
-        if stops_at_first {
-            if let Some((_, why)) = wrong.first() {
-                panic!("{why}");
-            }
-        } else if let Some(summary) = named::wrong_cases(&wrong) {
-            panic!("{summary}");
-        }
+            Ok(())
+        });
     })
 }
 
