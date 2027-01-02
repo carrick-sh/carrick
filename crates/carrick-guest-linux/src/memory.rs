@@ -1426,25 +1426,17 @@ where
                 Some(beside(stretch, args.to.read(), new).ok_or(Errno::EINVAL)?)
             }
         };
-        if old.is_none() {
+        let (goes, moved) = if old.is_none() {
             let second = again(all, at, me, most, first, (place, new), flags)?;
-            let longer = locked_and_longer(all, at, me, second, (old, new));
-            return Ok::<_, Early>((second, None, longer));
-        }
-        if new == old && place.is_none() {
-            return Ok((start, None, None));
-        }
-        let (goes, moved) = mremap_move(
-            all,
-            at,
-            me,
-            about,
-            most,
-            (start, stretch, old, new),
-            (place, flags),
-        )?;
+            (second, None)
+        } else if new == old && place.is_none() {
+            (start, None)
+        } else {
+            let its = (start, stretch, old, new);
+            mremap_move(all, at, me, about, most, its, (place, flags))?
+        };
         let longer = locked_and_longer(all, at, me, goes, (old, new));
-        Ok((goes, moved, longer))
+        Ok::<_, Early>((goes, moved, longer))
     })?;
     if let Some(pages) = moved.filter(|_| wrong!(WayBackMovesOutsideChange)) {
         about.its_way_back_moves(at, pages, goes)
