@@ -115,6 +115,14 @@ carrick_wire::mistakes! {
         says "too much of large pages, from inside one"];
     /// A program that has a place in the tree and no file maps it all the same.
     APlaceIsMapped => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "(0, 4096, 1, 2, 5, 0, Errno(9))"];
+    /// Nothing can be mapped from `/dev/zero`, as from any other device.
+    NobodyMapsZeros => ["carrick-ladder cases_that_run_already_a_m" says "device_zeros: not as on Linux"];
+    /// Shared memory from `/dev/zero` begins at its first page, wherever the program said.
+    SharedZerosBeginAtTheirFirstPage => ["carrick-ladder cases_that_run_already_a_m" says "device_zeros: not as on Linux"];
+    /// Whoever has `/dev/zero` open for reading may write to shared memory of it later.
+    ZerosForgetHowTheyWereOpened => ["carrick-ladder cases_that_run_already_a_m" says "device_zeros: not as on Linux"];
+    /// Memory from `/dev/zero` can grow downwards, as the program's own can.
+    ZerosGrowDown => ["carrick-ladder cases_that_run_already_a_m" says "device_zeros: not as on Linux"];
     /// A program that has a file open for reading gets a shared mapping to write to.
     AReaderMapsToWrite => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 2, 1, 3, 0, Errno(13))"];

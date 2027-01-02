@@ -1191,7 +1191,7 @@ Nobody has chosen these for good. Don't rely on them.
   `null`, `zero`, `full`, `random`, `urandom`, and `shm`, which is a tree in memory of 64 MiB as in Docker. Docker also has `tty`, `pts` with `ptmx`, `mqueue`, and the links `fd`, `stdin`, `stdout`, `stderr` and `core`. `/dev` belongs to the container and hides what the image has there, as in Docker. An embedder's own mount on `/dev` hides these too. Docker puts them into it.
 
 - **The devices in `/dev` that are only memory.**
-  `mmap` of `/dev/zero` is ENODEV. Linux has pages of zeros for it. `/dev/random` can't be put into an `epoll` set, which is ENOSYS, and all its own commands for `ioctl` are EINVAL, such as the one that says how good its numbers are. What a program writes there is read and dropped. Linux mixes it into its random numbers.
+  `/dev/random` can't be put into an `epoll` set, which is ENOSYS, and all its own commands for `ioctl` are EINVAL, such as the one that says how good its numbers are. What a program writes there is read and dropped. Linux mixes it into its random numbers.
 
 - **Almost all files are on one file system.**
   Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.

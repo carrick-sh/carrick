@@ -8,6 +8,7 @@ use crate::{
     about::About,
     arguments,
     descriptors::{OpenFile, What},
+    devices::MemDevice,
     linux::{Early, LinuxThread},
     load::STACK,
     node::NodeEnd,
@@ -625,12 +626,18 @@ arguments! {
         offset: MapOffset | EINVAL,
     }
 }
+/// What there is to map in a file.
+enum InIt<S: Sys> {
+    Pages(Result<Ref<MemObject<S>>, FileEnd>),
+    /// It's `/dev/zero`. Each mapping of it is new memory, as if there were no file.
+    Zeros,
+    Nothing,
+}
 /// What the program wants to map: the file that it has named, if it has. Its object is made before anything is held, because that
 /// takes memory. Whether it can be had comes late, so the mistake waits in here.
 struct Wanted<S: Sys> {
     file: Ref<OpenFile<S>>,
-    /// `None` for what has no pages that could be mapped.
-    object: Option<Result<Ref<MemObject<S>>, FileEnd>>,
+    has: InIt<S>,
     /// Whether anybody may run what is in its mount.
     programs: Programs,
 }
@@ -638,14 +645,15 @@ impl<S: Sys> Wanted<S> {
     /// EBADF if nothing is open there, or only a place.
     fn at(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Wanted<S>, Early> {
         let file = me.process.files.open.get(&mut cx.at, fd)?;
-        let object = match file.what() {
+        let has = match file.what() {
             What::File(node, crate::descriptors::Reads::InPlace(_)) => match node.object(cx, me) {
-                Ok(object) => Some(Ok(object)),
-                Err(NodeEnd::File(why)) => Some(Err(why)),
+                Ok(object) => InIt::Pages(Ok(object)),
+                Err(NodeEnd::File(why)) => InIt::Pages(Err(why)),
                 Err(NodeEnd::Early(why)) => return Err(why),
             },
-            What::File(_, crate::descriptors::Reads::Text(_)) => None,
+            What::File(_, crate::descriptors::Reads::Text(_)) => InIt::Nothing,
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF.into()),
+            What::Device(MemDevice::Zero, _) if !wrong!(NobodyMapsZeros) => InIt::Zeros,
             What::Device(..)
             | What::Input(_)
             | What::Output(_)
@@ -659,7 +667,7 @@ impl<S: Sys> Wanted<S> {
             | What::Signals(_)
             | What::Socket(_)
             | What::Folder(..)
-            | What::Place(_) => None,
+            | What::Place(_) => InIt::Nothing,
         };
         let programs = match file.what() {
             What::File(place, _) | What::Folder(place, ..) => {
@@ -681,15 +689,15 @@ impl<S: Sys> Wanted<S> {
         };
         Ok(Wanted {
             file,
-            object,
+            has,
             programs,
         })
     }
     /// Whether it can be so long.
     fn reaches(&self, offset: MapOffset, pages: Pages) -> bool {
-        match self.object {
-            Some(_) => offset.has_room_in_a_file(pages),
-            None => offset.has_room(pages),
+        match self.has {
+            InIt::Pages(_) => offset.has_room_in_a_file(pages),
+            InIt::Zeros | InIt::Nothing => offset.has_room(pages),
         }
     }
     /// The object, and what anybody may do with it in a mapping of this kind.
@@ -702,7 +710,7 @@ impl<S: Sys> Wanted<S> {
         kind: MapKind,
         rights: Option<Rights>,
         first: PageNr,
-    ) -> Result<Source<S>, Denied> {
+    ) -> Result<Shown<S>, Denied> {
         let access = self.file.access();
         let writes = rights.is_some_and(|rights| rights.write);
         let most = match kind {
@@ -725,51 +733,89 @@ impl<S: Sys> Wanted<S> {
         if rights.is_some_and(|rights| rights.execute) && !may_run {
             return Err(Errno::EPERM.into());
         }
-        let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
+        // `mprotect` goes by this later.
+        let execute = may_run || wrong!(CodeComesLater);
+        let most = Rights { execute, ..most };
+        let object = match self.has {
+            InIt::Pages(object) => object.map_err(Denied::File)?,
+            InIt::Zeros => {
+                let first = if wrong!(SharedZerosBeginAtTheirFirstPage) {
+                    PageNr(0)
+                } else {
+                    first
+                };
+                let most = if wrong!(ZerosForgetHowTheyWereOpened) {
+                    ALL
+                } else {
+                    most
+                };
+                return Ok(Shown::Zeros { first, most });
+            }
+            InIt::Nothing => return Err(Errno::ENODEV.into()),
+        };
         // mmap(2): "closing the file descriptor does not unmap the region", and close(2) lets go of a lock only with the last one that has the
         // open file. A mapping is one of them.
         let file = (!wrong!(AMappingKeepsNoFile)).then_some(self.file);
         let keeps = file.map(Ref::kept);
-        // `mprotect` goes by this later.
-        let execute = may_run || wrong!(CodeComesLater);
-        Ok(Source {
+        Ok(Shown::Pages(Source {
             object,
             first,
-            most: Rights { execute, ..most },
+            most,
             keeps,
-        })
+        }))
+    }
+}
+/// What a new mapping shows.
+enum Shown<S: Sys> {
+    /// New memory, and what anybody may do with it if it's shared. There it begins at `first` and is as long as the mapping, so a touch
+    /// behind that is a SIGBUS *(record of `device_zeros`)*.
+    Zeros {
+        first: PageNr,
+        most: Rights,
+    },
+    Pages(Source<S>),
+}
+impl<S: Sys> Shown<S> {
+    fn is_of_a_file(&self) -> bool {
+        matches!(self, Shown::Pages(_))
     }
 }
 /// What a new mapping shows of its file, if it has one.
 ///
-/// Only a program's own memory can grow downwards, and neither a file nor large pages can. Nor is there memory that is locked and may be
+/// Only a program's own memory can grow downwards, and neither a file, which `/dev/zero` is here too, nor large pages can. Nor is there memory that is locked and may be
 /// dropped. Both are EINVAL, and come after what a file has against it *(records of `mapflags` and `mapflags-file`)*.
 fn source_of<S: Sys, C: Cpu>(
     file: Option<Wanted<S>>,
     (flags, kind): (MapFlags<C>, MapKind),
     rights: Option<Rights>,
     first: PageNr,
-) -> Result<Option<Source<S>>, Denied> {
-    let source = file.map(|file| file.source(kind, rights, first));
-    let source = source.transpose()?;
+) -> Result<Shown<S>, Denied> {
     let is_large = flags.page_size() != PageSize::Ordinary;
-    let is_plain = source.is_none() && !is_large;
+    let is_plain = (file.is_none() || wrong!(ZerosGrowDown)) && !is_large;
+    // Without a file there is no notice of any offset.
+    let ours = Shown::Zeros {
+        first: PageNr(0),
+        most: ALL,
+    };
+    let shown = file.map_or(Ok(ours), |file| file.source(kind, rights, first))?;
     let may_grow = is_plain && kind == MapKind::Private || wrong!(AnyMemoryGrows);
     let may_go = kind == MapKind::Droppable;
     if flags.grows_down() && !may_grow || flags.is_locked() && may_go && !wrong!(WhatIsLockedMayGo)
     {
         return Err(Errno::EINVAL.into());
     }
-    Ok(source)
+    Ok(shown)
 }
 /// There is nothing wrong with this mapping, and maybe nobody has written it yet.
 fn is_written<S: Sys, C: Cpu>(
-    source: Option<&Source<S>>,
+    shown: &Shown<S>,
     (flags, kind): (MapFlags<C>, MapKind),
 ) -> Result<(), Early> {
     // No file of an image is open for writing. Slice 6 has others.
-    let writes_to_a_file =
-        source.is_some_and(|source| kind == MapKind::Shared && source.most.write);
+    let writes_to_a_file = match shown {
+        Shown::Pages(source) => kind == MapKind::Shared && source.most.write,
+        Shown::Zeros { .. } => false,
+    };
     // There are no large pages, low or not.
     let is_large = flags.page_size() != PageSize::Ordinary;
     let has_to_be_low = flags.has_to_be_low() && (!is_large || wrong!(LargePagesMayBeLow));
@@ -804,6 +850,7 @@ fn shared<S: Sys>(
     at: &mut At<'_, ChangeL>,
     me: &Current<'_, S>,
     range: VaRange,
+    (first, most): (PageNr, Rights),
     promise: Promise,
 ) -> Result<Source<S>, Early> {
     let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
@@ -811,8 +858,8 @@ fn shared<S: Sys>(
         Some(Ok(object)) => {
             return Ok(Source {
                 object,
-                first: PageNr(0),
-                most: ALL,
+                first,
+                most,
                 keeps: None,
             });
         }
@@ -834,7 +881,7 @@ fn no_large_pages<S: Sys>(
 ) -> Early {
     if kind == MapKind::Shared
         && wrong!(LargePagesArePromised)
-        && let Err(why) = shared(all, at, me, range, promise)
+        && let Err(why) = shared(all, at, me, range, (PageNr(0), ALL), promise)
     {
         return why;
     }
@@ -938,11 +985,11 @@ where
         if is_new_code && wrong!(NewCodeComesBeforeTheFile) {
             return Err(Errno::EACCES.into());
         }
-        let source = source_of(file, (flags, kind), rights, PageNr(offset.0.0 as u64))?;
+        let shown = source_of(file, (flags, kind), rights, PageNr(offset.0.0 as u64))?;
         if is_new_code {
             return Err(Errno::EACCES.into());
         }
-        is_written(source.as_ref(), (flags, kind))?;
+        is_written(&shown, (flags, kind))?;
         let promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
@@ -954,7 +1001,7 @@ where
             who,
             (most, range, rights),
             (promise, kind, offset, its_pages),
-            source,
+            shown,
         )
     });
     #[cfg(carrick_planted)]
@@ -977,11 +1024,11 @@ fn mmap_put<S: Sys>(
     who: &Current<'_, S>,
     (most, range, rights): (Most, VaRange, Option<Rights>),
     (promise, kind, offset, its_pages): (Promise, MapKind, MapOffset, Pages),
-    source: Option<Source<S>>,
+    shown: Shown<S>,
 ) -> Result<UserVa, Denied> {
     let is_private = kind == MapKind::Private;
     let kept = Kept {
-        over_a_file: is_private && source.is_some(),
+        over_a_file: is_private && shown.is_of_a_file(),
         is_shared: !is_private && !wrong!(NobodyKeepsThatItIsShared),
         ..promise.into()
     };
@@ -996,10 +1043,13 @@ fn mmap_put<S: Sys>(
         let why = no_large_pages(all, at, who, range, (offset, its_pages), (kind, promise));
         return Err(why.into());
     }
-    let what = match source {
-        source if is_private => Mapped::Private(source),
-        Some(source) => Mapped::Shared(source),
-        None => Mapped::Shared(shared(all, at, who, range, promise)?),
+    let what = match shown {
+        Shown::Zeros { .. } if is_private => Mapped::Private(None),
+        Shown::Zeros { first, most } => {
+            Mapped::Shared(shared(all, at, who, range, (first, most), promise)?)
+        }
+        Shown::Pages(source) if is_private => Mapped::Private(Some(source)),
+        Shown::Pages(source) => Mapped::Shared(source),
     };
     put(all, at, who, range, (rights, what), kept)?;
     Ok(range.start)
