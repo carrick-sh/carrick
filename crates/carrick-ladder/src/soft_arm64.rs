@@ -213,10 +213,10 @@ pub const RUN: [Part; 23] = [
         ],
         libraries: &[],
     },
-    // 18: shared-object and file-in-memory tests split out of part 4 (`shared`).
+    // 18: shared-object and file-in-memory tests split out of part 4 (`shared`), plus `f..=m` of `slice3`.
     Part {
         files: &[ladder("shared_objects")],
-        long: &[],
+        long: &[(ladder("slice3"), "cases_that_run_already_f_m")],
         libraries: &[],
     },
     // 19: split out of part 5.
