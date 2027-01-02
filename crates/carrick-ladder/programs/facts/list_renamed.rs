@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
     "list_renamed",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             after: AFTER,
 
             ..Facts::of(Case::plain("list_renamed"))
