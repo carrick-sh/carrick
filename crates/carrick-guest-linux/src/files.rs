@@ -621,11 +621,15 @@ fn set_flags<S: Sys, C: Cpu>(
         What::Device(MemDevice::Random | MemDevice::Urandom, _) if to.has(OpenFlag::ASYNC) => true,
         What::Device(..) => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
+        // With `O_DIRECT` what is written there are packets.
+        What::Reading(_) | What::Writing(_) => {
+            to.has(OpenFlag::NOATIME)
+                || to.has(OpenFlag::ASYNC)
+                || to.has(OpenFlag::DIRECT) && wrong!(APipeTakesNoPackets)
+        }
         // An input or an output is a pipe to the program.
         What::Input(_)
         | What::Output(_)
-        | What::Reading(_)
-        | What::Writing(_)
         | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
