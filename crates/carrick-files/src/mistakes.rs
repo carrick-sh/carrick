@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// A long file comes page by page, because nobody has said that it will be read.
     AReadTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once" says "all of a file"];
+    /// Whoever reads the list of mounts finds one that no path leads to.
+    ATreeKeptApartIsListed => ["carrick-ladder a_tree_kept_apart_is_in_no_list" says "the list of mounts has a tree"];
     /// A folder's last name is there for whoever lists it, and for nobody who asks for it.
     ASearchMissesTheLastName => ["carrick-ladder every_name_is_found_and_no_other" says "is in a folder of"];
     /// Whoever asks a folder for a name gets a file of the next folder.

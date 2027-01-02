@@ -7,8 +7,8 @@ use crate::{
     args::Passed,
     attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
-    machine, memory, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq,
-    signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
+    machine, memfd, memory, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read,
+    rseq, signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
 };
 use carrick_arch::Arch;
 use carrick_files::SyncLevel;
@@ -156,6 +156,7 @@ where
         | Call::Pwrite64
         | Call::Truncate
         | Call::Ftruncate
+        | Call::MemfdCreate
         | Call::Fsync
         | Call::Fdatasync
         | Call::Sync
@@ -408,6 +409,7 @@ where
         Call::Pwrite64 => passed.to(|args| write_file::pwrite64(cx, me, args)),
         Call::Truncate => passed.to(|args| write_file::truncate(cx, me, args)),
         Call::Ftruncate => passed.to(|args| write_file::ftruncate(cx, me, args)),
+        Call::MemfdCreate => passed.to(|args| memfd::memfd_create(cx, me, args)),
         Call::Fsync => {
             passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
         }

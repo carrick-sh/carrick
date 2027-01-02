@@ -442,6 +442,23 @@ impl<S: Sys> Mounts<S> {
             .all()
             .map(|carrick_files::Mounted { root, on }| (Place(root), on))
     }
+    /// A tree that no path leads to: [`carrick_files::Mounts::keeps_apart`].
+    pub(crate) fn keeps_apart(
+        &mut self,
+        at: &mut At<'_, impl carrick_sync::MayAllocate>,
+        root: Node<S>,
+        kind: impl Into<MountKind>,
+    ) -> Result<(), carrick_files::MountError> {
+        let how = MountAs {
+            writable: Writable::Yes,
+            word: word_of(kind.into()),
+        };
+        self.0.keeps_apart(at, root.0, how)
+    }
+    /// Its root.
+    pub(crate) fn apart(&self) -> Option<Place<S>> {
+        self.0.apart().map(Place)
+    }
     /// Whether anybody may run a file of this mount. Nobody else decides that: `execve`, `access` and `mmap` ask here.
     pub(crate) fn programs(&self, place: &Place<S>) -> Programs {
         self.kind_of(place).programs

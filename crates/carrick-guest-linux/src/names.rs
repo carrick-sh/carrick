@@ -144,15 +144,14 @@ pub(crate) fn make_file<S: Sys>(
     make(cx, me, (&free.folder, free.name()), new)
 }
 
-/// The file without a name that open(2) makes with `O_TMPFILE`. This folder has to let somebody make a name in it, and it keeps its times.
+/// A file without a name, for open(2) with `O_TMPFILE` and for memfd_create(2). This folder has to let somebody make a name in it, and it keeps its times.
 #[inline(never)]
 pub(crate) fn make_nameless<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: &There<S>,
-    (rights, later): (Rights, MayGetAName),
-) -> Result<Place<S>, Early> {
-    let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
+    (mode, later): (Mode, MayGetAName),
+) -> Result<There<S>, Early> {
     let mut owner = OwnerBytes::of(&Owner::new(Device::NONE, Uid(0), Gid(0), mode));
     belongs(&mut owner, Kind::File, Some(&folder.attr));
     let new = NewNameless {
@@ -166,7 +165,10 @@ pub(crate) fn make_nameless<S: Sys>(
         let look = &mut looks(&mut why, |Seen { folder, .. }| may_change(folder));
         folder.place.make_nameless(cx, me, new, look)
     };
-    made.map_err(|stays| stays.into_early(why))
+    let place = made.map_err(|stays| stays.into_early(why))?;
+    let attr = place.attr(cx, me);
+    let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
+    Ok(There { place, attr })
 }
 
 arguments! {

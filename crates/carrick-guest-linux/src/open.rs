@@ -282,13 +282,11 @@ fn nameless<S: Sys, C: Cpu>(
     me: &LinuxThread<S>,
     path: (RelativeTo, &Path<S>),
     how: (How, OpenFlags<C>),
-    new: (Rights, MayGetAName),
+    (rights, later): (Rights, MayGetAName),
 ) -> Result<There<S>, Early> {
     let folder = folder_for_it(cx, me, path, how)?;
-    let place = names::make_nameless(cx, me, &folder, new)?;
-    let attr = place.attr(cx, me);
-    let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
-    Ok(There { place, attr })
+    let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
+    names::make_nameless(cx, me, &folder, (mode, later))
 }
 /// Linux's order: what is there, whether anybody may write there (EROFS), and whether that tree has files without a name (EOPNOTSUPP) *(record:
 /// `nameless`)*.
