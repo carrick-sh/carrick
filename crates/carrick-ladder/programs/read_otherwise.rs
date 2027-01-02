@@ -165,9 +165,11 @@ fn calls() {
     let mut ends = [0u32; 2];
     must(call(PIPE2, [ends.as_mut_ptr() as u64]));
     let [reader, writer] = ends.map(u64::from);
-    let empties = || {
+    let empties = |sent: i64| {
         let mut bytes = [0u8; 8];
-        must(call(READ, [reader, bytes.as_mut_ptr() as u64, 8]));
+        if sent > 0 {
+            must(call(READ, [reader, bytes.as_mut_ptr() as u64, 8]));
+        }
     };
     let from = |place: &mut u64| {
         *place = 0;
@@ -176,7 +178,7 @@ fn calls() {
     twice(b"sendfile into a pipe:", file, || {
         let mut place = 0;
         let sent = call(SENDFILE, [writer, file, from(&mut place), 1]);
-        empties();
+        empties(sent);
         sent
     });
     twice(b"sendfile of no bytes:", file, || {
@@ -186,7 +188,7 @@ fn calls() {
     twice(b"splice into a pipe:", file, || {
         let mut place = 0;
         let sent = call(SPLICE, [file, from(&mut place), writer, 0, 1, 0]);
-        empties();
+        empties(sent);
         sent
     });
     let copies = |len: u64| {
