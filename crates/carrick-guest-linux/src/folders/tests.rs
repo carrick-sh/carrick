@@ -7,6 +7,8 @@ use crate::{
         with_handler,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
+    mounting::tests::image as mount_image,
+    names::tests::each_says,
 };
 use carrick_ladder::{
     alone::alone,
@@ -1249,7 +1251,8 @@ fn dots_at_mount_top_stay_in_the_mount() {
             );
             let mounted_thread = self.linux.thread_with_mounts(&mut cx.at, payload, mounts)?;
             let mut dotdot = None;
-            let _ = super::entries(cx, &mounted_thread, &sub, Position::START, |_, _, entry| {
+            let all = (Position::START, super::behind(carrick_files::Mark::LAST));
+            let _ = super::entries(cx, &mounted_thread, &sub, all, |_, _, entry| {
                 if entry.name == b".." {
                     let nr: Inode = Cursor::new(bytes_of(&entry.head)).take().expect("inode");
                     dotdot = Some(nr.0);
@@ -1388,6 +1391,54 @@ fn proc_long_list_is_killed() {
             "a /proc list",
         );
         assert_eq!(news, [News::Loaded, News::Ended(KILLED)]);
+        stop(host)
+    })
+}
+
+/// A list ends at the name that was the last one at its first read *(records: `list_places`, `list_and_change`)*. So a program that makes a new name for each
+/// one that it gets comes to an end. In a folder that has gone there is no list at all *(record: `removed_folders`)*.
+#[test]
+fn what_is_new_comes_in_the_next_list() {
+    alone("folders::tests::what_is_new_comes_in_the_next_list", || {
+        const O_DIRECTORY: u32 = 0o200000;
+        // A head of 19 bytes, and a name of up to 4 and a zero.
+        const ONE: u32 = 24;
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let [here, a, b, c, d, gone] = [".", "a", "b", "c", "d", "gone"].map(|name| texts.at(name));
+        let makes = |name| call(SYS_MKDIR, [name, 0o755]);
+        let opens = |name| call(SYS_OPEN, [name, O_DIRECTORY]);
+        let one = call(SYS_GETDENTS64, [3, DATA + PAGE as u32, ONE]);
+        let all = call(SYS_GETDENTS64, [3, DATA + PAGE as u32, PAGE as u32]);
+        let goes_to = |place| call(SYS_LSEEK, [3, place, 0]);
+        let next = i64::from(ONE);
+        let rows = [
+            ("a folder", makes(a), 0),
+            ("the list", opens(here), 3),
+            ("one that came after the open", makes(b), 0),
+            ("the first", one, next),
+            ("the second", one, next),
+            ("the third", one, next),
+            ("one that came after the first read", makes(c), 0),
+            ("the last", one, next),
+            ("there is no new one", one, NO_MORE),
+            ("nor later", all, NO_MORE),
+            ("from the beginning", goes_to(0), 0),
+            ("the new one too", all, 5 * next),
+            ("and another one", makes(d), 0),
+            ("from the middle", goes_to(2), 2),
+            ("the same as before", all, 3 * next),
+            ("it closes", call(SYS_CLOSE, [3]), 0),
+            ("a list", opens(here), 3),
+            ("that begins in the middle", goes_to(2), 2),
+            ("all that is there", all, 4 * next),
+            ("it closes too", call(SYS_CLOSE, [3]), 0),
+            ("a folder that goes", makes(gone), 0),
+            ("somebody has it", opens(gone), 3),
+            ("it goes", call(SYS_RMDIR, [gone]), 0),
+            ("what was in it", all, no(Errno::ENOENT)),
+        ];
+        each_says(&mut host, (mount_image(), 1), &rows, &texts);
         stop(host)
     })
 }

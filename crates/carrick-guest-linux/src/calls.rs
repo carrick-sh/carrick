@@ -1094,7 +1094,7 @@ fn sleeps_beside_the_next_connect(fills: &[(Step, i64)], child: Step, then: &[St
     assert_eq!(first, want, "it breaks, and is connected again");
     rest.to_vec()
 }
-/// A byte is there for the next one.
+/// A byte is there for the next one. Linux says EPIPE of this *(record: `tcp_next_connect`)*.
 #[test]
 fn a_read_from_before_ends_beside_the_next_connection() {
     alone(
@@ -1102,7 +1102,8 @@ fn a_read_from_before_ends_beside_the_next_connection() {
         || {
             let sends = call(SYS_SENDTO, [SOCKET + 2, DATA, 1, 0]);
             let answers = sleeps_beside_the_next_connect(&[], READS, &[sends]);
-            assert_eq!(answers, [1, 0, 2], "its own connection is over");
+            let want = [1, no(Errno::EPIPE), 2];
+            assert_eq!(answers, want, "its own connection is over");
         },
     )
 }
@@ -1168,7 +1169,8 @@ fn a_read_from_before_hears_no_later_error() {
             let breaks = [sends, call(SYS_CLOSE, [SOCKET + 2])];
             sleeps_beside_the_next_connect(&[], READS, &breaks)
         };
-        assert_eq!(answers, [1, 0, 0, 2], "that error is for others");
+        let want = [1, 0, no(Errno::EPIPE), 2];
+        assert_eq!(answers, want, "that error is for others");
     })
 }
 /// `MSG_PEEK` and `MSG_TRUNC` together, of recv(2).

@@ -8,6 +8,8 @@ carrick_wire::mistakes! {
     AMountIsOnlyRead => ["carrick-guest-linux mounting::tests::a_mount_covers_a_folder" says "who may write there"];
     /// Only root gets through a folder that was made for a mount.
     AFolderForAMountIsPrivate => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the folder on the way"];
+    /// A mount goes where no folder is, and only root may write there.
+    OnlyRootWritesInAMadeMount => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the folder that was made for a mount"];
     /// A mount without a place ends the launch as if there were no program.
     AMountThatIsNowhereIsNoProgram => ["carrick-guest-linux mounting::tests::a_mount_needs_a_folder" says "a mount on \"/nowhere\""];
     /// A program can fill `/dev` with files until the machine has no memory left.

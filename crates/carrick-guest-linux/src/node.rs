@@ -385,6 +385,17 @@ impl<S: Sys> Place<S> {
     ) -> Result<ListedEnd<B>, NodeEnd> {
         self.node().list(at, me, after, each)
     }
+    /// [`carrick_files::Node::last_mark`].
+    pub(crate) fn last_mark<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Mark, NodeEnd> {
+        let node = &self.node().0;
+        wait_file(at, me, |tok, asker, until| {
+            node.last_mark(tok, asker, until)
+        })
+    }
     /// Bare: byte offset into the file, and count of bytes read.
     pub(crate) fn read<W: AtWait<S, Level = Top>>(
         &self,

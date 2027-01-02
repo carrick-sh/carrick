@@ -763,6 +763,24 @@ impl<N: Called, S: Sys> Names<N, S> {
         Ok(())
     }
 
+    /// A look at what comes next, on a stack frame of its own. It says whose the file will be.
+    #[inline(never)]
+    fn shows_a_new_one(
+        &self,
+        all: &All<N, S>,
+        at: &mut At<'_, TreeL>,
+        (folder, file, mut owner): (&Folder<N, S>, &File<S>, OwnerBytes),
+        whose: Whose,
+        look: &mut Look<'_>,
+    ) -> Result<OwnerBytes, ChangeEnd> {
+        let will_be = SeenNew {
+            file: file.id(self.id),
+            entry: all.will_be(),
+            owner: &mut owner,
+        };
+        self.shows(all, at, folder, Err(will_be), whose, look)?;
+        Ok(owner)
+    }
     /// Opens what has the name, or makes something that has it. One hold decides, so nobody ever hears "it's there" and then "it isn't".
     ///
     /// `room` is asked in the hold, and only for something new. So what is there can be opened in a full tree too, and nobody else ever finds it full
@@ -803,13 +821,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let Shares { file: share, name } = room()?;
             const UNUSED: &str = "nobody has used it";
             let file = &must(needs.as_ref(), UNUSED).file;
-            let mut owner = new.owner;
-            let will_be = SeenNew {
-                file: file.id(self.id),
-                entry: all.will_be(),
-                owner: &mut owner,
-            };
-            self.shows(all, at, its, Err(will_be), whose, look)?;
+            let owner = self.shows_a_new_one(all, at, (its, file, new.owner), whose, look)?;
             let new_one = must(needs.take(), UNUSED);
             new_one.file.changes(at, |kept| {
                 kept.share = share;

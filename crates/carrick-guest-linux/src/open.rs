@@ -6,7 +6,7 @@ use crate::{
     args::not_copied,
     arguments,
     at_file::Writes,
-    descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
+    descriptors::{Descriptor, FileFlags, Kept, List, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     fifo::{Fifo, OpenEnd, OpensTo},
     files,
@@ -182,11 +182,18 @@ fn opens<S: Sys, C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
 ) -> Result<Ref<OpenFile<S>>, Early> {
-    let made = match &its {
-        ItsFile::Nameless(_) => Came::New,
-        ItsFile::AtItsPath(_, came) => *came,
+    let (made, changes) = match &its {
+        ItsFile::Nameless(_) => (Came::New, false),
+        ItsFile::AtItsPath(found, came) => (*came, found.makes_files && *came == Came::WasThere),
     };
-    let mut file = its_file(cx, me, its, how, flags)?;
+    // What the walk found has left the stack by then. A pipe's other end may be long in coming.
+    let mut file = match its_file(its, how, flags)? {
+        AtTheEnd::Open(file) => file,
+        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags))?,
+    };
+    if changes {
+        keeps(cx, me, &mut file)?
+    }
     let mut writes = is_written(cx, me, &file, how)?;
     if file.access().writes() {
         file.writes_to(writes.take())
@@ -227,35 +234,16 @@ enum Came {
 }
 #[inline(never)]
 fn its_file<S: Sys, C: Cpu>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
     its: ItsFile<S>,
     how: How,
     flags: OpenFlags<C>,
-) -> Result<OpenFile<S>, Early> {
+) -> Result<AtTheEnd<S>, Early> {
     let new = match its {
         ItsFile::Nameless(there) => there,
         ItsFile::AtItsPath(found, Came::New) => found.there()?,
-        ItsFile::AtItsPath(found, Came::WasThere) => {
-            return an_old_one(cx, me, found, how, flags);
-        }
+        ItsFile::AtItsPath(found, Came::WasThere) => return opened(found, how, flags),
     };
-    Ok(new_file(new, how, flags))
-}
-#[inline(never)]
-fn an_old_one<S: Sys, C: Cpu>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    found: Found<S>,
-    how: How,
-    flags: OpenFlags<C>,
-) -> Result<OpenFile<S>, Early> {
-    let changes = found.makes_files;
-    let mut file = what_is_there(cx, me, found, how, flags)?;
-    if changes {
-        keeps(cx, me, &mut file)?
-    }
-    Ok(file)
+    Ok(AtTheEnd::Open(new_file(new, how, flags)))
 }
 /// From here on the file can't end before its descriptor does. That comes after all checks, and only once for each open: whoever has to ask the tree something else
 /// about a file that it opens asks it here.
@@ -275,19 +263,6 @@ fn keeps<S: Sys>(
         })?
     }
     Ok(())
-}
-#[inline(never)]
-fn what_is_there<S: Sys, C: Cpu>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    found: Found<S>,
-    how: How,
-    flags: OpenFlags<C>,
-) -> Result<OpenFile<S>, Early> {
-    match opened(found, how, flags)? {
-        AtTheEnd::Open(file) => Ok(file),
-        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags)),
-    }
 }
 #[inline(never)]
 fn new_end<S: Sys, C: Cpu>(
@@ -500,7 +475,7 @@ fn opened<S: Sys, C: Cpu>(
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
                 Kind::File => what_a_file_is(there.place),
-                Kind::Folder => What::Folder(there.place, Mutex::new(Next::beginning())),
+                Kind::Folder => What::Folder(there.place, Mutex::new(List::beginning())),
                 Kind::Special
                     if there.attr.owner.read::<Owner>().mode.kind() == Some(FileKind::Pipe) =>
                 {
