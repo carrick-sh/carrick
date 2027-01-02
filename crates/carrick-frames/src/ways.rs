@@ -16,7 +16,7 @@ use std::{
 };
 
 /// The ways that have a limit. Each was too deep once.
-pub const WAYS: [Way; 1] = [A_FORK];
+pub const WAYS: [Way; 2] = [A_FORK, AN_EXECVE];
 /// A fork, from where its call makes a process down to whatever asks for memory. Most of the tests have a program that forks. If there is no
 /// memory, whoever asks there goes about 3 KiB deeper.
 ///
@@ -24,9 +24,23 @@ pub const WAYS: [Way; 1] = [A_FORK];
 pub const A_FORK: Way = Way {
     what: "a fork",
     from: "carrick_guest_linux::process::makes_one",
+    until: "somebody asks for memory",
     to: ASKS_FOR_MEMORY,
     ships: 5_120,
     with_mistakes: 6_144,
+};
+/// An execve, down to whatever gives its CPU away. Nearly all that it does may wait: for a file, for a turn, or for memory.
+///
+/// What these frames don't have on x86-64: about 950 bytes below them, 8 for each call, and the program's vector registers on top, which are
+/// 1,040. In Debian's image a thread was 10,360 bytes deep when this had 9,800 with the planted mistakes, on the way to the name of `ld.so`
+/// (#6012).
+pub const AN_EXECVE: Way = Way {
+    what: "an execve",
+    from: "carrick_guest_linux::exec::execve",
+    until: "it gives its CPU away",
+    to: &["carrick_kernel::sched::step_aside"],
+    ships: 8_448,
+    with_mistakes: 9_472,
 };
 const ASKS_FOR_MEMORY: &[&str] = &[
     "carrick_mem::ref_::Ref<T>::made",
@@ -39,6 +53,8 @@ pub struct Way {
     /// For whoever reads the lint.
     pub what: &'static str,
     pub from: &'static str,
+    /// Where it ends, for whoever reads the lint.
+    pub until: &'static str,
     pub to: &'static [&'static str],
     /// So many bytes may all its frames have together in the kernel that ships.
     ships: u64,
@@ -232,6 +248,7 @@ mod tests {
     const WAY: Way = Way {
         what: "one",
         from: "a",
+        until: "it is there",
         to: &["end"],
         ships: 0,
         with_mistakes: 0,
