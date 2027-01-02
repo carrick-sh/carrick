@@ -14,7 +14,7 @@ use crate::{
     paths,
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_files::FileEnd;
+use carrick_files::{FileEnd, MayWrite};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
@@ -638,12 +638,19 @@ impl<S: Sys> Wanted<S> {
     /// EBADF if nothing is open there, or only a place.
     fn at(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Wanted<S>, Early> {
         let file = me.process.files.open.get(&mut cx.at, fd)?;
+        let writes = if file.access().writes() {
+            MayWrite::Yes
+        } else {
+            MayWrite::No
+        };
         let object = match file.what() {
-            What::File(node, crate::descriptors::Reads::InPlace(_)) => match node.object(cx, me) {
-                Ok(object) => Some(Ok(object)),
-                Err(NodeEnd::File(why)) => Some(Err(why)),
-                Err(NodeEnd::Early(why)) => return Err(why),
-            },
+            What::File(node, crate::descriptors::Reads::InPlace(_)) => {
+                match node.object(cx, me, writes) {
+                    Ok(object) => Some(Ok(object)),
+                    Err(NodeEnd::File(why)) => Some(Err(why)),
+                    Err(NodeEnd::Early(why)) => return Err(why),
+                }
+            }
             What::File(_, crate::descriptors::Reads::Text(_)) => None,
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF.into()),
             What::Device(..)
