@@ -11,7 +11,7 @@
 //! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter.
 //!
 //! **Of a container's root, what is built runs as it is:** `over.rs` comes in by its path too, and `real.rs` puts it over a small image. That's for making,
-//! removing, lists, rights, second names, writes, and who keeps a file. Renames still run in the sketch in `layers.rs`, which goes as the code comes.
+//! moving and removing, lists, rights, second names, writes, and who keeps a file.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 
@@ -30,7 +30,6 @@ use instead::wrong;
 mod a_file_is_kept;
 mod a_first_write;
 mod a_folder_over_another;
-mod layers;
 mod machine;
 #[path = "../../src/names.rs"]
 #[expect(dead_code, reason = "the tree around it uses the rest")]

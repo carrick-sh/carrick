@@ -1,7 +1,7 @@
 //! A container's root: a layer over a tree that nobody changes (plan of 6.6 on #5819). Each container has its own, and together they have one tree below.
 //!
-//! **Files, folders and links can be made and removed, a file can be written, and it can get other attributes and more names.** To move a name, and to make a
-//! file without one, is still [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
+//! **Files, folders and links can be made, moved and removed, a file can be written, and it can get other attributes and more names.** To make a file without a name
+//! is still [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
 //! **Whoever finds a file keeps it from that same hold on,** and has it as [`Which::Held`]. Only the root, and what a list or a path to the top says, goes by number:
 //! the one that the tree below has for a file, or a new one above all of those.
@@ -10,14 +10,17 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Gives, Held, Keeps, Key, Kind, Lasts, Link, Listed, ListedEnd, Look, LookAtChange,
-    LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind,
+    LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Move, Name, Named, New, NewKind,
     NewTimes, Node, ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Stamps, Takes,
     TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     memory::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
     names::{Begins, Inside, NO_ENTRY, Was, Way},
-    over::{self, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets, Wants},
+    over::{
+        self, Aim, Before, Below, Came, Has, ListsBelow, Moves, Names, Over, Parts, Place,
+        Removals, Sets, Wants,
+    },
     wrong,
 };
 use carrick_arch::Pages;
@@ -70,6 +73,9 @@ impl<S: Sys> Below for Under<S> {
     }
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd> {
         self.frozen().count(folder)
+    }
+    fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd> {
+        self.frozen().folder_above(folder)
     }
 }
 type Keeper<S> = over::Keeper<LongName<S>, Under<S>, S>;
@@ -666,15 +672,7 @@ impl<S: Sys> Layer<S> {
             Some(asked) => self.removal(at, asked, Keeps::FileAndName)?,
             None => Array::new(),
         };
-        let place = asked.map(Asked::place::<S>);
-        let aim = match (what, place) {
-            (What::Name(..), Some(place)) => Aim::Name(place),
-            (What::Name(..), None) => return Err(ChangeEnd::Missing),
-            (What::Opened(of), place) => {
-                let entry = keeper::<S>(of).map_or(NO_ENTRY, |(entry, _)| entry);
-                Aim::Entry(entry, place)
-            }
-        };
+        let aim = aimed::<S>(what, asked)?;
         let rooms = needs.first_mut().map(|it| &mut it.rooms);
         (self.names).remove(at, &aim, rooms, stamps, look)
     }
@@ -761,6 +759,31 @@ impl<S: Sys> Layer<S> {
         let its = (file, below.as_ref());
         (self.names).link(at, &asked.place(), its, what, look)
     }
+    /// `old` is what the tree below says of the old name, if that has to say anything, and `new` of the new one.
+    #[inline(never)]
+    fn renames(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: Move<'_>,
+        (old, new): (Option<&Asked<'_>>, &Asked<'_>),
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let needs = match old {
+            Some(old) => self.removal(at, old, Keeps::FileAndName)?,
+            None => Array::new(),
+        };
+        let moves = Moves {
+            from: aimed::<S>(what.from, old)?,
+            to: new.place(),
+            there: what.there,
+            stamps: what.stamps,
+            whose: by.whose,
+        };
+        let needs = (needs, self.name(at, new.name)?);
+        Over::rename(&self.names, at, by.me, &moves, needs, until, look)
+    }
     /// What one hold of a list finds, and where to go on.
     #[inline(never)]
     fn some(
@@ -794,8 +817,18 @@ impl<S: Sys> Layer<S> {
         let mut passed = 0_usize;
         let one_more = &mut |at: &mut At<'_, PositionL>, one: Listed<'_>| {
             let place = (folder, self.wanted(one.name));
-            match self.names.lists_below(at, place, FileNr(one.nr)) {
-                Ok(Some(file)) => return each(at, Listed { nr: file.0, ..one }),
+            match (self.names).lists_below(at, place, FileNr(one.nr), by.whose) {
+                Ok(Some(ListsBelow { file, its })) => {
+                    let (kind, owner) = its.unwrap_or((one.kind, one.owner));
+                    let nr = file.0;
+                    let one = Listed {
+                        nr,
+                        kind,
+                        owner,
+                        ..one
+                    };
+                    return each(at, one);
+                }
                 Ok(None) => {}
                 Err(why) => {
                     ended = Err(why);
@@ -818,6 +851,21 @@ impl<S: Sys> Layer<S> {
         let end = (self.below()).list(at, by, which, after, until, one_more)?;
         ended?;
         Ok(end)
+    }
+}
+/// Which entry somebody means.
+fn aimed<'a, S: Sys>(
+    what: What<'_>,
+    asked: Option<&'a Asked<'_>>,
+) -> Result<Aim<'a, LongName<S>>, ChangeEnd> {
+    let place = asked.map(Asked::place::<S>);
+    match (what, place) {
+        (What::Name(..), Some(place)) => Ok(Aim::Name(place)),
+        (What::Name(..), None) => Err(ChangeEnd::Missing),
+        (What::Opened(of), place) => {
+            let entry = keeper::<S>(of).map_or(NO_ENTRY, |(entry, _)| entry);
+            Ok(Aim::Entry(entry, place))
+        }
     }
 }
 fn which<S: Sys>(entry: EntryNr, keeper: Ref<Keeper<S>>) -> Which {
@@ -1071,6 +1119,25 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let asked = self.asks_to_change(at, by, place, until)?;
         let its = (keeper.file(), &asked);
         self.links(at, by, its, what.stamps, until, look)
+    }
+    /// No byte is copied, and nothing below a folder is touched. A folder of the image moves too, which Docker can't on some machines.
+    fn rename(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: Move<'_>,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let old = match what.from {
+            What::Name(folder, name) => {
+                Some(self.asks_to_change(at, by, (nr::<S>(folder), name), until)?)
+            }
+            What::Opened(of) => self.asks_entry(at, by, of, until)?,
+        };
+        let place = (nr::<S>(what.folder), what.name);
+        let new = self.asks_to_change(at, by, place, until)?;
+        self.renames(at, by, what, (old.as_ref(), &new), until, look)
     }
     fn for_writing(
         &self,

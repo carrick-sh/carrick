@@ -10,7 +10,7 @@ use carrick_files::{
     Asker, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits, Made, Mark,
     MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless, NewTimes,
     NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode, Stamps,
-    TakesNotes, Target, TreeId, Whose,
+    TakesNotes, TreeId, Whose,
 };
 use carrick_kernel::Secret;
 use carrick_ladder::{
@@ -23,6 +23,8 @@ use carrick_wire::Count;
 
 #[path = "first_open.rs"]
 mod first_open;
+#[path = "moves.rs"]
+mod moves;
 #[path = "rights.rs"]
 mod rights;
 #[path = "second_names.rs"]
@@ -362,30 +364,15 @@ fn all_other_changes_are_still_to_come() {
         let folder = cx.keeps(&root, Some("a")).expect("it's there");
         let file = cx.keeps(&folder, Some("file")).expect("it's there");
         let (by, until) = (&Asker::nobody(cx.me), Until::default());
-        let stamps = Stamps::default();
-        let to = || Target {
-            folder: &folder,
-            name: name(b"new"),
-            there: IfThere::Replace,
-            stamps,
-        };
         let nameless = NewNameless {
             runnable: false,
             owner: OwnerBytes::ZERO,
             times: NewTimes::default(),
             later: MayGetAName::Yes,
         };
-        let called = Some(name(b"file"));
-        let all = [
-            (folder.make_nameless(cx.at, by, nameless, until, &mut may)).map(drop),
-            folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
-        ];
-        for (which, end) in all.into_iter().enumerate() {
-            assert!(
-                matches!(end, Err(ChangeEnd::ReadOnly)),
-                "change {which}: {end:?}"
-            )
-        }
+        let end = folder.make_nameless(cx.at, by, nameless, until, &mut may);
+        let end = end.map(drop);
+        assert!(matches!(end, Err(ChangeEnd::ReadOnly)), "{end:?}");
         assert_eq!(cx.look_at(&file, 0, 99).expect("a file"), b"some bytes")
     })
 }
@@ -829,6 +816,9 @@ fn without_memory_no_name_changes() {
                 // Each of these changes the folder by one name, or not at all.
                 type Step<'a> = &'a dyn Fn(&mut Cx<'_, '_, '_>) -> Result<(), ChangeEnd>;
                 let second = format!("second{n}");
+                let moves = |cx: &mut Cx<'_, '_, '_>, from: &str, to: &str| {
+                    cx.renames((&folder, from), (&folder, to), IfThere::Replace)
+                };
                 let steps: [Step<'_>; 7] = [
                     &|cx| {
                         let file = cx.keeps(&folder, Some(n))?;
@@ -837,9 +827,13 @@ fn without_memory_no_name_changes() {
                     &|cx| cx.makes(&folder, &new, NewKind::Folder).map(drop),
                     &|cx| cx.removes(&folder, Some(n)),
                     &|cx| cx.makes(&folder, n, NewKind::File).map(drop),
-                    &|cx| cx.removes(&folder, Some(&dir)),
-                    &|cx| cx.removes(&folder, Some(&new)),
-                    &|cx| cx.removes(&folder, Some(&second)),
+                    // A folder takes the place of another one, and a file too.
+                    &|cx| moves(cx, &new, &dir),
+                    &|cx| {
+                        moves(cx, &dir, "moved")?;
+                        cx.removes(&folder, Some("moved"))
+                    },
+                    &|cx| moves(cx, &second, n),
                 ];
                 for step in steps {
                     let was = cx.names(&folder).len();

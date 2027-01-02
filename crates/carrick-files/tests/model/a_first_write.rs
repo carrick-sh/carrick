@@ -24,13 +24,12 @@
 //! a count of pages here. Who finds which record is in `a_file_is_kept.rs`. What needs memory, which checks come before the copy, and that the number of a
 //! descriptor does, is for the tests on memory that is made up.
 use super::{
-    layers::{FileNr, Image, Kind, Use, What},
-    machine::{OnEachCpu, on_another_cpu},
+    machine::{Image, OnEachCpu, ROOT, Use, What, on_another_cpu},
     over::{self, Came, ItsBytes, Sets},
     real::{self, Real, finishes},
     wrong,
 };
-use carrick_files::{Attr, Change, Mapped, NewTimes, WallTime};
+use carrick_files::{Attr, Change, FileNr, Kind, Mapped, NewTimes, WallTime};
 use carrick_kernel::model::{
     machine::join_all,
     platform::{Loom, World, top, whole},
@@ -47,6 +46,7 @@ carrick_kernel::scenarios! {
     a_mapping_beside_a_first_open = a_mapping_beside_an_open::<SHIPS>, Some(2), Some(2);
     a_name_goes_in_the_middle_of_a_copy = a_name_goes::<SHIPS>, Some(3), Some(3);
     another_name_goes_in_the_middle_of_a_copy = another_name_goes::<SHIPS>, Some(3), Some(3);
+    it_moves_in_the_middle_of_a_copy = it_moves::<SHIPS>, Some(3), Some(3);
     another_name_comes_in_the_middle_of_a_copy = another_name_comes::<SHIPS>, Some(3), Some(3);
     its_rights_change_in_the_middle_of_a_copy = its_rights_change::<SHIPS>, Some(3), Some(3);
     a_look_refuses_after_the_copy = a_look_refuses::<SHIPS>, Some(2), Some(2);
@@ -198,7 +198,7 @@ struct Stands<const SHIPS: bool> {
 type Does<const SHIPS: bool> = Box<dyn FnOnce(&File<SHIPS>) + Send>;
 /// What is different in a scenario.
 struct Plan<const SHIPS: bool> {
-    image: Image<char>,
+    image: Image,
     /// Bare: so many pages there are.
     room: usize,
     /// For this thread the second page of the image can't be copied.
@@ -216,10 +216,10 @@ impl<const SHIPS: bool> Plan<SHIPS> {
     }
 }
 const FILE: FileNr = FileNr(2);
-const F: (FileNr, char) = (Image::<char>::ROOT, 'f');
-const G: (FileNr, char) = (Image::<char>::ROOT, 'g');
-const ONE_NAME: Image<char> = Image(&[(F.0, F.1, FILE, Kind::File)]);
-const TWO_NAMES: Image<char> = Image(&[(F.0, F.1, FILE, Kind::File), (G.0, G.1, FILE, Kind::File)]);
+const F: (FileNr, char) = (ROOT, 'f');
+const G: (FileNr, char) = (ROOT, 'g');
+const ONE_NAME: Image = Image(&[(F.0, F.1, FILE, Kind::File)]);
+const TWO_NAMES: Image = Image(&[(F.0, F.1, FILE, Kind::File), (G.0, G.1, FILE, Kind::File)]);
 /// When somebody opens the file for writing, and when somebody cuts it.
 const OPENED: WallTime = WallTime(1);
 const CUT: WallTime = WallTime(2);
@@ -833,6 +833,26 @@ fn another_name_comes<const SHIPS: bool>() {
         stays,
     )
 }
+/// The file gets another name in the middle of the copy, and that changes it too. Its old name is gone, and the new one has the bytes.
+fn it_moves<const SHIPS: bool>() {
+    let stays = |file: &File<SHIPS>| {
+        let attr = file.attr();
+        assert_eq!(attr.links, 1, "how many names it has");
+        let before = WallTime(0);
+        assert_eq!(
+            attr.times.changed, before,
+            "an open changes a file that has changed"
+        );
+        let found = [F, G].map(|name| file.layer.finds(name).ok());
+        assert_eq!(found, [None, Some(FILE)], "where it is")
+    };
+    while_somebody_copies(
+        ONE_NAME,
+        |file: &File<SHIPS>| assert_eq!(file.layer.renames(0, F, G), Ok(())),
+        stays,
+        stays,
+    )
+}
 /// Somebody changes the file's rights in the middle of the copy. They stay, and so does the time that came with them.
 fn its_rights_change<const SHIPS: bool>() {
     let stay = |file: &File<SHIPS>| {
@@ -858,7 +878,7 @@ fn its_rights_change<const SHIPS: bool>() {
 }
 /// Somebody opens the file for writing and stands still in the middle of the copy. `open` looks once they have it, and `closed` after.
 fn while_somebody_copies<const SHIPS: bool>(
-    image: Image<char>,
+    image: Image,
     does: impl Fn(&File<SHIPS>) + Send + 'static,
     open: impl Fn(&File<SHIPS>),
     closed: impl Fn(&File<SHIPS>),

@@ -1,11 +1,10 @@
 //! Folders of the image that change: their names go, come again and get other files, and they move.
 use super::{
-    layers::{self, FileNr, Image, Kind, Made, No, Use, What},
-    machine::{Place, Root, on_another_cpu},
+    machine::{Image, Made, No, Place, ROOT, Use, What, on_another_cpu},
     real::{Real, finishes},
 };
-use carrick_files::Mark;
-use carrick_kernel::model::platform::{drain, top, whole};
+use carrick_files::{FileNr, Kind, Mark};
+use carrick_kernel::model::platform::whole;
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 
@@ -29,15 +28,12 @@ carrick_kernel::scenarios! {
     an_open_file_is_removed_beside_its_folder = an_open_file_is_removed::<SHIPS>, Some(3), Some(3);
 }
 
-const ROOT: FileNr = Image::<char>::ROOT;
 const D: FileNr = FileNr(2);
 const I: FileNr = FileNr(3);
 /// `d/i`, both of them folders.
-const TWO_DEEP: Image<char> = Image(&[(ROOT, 'd', D, Kind::Folder), (D, 'i', I, Kind::Folder)]);
-const FILE: carrick_files::Kind = carrick_files::Kind::File;
-const FOLDER: carrick_files::Kind = carrick_files::Kind::Folder;
+const TWO_DEEP: Image = Image(&[(ROOT, 'd', D, Kind::Folder), (D, 'i', I, Kind::Folder)]);
 /// `d/a`, and nothing else.
-const A_FOLDER: Image<char> = Image(&[
+const A_FOLDER: Image = Image(&[
     (ROOT, 'd', D, Kind::Folder),
     (D, 'a', FileNr(3), Kind::File),
 ]);
@@ -45,7 +41,7 @@ const A_FOLDER: Image<char> = Image(&[
 /// `d/a` goes, and then `d`. Meanwhile somebody makes `d/b`. Only one of the two can have their way.
 fn a_folder_goes_beside_a_make<const SHIPS: bool>() {
     Real::<SHIPS>::with(A_FOLDER, |layer| {
-        let other = on_another_cpu(layer, |layer| layer.makes((D, 'b'), FILE));
+        let other = on_another_cpu(layer, |layer| layer.makes((D, 'b'), Kind::File));
         assert_eq!(layer.removes((D, 'a')), Ok(()));
         let goes = layer.removes((ROOT, 'd'));
         let made = other.hears();
@@ -72,7 +68,7 @@ fn a_folder_is_made_again<const SHIPS: bool>() {
         for place in [(D, 'a'), (ROOT, 'd')] {
             assert_eq!(layer.removes(place), Ok(()))
         }
-        let made = layer.makes((ROOT, 'd'), FOLDER);
+        let made = layer.makes((ROOT, 'd'), Kind::Folder);
         let Ok(Made::New(new)) = made else {
             panic!("the name is free: {made:?}")
         };
@@ -86,35 +82,11 @@ fn a_folder_is_made_again<const SHIPS: bool>() {
         )
     })
 }
-fn lists<const SHIPS: bool>(root: &Root<SHIPS>, folder: FileNr) -> Vec<(char, FileNr)> {
-    let mut all = Vec::new();
-    lists_and(root, folder, |name, file| all.push((name, file)));
-    all
-}
-/// It ends where the folder ended as it began.
-fn lists_and<const SHIPS: bool>(
-    root: &Root<SHIPS>,
-    folder: FileNr,
-    mut does: impl FnMut(char, FileNr),
-) {
-    let last = (root.layer.last_mark(&mut top(), folder)).expect("the folder is there");
-    let mut behind = layers::Mark::START;
-    loop {
-        let next = root.layer.lists(&mut top(), folder, behind);
-        match next.expect("the folder is there") {
-            Some((mark, name, file)) if mark <= last => {
-                does(name, file);
-                behind = mark
-            }
-            Some(_) | None => return,
-        }
-    }
-}
 const A: FileNr = FileNr(2);
 const B: FileNr = FileNr(3);
 const C: FileNr = FileNr(4);
 /// Three files.
-const THREE: Image<char> = Image(&[
+const THREE: Image = Image(&[
     (ROOT, 'a', A, Kind::File),
     (ROOT, 'b', B, Kind::File),
     (ROOT, 'c', C, Kind::File),
@@ -125,12 +97,14 @@ const fn at_the_top(name: char) -> Place {
 /// `c` goes, and `a` gets its name. Somebody goes through the list meanwhile, and may have got `a` already. So the file must not come again where the image
 /// has `c`. If it gets its new name while the list goes on, they may miss it, as on Linux.
 fn a_list_beside_a_name_that_was_gone<const SHIPS: bool>() {
-    Root::<SHIPS>::with(THREE, |root| {
-        let other = on_another_cpu(root, |root| (root.over(), lists(root, ROOT)));
+    Real::<SHIPS>::with(THREE, |layer| {
+        let over = Arc::new(AtomicBool::new(false));
+        let was = over.clone();
+        let other = on_another_cpu(layer, move |layer| (was.load(SeqCst), layer.lists(ROOT)));
         let [a, c] = ['a', 'c'].map(at_the_top);
-        assert_eq!(root.layer.removes(&mut top(), c), Ok(()));
-        assert_eq!(root.renames(0, a, c), Ok(()));
-        root.is_over();
+        assert_eq!(layer.removes(c), Ok(()));
+        assert_eq!(layer.renames(0, a, c), Ok(()));
+        over.store(true, SeqCst);
         let (was_over, all) = other.hears();
         let its = all.iter().filter(|(_, file)| *file == A).count();
         assert!(
@@ -143,17 +117,17 @@ fn a_list_beside_a_name_that_was_gone<const SHIPS: bool>() {
         );
         let b = all.iter().filter(|it| **it == ('b', B)).count();
         assert_eq!(b, 1, "how often a name comes: {all:?}");
-        let mut now = lists(root, ROOT);
+        let mut now = layer.lists(ROOT);
         now.sort();
         assert_eq!(now, [('b', B), ('c', A)])
     })
 }
 /// `c` gets the name `b`, which is there all the time. So that comes once, whoever has it.
 fn a_list_beside_a_name_that_is_taken<const SHIPS: bool>() {
-    Root::<SHIPS>::with(THREE, |root| {
-        let other = on_another_cpu(root, |root| lists(root, ROOT));
+    Real::<SHIPS>::with(THREE, |layer| {
+        let other = on_another_cpu(layer, |layer| layer.lists(ROOT));
         let [b, c] = ['b', 'c'].map(at_the_top);
-        assert_eq!(root.renames(0, c, b), Ok(()));
+        assert_eq!(layer.renames(0, c, b), Ok(()));
         let all = other.hears();
         let often = |name| all.iter().filter(|(its, _)| *its == name).count();
         assert_eq!(
@@ -165,18 +139,18 @@ fn a_list_beside_a_name_that_is_taken<const SHIPS: bool>() {
     })
 }
 /// `a/i`, and `b`.
-const TWO_FOLDERS: Image<char> = Image(&[
+const TWO_FOLDERS: Image = Image(&[
     (ROOT, 'a', A, Kind::Folder),
     (ROOT, 'b', B, Kind::Folder),
     (A, 'i', C, Kind::Folder),
 ]);
 /// `a` moves into `b`, and `b` into `a/i`. One of them does, and the other one hears that it would be below itself.
 fn two_folders_move<const SHIPS: bool>() {
-    Root::<SHIPS>::with(TWO_FOLDERS, |root| {
-        let other = on_another_cpu(root, |root| root.renames(1, at_the_top('b'), (C, 'b')));
-        let one = root.renames(0, at_the_top('a'), (B, 'a'));
+    Real::<SHIPS>::with(TWO_FOLDERS, |layer| {
+        let other = on_another_cpu(layer, |layer| layer.renames(1, at_the_top('b'), (C, 'b')));
+        let one = layer.renames(0, at_the_top('a'), (B, 'a'));
         let both = (one, other.hears());
-        assert_eq!(root.layer.check(&mut top()), Ok(()));
+        layer.is_right();
         let one_does = matches!(
             both,
             (Ok(()), Err(No::IntoItself)) | (Err(No::IntoItself), Ok(()))
@@ -186,20 +160,22 @@ fn two_folders_move<const SHIPS: bool>() {
 }
 /// `a` moves into `b`. Somebody goes from `a` to the folder above it meanwhile.
 fn a_folder_moves<const SHIPS: bool>() {
-    Root::<SHIPS>::with(TWO_FOLDERS, |root| {
-        let other = on_another_cpu(root, |root| {
-            let was_over = root.over();
-            let above = root.layer.above(&mut top(), A);
+    Real::<SHIPS>::with(TWO_FOLDERS, |layer| {
+        let over = Arc::new(AtomicBool::new(false));
+        let was = over.clone();
+        let other = on_another_cpu(layer, move |layer| {
+            let was_over = was.load(SeqCst);
+            let above = layer.above(A);
             (was_over, above.expect("it's there"))
         });
-        assert_eq!(root.renames(0, at_the_top('a'), (B, 'a')), Ok(()));
-        root.is_over();
+        assert_eq!(layer.renames(0, at_the_top('a'), (B, 'a')), Ok(()));
+        over.store(true, SeqCst);
         let (was_over, above) = other.hears();
-        let is_right = above == Some(B) || !was_over && above == Some(ROOT);
+        let is_right = above == B || !was_over && above == ROOT;
         assert!(is_right, "`..` leads to where the image has it: {above:?}");
         assert_eq!(
-            root.layer.above(&mut top(), A),
-            Ok(Some(B)),
+            layer.above(A),
+            Ok(B),
             "`..` leads to where the image has it"
         )
     })
@@ -207,32 +183,32 @@ fn a_folder_moves<const SHIPS: bool>() {
 /// `c` has gone. Somebody lists the folder and gives each name that comes another one, and the first of them gets `c`, which the image has further on. Meanwhile
 /// somebody makes `d`. The list has what was there, perhaps `d`, and nothing that it has named itself.
 fn a_list_that_renames<const SHIPS: bool>() {
-    Root::<SHIPS>::with(THREE, |root| {
-        assert_eq!(root.layer.removes(&mut top(), at_the_top('c')), Ok(()));
-        drain();
-        let other = on_another_cpu(root, |root| {
+    Real::<SHIPS>::with(THREE, |layer| {
+        assert_eq!(layer.removes(at_the_top('c')), Ok(()));
+        finishes::<SHIPS>();
+        let other = on_another_cpu(layer, |layer| {
             let mut got = Vec::new();
-            lists_and(root, ROOT, |name, _| {
+            layer.lists_and(ROOT, |name, _| {
                 let new = match name {
                     'a' => 'c',
                     'b' => 'x',
                     'd' => 'y',
                     _ => panic!("a list has a name that it has given itself: {name}"),
                 };
-                assert_eq!(root.renames(1, at_the_top(name), at_the_top(new)), Ok(()));
+                assert_eq!(layer.renames(1, at_the_top(name), at_the_top(new)), Ok(()));
                 got.push(name)
             });
             got
         });
-        let made = root.layer.makes(&mut top(), at_the_top('d'), Kind::File);
+        let made = layer.makes(at_the_top('d'), Kind::File);
         assert!(matches!(made, Ok(Made::New(_))), "{made:?}");
-        drain();
+        finishes::<SHIPS>();
         let got = other.hears();
         assert!(got.starts_with(&['a', 'b']), "what was there: {got:?}")
     })
 }
 /// `d` and `e` are empty, and `f` is a file.
-const TWO_EMPTY_ONES: Image<char> = Image(&[
+const TWO_EMPTY_ONES: Image = Image(&[
     (ROOT, 'd', D, Kind::Folder),
     (ROOT, 'e', E, Kind::Folder),
     (ROOT, 'f', F, Kind::File),
@@ -241,13 +217,13 @@ const E: FileNr = FileNr(3);
 const F: FileNr = FileNr(4);
 /// `f` moves into `d`, and `d` goes. Only one of the two can have their way.
 fn a_rename_into_a_folder_that_goes<const SHIPS: bool>() {
-    Root::<SHIPS>::with(TWO_EMPTY_ONES, |root| {
-        let other = on_another_cpu(root, |root| {
-            let goes = root.layer.removes(&mut top(), at_the_top('d'));
-            drain();
+    Real::<SHIPS>::with(TWO_EMPTY_ONES, |layer| {
+        let other = on_another_cpu(layer, |layer| {
+            let goes = layer.removes(at_the_top('d'));
+            finishes::<SHIPS>();
             goes
         });
-        let moves = root.renames(0, at_the_top('f'), (D, 'f'));
+        let moves = layer.renames(0, at_the_top('f'), (D, 'f'));
         let both = (moves, other.hears());
         let one_does = matches!(
             both,
@@ -261,11 +237,9 @@ fn a_rename_into_a_folder_that_goes<const SHIPS: bool>() {
 }
 /// `e` gets the name of `d`, and somebody makes `d/b`. Either `d` has a name then and stays, or it goes and takes none.
 fn a_rename_over_a_folder<const SHIPS: bool>() {
-    Root::<SHIPS>::with(TWO_EMPTY_ONES, |root| {
-        let other = on_another_cpu(root, |root| {
-            root.layer.makes(&mut top(), (D, 'b'), Kind::File)
-        });
-        let moves = root.renames(0, at_the_top('e'), at_the_top('d'));
+    Real::<SHIPS>::with(TWO_EMPTY_ONES, |layer| {
+        let other = on_another_cpu(layer, |layer| layer.makes((D, 'b'), Kind::File));
+        let moves = layer.renames(0, at_the_top('e'), at_the_top('d'));
         let both = (moves, other.hears());
         let one_does = matches!(
             both,
@@ -280,40 +254,36 @@ fn a_rename_over_a_folder<const SHIPS: bool>() {
 /// Somebody works in `d`. Meanwhile it moves into `e`, and then it goes. `..` leads to where it was last, and nobody puts anything into it. With its last user
 /// all that is over.
 fn somebody_has_a_folder_that_goes<const SHIPS: bool>() {
-    Root::<SHIPS>::with(TWO_EMPTY_ONES, |root| {
-        let has = root.keeps(What::Name(at_the_top('d')), Use::Reads);
+    Real::<SHIPS>::with(TWO_EMPTY_ONES, |layer| {
+        let has = layer.keeps(What::Name(at_the_top('d')), Use::Reads);
         let has = has.expect("it's there");
-        let other = on_another_cpu(root, |root| {
-            assert_eq!(root.renames(1, at_the_top('d'), (E, 'd')), Ok(()));
-            assert_eq!(root.layer.removes(&mut top(), (E, 'd')), Ok(()));
-            drain()
+        let other = on_another_cpu(layer, |layer| {
+            assert_eq!(layer.renames(1, at_the_top('d'), (E, 'd')), Ok(()));
+            assert_eq!(layer.removes((E, 'd')), Ok(()));
+            finishes::<SHIPS>()
         });
-        let above = root.layer.above(&mut top(), D);
+        let above = layer.above(D);
         assert!(
-            [Ok(Some(ROOT)), Ok(Some(E))].contains(&above),
+            [Ok(ROOT), Ok(E)].contains(&above),
             "`..` of a folder that somebody has: {above:?}"
         );
         other.hears();
-        let above = root.layer.above(&mut top(), D);
-        assert_eq!(
-            above,
-            Ok(Some(E)),
-            "`..` leads to where the folder was last"
-        );
-        let made = root.layer.makes(&mut top(), (D, 'x'), Kind::File);
+        let above = layer.above(D);
+        assert_eq!(above, Ok(E), "`..` leads to where the folder was last");
+        let made = layer.makes((D, 'x'), Kind::File);
         assert_eq!(
             made,
             Err(No::FolderHasGone),
             "a folder that has gone takes a name, because somebody has it"
         );
         drop(has);
-        drain();
-        let above = root.layer.above(&mut top(), D);
+        finishes::<SHIPS>();
+        let above = layer.above(D);
         assert_eq!(above, Err(No::FolderHasGone), "nobody has it any more")
     })
 }
 /// `d` has `a` and `b`, both of them the image's.
-const A_FULL_FOLDER: Image<char> = Image(&[
+const A_FULL_FOLDER: Image = Image(&[
     (ROOT, 'd', D, Kind::Folder),
     (D, 'a', FileNr(3), Kind::File),
     (D, 'b', FileNr(4), Kind::File),
@@ -332,7 +302,7 @@ fn a_folder_that_only_the_image_fills<const SHIPS: bool>() {
             assert_eq!(layer.removes((D, name)), Ok(()))
         }
         assert_eq!(goes(), Ok(()));
-        let made = layer.makes(at_the_top('n'), FOLDER);
+        let made = layer.makes(at_the_top('n'), Kind::Folder);
         let Ok(Made::New(new)) = made else {
             panic!("the name is free: {made:?}")
         };
@@ -348,19 +318,19 @@ fn a_folder_that_only_the_image_fills<const SHIPS: bool>() {
 }
 /// No other folder gets its name as long as one of them is there.
 fn a_rename_over_one_that_only_the_image_fills<const SHIPS: bool>() {
-    Root::<SHIPS>::with(A_FULL_FOLDER, |root| {
-        let made = root.layer.makes(&mut top(), at_the_top('e'), Kind::Folder);
+    Real::<SHIPS>::with(A_FULL_FOLDER, |layer| {
+        let made = layer.makes(at_the_top('e'), Kind::Folder);
         assert!(matches!(made, Ok(Made::New(_))), "{made:?}");
         for name in ['a', 'b'] {
-            let moved = root.renames(0, at_the_top('e'), at_the_top('d'));
+            let moved = layer.renames(0, at_the_top('e'), at_the_top('d'));
             assert_eq!(
                 moved,
                 Err(No::HasNames),
                 "a folder is replaced with what the image has in it"
             );
-            assert_eq!(root.layer.removes(&mut top(), (D, name)), Ok(()))
+            assert_eq!(layer.removes((D, name)), Ok(()))
         }
-        drain()
+        finishes::<SHIPS>()
     })
 }
 /// `d/a` goes, and `d`. Somebody has looked `d` up before, and another one is at its last mark. Both hear that it has gone, whatever they do there. Only a name
@@ -404,13 +374,13 @@ fn nobody_looks_into_it<const SHIPS: bool>() {
 }
 /// Nor does anybody take a file out of it.
 fn nobody_moves_out_of_it<const SHIPS: bool>() {
-    Root::<SHIPS>::with(A_FOLDER, |root| {
+    Real::<SHIPS>::with(A_FOLDER, |layer| {
         for place in [(D, 'a'), at_the_top('d')] {
-            assert_eq!(root.layer.removes(&mut top(), place), Ok(()))
+            assert_eq!(layer.removes(place), Ok(()))
         }
-        let moved = root.renames(0, (D, 'a'), at_the_top('a'));
+        let moved = layer.renames(0, (D, 'a'), at_the_top('a'));
         assert_eq!(moved, Err(No::FolderHasGone));
-        drain()
+        finishes::<SHIPS>()
     })
 }
 /// `c` goes, and a new file gets that name. Somebody has asked for the last mark before, and goes through the list up to there. They may get the old `c`, and
@@ -430,7 +400,7 @@ fn a_list_beside_a_name_made_again<const SHIPS: bool>() {
         });
         let c = at_the_top('c');
         assert_eq!(layer.removes(c), Ok(()));
-        let made = layer.makes(c, FILE);
+        let made = layer.makes(c, Kind::File);
         let Ok(Made::New(new)) = made else {
             panic!("the name is free: {made:?}")
         };
@@ -463,7 +433,7 @@ fn somebody_works_in_a_folder_that_goes<const SHIPS: bool>() {
             [Ok(D), Ok(ROOT)],
             "`..` leads to where the folder was last"
         );
-        let made = layer.makes((I, 'x'), FILE);
+        let made = layer.makes((I, 'x'), Kind::File);
         assert_eq!(
             made,
             Err(No::FolderHasGone),
