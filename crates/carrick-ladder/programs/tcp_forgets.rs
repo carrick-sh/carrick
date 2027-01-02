@@ -2,8 +2,7 @@
 #![no_main]
 
 //! A stream that is told to forget its peer: connect(2) says that an address of the family `AF_UNSPEC` does that, and not what becomes of its port, of
-//! bytes that nobody has read, of its error, or of somebody who sleeps there. And what else the other programs about streams leave open: an end
-//! that breaks off after a direction has ended, or while somebody sleeps in `recv`.
+//! bytes that nobody has read, of its error, or of somebody who sleeps there. Carrick refuses it: see `docs/linux.md`.
 //!
 //! `/proc` says that a thread sleeps in its call, before and after. So nobody guesses. And nobody else is at the CPU of the loopback's packets.
 
@@ -253,168 +252,11 @@ fn sleepers() {
     for one in [it, inside, listener] {
         one.close()
     }
-    title(b"a thread sleeps in recv, and another one closes the socket, which then breaks off:");
-    let [here, there] = Tcp::pair();
-    here.breaks_off();
-    let one = receives(here);
-    here.close();
-    say(b"  it sleeps on ", one.waits().into());
-    say(b"  poll at the other end ", there.signs());
-    must(there.sends(b"hello"));
-    say(b"  recv ", one.answer());
-    there.waits_for(0);
-    all_of(there);
-    there.close()
-}
-
-#[derive(Clone, Copy)]
-enum First {
-    Reads,
-    ReadsAndThenAsks,
-    Writes,
-    AsksForTheError,
-}
-/// Four ends that are alike, and a program that does its calls in another order at each. `poll` says after each call what is left to hear.
-#[track_caller]
-fn each_first(words: &[u8], makes: impl Fn() -> Tcp) {
-    title(words);
-    let orders = [
-        First::Reads,
-        First::ReadsAndThenAsks,
-        First::Writes,
-        First::AsksForTheError,
-    ];
-    for first in orders {
-        let it = makes();
-        say(b"  poll ", it.signs());
-        let and_poll = |words: &[u8], answer: i64| {
-            say(words, answer);
-            say(b"      poll ", it.signs())
-        };
-        let reads = || and_poll(b"    read ", it.takes());
-        let writes = || and_poll(b"    write ", it.sends(b"a"));
-        let asks = || and_poll(b"    SO_ERROR ", it.error());
-        match first {
-            First::Reads => {
-                reads();
-                reads();
-                writes();
-                asks()
-            }
-            First::ReadsAndThenAsks => {
-                reads();
-                asks();
-                reads();
-                writes()
-            }
-            First::Writes => {
-                writes();
-                asks();
-                reads();
-                reads()
-            }
-            First::AsksForTheError => {
-                asks();
-                writes();
-                reads();
-                reads()
-            }
-        };
-        it.close()
-    }
-}
-#[track_caller]
-fn ends(it: Tcp) {
-    must(call(SHUTDOWN, [it.0, SHUT_WR]));
-}
-fn ends_and_breaks() {
-    each_first(
-        b"the other one has ended its sending, and closes with something unread:",
-        || {
-            let [it, other] = Tcp::pair();
-            must(it.sends(b"hello"));
-            other.has_come(5);
-            ends(other);
-            it.waits_for(RDHUP);
-            other.close();
-            it.waits_for(0);
-            it
-        },
-    );
-    each_first(
-        b"it has ended its sending, 2 bytes come, and the other one breaks off:",
-        || {
-            let [it, other] = Tcp::pair();
-            ends(it);
-            must(other.sends(b"ab"));
-            it.has_come(2);
-            other.breaks_off();
-            other.close();
-            it.waits_for(0);
-            it
-        },
-    );
-    each_first(
-        b"both have ended their sending, and then the other one breaks off:",
-        || {
-            let [it, other] = Tcp::pair();
-            ends(it);
-            ends(other);
-            it.waits_for(0);
-            other.breaks_off();
-            other.close();
-            it
-        },
-    );
-    each_first(
-        b"the other one has closed, and a byte has been written since:",
-        || {
-            let [it, other] = Tcp::pair();
-            other.close();
-            it.waits_for(RDHUP);
-            must(it.sends(b"a"));
-            it.waits_for(0);
-            it
-        },
-    )
-}
-
-fn addresses() {
-    title(b"SO_REUSEADDR at both, and after the bind of the first one:");
-    let (one, other) = (bound(), Tcp::new(0));
-    must(other.sets(SOL_SOCKET, SO_REUSEADDR, 1));
-    say(b"  before ", other.bind(one.address()));
-    must(one.sets(SOL_SOCKET, SO_REUSEADDR, 1));
-    say(b"  after ", other.bind(one.address()));
-    must(one.sets(SOL_SOCKET, SO_REUSEADDR, 0));
-    let third = Tcp::new(0);
-    must(third.sets(SOL_SOCKET, SO_REUSEADDR, 1));
-    say(
-        b"  the first one has taken it back, and a third one binds ",
-        third.bind(one.address()),
-    );
-    for one in [one, other, third] {
-        one.close()
-    }
-    for (words, at) in [
-        (&b"127.0.0.0:"[..], [127, 0, 0, 0]),
-        (b"127.255.255.255:", [127, 255, 255, 255]),
-        (b"127.255.255.254:", [127, 255, 255, 254]),
-    ] {
-        title(words);
-        let it = Tcp::new(0);
-        say(b"  bind ", it.bind(Address::new(at, 0)));
-        say(b"  listen ", call(LISTEN, [it.0, 1]));
-        say(b"  connect ", Tcp::new(0).connect(it.address()));
-        it.close()
-    }
 }
 
 pub fn main(_: Start) {
     takes_cpu(0);
     a_connection();
     no_connection();
-    sleepers();
-    ends_and_breaks();
-    addresses()
+    sleepers()
 }

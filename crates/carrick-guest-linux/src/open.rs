@@ -4,7 +4,8 @@
 use crate::{
     CpuOf, LinuxRegs, RoomForALink, RoomForAPath, Text,
     args::not_copied,
-    arguments, change,
+    arguments,
+    at_file::Writes,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     files,
@@ -16,16 +17,17 @@ use crate::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
     },
+    write_file,
 };
 use carrick_arch::Arch;
 use carrick_files::{Data, FileEnd, Kind, Made, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
-    Owner, RelativeTo, Rights,
+    Owner, Position, RelativeTo, Rights,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex};
+use carrick_sync::Mutex;
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -158,13 +160,63 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
 ) -> Result<OpenFile<S>, Early> {
+    let (mut file, is_new) = found_or_new(cx, me, (folder, path), how, (flags, rights))?;
+    let writes = is_written(cx, me, &file, how)?;
+    if is_new == IsNew::No {
+        empties(cx, me, &file, how)?
+    }
+    // Whoever only empties it and reads doesn't write any more.
+    if file.access().writes() {
+        file.writes_to(writes)
+    }
+    Ok(file)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsNew {
+    Yes,
+    No,
+}
+#[inline(never)]
+fn found_or_new<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, path): (RelativeTo, &Path<S>),
+    how: How,
+    (flags, rights): (OpenFlags<C>, Rights),
+) -> Result<(OpenFile<S>, IsNew), Early> {
     let mut found = find(cx, me, folder, path, last(how))?;
     if makes(cx, me, &mut found, how, rights)? {
-        return Ok(new_file(found.there()?, how, flags));
+        return Ok((new_file(found.there()?, how, flags), IsNew::Yes));
     }
-    let file = opened(found, how, flags)?;
-    empties(cx, me, &file, how)?;
-    Ok(file)
+    Ok((opened(found, how, flags)?, IsNew::No))
+}
+/// Before anything in it changes, and after all else that can be wrong: nobody runs it.
+///
+/// A new file is made in one hold and counted in this one. If somebody runs it in between, its maker hears ETXTBSY, and the file stays. That ends once
+/// a look at [something new](carrick_files::SeenNew) has a place for a note.
+#[inline(never)]
+fn is_written<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    how: How,
+) -> Result<Option<Writes<S>>, Early> {
+    let (
+        What::File(place, _),
+        How::File {
+            access, truncate, ..
+        },
+    ) = (file.what(), how)
+    else {
+        return Ok(None);
+    };
+    if !access.writes() && !truncate {
+        return Ok(None);
+    }
+    let writes = place
+        .node()
+        .is_written(&mut Steps::new(cx, me), &me.process.linux.at_files.notes);
+    writes.map_err(|why| walk_end(cx, me, why))
 }
 /// What becomes of the last name.
 fn last(how: How) -> Last {
@@ -218,7 +270,7 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
     };
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let reads = Reads::InPlace(Locked::new(Next::beginning()));
+    let reads = Reads::InPlace(Mutex::new(Next::beginning()));
     let (now, kept) = remembered(flags);
     let open = OpenFile::opened(What::File(there.place, reads), access, now, kept);
     #[cfg(carrick_planted)]
@@ -236,7 +288,7 @@ fn empties<S: Sys>(
         && place.can().makes.files
         && !wrong!(AnEmptyFileStaysAsOld)
     {
-        change::is_emptied(cx, me, place)?
+        write_file::is_cut(cx, me, place, Position::START)?
     }
     Ok(())
 }
@@ -260,11 +312,13 @@ fn opened<S: Sys, C: Cpu>(
     let begin = Next::beginning();
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.place), Access::Neither),
-        How::File { access, .. } => {
+        How::File {
+            access, truncate, ..
+        } => {
             // With access 3 it wants both, and gets neither: open(2), "Notes".
             let want = Wanted {
                 read: access != Access::Write,
-                write: access != Access::Read,
+                write: access != Access::Read || truncate,
                 run: false,
             };
             may(Who::Root, &there.attr, want)?;
@@ -279,7 +333,7 @@ fn opened<S: Sys, C: Cpu>(
                             })),
                         )
                     } else {
-                        What::File(there.place, Reads::InPlace(Locked::new(begin)))
+                        What::File(there.place, Reads::InPlace(Mutex::new(begin)))
                     }
                 }
                 Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
@@ -562,6 +616,7 @@ fn itself<S: Sys>(
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }
