@@ -57,7 +57,7 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 12] = [
+const BY_CASE: [ByCase; 13] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -108,8 +108,14 @@ const BY_CASE: [ByCase; 12] = [
         tries: Tries::Some,
     },
     ByCase {
-        test: "carrick-ladder cases_that_run_already_a_m",
-        cases: run_already_a_m,
+        test: "carrick-ladder cases_that_run_already_a_e",
+        cases: run_already_a_e,
+        names: Names::ACase,
+        tries: Tries::All,
+    },
+    ByCase {
+        test: "carrick-ladder cases_that_run_already_f_m",
+        cases: run_already_f_m,
         names: Names::ACase,
         tries: Tries::All,
     },
@@ -165,11 +171,18 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
 pub fn run_already(arch: TargetArch) -> Vec<&'static Case> {
     run_in(arch, |image| !matches!(image, Image::Official(_)))
 }
-/// The first part of [`run_already`], by case name (`name < "n"`).
-pub fn run_already_a_m(arch: TargetArch) -> Vec<&'static Case> {
+/// The first part of [`run_already`], by case name (`name < "f"`).
+pub fn run_already_a_e(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
-        .filter(|case| case.name < "n")
+        .filter(|case| case.name < "f")
+        .collect()
+}
+/// The second part of [`run_already`], by case name (`"f" <= name < "n"`).
+pub fn run_already_f_m(arch: TargetArch) -> Vec<&'static Case> {
+    run_already(arch)
+        .into_iter()
+        .filter(|case| case.name >= "f" && case.name < "n")
         .collect()
 }
 /// The second part of [`run_already`], by case name (`"n" <= name < "s"`).
@@ -800,7 +813,8 @@ mod tests {
         for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
             let all: BTreeSet<&str> = run_already(arch).into_iter().map(|c| c.name).collect();
             let parts = [
-                ("a_m", run_already_a_m(arch)),
+                ("a_e", run_already_a_e(arch)),
+                ("f_m", run_already_f_m(arch)),
                 ("n_r", run_already_n_r(arch)),
                 ("s", run_already_s(arch)),
                 ("t_z", run_already_t_z(arch)),
