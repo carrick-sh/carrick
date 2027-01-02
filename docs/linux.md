@@ -260,9 +260,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getpeername`:** All of it.
 
-- **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
+- **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
 
-- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. Any other option is ENOPROTOOPT, as with `setsockopt`.
+- **`getsockopt`:** The same six, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. Any other option is ENOPROTOOPT, as with `setsockopt`.
 
 - **`sendto`:** For a stream, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Any other flag is forgotten, as on Linux *(record: `tcp_messages`)*, but for `MSG_OOB`: see "Different on purpose". An address has to be there, and nobody looks at what it says.
 
@@ -1080,6 +1080,8 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **No stream waits at an address of many machines.**
   Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
+
+- **A time limit of a socket** comes back from `getsockopt` as it was set. Linux counts it in its own ticks and rounds up, and how long those are depends on how it was built: with 250 in a second, 50 milliseconds come back as 52. A limit of 292 years or more is none here, and nobody has asked Linux from where on that is so there.
 
 - **A linger of less than no seconds** comes back from `getsockopt` as it was set. Linux gives another number then, which depends on how it was built.
 

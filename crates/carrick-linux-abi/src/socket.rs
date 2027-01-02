@@ -1,12 +1,13 @@
 //! What a program asks of a socket, and the records that go with it: an address, its length, the options, and the flags of a message.
 //!
 //! What Linux takes here is from `tcp_arguments`, where the man pages say nothing. Only IPv4 is here so far.
-use crate::{CloseOnExec, Errno, FromAnyArg, FromArg, call::only_here::OnlyHere};
+use crate::{CloseOnExec, Errno, FromAnyArg, FromArg, TimeVal, call::only_here::OnlyHere};
 use carrick_wire::{laid_out, low_half, record, wrong};
 use core::{
     mem::offset_of,
     net::Ipv4Addr,
     num::{NonZeroU16, NonZeroU32},
+    time::Duration,
 };
 
 /// `SOCK_CLOEXEC` and `SOCK_NONBLOCK`, which socket(2) has beside its type and accept4(2) has alone. They have the same numbers on both CPUs.
@@ -438,6 +439,9 @@ pub enum SocketOption {
     /// `SO_KEEPALIVE`. Nobody gets lost between two programs of one machine, so nobody asks.
     KeepAlive,
     Linger,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: a [`WaitLimit`].
+    ReceiveLimit,
+    SendLimit,
     /// These can only be asked for.
     Error,
     Kind,
@@ -454,6 +458,8 @@ impl FromArg for SocketOption {
             4 => SocketOption::Error,
             9 => SocketOption::KeepAlive,
             13 => SocketOption::Linger,
+            20 => SocketOption::ReceiveLimit,
+            21 => SocketOption::SendLimit,
             30 => SocketOption::Listens,
             38 => SocketOption::Protocol,
             39 => SocketOption::Family,
@@ -565,5 +571,34 @@ impl Linger {
     /// The close breaks the connection off: on, and no time for it.
     pub fn breaks_off(self) -> bool {
         self.is_on != 0 && (self.seconds == 0 || wrong!(AnyLingerBreaksOff))
+    }
+}
+/// How long a call of a socket may wait: `SO_RCVTIMEO` and `SO_SNDTIMEO` of socket(7). `None` is for ever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WaitLimit(Option<Duration>);
+impl WaitLimit {
+    /// Of a new socket.
+    pub const NONE: WaitLimit = WaitLimit(None);
+    /// `None` if the microseconds are less than none or a whole second: EDOM. No time at all is no limit, and neither is less than that, nor as many
+    /// seconds as a program can say *(record: `tcp_time_limits`)*. Nobody has asked Linux where such a long time begins. Here it's what doesn't fit into
+    /// 63 bits of nanoseconds, and no program waits for 292 years.
+    pub fn new(asked: TimeVal) -> Option<WaitLimit> {
+        const TOO_LONG: Duration = Duration::from_nanos(1 << 63);
+        let has_no_second = asked.micros < 1_000_000 || wrong!(ALimitHasAnyMicroseconds);
+        let micros = Some(asked.micros).filter(|_| has_no_second)?;
+        let Ok(secs) = i64::try_from(asked.secs) else {
+            return Some(WaitLimit::NONE);
+        };
+        let secs = Duration::from_secs(secs.unsigned_abs());
+        let all = secs.saturating_add(Duration::from_micros(micros));
+        let is_one = all < TOO_LONG && (!all.is_zero() || wrong!(NoTimeIsALimit));
+        Some(WaitLimit(Some(all).filter(|_| is_one)))
+    }
+    pub fn how_long(self) -> Option<Duration> {
+        self.0
+    }
+    /// 0 is none.
+    pub fn shown(self) -> TimeVal {
+        self.0.unwrap_or_default().into()
     }
 }

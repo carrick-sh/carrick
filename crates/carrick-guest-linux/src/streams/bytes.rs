@@ -5,7 +5,10 @@
 //!
 //! **No call holds `NameL` while it moves bytes or waits for the turn of somebody who does.** It takes its own reference to the connection, and lets go of
 //! the lock first. Otherwise a `getsockname` would wait for a writer, and that one for memory.
-use super::{Had, Is, Place, Socket};
+use super::{
+    Had, Is, LimitOf, Place, Socket,
+    time::{self, ItsTime},
+};
 use crate::{
     descriptors::OpenFile,
     linux::{Early, LinuxThread},
@@ -49,11 +52,11 @@ impl<S: Sys> Moves<'_, S> {
         }
     }
     /// How long it may wait. `None` is not at all.
-    fn until<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {
+    fn until<H: Level>(&self, at: &mut At<'_, H>, time: ItsTime) -> Option<Until> {
         if self.flags().never_waits() && !wrong!(AFlagOfOneCallIsForgotten) {
             return None;
         }
-        self.file.waits(at)
+        Some(time.of(self.file.waits(at)?))
     }
     fn takes(&self) -> Takes {
         let flags = self.flags();
@@ -107,7 +110,7 @@ impl<S: Sys> Socket<S> {
         &self,
         cx: &mut Cx<'_, S>,
         me: &LinuxThread<S>,
-        call: Moves<'_, S>,
+        (call, time): (Moves<'_, S>, ItsTime),
     ) -> Result<Option<Ref<Connected<S>>>, Early> {
         loop {
             let finds = self.in_turn(cx, me, |is, at| match is {
@@ -122,8 +125,8 @@ impl<S: Sys> Socket<S> {
             match finds {
                 Finds::End(end) => return Ok(Some(end)),
                 Finds::Nobody => return Ok(None),
-                Finds::Connects => signal::waits(cx, me, signal::Cut::Restarts, |cx| {
-                    let until = call.until(&mut cx.at).ok_or(Errno::EAGAIN)?;
+                Finds::Connects => time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
+                    let until = call.until(&mut cx.at, time).ok_or(Errno::EAGAIN)?;
                     // Whatever has come of it, the next turn looks what the socket is by then.
                     let its = self.face.now(&mut cx.at);
                     its.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
@@ -159,7 +162,8 @@ impl<S: Sys> Socket<S> {
         if len == 0 && call.by == By::ReadOrWrite {
             return Ok(ByteCount::capped(0));
         }
-        let Some(end) = self.its_end(cx, me, call)? else {
+        let time = self.its_time(cx, LimitOf::Reads);
+        let Some(end) = self.its_end(cx, me, (call, time))? else {
             if let Some(why) = self.hears_its_error(&mut cx.at) {
                 return Err(why.into());
             }
@@ -177,17 +181,20 @@ impl<S: Sys> Socket<S> {
             return Ok(ByteCount::capped(0));
         }
         let wants_all = flags.wants_all() && !flags.only_looks() && !wrong!(SomeOfItIsAll);
-        signal::waits(cx, me, signal::Cut::Restarts, |cx| {
-            let mut done = 0usize;
+        time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
+            let (mut done, mut time) = (0usize, time);
             loop {
                 let rest = behind(buffers.clone(), done);
                 let mut to = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
                 let how = (Begins::New, BeforeABreak::CanBeRead, call.takes());
                 let Moved { bytes, why } =
-                    end.reads(&mut cx.at, &cx.me, &mut to, how, |at| call.until(at));
+                    end.reads(&mut cx.at, &cx.me, &mut to, how, |at| call.until(at, time));
                 done = done.saturating_add(bytes);
                 let why = match why {
                     Why::Done if wants_all && done < len => {
+                        if wrong!(EachByteGivesTimeAgain) {
+                            time = self.its_time(cx, LimitOf::Reads)
+                        }
                         signal::breathe(cx, me)?;
                         continue;
                     }
@@ -228,7 +235,8 @@ impl<S: Sys> Socket<S> {
         if call.flags().is_urgent() {
             return Err(Errno::EOPNOTSUPP.into());
         }
-        let Some(end) = self.its_end(cx, me, call)? else {
+        let time = self.its_time(cx, LimitOf::Writes);
+        let Some(end) = self.its_end(cx, me, (call, time))? else {
             let why = self.hears_its_error(&mut cx.at);
             return Err(goes_nowhere(cx, me, call, why).into());
         };
@@ -239,19 +247,21 @@ impl<S: Sys> Socket<S> {
         if len == 0 {
             return Ok(ByteCount::capped(0));
         }
-        signal::waits(cx, me, signal::Cut::Restarts, |cx| {
+        time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
             let (mut done, mut begins) = (0usize, Begins::New);
             loop {
                 let rest = behind(buffers.clone(), done);
                 let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
                 let Moved { bytes, why } =
-                    end.writes(&mut cx.at, &cx.me, &mut from, begins, |at| call.until(at));
+                    end.writes(&mut cx.at, &cx.me, &mut from, begins, |at| {
+                        call.until(at, time)
+                    });
                 done = done.saturating_add(bytes);
                 let why = match why {
                     Why::Done => return Ok(ByteCount::capped(done)),
                     Why::Pause => {
                         signal::breathe(cx, me)?;
-                        begins = Begins::GoesOn(signal::until_a_signal());
+                        begins = Begins::GoesOn(time.until());
                         continue;
                     }
                     // Whoever asks for the rest hears why.

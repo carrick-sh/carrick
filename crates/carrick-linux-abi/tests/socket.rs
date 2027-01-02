@@ -2,7 +2,7 @@
 use carrick_linux_abi::{
     AcceptFlags, AddressLen, AnotherFamily, Backlog, CloseOnExec, EndIpv4, FromAnyArg, FromArg,
     Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, TimeVal, WaitLimit,
 };
 use carrick_wire::{Cursor, Record, Writer, bytes_of};
 use core::{net::Ipv4Addr, num::NonZeroU16};
@@ -330,6 +330,39 @@ fn a_linger_keeps_its_seconds() {
         now = now.and_then(linger(set.0, set.1));
         let off = if is.0 == 0 { "off" } else { "on" };
         assert_eq!(now, linger(is.0, is.1), "{off}, after {set:?}");
+    }
+}
+/// With the answers of `tcp_time_limits`.
+#[test]
+fn a_limit_is_what_linux_makes_of_it() {
+    const A_HUNDRED_YEARS: i64 = 100 * 365 * 86_400;
+    let time = |secs: i64, micros: i64| {
+        let mut bytes = [0; 16];
+        let mut to = Writer::new(&mut bytes);
+        for number in [secs, micros] {
+            to.put(&number.cast_unsigned()).expect("there is room")
+        }
+        read::<TimeVal>(&bytes)
+    };
+    for (what, asked, is) in [
+        ("two seconds and a half", (2, 500_000), Some((2, 500_000))),
+        ("a million microseconds", (0, 1_000_000), None),
+        ("-1 microsecond", (1, -1), None),
+        ("-1 second", (-1, 0), Some((0, 0))),
+        ("-1 second and a half", (-1, 500_000), Some((0, 0))),
+        ("as much as there is", (i64::MAX, 0), Some((0, 0))),
+        (
+            "a hundred years",
+            (A_HUNDRED_YEARS, 0),
+            Some((A_HUNDRED_YEARS, 0)),
+        ),
+        ("no time", (0, 0), Some((0, 0))),
+    ] {
+        let limit = WaitLimit::new(time(asked.0, asked.1));
+        let is = is.map(|(secs, micros)| time(secs, micros));
+        assert_eq!(limit.map(WaitLimit::shown), is, "{what}");
+        let is_none = is == Some(time(0, 0));
+        assert_eq!(limit == Some(WaitLimit::NONE), is_none, "{what}");
     }
 }
 #[test]

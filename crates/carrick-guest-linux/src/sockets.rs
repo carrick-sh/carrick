@@ -4,13 +4,13 @@
 //! named.
 use crate::{
     Arg, ReadOrWriteBuffer,
-    args::{AddressForNobody, NamedAddress, RoomThatIsSaid, ValueOfAnOption},
+    args::{AddressForNobody, NamedAddress, RoomLeft, RoomThatIsSaid, ValueOfAnOption},
     arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
     streams::{
-        IfItTakesLong, Socket,
+        IfItTakesLong, LimitOf, Socket,
         bytes::{By, Moves},
     },
     write::split,
@@ -19,7 +19,7 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AcceptFlags, Access, AddressOption, AnOption, AnotherFamily, Backlog, ByteCount, Errno, Fd,
     Feature, FromArg, MessageFlags, OptionLevel, OptionNumber, Peer, Protocol, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_wire::{Count, wrong};
@@ -319,6 +319,11 @@ pub(crate) fn setsockopt<S: Sys>(
         socket.sets_linger(&mut cx.at, linger);
         return Ok(());
     }
+    if let Some(of) = limit_of(option) {
+        let limit = WaitLimit::new(value.whole(cx)?).ok_or(Errno::EDOM)?;
+        socket.sets_limit(&mut cx.at, of, limit);
+        return Ok(());
+    }
     socket.sets(cx, me, option, number)
 }
 /// getsockopt(2). First whether there is such a level (EOPNOTSUPP), then how much room there is (EFAULT, EINVAL), and then whether there is such an option
@@ -349,6 +354,8 @@ pub(crate) fn getsockopt<S: Sys>(
             let linger = socket.linger(&mut cx.at);
             return to.puts_option(cx, linger);
         }
+        SocketOption::ReceiveLimit => return tells_limit(cx, socket, LimitOf::Reads, to),
+        SocketOption::SendLimit => return tells_limit(cx, socket, LimitOf::Writes, to),
         SocketOption::ReuseAddress => socket.shares(&mut cx.at).into(),
         SocketOption::KeepAlive => socket.keeps_alive(&mut cx.at).into(),
         SocketOption::Error => socket.error(&mut cx.at),
@@ -358,6 +365,29 @@ pub(crate) fn getsockopt<S: Sys>(
         SocketOption::Family => OptionNumber::IPV4,
     };
     to.puts_option(cx, is_on)
+}
+fn limit_of(option: SocketOption) -> Option<LimitOf> {
+    match option {
+        SocketOption::ReceiveLimit => Some(LimitOf::Reads),
+        SocketOption::SendLimit => Some(LimitOf::Writes),
+        SocketOption::ReuseAddress
+        | SocketOption::KeepAlive
+        | SocketOption::Linger
+        | SocketOption::Error
+        | SocketOption::Kind
+        | SocketOption::Listens
+        | SocketOption::Protocol
+        | SocketOption::Family => None,
+    }
+}
+fn tells_limit<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    socket: &Socket<S>,
+    of: LimitOf,
+    to: RoomLeft,
+) -> Result<(), Early> {
+    let limit = socket.limit(&mut cx.at, of);
+    to.puts_option(cx, limit.shown())
 }
 /// The program goes on as on a Linux that doesn't know the option. But if Linux may know it, that is a gap in carrick, and it's counted.
 fn ours<S: Sys, T: FromArg>(option: Arg, or: Errno) -> Result<T, Errno> {
