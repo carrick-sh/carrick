@@ -64,7 +64,9 @@ carrick_wire::mistakes! {
     /// Somebody asks what an open file is called by now, and only a folder ever knows that.
     OnlyAFolderKnowsItsName => ["carrick-ladder memory::an_open_file_knows_its_name" says "a file knows what it's called"];
     /// Two folders move into each other at once. Neither is below the top any more.
-    FoldersMoveWithoutATurn => ["carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself"];
+    FoldersMoveWithoutATurn => [
+        "carrick-files trees::many::two_folders_move_into_each_other" says "a folder is below itself",
+        "carrick-ladder f2_ends_as_on_linux" says "so many folders have moved: 2"];
     /// Whoever moves a folder is killed as they wait for the turn. They move it all the same, without the turn and without a climb.
     AKilledOneMovesItsFolder => ["carrick-files trees::many::whoever_waits_to_move_a_folder_is_killed" says "a folder is below itself"];
     /// A folder that gets another name in its own folder takes no turn. Another one is on its way into the folder that had the name before, and gets below
@@ -76,6 +78,8 @@ carrick_wire::mistakes! {
     ARemovedFolderTakesAName => [
         "carrick-files trees::many::a_file_moves_into_a_folder_that_goes" says "a folder is there, and has no name",
         "carrick-files trees::many::a_folder_moves_into_one_that_goes" says "a folder is there, and has no name"];
+    /// Somebody removes a folder that has a name in it, and hears that it went well. Nobody finds what is in there again.
+    AFolderGoesWithItsNames => ["carrick-ladder f5_ends_as_on_linux" says "So many went well: 2"];
     /// Whoever wants to open a file or make it hears that it isn't there.
     ItsThereAndTheOpenAreTwoHolds => ["carrick-files trees::many::open_it_or_make_it" says "it's neither opened nor made"];
     /// Whoever lists a folder and renames each name goes on for ever.

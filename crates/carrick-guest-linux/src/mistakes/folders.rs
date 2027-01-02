@@ -3,7 +3,9 @@ carrick_wire::mistakes! {
     /// `ls` of a large folder never ends, because each call gives the first names again.
     AListForgetsWhereItWas => ["carrick-guest-linux folders::tests::a_list_with_each_size_of_buffer" says "it goes on and on"];
     /// `ls` misses the first name that doesn't fit into its buffer any more, each time.
-    WhatHasNoRoomIsLost => ["carrick-guest-linux folders::tests::a_list_with_each_size_of_buffer" says "with room for 280"];
+    WhatHasNoRoomIsLost => [
+        "carrick-guest-linux folders::tests::a_list_with_each_size_of_buffer" says "with room for 280",
+        "carrick-ladder f1_ends_as_on_linux" says "a name that stays is there so often: 0"];
     /// A list looks where the folder is, copies the names, and moves the place, each in a turn of its own. Two processes that share a
     /// descriptor get the same names, and a seek in the middle of a copy is lost.
     TwoGetTheSameNames => ["carrick-guest-linux folders::tests::two_processes_list_one_folder" says "one CPU should be at",

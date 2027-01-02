@@ -1001,7 +1001,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 return Err(ChangeEnd::NotEmpty);
             }
             self.shows(all, at, folder, Ok((&entry.is, names)), whose, look)?;
-            if names == HasNames::Yes {
+            if names == HasNames::Yes && !wrong!(AFolderGoesWithItsNames) {
                 return Err(ChangeEnd::NotEmpty);
             }
             Ok(place)

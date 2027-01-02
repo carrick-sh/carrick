@@ -1,7 +1,9 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
     /// A page of a file in memory goes, and the tree and the machine never hear that there is room again.
-    APageKeepsItsRoom => ["carrick-ladder rows::a_full_tree_says_how_much_is_in" says "room again after"];
+    APageKeepsItsRoom => [
+        "carrick-ladder rows::a_full_tree_says_how_much_is_in" says "room again after",
+        "carrick-ladder f8_ends_as_on_linux" says "a tree has gone, and its files still take room"];
     /// Each tree of files may have seven eighths of the machine's memory, and not all of them together.
     EachTreeHasAllForItself => ["carrick-ladder rows::all_files_leave_some_memory" says "two trees without a limit take"];
     /// The names and records of trees in memory take memory, and no limit for all files knows of them.

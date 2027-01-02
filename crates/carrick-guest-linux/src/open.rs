@@ -313,7 +313,9 @@ fn makes<S: Sys>(
     }
     let (place, is_new) = match names::make_file(cx, me, free, rights)? {
         Made::New(place) => (place, true),
-        Made::There(_) if matches!(make, Make::New) => return Err(Errno::EEXIST.into()),
+        Made::There(_) if matches!(make, Make::New) && !wrong!(ANewFileMayBeThere) => {
+            return Err(Errno::EEXIST.into());
+        }
         Made::There(place) => (place, false),
     };
     let attr = place.attr(cx, me);
@@ -479,8 +481,8 @@ fn at_the_end<C: Cpu>(
                 Errno::ENOENT
             });
         }
-        (Some(Make::New), Some(_)) => return Err(Errno::EEXIST),
-        (Some(Make::IfMissing), Some(_)) | (None, _) => {}
+        (Some(Make::New), Some(_)) if !wrong!(ANewFileMayBeThere) => return Err(Errno::EEXIST),
+        (Some(Make::New | Make::IfMissing), Some(_)) | (None, _) => {}
     }
     let writes = access.writes() || truncate;
     let kind = what_is(there, or_a_folder(folder))?;

@@ -177,6 +177,7 @@ fn goes<S: Sys>(
     };
     let there = match replaces {
         MayReplace::No if !wrong!(NeverOverAnythingIsForgotten) => IfThere::Refuse,
+        MayReplace::Yes if wrong!(NothingIsEverReplaced) => IfThere::Refuse,
         MayReplace::Yes | MayReplace::No => IfThere::Replace,
     };
     let mut why = None;

@@ -9,5 +9,7 @@ carrick_wire::mistakes! {
     /// A file was open to write, and never runs again.
     AWriterCountsForEver => ["carrick-guest-linux at_file::tests::who_has_it_open_to_write" says "NOTE: a file goes, and somebody still uses it"];
     /// An `execve` has come to nothing, and the file counts as running. So nobody writes to it again.
-    AProgramRunsForEver => ["carrick-guest-linux at_file::tests::who_has_it_open_to_write" says "NOTE: a file goes, and somebody still uses it"];
+    AProgramRunsForEver => [
+        "carrick-guest-linux at_file::tests::who_has_it_open_to_write" says "NOTE: a file goes, and somebody still uses it",
+        "carrick-ladder f9_ends_as_on_linux" says "NOTE: a file goes, and somebody still uses it"];
 }
