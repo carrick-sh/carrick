@@ -1,0 +1,38 @@
+{
+  "program": "second_names",
+  "arch": "aarch64",
+  "program_sha256": "fb749905add9d25ffb9946883d16c337c6ebbae0e51eb0ec143e3d9d6567619b",
+  "args": [
+    "image"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 901,
+  "stdout_sha256": "a55e7b8625c5b23aebdee420a2d0b1c08636867148c43465ad4f8b836dac3e93",
+  "stdout": "a file of the image gets two more names, and somebody has it open:\n  it has so many names 1\n  one more 0\n  and one by that 0\n    the file that it was 1\n      so many names 3\n    the file that it was 1\n      so many names 3\n    the file that it was 1\n      so many names 3\n  whoever has it open finds so many 3\n  written by one name, it begins with 78\n    and for whoever had it open 78\nits names go, the one from the image first:\n  the first 0\n    the file that it was 1\n      so many names 2\n    the file that it was 1\n      so many names 2\n  nobody finds that one -2\n  it gets it back 0\n    the file that it was 1\n      so many names 3\n  one goes 0\n    so many are left 2\n  one goes 0\n    so many are left 1\n  the last 0\n    so many are left 0\n    it begins with 78\n    it gets no name any more -2\nonly its second name goes:\n  one more 0\n  it goes 0\n    the file that it was 1\n      so many names 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "fa135f1422ac2f84615811d471c4b042593ef4e4f9498046b5c160f169cb18c9",
+    "noticed": [
+      35,
+      37,
+      56,
+      57,
+      64,
+      67,
+      68,
+      79,
+      80
+    ],
+    "unnoticed": []
+  }
+}
