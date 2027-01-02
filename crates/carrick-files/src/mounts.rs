@@ -3,9 +3,7 @@
 //! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
-use crate::{
-    Asker, Called, ChangeEnd, FileEnd, FileId, Keeps, Lasts, Look, Made, Name, New, Node, Seen,
-};
+use crate::{Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, Node};
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
@@ -95,18 +93,6 @@ impl<S: Sys> Place<S> {
         let made = self.node.make(at, by, new, until, look)?;
         let mount = self.mount;
         Ok(made.map(|node| Place { mount, node }))
-    }
-    /// The same place, [kept](crate::Tree::ask): the file can't end as long as somebody has it.
-    pub fn keeps<H: MayWaitForever>(
-        &self,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-        until: Until,
-    ) -> Result<Place<S>, ChangeEnd> {
-        let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
-        let node = (self.node).ask(at, by, None, Keeps::File, until, sees_nothing)?;
-        let mount = self.mount;
-        Ok(Place { mount, node })
     }
     /// Whether two places refer to the same node in the same mount.
     pub fn same(&self, other: &Place<S>) -> bool {

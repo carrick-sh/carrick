@@ -13,7 +13,7 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     names,
-    node::{NodeEnd, NodeStays, Place},
+    node::{NodeEnd, Place},
     paths::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
@@ -23,7 +23,7 @@ use crate::{
     write_file,
 };
 use carrick_arch::Arch;
-use carrick_files::{ChangeEnd, Data, FileEnd, Kind, Made, NewTimes, Writable};
+use carrick_files::{Data, FileEnd, Kind, Made, NewTimes, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
@@ -167,15 +167,7 @@ fn opens<S: Sys, C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
 ) -> Result<Ref<OpenFile<S>>, Early> {
-    let changes = found.makes_files && made == Came::WasThere;
-    // What the walk found has left the stack by then. A pipe's other end may be long in coming.
-    let mut file = match its_file((found, made), how, flags)? {
-        AtTheEnd::Open(file) => file,
-        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags))?,
-    };
-    if changes {
-        keeps(cx, me, &mut file)?
-    }
+    let mut file = its_file(cx, me, (found, made), how, flags)?;
     let mut writes = is_written(cx, me, &file, how)?;
     if file.access().writes() {
         file.writes_to(writes.take())
@@ -209,8 +201,23 @@ enum Came {
     New,
     WasThere,
 }
+/// What the walk found has left the stack by the time that somebody waits for a pipe's other end, which may be long in coming. And what open(2) finds has left it
+/// before the file's bytes are cut (#6012).
 #[inline(never)]
 fn its_file<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (found, came): (Found<S>, Came),
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
+    match at_its_end((found, came), how, flags)? {
+        AtTheEnd::Open(file) => Ok(file),
+        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags)),
+    }
+}
+#[inline(never)]
+fn at_its_end<S: Sys, C: Cpu>(
     (found, came): (Found<S>, Came),
     how: How,
     flags: OpenFlags<C>,
@@ -219,25 +226,6 @@ fn its_file<S: Sys, C: Cpu>(
         Came::New => Ok(AtTheEnd::Open(new_file(found.there()?, how, flags))),
         Came::WasThere => opened(found, how, flags),
     }
-}
-/// From here on the file can't end before its descriptor does. That comes after all checks, and only once for each open: whoever has to ask the tree something else
-/// about a file that it opens asks it here.
-#[inline(never)]
-fn keeps<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    file: &mut OpenFile<S>,
-) -> Result<(), Early> {
-    if let Some(place) = file.place_mut() {
-        *place = place.is_kept(cx, me).map_err(|why| {
-            if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
-                // Its last name has gone since the walk.
-                return Errno::ENOENT.into();
-            }
-            why.into_early(None)
-        })?
-    }
-    Ok(())
 }
 #[inline(never)]
 fn new_end<S: Sys, C: Cpu>(
@@ -363,11 +351,13 @@ fn may_write<S: Sys>(
     if truncate && !wrong!(AnEmptyFileStaysAsOld) {
         return write_file::is_cut(cx, me, place, Position::START);
     }
-    if !access.writes() {
+    if !access.writes() || wrong!(AnOpenAsksForNoBytes) {
         return Ok(());
     }
     let changed = || NewTimes {
         changed: Some(kernel.now().wall),
+        #[cfg(carrick_planted)]
+        written: wrong!(AnOpenSetsTheTimeOfWriting).then(|| kernel.now().wall),
         ..NewTimes::default()
     };
     let done = place.for_writing(cx, me, &changed);
