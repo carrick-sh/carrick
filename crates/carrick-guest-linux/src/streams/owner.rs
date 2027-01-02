@@ -21,6 +21,9 @@ impl<S: Sys> Hears for Member<S> {
         Member::hears_of_a_file(this, at)
     }
 }
+/// Whether an owner wants to hear now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerHears(pub(crate) bool);
 pub(super) type TellsItsOwner<S> = Tells<Member<S>, S>;
 impl<S: Sys> Socket<S> {
     /// ENOSYS for a stream of IPv4, and counted.
@@ -53,8 +56,12 @@ impl<S: Sys> Socket<S> {
         Ok(owner.filter(|owner| owner.lives(at)).map(|it| it.pid()))
     }
     /// `FIOASYNC`, and `O_ASYNC` with `F_SETFL`.
-    pub(crate) fn signals_its_owner(&self, at: &mut At<'_, Top>, is_on: bool) -> Result<(), Early> {
-        Tells::changes(self.tells()?, at, |its| its.is_on = is_on);
+    pub(crate) fn signals_its_owner(
+        &self,
+        at: &mut At<'_, Top>,
+        to: OwnerHears,
+    ) -> Result<(), Early> {
+        Tells::changes(self.tells()?, at, |its| its.is_on = to.0);
         Ok(())
     }
     /// For `F_GETFL`.

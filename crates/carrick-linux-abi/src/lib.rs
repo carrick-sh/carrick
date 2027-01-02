@@ -131,9 +131,9 @@ pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{
     AcceptFlags, AddressLen, AddressOption, AnOption, AnotherFamily, Backlog, BesideHeader,
-    EndIpv4, IsBeside, Linger, MessageFlags, MessageHeader, MessageSays, OptionLen, OptionLevel,
-    OptionNumber, Peer, Protocol, RoomFor, Shutdown, SockaddrIn, SockaddrUnnamed, SocketFamily,
-    SocketKind, SocketOption, StreamOption, WaitLimit, WireIpv4, WirePort,
+    CameBeside, EndIpv4, IsBeside, Linger, MessageFlags, MessageHeader, MessageSays, OptionLen,
+    OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown, SockaddrIn, SockaddrUnnamed,
+    SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit, WireIpv4, WirePort,
 };
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

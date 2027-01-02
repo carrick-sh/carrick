@@ -44,6 +44,7 @@ mod owner;
 pub(crate) mod rights;
 mod tells;
 mod time;
+pub(crate) use owner::OwnerHears;
 use owner::TellsItsOwner;
 use rights::{Files, Incoming, OnTheirWay, Rights};
 pub(crate) use time::LimitOf;
@@ -406,9 +407,18 @@ impl<S: Sys> Socket<S> {
         let from = me.process.linux.streams;
         let belongs = me.process.streams.belongs(cx, from)?;
         let face = from.faces.new_one(&mut cx.at)?;
-        let options = Options::AT_FIRST;
+        Self::free(&mut cx.at, belongs, face, Options::AT_FIRST)
+    }
+    /// One of IPv4 that may still become anything.
+    #[inline(never)]
+    fn free(
+        at: &mut At<'_, Top>,
+        belongs: Belongs<S>,
+        face: Face<S>,
+        options: Options,
+    ) -> Result<Ref<Self>, TakeError> {
         let is = Is::Free(Place::Nowhere);
-        Self::with(&mut cx.at, belongs, face, options, (is, None))
+        Self::with(at, belongs, face, options, (is, None))
     }
     /// socketpair(2): both ends of a stream, and nobody else ever gets in.
     pub(crate) fn pair(
@@ -429,7 +439,8 @@ impl<S: Sys> Socket<S> {
         let (to_one, to_other) = (comes()?, comes()?);
         let mut socket = |end: Ref<Connected<S>>, [comes, goes]: [rights::Its<S>; 2]| {
             let (belongs, face) = (belongs.clone(), end.face().clone());
-            let len = size_of::<Portions<Incoming<S>, S>>() + size_of::<TellsItsOwner<S>>();
+            let len =
+                size_of::<Portions<Incoming<S>, S>>().saturating_add(size_of::<TellsItsOwner<S>>());
             let _share = Purse::also(&belongs.itself, len);
             let tells = Ref::new(&mut cx.at, &from.tells, TellsItsOwner::new(face.clone()))?;
             let rights = Rights {
@@ -705,8 +716,7 @@ impl<S: Sys> Socket<S> {
             let accepted = Accepted { end, who };
             return self.a_server_with_its_port(cx, accepted, room, options);
         }
-        let nothing = Is::Free(Place::Nowhere);
-        let socket = Self::with(&mut cx.at, belongs, face, options, (nothing, None))?;
+        let socket = Self::free(&mut cx.at, belongs, face, options)?;
         socket.in_turn(cx, me, |is, at| {
             let claim = Network::accepted(&self.belongs.network, at, place, lets, room);
             *is = Is::Connected {

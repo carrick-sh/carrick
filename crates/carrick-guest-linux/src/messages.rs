@@ -3,7 +3,10 @@
 //! For a stream of IPv4 both are ENOSYS, and counted. That comes with `epoll`, as `docs/design/NETWORK.md` says.
 use crate::{
     args::IsNamed,
-    args::{PlaceOfAMessage, first_of, list_of_pieces, puts_first, records_of},
+    args::{
+        AMessage, Pieces, PlaceOfAMessage, WhatAReceiverHears, first_of, list_of_pieces,
+        puts_first, records_of,
+    },
     arguments,
     descriptors::{Descriptor, OpenFile},
     files,
@@ -11,16 +14,16 @@ use crate::{
     pieces_of,
     sockets::{open_at, socket_of},
     streams::{
-        Family,
+        Family, Socket,
         bytes::{By, Moves},
-        rights::Ready,
+        rights::{Files, Ready},
     },
     write::split,
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    BesideHeader, ByteCount, CloseOnExec, Errno, Fd, FdWord, IsBeside, MessageFlags, MessageSays,
-    Word,
+    BesideHeader, ByteCount, CameBeside, CloseOnExec, Errno, Fd, FdWord, IsBeside, MessageFlags,
+    MessageSays, Word,
 };
 use carrick_mem::{Array, Ref, Sys, UserRange};
 use carrick_wire::{Count, must, wrong};
@@ -42,21 +45,57 @@ pub(crate) fn sendmsg<S: Sys>(
     if socket.family() != Family::Unix {
         return Err(Early::Unwritten);
     }
-    let (message, _) = args.message.read().get(cx)?;
+    let ToSend { all, len, ready } = to_send(cx, me, socket, args.message.read())?;
+    let by = By::Message(args.flags.read());
+    socket.sends(cx, me, Moves { file, by }, (len, pieces_of(&all)?), ready)
+}
+/// What a program has written down to be sent.
+///
+/// Bare: `len` counts bytes.
+struct ToSend<S: Sys> {
+    all: Pieces<S>,
+    len: usize,
+    ready: Option<Ready<S>>,
+}
+/// A function of its own, so that none of its steps is on the stack while the message waits for room.
+#[inline(never)]
+fn to_send<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    socket: &Socket<S>,
+    at: PlaceOfAMessage,
+) -> Result<ToSend<S>, Early> {
+    let (message, _) = at.get(cx)?;
+    let (all, len) = its_pieces(cx, &message)?;
+    let ready = to_send_beside(cx, me, socket, &message)?;
+    Ok(ToSend { all, len, ready })
+}
+/// Where the bytes of a message are, and how many there is room for.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn its_pieces<S: Sys>(cx: &mut Cx<'_, S>, message: &AMessage) -> Result<(Pieces<S>, usize), Early> {
     let all = list_of_pieces(cx, message.pieces()?)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
+    Ok((all, len))
+}
+/// What goes beside the bytes, if there is something.
+#[inline(never)]
+fn to_send_beside<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    socket: &Socket<S>,
+    message: &AMessage,
+) -> Result<Option<Ready<S>>, Early> {
     let files = files_beside(cx, me, message.beside()?)?;
     if message.name().has_to_be_there(cx)? == IsNamed::Yes {
         return Err(Errno::EISCONN.into());
     }
-    let ready: Option<Ready<S>> = if files.is_empty() {
-        None
-    } else {
-        let open = me.about().open_files(&mut cx.at).soft;
-        Some(socket.files_to_send(&mut cx.at, files, open)?)
-    };
-    let by = By::Message(args.flags.read());
-    socket.sends(cx, me, Moves { file, by }, (len, pieces_of(&all)?), ready)
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let open = me.about().open_files(&mut cx.at).soft;
+    Ok(Some(socket.files_to_send(&mut cx.at, files, open)?))
 }
 /// All that stands beside a message. One that isn't open is EBADF, and then nothing goes.
 fn files_beside<S: Sys>(
@@ -104,21 +143,49 @@ pub(crate) fn recvmsg<S: Sys>(
     if socket.family() != Family::Unix {
         return Err(Early::Unwritten);
     }
-    let (message, hears) = args.message.read().get(cx)?;
-    let all = list_of_pieces(cx, message.pieces()?)?;
-    let len = pieces_of(&all)?.map(UserRange::len).sum();
-    let room = message.beside()?;
+    let fills = to_fill(cx, args.message.read())?;
     let flags: MessageFlags = args.flags.read();
     let (by, mut found) = (By::Message(flags), None);
-    let to = (len, pieces_of(&all)?);
+    let to = (fills.len, pieces_of(&fills.all)?);
     let got = socket.receives(cx, me, Moves { file, by }, to, &mut found)?;
-    let (beside, is_cut) = match found {
-        Some(files) => puts_files(cx, me, files.all(), (room, flags.closes()))?,
-        None => (0, false),
-    };
-    let says = MessageSays::of(flags.closes(), is_cut);
-    hears.puts(cx, Word::from(beside as u64), says)?;
+    says_what_came(cx, me, found, (fills.room, flags.closes()), fills.hears)?;
     Ok(got)
+}
+/// The room that a program has for a message.
+///
+/// Bare: `len` counts bytes.
+struct ToFill<S: Sys> {
+    all: Pieces<S>,
+    len: usize,
+    /// For what stands beside the bytes.
+    room: UserRange,
+    hears: WhatAReceiverHears,
+}
+#[inline(never)]
+fn to_fill<S: Sys>(cx: &mut Cx<'_, S>, at: PlaceOfAMessage) -> Result<ToFill<S>, Early> {
+    let (message, hears) = at.get(cx)?;
+    let (all, len) = its_pieces(cx, &message)?;
+    let room = message.beside()?;
+    Ok(ToFill {
+        all,
+        len,
+        room,
+        hears,
+    })
+}
+#[inline(never)]
+fn says_what_came<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    found: Option<Ref<Files<S>>>,
+    (room, closes): (UserRange, CloseOnExec),
+    hears: WhatAReceiverHears,
+) -> Result<(), Early> {
+    let (beside, came) = match found {
+        Some(files) => puts_files(cx, me, files.all(), (room, closes))?,
+        None => (0, CameBeside::All),
+    };
+    hears.puts(cx, Word::from(beside as u64), MessageSays::of(closes, came))
 }
 /// As many as there is room for, in the program's message and in its table. The others go, and the program hears that. So does whoever has written
 /// nonsense for a place: the bytes are read by now.
@@ -129,7 +196,7 @@ fn puts_files<S: Sys>(
     me: &LinuxThread<S>,
     files: &[Ref<OpenFile<S>>],
     (room, closes): (UserRange, CloseOnExec),
-) -> Result<(usize, bool), Early> {
+) -> Result<(usize, CameBeside), Early> {
     const HEADER: usize = size_of::<BesideHeader>();
     let all = room;
     let (_, mut rest) = split(room, HEADER);
@@ -158,10 +225,15 @@ fn puts_files<S: Sys>(
         (done, rest) = (done.saturating_add(1), behind)
     }
     if done == 0 {
-        return Ok((0, true));
+        return Ok((0, CameBeside::NotAll));
     }
     puts_first(cx, all, BesideHeader::of_files(done))?;
     let bytes = done.saturating_mul(size_of::<FdWord>());
     let len = HEADER.saturating_add(BesideHeader::with_its_gap(bytes));
-    Ok((len.min(all.len()), done < files.len()))
+    let came = if done < files.len() {
+        CameBeside::NotAll
+    } else {
+        CameBeside::All
+    };
+    Ok((len.min(all.len()), came))
 }

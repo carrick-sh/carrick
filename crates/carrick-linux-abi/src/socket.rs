@@ -454,17 +454,24 @@ record! {
     /// `msg_flags`: what a receiver hears about its message.
     pub struct MessageSays(u32);
 }
+/// Whether what stood beside the bytes of a message has all come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameBeside {
+    All,
+    /// There was no room for some of it.
+    NotAll,
+}
 const _: () = laid_out(size_of::<MessageHeader>() == 56 && size_of::<BesideHeader>() == 16);
 impl MessageSays {
     const CTRUNC: u32 = 8;
-    /// `closes` is what the program has asked for, and it hears that again *(record: `unix_rights`)*. Then whether something beside the bytes had no room.
-    pub fn of(closes: CloseOnExec, is_cut: bool) -> MessageSays {
+    /// `closes` is what the program has asked for, and it hears that again *(record: `unix_rights`)*.
+    pub fn of(closes: CloseOnExec, came: CameBeside) -> MessageSays {
         let closes = if closes.0 {
             MessageFlags::CMSG_CLOEXEC
         } else {
             0
         };
-        let cut = if is_cut && !wrong!(NobodyHearsOfLostFiles) {
+        let cut = if came == CameBeside::NotAll && !wrong!(NobodyHearsOfLostFiles) {
             Self::CTRUNC
         } else {
             0
@@ -509,7 +516,7 @@ impl BesideHeader {
     /// Bare: a count of bytes, from [`bytes`](Self::bytes).
     pub fn what(self, bytes: usize) -> IsBeside {
         if (self.level, self.kind) == (Self::SOCKET, Self::RIGHTS) {
-            IsBeside::Files(bytes / size_of::<FdWord>())
+            IsBeside::Files(bytes.checked_div(size_of::<FdWord>()).unwrap_or_default())
         } else {
             IsBeside::Another
         }

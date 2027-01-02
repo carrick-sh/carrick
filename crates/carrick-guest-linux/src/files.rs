@@ -12,7 +12,7 @@ use crate::{
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
     signalfd,
-    streams::{self, Socket},
+    streams::{self, OwnerHears, Socket},
     timers,
     write::{self, split},
 };
@@ -669,7 +669,7 @@ fn set_flags<S: Sys, C: Cpu>(
         let signals = to.has(OpenFlag::ASYNC);
         // Nothing of TCP has signals, so there it's as it is.
         if signals != socket.has_signals(&mut cx.at) {
-            socket.signals_its_owner(&mut cx.at, signals)?
+            socket.signals_its_owner(&mut cx.at, OwnerHears(signals))?
         }
     }
     file.change_flags(&mut cx.at, |flags| {
@@ -761,7 +761,7 @@ pub(crate) fn ioctl<S: Sys>(
         IoctlOne::Signals(file) => {
             let socket = socket_in(&file)?;
             let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
-            socket.signals_its_owner(&mut cx.at, on)?
+            socket.signals_its_owner(&mut cx.at, OwnerHears(on))?
         }
         IoctlOne::Ready(file) => {
             let ready = match file.what() {
