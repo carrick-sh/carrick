@@ -245,7 +245,7 @@ where
     if wrong!(ASharedNumberIsNeverCleared) && !matches!(makes, Makes::Thread) {
         told.as_it_ends = None
     }
-    let (memory, stands, maker, at_its_end) = match makes {
+    let (memory, stands, files, maker, at_its_end) = match makes {
         Makes::Thread => {
             regs.moves_to(stack);
             return new_thread(cx, me, regs, pointer, told);
@@ -253,6 +253,7 @@ where
         Makes::Process {
             shares_memory,
             shares_its_folder,
+            shares_its_files,
             waits,
             at_its_end,
         } => {
@@ -272,7 +273,13 @@ where
             } else {
                 Maker::GoesOn
             };
-            (memory, stands, maker, at_its_end)
+            let shares = shares_its_files && !wrong!(ItsOwnCopyForWhoeverShares);
+            let files = if shares || wrong!(AForkSharesTheTable) {
+                ItsFiles::WithItsMaker
+            } else {
+                ItsFiles::Copied
+            };
+            (memory, stands, files, maker, at_its_end)
         }
     };
     regs.moves_to(stack);
@@ -284,6 +291,7 @@ where
     let as_a = AsAChild {
         memory,
         stands,
+        files,
         maker,
         at_its_end,
         loses_its_handlers,
@@ -384,8 +392,8 @@ fn is_there<S: Sys>(
     new: Newcomer<S>,
 ) -> Result<Tid, Early> {
     let (member, maker) = (&me.process.family.member, me.family.called.nth());
-    let done =
-        (me.files.table).has_one_more(&mut cx.at, |at| member.has_a_thread(at, maker, ready, new));
+    let table = me.files.table(&mut cx.at);
+    let done = table.has_one_more(&mut cx.at, |at| member.has_a_thread(at, maker, ready, new));
     Ok(done?)
 }
 /// The new thread is there, and so is a descriptor of it, or neither is.
@@ -396,7 +404,8 @@ fn a_thread_with_a_descriptor<S: Sys>(
     (ready, new): (SiblingReady<'_, S>, Newcomer<S>),
     place: Place<FdWord>,
 ) -> Result<Tid, Early> {
-    let (member, open) = (&me.process.family.member, &me.files.table.open);
+    let table = me.files.table(&mut cx.at);
+    let (member, open) = (&me.process.family.member, &table.open);
     let numbers = files::from(cx, me, Fd::STDIN);
     let (mut waits, mut tid) = (Some((ready, new)), None);
     let made = open.open_new(
@@ -501,6 +510,8 @@ pub(crate) struct AsAChild {
     memory: Memory,
     /// `CLONE_FS`
     pub(crate) stands: Stands,
+    /// `CLONE_FILES`
+    pub(crate) files: ItsFiles,
     /// `CLONE_VFORK`: the parent sleeps until the child has become another program, or has ended. Only what kills the parent ends that
     /// sleep. A signal that it would take itself waits until then.
     maker: Maker,
@@ -513,6 +524,7 @@ impl AsAChild {
     const OF_FORK: Self = AsAChild {
         memory: Memory::Copied,
         stands: Stands::ByItself,
+        files: ItsFiles::Copied,
         maker: Maker::GoesOn,
         at_its_end: Some(Signal::SIGCHLD),
         loses_its_handlers: false,
@@ -528,6 +540,13 @@ impl AsAChild {
     pub(crate) fn runs_beside_in_one_memory(&self) -> bool {
         self.memory == Memory::Shared && self.maker == Maker::GoesOn
     }
+}
+/// The table of files that a new process uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ItsFiles {
+    Copied,
+    /// Each sees what the other one opens and closes.
+    WithItsMaker,
 }
 /// The child's thread and its memory, which nobody can find yet.
 fn gets_ready<'a, S: Sys>(
@@ -618,8 +637,8 @@ where
     let to_its_parent = a_number_of_nobody(cx, &child, to_its_parent);
     let its_member = child.member().clone();
     let child = match descriptor {
-        None => commit(cx, me, ready, child)?,
-        Some(place) => a_child_with_a_descriptor(cx, me, (ready, child), place)?,
+        None => commit(cx, me, ready, child, as_a.files)?,
+        Some(place) => a_child_with_a_descriptor(cx, me, (ready, child), as_a.files, place)?,
     };
     // Only now, because before the commit there may be no child after all, and whoever shares this memory would find a number of
     // nobody. The child waits for it, so one in the same memory finds it at its first look. So it is on Linux. clone(2) only promises
@@ -680,9 +699,16 @@ fn commit<S: Sys>(
     me: &LinuxThread<S>,
     ready: ForkReady<'_, S>,
     child: Unborn<S>,
+    files: ItsFiles,
 ) -> Result<Pid, Early> {
-    let member = &me.process.family.member;
-    let done = member.commit(&mut cx.at, ready, child, me.family.called.nth());
+    let (member, maker) = (&me.process.family.member, me.family.called.nth());
+    let done = match files {
+        ItsFiles::Copied => member.commit(&mut cx.at, ready, child, maker),
+        ItsFiles::WithItsMaker => {
+            let table = me.files.table(&mut cx.at);
+            table.has_one_more(&mut cx.at, |at| member.commit(at, ready, child, maker))
+        }
+    };
     done.map_err(|why| match why {
         NotNow::Killed(why) => why.into(),
         NotNow::Signal => signal::comes_first(cx, me),
@@ -695,9 +721,11 @@ fn a_child_with_a_descriptor<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     parts: (ForkReady<'_, S>, Unborn<S>),
+    files: ItsFiles,
     place: Place<FdWord>,
 ) -> Result<Pid, Early> {
-    let (member, open) = (&me.process.family.member, &me.files.table.open);
+    let table = me.files.table(&mut cx.at);
+    let (member, open) = (&me.process.family.member, &table.open);
     let numbers = files::from(cx, me, Fd::STDIN);
     let (mut waits, mut pid) = (Some(parts), None);
     let made = open.open_new(
@@ -709,7 +737,7 @@ fn a_child_with_a_descriptor<S: Sys>(
             let its = member.opens_a_child(&mut cx.at, child.member())?;
             let descriptor = pidfd::of_a_new_one(cx, me, its, (place, fd))?;
             let (ready, child) = must(waits.take(), "nobody has taken it yet");
-            pid = Some(commit(cx, me, ready, child)?);
+            pid = Some(commit(cx, me, ready, child, files)?);
             Ok::<_, Early>([descriptor])
         },
     );
@@ -919,7 +947,7 @@ fn end_of_one<S: Sys>(
         WaitsFor::Children(whom) => (whom.into(), true),
         WaitsFor::Pidfd(_) if has_no_pidfds(me) => return Err(Errno::EINVAL.into()),
         WaitsFor::Pidfd(fd) => {
-            let file = me.files.table.open.get(&mut cx.at, fd)?;
+            let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
             let What::Somebody(one) = file.what() else {
                 return Err(Errno::EBADF.into());
             };

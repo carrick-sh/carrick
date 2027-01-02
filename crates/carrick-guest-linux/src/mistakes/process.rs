@@ -1,5 +1,9 @@
 //! What can go wrong in `process.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A child is to have its parent's table of files, and gets a copy. Neither sees what the other one opens.
+    ItsOwnCopyForWhoeverShares => ["carrick-ladder cases_that_run_already_n_r" says "one_table: not as on Linux"];
+    /// A child of `fork` has its parent's table of files, and no copy. What it closes is closed for its parent too.
+    AForkSharesTheTable => ["carrick-ladder cases_that_run_already_n_r" says "one_table: not as on Linux"];
     /// With more than one CPU, whoever makes a thread is queued twice for nothing. A thread's life takes at least one turn there and at
     /// most two, so these are the fewest that always show.
     AThreadTakesTwoMore => ["carrick-ladder a_threads_life_costs_exactly_this" says "in the machine's whole life, and"];

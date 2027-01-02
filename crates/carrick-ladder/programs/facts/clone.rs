@@ -93,7 +93,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::Later {
                 slice: Slice(4),
                 until: Until::AProgramNeedsIt,
-                why: "it asks for `CLONE_FILES` and `CLONE_SIGHAND` for a process (#5694), and no C library starts a program with those",
+                why: "it asks for `CLONE_SIGHAND` for a process (#5694), and no C library starts a program with that",
             },
             after: After::ends(
                 &[exits(0), exits(1)],

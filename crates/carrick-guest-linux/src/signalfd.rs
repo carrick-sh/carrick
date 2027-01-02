@@ -68,7 +68,7 @@ fn watches<S: Sys>(
     match of {
         SignalFdOf::New => new(cx, me, set, flags),
         SignalFdOf::Open(fd) => {
-            let file = me.files.table.open.get(&mut cx.at, fd)?;
+            let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
             let watches = match file.what() {
                 What::Signals(watches) => watches,
                 // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH` *(record: `signalfd_of`)*.
@@ -113,7 +113,8 @@ fn new<S: Sys>(
         }
     });
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     Ok(open.open(&mut cx.at, file, numbers, flags.closes())?)
 }
 /// Where this process's threads sleep that watch for a signal. The first one makes it.

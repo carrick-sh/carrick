@@ -178,7 +178,7 @@ fn to_write<S: Sys>(
     me: &LinuxThread<S>,
     fd: Fd,
 ) -> Result<Ref<OpenFile<S>>, Errno> {
-    let file = me.files.table.open.get(&mut cx.at, fd)?;
+    let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
     if file.access().writes() || wrong!(AnyFileIsWritten) {
         Ok(file)
     } else {

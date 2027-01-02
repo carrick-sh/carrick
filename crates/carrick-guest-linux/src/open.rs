@@ -112,7 +112,8 @@ where
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     if wrong!(ANumberComesFirst) {
         let none = open.open_new(
             cx,
@@ -634,7 +635,11 @@ pub(crate) fn fchdir<S: Sys>(
     me: &LinuxThread<S>,
     args: FchdirArgs,
 ) -> Result<(), Early> {
-    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     if matches!(file.what(), What::Place(_)) && wrong!(APlaceIsNoFolderToGoTo) {
         return Err(Errno::EBADF.into());
     }
@@ -759,7 +764,7 @@ fn itself<S: Sys>(
         RelativeTo::Nothing => return Err(Errno::EBADF),
         RelativeTo::Descriptor(fd) => fd,
     };
-    let file = me.files.table.open.get(&mut cx.at, fd)?;
+    let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
     match file.what() {
         What::Place(place) => Ok(place.clone()),
         What::Device(..)

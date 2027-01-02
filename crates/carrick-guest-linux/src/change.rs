@@ -47,7 +47,7 @@ fn itself<S: Sys>(
         RelativeTo::WorkingFolder => Ok(me.process.paths.now(&mut cx.at).folder),
         RelativeTo::Nothing => Err(Errno::EBADF.into()),
         RelativeTo::Descriptor(fd) => {
-            let file = me.files.table.open.get(&mut cx.at, fd)?;
+            let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
             if let What::Device(_, Some(place)) = file.what() {
                 return Ok(place.clone());
             }
@@ -57,7 +57,7 @@ fn itself<S: Sys>(
 }
 /// What has been opened by this descriptor. Only a place in the tree is EBADF. Nobody has written yet what a pipe says to this.
 fn opened<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Place<S>, Early> {
-    let file = me.files.table.open.get(&mut cx.at, fd)?;
+    let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
     if matches!(file.what(), What::Place(_)) && !wrong!(APlaceIsAnOpenFile) {
         return Err(Errno::EBADF.into());
     }

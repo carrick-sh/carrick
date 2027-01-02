@@ -12,8 +12,8 @@ use carrick_kernel::drain_here;
 use carrick_linux_abi::{Access, CloseOnExec, Errno, Fd, Limit};
 use carrick_mem::{Pool, Ref};
 use carrick_sync::{At, Current, Top, Until, Word};
-pub(super) use descriptors::Closing;
-use descriptors::{Copying, Files, Numbers, OpenFile, What};
+pub(super) use descriptors::{Closing, Files};
+use descriptors::{Copying, Numbers, OpenFile, What};
 use std::{boxed::Box, cell::Cell};
 
 #[path = "../../src/descriptors.rs"]
@@ -196,6 +196,22 @@ pub(super) fn with_two_files<const SHIPS: bool>(at: &mut At<'_, Top>) -> Files<L
     }
     files
 }
+/// As `fork` makes one.
+pub(super) fn copy_of<const SHIPS: bool>(
+    at: &mut At<'_, Top>,
+    files: &Files<Loom<SHIPS>>,
+) -> Files<Loom<SHIPS>> {
+    let word = Word::<Loom<SHIPS>>::new(Seat::new());
+    // SAFETY: `word` is this thread's, for as long as it waits.
+    let me = unsafe { Current::new(&word) };
+    let copying = Copying::new_with_until(files, at, &me, Until::default());
+    let mut copying = copying.expect("nobody ends it").expect("there is memory");
+    loop {
+        if let Some(copy) = copying.goes_on(at).expect("there is memory") {
+            break copy;
+        }
+    }
+}
 /// Which of them have been closed.
 pub(super) fn are_closed() -> [bool; FILES] {
     IS_CLOSED.get()
@@ -239,17 +255,7 @@ fn a_close_beside_a_read_and_a_fork<const SHIPS: bool>() {
     });
     beside::<SHIPS>(|| _ = who_is_there(files));
 
-    let word = Word::<Loom<SHIPS>>::new(Seat::new());
-    // SAFETY: `word` is this thread's, for as long as it waits.
-    let me = unsafe { Current::new(&word) };
-    let copying = Copying::new_with_until(files, at, &me, Until::default());
-    let mut copying = copying.expect("nobody ends it").expect("there is memory");
-    let its = loop {
-        if let Some(its) = copying.goes_on(at).expect("there is memory") {
-            break its;
-        }
-    };
-    drop(copying);
+    let its = copy_of(at, files);
     let there = who_is_there(&its);
     assert_ne!(
         there,

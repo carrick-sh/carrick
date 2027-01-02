@@ -637,7 +637,7 @@ struct Wanted<S: Sys> {
 impl<S: Sys> Wanted<S> {
     /// EBADF if nothing is open there, or only a place.
     fn at(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Wanted<S>, Early> {
-        let file = me.files.table.open.get(&mut cx.at, fd)?;
+        let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
         let object = match file.what() {
             What::File(node, crate::descriptors::Reads::InPlace(_)) => match node.object(cx, me) {
                 Ok(object) => Some(Ok(object)),

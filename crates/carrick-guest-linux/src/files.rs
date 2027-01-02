@@ -3,16 +3,16 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     Arg, CpuOf, Dup3Fds, LinuxRegs, PieceList, ReadOrWriteBuffer,
-    args::list_of_pieces,
+    args::{list_of_pieces, not_copied},
     arguments,
-    descriptors::{Copying, FileFlags, Files, NoChange, NoInfo, Numbers, OpenFile, What},
+    descriptors::{Closing, Copying, FileFlags, Files, NoChange, NoInfo, Numbers, OpenFile, What},
     devices::{self, MemDevice},
     eventfd,
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
     signalfd,
-    table::Table,
+    table::{Table, Uses},
     timers,
     write::{self, split},
 };
@@ -23,16 +23,16 @@ use carrick_linux_abi::{
     Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
     OpenFlags,
 };
-use carrick_mem::{Pool, Ref, Sys, TakeError, Transfer, UserRange};
-use carrick_sync::{At, Top};
+use carrick_mem::{AccessError, Pool, Ref, Sys, TakeError, Transfer, UserRange};
+use carrick_sync::{At, Level, Top};
 use carrick_wire::wrong;
 use core::iter;
 
 const STAYS: CloseOnExec = CloseOnExec(false);
 
-/// The table that it uses. One thread has it from another one of its process, and a child gets a copy.
+/// The table that it uses. One thread has it from another one of its process, and a child gets a copy, or the same one if its maker asks for that.
 pub(crate) struct OfThread<S: Sys> {
-    pub(crate) table: Ref<Table<S>>,
+    uses: Uses<S>,
 }
 impl<S: Sys> OfThread<S> {
     /// For a program that the host starts. 0 can only be read, and 1 and 2 can only be written. Each is the null device if nobody
@@ -59,14 +59,17 @@ impl<S: Sys> OfThread<S> {
         tables: &'static Pool<Table<S>>,
         open: Files<S>,
     ) -> Result<Self, TakeError> {
-        let table = Ref::new(at, tables, Table::of_one(open))?;
-        Ok(OfThread { table })
+        let uses = Uses::new(Ref::new(at, tables, Table::of_one(open))?);
+        Ok(OfThread { uses })
     }
-    /// For a new thread of the same process. Whoever makes that one [counts](Table::has_one_more) it.
-    pub(crate) fn beside(&self) -> Self {
-        OfThread {
-            table: self.table.clone(),
-        }
+    /// The one that it uses now. A call that looks for it again may find the same one, because only the thread itself changes that.
+    pub(crate) fn table<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Table<S>> {
+        self.uses.now(at)
+    }
+    /// For a new thread of the same process, or for a child that has the same table. Whoever makes that one [counts](Table::has_one_more) it.
+    pub(crate) fn beside(&self, at: &mut At<'_, Top>) -> Self {
+        let uses = Uses::new(self.table(at));
+        OfThread { uses }
     }
     /// One of the three, by the lowest number that is free. In a function of its own, or `first` would keep room for all three.
     #[inline(never)]
@@ -82,30 +85,44 @@ impl<S: Sys> OfThread<S> {
             below: Limit::INFINITY,
         };
         let file = Ref::new(at, pool, OpenFile::new(what, access))?;
-        self.table
-            .open
+        (self.table(at).open)
             .open(at, file, any, STAYS)
             .map_err(NoChange::at_the_start)?;
         Ok(())
     }
     /// For a child, before its fork is committed: fork(2).
     pub(crate) fn copy(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Self, Early> {
-        let mut copying = signal::wait_until_fatal(cx, me, |cx, fatal| {
-            Copying::new(&self.table.open, &mut cx.at, &cx.me, fatal)
-        })??;
-        let open = loop {
-            if let Some(open) = copying.goes_on(&mut cx.at)? {
-                break open;
-            }
-            if !wrong!(ALongForkNeverBreathes)
-                && let Err(why) = signal::breathe(cx, me)
-            {
-                copying.breaks_off(&mut cx.at);
-                return Err(why);
-            }
-        };
+        let table = self.table(&mut cx.at);
+        let open = copy_of(cx, me, &table.open, signal::breathe)?;
         let tables = &me.process.linux.tables;
         Ok(Self::with(&mut cx.at, tables, open)?)
+    }
+    /// For a new program, whose process has no other thread any more. If another process has the same table, this one has a copy from now on: execve(2).
+    ///
+    /// The old program is gone. So if there is no memory for that, the process ends.
+    #[inline(never)]
+    fn has_its_own(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
+        let now = self.table(&mut cx.at);
+        if now.is_only_mine(&mut cx.at) {
+            return Ok(());
+        }
+        // It has no handlers any more, so only a kill can end this.
+        let own = copy_of(cx, me, &now.open, |cx, _| Ok(cx.breathe()?)).and_then(|open| {
+            let tables = &me.process.linux.tables;
+            Ok(Ref::new(&mut cx.at, tables, Table::of_one(open))?)
+        });
+        let own = match own {
+            Ok(own) => own,
+            Err(Early::Dying) => return Err(Early::Dying),
+            Err(_) => return Err(not_copied(cx, AccessError::NoMemory).into()),
+        };
+        // The others may have gone meanwhile.
+        let mut closing = self.uses.goes_over_to(&mut cx.at, own);
+        while closing.as_mut().is_some_and(Closing::goes_on) {
+            // Whoever is killed here closes the rest all the same.
+            let (Ok(()) | Err(_)) = cx.breathe();
+        }
+        Ok(())
     }
     /// Only for a mistake.
     pub(crate) fn opens_its_own_input(
@@ -122,15 +139,36 @@ impl<S: Sys> OfThread<S> {
             from: Fd::STDIN,
             below: Limit::INFINITY,
         };
-        self.table
-            .open
+        (self.table(at).open)
             .close(at, Fd::STDIN)
             .or(Err(TakeError::NoMemory))?;
-        self.table
-            .open
+        (self.table(at).open)
             .open(at, input, any, STAYS)
             .map_err(NoChange::at_the_start)?;
         Ok(())
+    }
+}
+
+/// All of `from` as it is at one moment. `breathes` says between two holds of its lock if that has to end.
+fn copy_of<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    from: &Files<S>,
+    breathes: impl Fn(&mut Cx<'_, S>, &LinuxThread<S>) -> Result<(), Early>,
+) -> Result<Files<S>, Early> {
+    let mut copying = signal::wait_until_fatal(cx, me, |cx, fatal| {
+        Copying::new(from, &mut cx.at, &cx.me, fatal)
+    })??;
+    loop {
+        if let Some(open) = copying.goes_on(&mut cx.at)? {
+            return Ok(open);
+        }
+        if !wrong!(ALongForkNeverBreathes)
+            && let Err(why) = breathes(cx, me)
+        {
+            copying.breaks_off(&mut cx.at);
+            return Err(why);
+        }
     }
 }
 
@@ -222,7 +260,7 @@ fn to_read<S: Sys>(
     me: &LinuxThread<S>,
     fd: Fd,
 ) -> Result<Ref<OpenFile<S>>, Errno> {
-    let file = me.files.table.open.get(&mut cx.at, fd)?;
+    let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
     if file.access().reads() {
         Ok(file)
     } else {
@@ -249,7 +287,7 @@ fn take<S: Sys>(
             let got = take_from_a_pipe(cx, me, file, end.takes(), len, buffers.clone());
             #[cfg(carrick_planted)]
             if wrong!(ReadLooksUpFdAgain)
-                && let Ok(other) = me.files.table.open.get(&mut cx.at, fd)
+                && let Ok(other) = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)
                 && let What::Reading(other_end) = other.what()
                 && other_end.id() != end.id()
             {
@@ -320,7 +358,7 @@ pub(crate) fn close<S: Sys>(
     args: CloseArgs,
 ) -> Result<(), Early> {
     let fd = args.fd.read()?;
-    Ok(me.files.table.open.close(&mut cx.at, fd)?)
+    Ok(me.files.table(&mut cx.at).open.close(&mut cx.at, fd)?)
 }
 arguments! {
     pub(crate) struct CloseRangeArgs {
@@ -335,12 +373,15 @@ pub(crate) fn close_range<S: Sys>(
     args: CloseRangeArgs,
 ) -> Result<(), Early> {
     let (which, flags) = (args.which.read()?, args.flags.read()?);
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     in_stretches(cx, which, |at, which| open.close_range(at, which, flags))
 }
-/// For `execve`: the new program has none of the descriptors with close-on-exec.
+/// For `execve`: the new program has none of the descriptors with close-on-exec. They stay open for another process that has had the same table.
 pub(crate) fn close_for_exec<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
-    let open = &me.files.table.open;
+    me.files.has_its_own(cx, me)?;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     in_stretches(cx, Fd::STDIN, |at, first| open.close_for_exec(at, first))
 }
 /// Whoever is ready has a turn after each stretch, and a kill is heard there. `one` says what is left.
@@ -374,7 +415,11 @@ pub(crate) fn dup<S: Sys>(
     args: DupArgs,
 ) -> Result<Fd, Early> {
     let (old, any) = (args.old.read()?, from(cx, me, Fd::STDIN));
-    Ok(me.files.table.open.dup(&mut cx.at, old, any, STAYS)?)
+    Ok(me
+        .files
+        .table(&mut cx.at)
+        .open
+        .dup(&mut cx.at, old, any, STAYS)?)
 }
 arguments! {
     pub(crate) struct Dup2Args {
@@ -419,7 +464,8 @@ fn dup_over<S: Sys>(
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
     let below = me.about().open_files(&mut cx.at).soft;
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
@@ -539,13 +585,13 @@ where
     let fd = args.fd.read()?;
     let command = args.command.read();
     let with = args.with.read();
-    let (file, command, with) =
-        match fcntl_one(&mut cx.at, &me.files.table.open, fd, command, with, |at| {
-            me.about().open_files(at).soft
-        })? {
-            FcntlOne::Done(answer) => return Ok(answer),
-            FcntlOne::File(file, command, with) => (file, command, with),
-        };
+    let table = me.files.table(&mut cx.at);
+    let (file, command, with) = match fcntl_one(&mut cx.at, &table.open, fd, command, with, |at| {
+        me.about().open_files(at).soft
+    })? {
+        FcntlOne::Done(answer) => return Ok(answer),
+        FcntlOne::File(file, command, with) => (file, command, with),
+    };
     Ok(match command {
         FcntlFileCommand::Flags => flags_of::<S>(cx, &file).into(),
         FcntlFileCommand::SetFlags => {
@@ -705,7 +751,8 @@ pub(crate) fn ioctl<S: Sys>(
     args: IoctlArgs,
 ) -> Result<(), Early> {
     let fd = args.fd.read()?;
-    match ioctl_one(&mut cx.at, &me.files.table.open, fd, args.what.read())? {
+    let table = me.files.table(&mut cx.at);
+    match ioctl_one(&mut cx.at, &table.open, fd, args.what.read())? {
         IoctlOne::Done => {}
         IoctlOne::Nonblocking(file) => {
             let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
@@ -751,7 +798,7 @@ fn open_file_of<S: Sys>(
     me: &LinuxThread<S>,
     fd: Arg,
 ) -> Result<Ref<OpenFile<S>>, Errno> {
-    not_a_place(me.files.table.open.get(&mut cx.at, fd.fd()?)?)
+    not_a_place(me.files.table(&mut cx.at).open.get(&mut cx.at, fd.fd()?)?)
 }
 /// No tree here has blocks that two files can share. `cp` tries that first, and copies after EOPNOTSUPP. Which other mistakes come before it, Linux
 /// 6.12 has said, for each of a file, a folder, the null device and a pipe.
@@ -806,7 +853,11 @@ pub(crate) fn fadvise64<S: Sys>(
     me: &LinuxThread<S>,
     args: Fadvise64Args,
 ) -> Result<(), Early> {
-    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     match file.what() {
         What::Device(..) | What::File(..) | What::Folder(..) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),

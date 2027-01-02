@@ -150,7 +150,7 @@ fn itself<S: Sys>(
     }
 }
 fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileInfo, Early> {
-    let file = me.files.table.open.get(&mut cx.at, fd)?;
+    let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
     match file.info() {
         Ok(info) => Ok(info),
         Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
@@ -333,7 +333,7 @@ fn itself_may_be<S: Sys>(
 ) -> Result<MayBe, Early> {
     match folder {
         RelativeTo::Descriptor(fd) => {
-            let file = me.files.table.open.get(&mut cx.at, fd)?;
+            let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
             match file.info() {
                 Ok(info) => Ok(MayBe {
                     mode: info.mode,
@@ -474,7 +474,11 @@ pub(crate) fn flistxattr<S: Sys>(
     me: &LinuxThread<S>,
     args: FlistxattrArgs,
 ) -> Result<ByteCount, Early> {
-    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     crate::files::not_a_place(file)?;
     Ok(ByteCount::capped(0))
 }

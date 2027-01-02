@@ -52,7 +52,11 @@ pub(crate) fn fstatfs<S: Sys>(
     me: &LinuxThread<S>,
     args: FstatfsArgs,
 ) -> Result<(), Early> {
-    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     let its = match file.info() {
         Err(NoInfo::NobodyKnows) => return Err(Early::Unwritten),
         Err(NoInfo::Of(node)) => of_a_tree(cx, me, node)?,

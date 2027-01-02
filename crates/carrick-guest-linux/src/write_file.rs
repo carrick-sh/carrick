@@ -206,7 +206,11 @@ pub(crate) fn pwrite64<S: Sys>(
     args: Pwrite64Args,
 ) -> Result<ByteCount, Early> {
     let to = args.to.read().as_a_place().ok_or(Errno::EINVAL)?;
-    let open = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let open = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     let (file, next) = match open.what() {
         What::Input(_)
         | What::Output(_)
@@ -260,7 +264,11 @@ pub(crate) fn ftruncate<S: Sys>(
     args: FtruncateArgs,
 ) -> Result<(), Early> {
     let len = args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
-    let open = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let open = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     match open.what() {
         What::Place(_) => Err(Errno::EBADF.into()),
         What::File(_, Reads::InPlace(_))
@@ -394,7 +402,11 @@ pub(crate) fn fsync<S: Sys>(
     args: FsyncArgs,
     level: SyncLevel,
 ) -> Result<(), Early> {
-    let open = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let open = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     match open.what() {
         What::Place(_) => Err(Errno::EBADF.into()),
         What::File(file, Reads::InPlace(_)) | What::Folder(file, _) => {

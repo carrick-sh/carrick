@@ -311,7 +311,8 @@ fn new<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, closes: CloseOnExec) -> 
     let file = OpenFile::new(What::Set(set), Access::Both);
     let file = Ref::new(&mut cx.at, &linux.files, file)?;
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     Ok(open.open(&mut cx.at, file, numbers, closes)?)
 }
 
@@ -339,7 +340,8 @@ where
     } else {
         None
     };
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     let set = open.get(&mut cx.at, args.set.read()?)?;
     let fd = args.file.read()?;
     let file = open.get(&mut cx.at, fd)?;
@@ -513,7 +515,7 @@ where
     let looks_only = how_long.how_long == HowLong::NotAtAll && !wrong!(ALookAtASetHearsASignal);
     let meanwhile = meanwhile.filter(|_| !looks_only);
     let to = events?;
-    let set = me.files.table.open.get(&mut cx.at, set?)?;
+    let set = me.files.table(&mut cx.at).open.get(&mut cx.at, set?)?;
     let What::Set(Set(of)) = set.what() else {
         return Err(Errno::EINVAL.into());
     };

@@ -274,7 +274,7 @@ fn begin<S: Sys>(
         RelativeTo::Descriptor(fd) => fd,
         RelativeTo::Nothing => return Err(Errno::EBADF),
     };
-    let file = me.files.table.open.get(&mut cx.at, fd)?;
+    let file = me.files.table(&mut cx.at).open.get(&mut cx.at, fd)?;
     // The walk says ENOTDIR if it's no folder.
     let folder = place_of(&file).ok_or(Errno::ENOTDIR)?;
     Ok(Location { folder, ..location })

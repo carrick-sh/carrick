@@ -338,7 +338,11 @@ pub(crate) fn pread64<S: Sys>(
     args: Pread64Args,
 ) -> Result<ByteCount, Early> {
     let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
-    let open = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let open = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     if let What::Input(_)
     | What::Output(_)
     | What::Reading(_)
@@ -464,7 +468,11 @@ pub(crate) fn lseek<S: Sys>(
     me: &LinuxThread<S>,
     args: LseekArgs,
 ) -> Result<Position, Early> {
-    let open = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
+    let open = me
+        .files
+        .table(&mut cx.at)
+        .open
+        .get(&mut cx.at, args.fd.read()?)?;
     if let What::Place(_) = open.what() {
         return Err(Errno::EBADF.into());
     }

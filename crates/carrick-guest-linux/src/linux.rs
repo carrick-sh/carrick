@@ -216,7 +216,10 @@ impl<S: Sys> LinuxThread<S> {
                 &[None, None, None],
             )?
         } else {
-            self.files.copy(cx, self)?
+            match as_a.files {
+                process::ItsFiles::WithItsMaker => self.files.beside(&mut cx.at),
+                process::ItsFiles::Copied => self.files.copy(cx, self)?,
+            }
         };
         let at = &mut cx.at;
         if wrong!(AChildOpensItsOwn) {
@@ -286,7 +289,7 @@ impl<S: Sys> LinuxThread<S> {
         let thread = LinuxThread {
             process: process.clone(),
             family,
-            files: files.beside(),
+            files: files.beside(at),
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.beside(at),
@@ -581,7 +584,8 @@ where
                 Goes::ItAlone
             };
             let mut place = exiting.place();
-            let mut going = Going::new(&self.files.table, &self.process.files);
+            let table = self.files.table(&mut exiting.at());
+            let mut going = Going::new(&table, &self.process.files);
             while let Err(before) =
                 member.thread_goes_with(&mut exiting.at(), called, who, &mut place, |at| {
                     going.is_the_last(at)

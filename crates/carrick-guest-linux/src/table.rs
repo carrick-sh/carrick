@@ -4,14 +4,17 @@
 //! last user, and the last user closes the files.
 //!
 //! ```text
-//! thread ──► Table ──► its files
-//!              └─────► so many use it
-//! process ─► LastTable     the table of its last thread, with that one's count
+//! thread ──► Uses ──► Table ──► its files
+//!                       └─────► so many use it
+//! process ─► LastTable         the table of its last thread, with that one's count
 //! ```
 //!
 //! **A thread that goes while others of its process stay gives its own count back.** The last one leaves its count to the process's end, which closes at its own
 //! time: nobody can ask about the process any more, and its parent hasn't heard yet. Who is the last is said once, in the hold in which a thread hands its
 //! children over (`Member::thread_goes_with`). The table goes to its place in that same hold.
+//!
+//! **Two processes may have the same table** (`CLONE_FILES`). A new program never shares one: after its `execve` a thread goes over to a copy, unless it was the
+//! only user. Nobody can become one in between, because only who uses a table lets somebody else use it.
 //!
 //! A loom model compiles this file too, by its path (`tests/model/table_ends.rs`).
 use super::{
@@ -21,6 +24,7 @@ use super::{
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, Spin, Top};
 use carrick_wire::{check, must};
+use core::mem;
 
 pub(crate) struct Table<S: Sys> {
     pub(crate) open: Files<S>,
@@ -50,9 +54,12 @@ impl<S: Sys> Table<S> {
         at: &mut At<'_, Top>,
         commit: impl FnOnce(&mut At<'_, Top>) -> Result<T, E>,
     ) -> Result<T, E> {
-        self.users.with(at, |users, _| {
-            users.0 = must(users.0.checked_add(1), "so many threads use one table")
-        });
+        if wrong!(ANewOneIsCountedLate) {
+            let done = commit(at)?;
+            self.counts_one_more(at);
+            return Ok(done);
+        }
+        self.counts_one_more(at);
         let done = commit(at);
         if done.is_err() && !wrong!(ARefusedOneStaysCounted) {
             let closing = self.one_less(at);
@@ -62,6 +69,18 @@ impl<S: Sys> Table<S> {
             )
         }
         done
+    }
+    fn counts_one_more(&self, at: &mut At<'_, Top>) {
+        self.users.with(at, |users, _| {
+            users.0 = must(users.0.checked_add(1), "so many threads use one table")
+        })
+    }
+    /// Nobody uses it but the caller, whose process has no other thread. That stays so until the caller lets somebody else use it.
+    pub(crate) fn is_only_mine(&self, at: &mut At<'_, Top>) -> bool {
+        if wrong!(AnExecveCopiesForNobody) {
+            return false;
+        }
+        self.users.with(at, |users, _| users.0 == 1) || wrong!(AnExecveKeepsTheCommonTable)
     }
     /// This thread uses it no more. The last one has to close what is open.
     #[must_use = "the last user closes what is open"]
@@ -89,6 +108,39 @@ impl Users {
     }
 }
 
+/// The table that a thread uses. Only the thread itself ever changes that, and meanwhile others may look.
+///
+/// Its lock can't be held together with one of the table's: both are at the end of the order of locks. So whoever looks has the table first, and lets go of this
+/// one.
+pub(crate) struct Uses<S: Sys>(Locked<Its<S>, ObjectL, S>);
+struct Its<S: Sys>(Ref<Table<S>>);
+impl<S: Sys> Law for Its<S> {
+    /// Nobody waits for it.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Uses<S> {
+    pub(crate) fn new(table: Ref<Table<S>>) -> Self {
+        Uses(Locked::new(Its(table)))
+    }
+    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Table<S>> {
+        self.0.with(at, |its, _| its.0.clone())
+    }
+    /// From here on the thread uses `own`, which nobody else does, and its count on the old one goes back. Others may have gone since the caller asked. Then it's
+    /// the last user after all, and has to close what comes back.
+    #[must_use = "the last user closes what is open"]
+    pub(crate) fn goes_over_to(
+        &self,
+        at: &mut At<'_, Top>,
+        own: Ref<Table<S>>,
+    ) -> Option<Closing<S>> {
+        let old = self.0.with(at, |its, _| mem::replace(&mut its.0, own));
+        if wrong!(AnExecveStaysCounted) {
+            return None;
+        }
+        old.one_less(at)
+    }
+}
+
 /// Where the last thread of a process puts its table, with its count. The process's end takes it from here.
 pub(crate) struct LastTable<S: Sys>(Locked<Left<S>, ObjectL, S>);
 struct Left<S: Sys>(Option<Ref<Table<S>>>);
@@ -102,7 +154,13 @@ impl<S: Sys> LastTable<S> {
     }
     /// For the process's end. The table is still used once more, and that goes back with [`one_less`](Table::one_less).
     pub(crate) fn take<H: Level>(&self, at: &mut At<'_, H>) -> Ref<Table<S>> {
-        let left = self.0.with(at, |left, _| left.0.take());
+        let left = self.0.with(at, |left, _| {
+            if wrong!(AnEndKeepsItsTable) {
+                left.0.clone()
+            } else {
+                left.0.take()
+            }
+        });
         must(left, "a process ends, and nobody has left its table")
     }
 }

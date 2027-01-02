@@ -526,7 +526,8 @@ fn new_pipe<S: Sys>(
     both: FileFlags,
 ) -> Result<(), Early> {
     let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
-    let open = &me.files.table.open;
+    let table = me.files.table(&mut cx.at);
+    let open = &table.open;
     open.open_new(
         cx,
         |cx| &mut cx.at,
