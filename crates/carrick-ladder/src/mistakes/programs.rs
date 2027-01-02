@@ -64,5 +64,5 @@ carrick_wire::mistakes! {
     ACaseHidesItsProgram => ["carrick-ladder directly::tests::away_from_github_nobody_gets_a_program_to_start"
         says "a case's name hides its program"];
     /// A case's program wants a file of the image, its facts give it none, and nobody says so before a machine runs it.
-    NobodyLooksForAnImage => ["carrick-ladder whoever_wants_a_file_has_an_image" says "its facts could take the image away"];
+    NobodyLooksForAnImage => ["carrick-ladder early::whoever_wants_a_file_has_an_image" says "its facts could take the image away"];
 }
