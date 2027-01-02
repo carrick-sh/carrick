@@ -6052,10 +6052,10 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
 }
 /// So often does Linux need memory to admit the first process of a launch: three times for its family, six times for its three descriptors, five
 /// times for its signals (actions, first thread, who has sent what waits for each of the two, and all the rest), once for what others may ask about
-/// it, once for what is said of its memory, once for its folder and its umask, twice for its network and what all its sockets have together, and twice for what Linux knows of a
-/// process and its thread. Its table
-/// of mounts isn't there yet: its first thread makes that, and `stumble` refuses it the memory.
-const ADMITS: u32 = 21;
+/// it, once for what is said of its memory, once for its folder and its umask, three times for its network, what all its sockets have together and
+/// the count of files on their way through them, and twice for what Linux knows of a process and its thread. Its table of mounts isn't there yet: its
+/// first thread makes that, and `stumble` refuses it the memory.
+const ADMITS: u32 = 22;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {

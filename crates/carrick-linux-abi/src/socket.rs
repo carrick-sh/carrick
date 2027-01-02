@@ -188,8 +188,6 @@ const _: () = {
 };
 record! {
     /// The address of a Unix socket that has no name: its family, and nothing else. unix(7).
-    ///
-    /// Bare: `family` is the number of the page.
     pub struct SockaddrUnnamed {
         family: u16,
     }
@@ -429,7 +427,7 @@ record! {
     /// `struct msghdr`: where a message's bytes are, and what stands beside them. [`Word`]s are addresses and lengths, and a call reads them as if they
     /// had come in registers.
     ///
-    /// Bare: the gaps are nobody's.
+    /// Bare: `gap` and `last_gap` are nobody's.
     pub struct MessageHeader {
         pub name: Word,
         pub name_len: RoomFor,
@@ -443,7 +441,9 @@ record! {
     }
     /// `struct cmsghdr`, which is before each of the things beside a message's bytes: cmsg(3).
     ///
-    /// Bare: `level` and `kind` are numbers of C, and [`what`](Self::what) says what they mean.
+    /// What they mean is in [`what`](Self::what).
+    ///
+    /// Bare: `level` and `kind` are numbers of C.
     pub struct BesideHeader {
         len: Word,
         level: u32,
@@ -483,9 +483,10 @@ impl MessageSays {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsBeside {
     /// `SCM_RIGHTS`: so many descriptors.
-    ///
-    /// Bare: a count.
-    Files(usize),
+    Files(
+        /// Bare: a count.
+        usize,
+    ),
     /// Nobody has written it yet.
     Another,
 }

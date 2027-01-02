@@ -385,7 +385,6 @@ fn only_no_time_breaks_off() {
     assert!(!Linger::OFF.breaks_off());
 }
 /// As a program passes an `int`.
-#[cfg(target_os = "linux")]
 fn arg(raw: i32) -> u64 {
     raw.cast_unsigned().into()
 }

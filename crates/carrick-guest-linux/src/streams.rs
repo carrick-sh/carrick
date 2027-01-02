@@ -1166,6 +1166,7 @@ fn finds_of_ipv4(shows: &Shows, counts: u32) -> bool {
 fn finds_of_unix(shows: &Shows, counts: u32) -> bool {
     finds(Family::Unix, shows, counts)
 }
+/// Bare: as above.
 fn finds(family: Family, shows: &Shows, counts: u32) -> bool {
     let counts = PollEvents::kept(counts);
     says_of(family, *shows).only(counts) != PollEvents::NONE
