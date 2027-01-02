@@ -559,6 +559,10 @@ carrick_wire::mistakes! {
     ACutOfAChangedFileHasNoTime => ["carrick-ladder layer::first_open::a_cut_copies_what_stays" says "when it was cut"];
     /// A program maps a file that the container has written, and a personality that asks hears that nobody has.
     NobodyMapsALayersFile => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look sees"];
+    /// A program in a container writes to a file through a mapping, and `make` takes the file for an old one.
+    AMappingLeavesALayersTimes => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the first write to a page"];
+    /// A container's program sets a file's times by hand, and a write through a mapping from before that comes back at the next look.
+    ATimeByHandInALayerForgetsTheTouch => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the one that was set last"];
     /// A container writes many files, and `df` shows none of it.
     ALayersSizeIsItsImages => ["carrick-ladder layer::first_open::a_copy_counts_for_the_container" says "how much is in it"];
     /// A damaged image has less of a file than it says, and a program gets zeros for the rest.

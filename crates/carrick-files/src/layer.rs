@@ -30,7 +30,7 @@ use carrick_mem::{
 use carrick_sync::{
     At, Current, Drain, Ended, MayAllocate, NameL, PagesL, PositionL, SizeL, StreamL, Top, Until,
 };
-use carrick_wire::{Racy, check, must};
+use carrick_wire::{Racy, Ticks, check, must};
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
 
 /// The root of the tree below. Only that tree is asked for.
@@ -54,6 +54,12 @@ impl<S: Sys> over::ItsBytes for Inside<S> {
             Inside::Bytes(_) if wrong!(NobodyMapsALayersFile) => Mapped::No,
             Inside::Bytes(bytes) if bytes.is_mapped() == Maps::Somebody => Mapped::Yes,
             Inside::Bytes(_) | Inside::Nothing | Inside::Way(_) => Mapped::No,
+        }
+    }
+    fn last_touch(&self) -> Ticks {
+        match self {
+            Inside::Bytes(bytes) => bytes.last_touch(),
+            Inside::Nothing | Inside::Way(_) => Ticks(0),
         }
     }
 }

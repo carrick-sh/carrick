@@ -36,7 +36,7 @@ use super::{
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Array, Map, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{At, AtomU64, Drain, Law, Level, Locked, MayAllocate, ObjectL, TreeL};
-use carrick_wire::must;
+use carrick_wire::{Ticks, must};
 use core::{mem::replace, sync::atomic::Ordering::Relaxed};
 
 #[path = "first_open.rs"]
@@ -62,6 +62,8 @@ pub trait ItsBytes: Clone + Send + Sync + 'static {
     /// Bare: a file's length in bytes.
     fn length_at_a_glance(&self) -> u64;
     fn mapped(&self) -> Mapped;
+    /// When a program last touched them to write there through a mapping, by the counter.
+    fn last_touch(&self) -> Ticks;
 }
 /// What the tree below has by a name. Its number there is in the attributes, and the tree in those is the layer.
 #[derive(Clone, Copy)]
@@ -109,7 +111,10 @@ pub enum Wants<'a, N: Called> {
 /// What the layer says of a file itself, if that's something else than the tree below does.
 struct Own<B: Below, S: Sys> {
     kind: Kind,
+    /// Without the touches that came after [`touched`](Own::touched). [`Own::times`] has those too.
     times: Times,
+    /// The last [touch through a mapping](ItsBytes::last_touch) that `times` knows of.
+    touched: Ticks,
     /// As long as it has no bytes of its own.
     ///
     /// Bare: as in [`Attr`].
@@ -130,6 +135,7 @@ impl<B: Below, S: Sys> Own<B, S> {
         Own {
             kind: below.kind,
             times: below.times,
+            touched: Ticks(0),
             size: below.size,
             bytes: None,
             links: below.links,
@@ -143,6 +149,7 @@ impl<B: Below, S: Sys> Own<B, S> {
         let mut own = Own {
             kind: its.kind,
             times: Times::all(WallTime(0)).with(its.stamps.node),
+            touched: Ticks(0),
             size: 0,
             bytes,
             links: if its.kind == Kind::Folder { 2 } else { 1 },
@@ -169,7 +176,7 @@ impl<B: Below, S: Sys> Own<B, S> {
             kind: self.kind,
             size: (self.bytes.as_ref()).map_or(self.size, |bytes| bytes.length_at_a_glance()),
             links: self.links,
-            times: self.times,
+            times: self.times(),
             runnable: self.runnable,
             owner: match whose {
                 Whose::First => first,
@@ -177,8 +184,31 @@ impl<B: Below, S: Sys> Own<B, S> {
             },
         }
     }
+    fn last_touch(&self) -> Ticks {
+        self.bytes
+            .as_ref()
+            .map_or(Ticks(0), |bytes| bytes.last_touch())
+    }
+    /// A program that writes through a mapping leaves the time at the bytes, and no more, because its touch has other locks. So whoever looks asks there too.
+    fn times(&self) -> Times {
+        let last = self.last_touch();
+        if last <= self.touched || wrong!(AMappingLeavesALayersTimes) {
+            return self.times;
+        }
+        let then = Some(S::wall_at(last));
+        self.times.with(NewTimes {
+            written: then,
+            changed: then,
+            ..NewTimes::default()
+        })
+    }
+    /// The touches from before come first. So a time that is set by hand later stays.
     fn stamp(&mut self, new: NewTimes) {
-        self.times = self.times.with(new)
+        let (last, times) = (self.last_touch(), self.times());
+        if !wrong!(ATimeByHandInALayerForgetsTheTouch) {
+            self.touched = last
+        }
+        self.times = times.with(new)
     }
     /// A name goes. It's the last one of a folder.
     fn loses_a_name(&mut self) {
