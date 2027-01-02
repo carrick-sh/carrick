@@ -94,7 +94,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe`, only on x86-64:** All of it.
 
-- **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
+- **`pipe2`:** All of it. With `O_DIRECT` it's a pipe of packets, and only the writing end says so. A packet that goes in behind plain bytes, into their page, is part of them *(record: `pipe_packets`)*.
 
 - **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
@@ -194,7 +194,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`dup3`:** All of it.
 
-- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows.
+- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` on any pipe, for `O_DIRECT` on a pipe with a name, for locks, and for the other commands that Linux knows.
 
 - **`stat`, only on x86-64:** All of it. "Different on purpose" has the few things that an image doesn't say.
 
