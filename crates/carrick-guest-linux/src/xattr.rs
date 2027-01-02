@@ -43,23 +43,24 @@ struct ItsName {
     len: usize,
 }
 impl ItsName {
-    /// An empty one is ERANGE, and so is one that is too long.
-    fn of<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<ItsName, Early> {
-        let mut its = ItsName {
-            bytes: [0; AttributeName::LONGEST + 1],
-            len: 0,
-        };
-        while let Some(left) = its.bytes.get_mut(its.len..)
+    /// Nothing has come yet.
+    const NOT_YET: ItsName = ItsName {
+        bytes: [0; AttributeName::LONGEST + 1],
+        len: 0,
+    };
+    /// It comes to where it stays, so nobody has it on the stack twice. An empty one is ERANGE, and so is one that is too long.
+    fn comes<S: Sys>(&mut self, cx: &mut Cx<'_, S>, mut from: Text) -> Result<(), Early> {
+        while let Some(left) = self.bytes.get_mut(self.len..)
             && !left.is_empty()
         {
             let come = from.piece(&cx.space, &mut cx.at, &cx.me, left);
             let come = come.map_err(|why| not_copied(cx, why))?;
             if let Some(end) = come.iter().position(|byte| *byte == 0) {
-                its.len = its.len.saturating_add(end);
-                its.get()?;
-                return Ok(its);
+                self.len = self.len.saturating_add(end);
+                self.get()?;
+                return Ok(());
             }
-            its.len = its.len.saturating_add(come.len())
+            self.len = self.len.saturating_add(come.len())
         }
         Err(Errno::ERANGE.into())
     }
@@ -212,7 +213,9 @@ pub(crate) fn sets<S: Sys>(
     last: Last,
 ) -> Result<(), Early> {
     let how = args.how.read()?;
-    let (name, value) = name_and_value(cx, args.name.read(), args.value.read())?;
+    let mut name = ItsName::NOT_YET;
+    name.comes(cx, args.name.read())?;
+    let value = its_value(cx, args.value.read())?;
     let file = File::at(cx, me, args.path.read(), last)?;
     puts(cx, me, &file, (&name, value, how))
 }
@@ -222,23 +225,21 @@ pub(crate) fn fsetxattr<S: Sys>(
     args: FsetxattrArgs,
 ) -> Result<(), Early> {
     let how = args.how.read()?;
-    let (name, value) = name_and_value(cx, args.name.read(), args.value.read())?;
+    let mut name = ItsName::NOT_YET;
+    name.comes(cx, args.name.read())?;
+    let value = its_value(cx, args.value.read())?;
     let file = File::open(cx, me, args.fd.read()?)?;
     puts(cx, me, &file, (&name, value, how))
 }
-/// Both copied from the program, before anybody looks at the file.
-fn name_and_value<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    name: Text,
-    value: ValueOfAnAttribute,
-) -> Result<(ItsName, Bytes<S>), Early> {
-    let name = ItsName::of(cx, name)?;
+/// Copied from the program, before anybody looks at the file.
+#[inline(never)]
+fn its_value<S: Sys>(cx: &mut Cx<'_, S>, value: ValueOfAnAttribute) -> Result<Bytes<S>, Early> {
     let from = value.all()?;
     let room = Unfilled::new(&mut cx.at, from.len());
     let mut value = room.map_err(|why| no_copy(cx, why))?;
     let done = value.take(&mut cx.at, &cx.me, &cx.space, from);
     done.map_err(|why| not_copied(cx, why))?;
-    Ok((name, must(value.filled(), "all of it has come")))
+    Ok(must(value.filled(), "all of it has come"))
 }
 fn no_copy<S: Sys>(cx: &mut Cx<'_, S>, why: NotTaken) -> Early {
     match why {
@@ -295,7 +296,8 @@ pub(crate) fn removes<S: Sys>(
     args: RemoveArgs,
     last: Last,
 ) -> Result<(), Early> {
-    let name = ItsName::of(cx, args.name.read())?;
+    let mut name = ItsName::NOT_YET;
+    name.comes(cx, args.name.read())?;
     let file = File::at(cx, me, args.path.read(), last)?;
     takes(cx, me, &file, &name)
 }
@@ -304,7 +306,8 @@ pub(crate) fn fremovexattr<S: Sys>(
     me: &LinuxThread<S>,
     args: FremovexattrArgs,
 ) -> Result<(), Early> {
-    let name = ItsName::of(cx, args.name.read())?;
+    let mut name = ItsName::NOT_YET;
+    name.comes(cx, args.name.read())?;
     let file = File::open(cx, me, args.fd.read()?)?;
     takes(cx, me, &file, &name)
 }
@@ -343,7 +346,8 @@ pub(crate) fn gets<S: Sys>(
     args: GetArgs,
     last: Last,
 ) -> Result<ByteCount, Early> {
-    let name = ItsName::of(cx, args.name.read())?;
+    let mut name = ItsName::NOT_YET;
+    name.comes(cx, args.name.read())?;
     let file = File::at(cx, me, args.path.read(), last)?;
     gives(cx, me, &file, &name, &args.to.read())
 }
@@ -352,7 +356,8 @@ pub(crate) fn fgetxattr<S: Sys>(
     me: &LinuxThread<S>,
     args: FgetxattrArgs,
 ) -> Result<ByteCount, Early> {
-    let name = ItsName::of(cx, args.name.read())?;
+    let mut name = ItsName::NOT_YET;
+    name.comes(cx, args.name.read())?;
     let file = File::open(cx, me, args.fd.read()?)?;
     gives(cx, me, &file, &name, &args.to.read())
 }
