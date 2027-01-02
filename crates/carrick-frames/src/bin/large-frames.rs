@@ -69,7 +69,7 @@ fn look() -> Result<bool, String> {
             let depth = calls
                 .deepest(way)
                 .map_err(|why| format!("{program}, {name}: {why}"))?;
-            let (what, until, bytes, most) = (way.what, way.until, depth.bytes, way.most(how));
+            let (what, until, bytes, most) = (way.what, way.until, depth.bytes, way.most(how, cpu));
             println!(
                 "{program}, {name}: {what} has {bytes} bytes in its frames until {until}, and {most} are allowed"
             );

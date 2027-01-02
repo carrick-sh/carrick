@@ -8,6 +8,8 @@ mistakes! {
     ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Only the last frame of a way counts. So each can grow, and a fork gets deeper unnoticed.
     OnlyTheLastFrameCounts => ["carrick-frames ways::tests::all_frames_on_the_deepest_way_count" says "all of its frames"];
+    /// A call through a pointer leads nowhere. So names, links and writes are in no sum, and can get as deep as they like.
+    NobodyFollowsAPointer => ["carrick-frames ways::tests::a_pointer_leads_to_each_tree_and_to_what_somebody_above_made" says "through a pointer"];
     /// The object-size check lets every heap block pass, even when a guarded type spills into the next block.
     AnyObjectBlockWillDo => ["carrick-frames objects::tests::guard_catches_one_word_growth_and_missing_type" says "too large"];
     /// The object-size check accepts empty compiler output or a missing wrapper kind without failing.

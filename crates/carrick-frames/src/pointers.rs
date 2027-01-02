@@ -1,0 +1,345 @@
+//! The calls that go through a pointer: whom they may reach.
+//!
+//! A file goes through one to the tree that it is in, and a wait through one to what its caller wants done. Without those, names, links and
+//! writes would stay out of what [`ways`](crate::ways) adds up (#6012).
+//!
+//! rustc makes a table for each type behind a `dyn`: how it goes, its size, its alignment, and then its functions. The kernel is linked to
+//! one place, so the file has their addresses as they are. Such a call takes one of them out of the table: its place there is in the code,
+//! and which table it is, isn't. So whoever follows them takes every table that could be meant.
+//!
+//! This reads arm64 only, where each instruction is a word. Arm DDI 0487, C4.1 and C6.2, has all of them.
+use carrick_wire::Cursor;
+use std::{
+    array,
+    collections::{BTreeMap, BTreeSet},
+    iter,
+};
+
+/// Behind how it goes, its size and its alignment.
+pub const FIRST_FUNCTION: usize = 3;
+const ALIGNMENT: u64 = 16;
+
+/// One type's functions behind a `dyn`.
+pub struct Table {
+    /// Each at its place. 0 where there is none.
+    pub places: Vec<u64>,
+}
+/// What is in the file, by its address.
+pub struct Contents<'a>(Vec<(u64, &'a [u8])>);
+impl<'a> Contents<'a> {
+    pub fn new(all: Vec<(u64, &'a [u8])>) -> Contents<'a> {
+        Contents(all)
+    }
+    fn word(&self, at: u64) -> Option<u64> {
+        self.0.iter().find_map(|(begin, bytes)| {
+            let into = at.checked_sub(*begin)?.try_into().ok()?;
+            Cursor::starting(bytes, into)?.take()
+        })
+    }
+    /// All that look like one: how it goes, if anybody has to know, a size that its alignment divides, and functions.
+    pub fn tables(&self, is_function: impl Fn(u64) -> bool) -> BTreeMap<u64, Table> {
+        const LARGEST: u64 = 1 << 20;
+        let mut tables = BTreeMap::new();
+        for (begin, bytes) in &self.0 {
+            let mut left = Cursor::new(bytes);
+            let words: Vec<u64> = iter::from_fn(|| left.take()).collect();
+            let mut from = 0;
+            while let Some(&[goes, size, align, first]) =
+                words.get(from..).and_then(|left| left.first_chunk())
+            {
+                let is_one = (goes == 0 || is_function(goes))
+                    && size < LARGEST
+                    && align.is_power_of_two()
+                    && size.is_multiple_of(align)
+                    && is_function(first);
+                if !is_one {
+                    from += 1;
+                    continue;
+                }
+                let places = words.iter().skip(from + FIRST_FUNCTION);
+                let places = places.take_while(|at| is_function(**at)).copied();
+                let places: Vec<_> = iter::repeat_n(0, FIRST_FUNCTION).chain(places).collect();
+                let next = from + places.len();
+                tables.insert(begin + from as u64 * 8, Table { places });
+                from = next
+            }
+        }
+        tables
+    }
+}
+
+/// A call whose function comes out of a table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Through {
+    /// Which of the table's words.
+    pub place: usize,
+    /// What the table is about lies behind a count, in a `Ref<dyn …>`: the call asks for its alignment first, to find where it begins. A
+    /// closure that somebody lends has none.
+    pub is_counted: bool,
+    pub instead: bool,
+}
+/// What the code of one function does with pointers.
+#[derive(Default)]
+pub struct Pointers {
+    /// A function whose address is in the file. It may also be the last thing that this one does.
+    pub calls: BTreeSet<(u64, bool)>,
+    pub through: BTreeSet<Through>,
+    /// Every address that it makes. Some are those of tables, and then whoever it calls may get that one.
+    pub makes: BTreeSet<u64>,
+}
+/// What is in a register. Each has a number of its own, and a copy has the same.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Value {
+    number: usize,
+    is: Is,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Is {
+    #[default]
+    Anything,
+    /// This address or number.
+    Known(u64),
+    /// It has been read so far behind the value with this number.
+    Read(usize, u64),
+}
+struct Registers<'a> {
+    file: &'a Contents<'a>,
+    all: [Value; 32],
+    /// What it keeps on its stack, by the distance.
+    kept: BTreeMap<u64, Value>,
+    numbers: usize,
+    /// Those whose alignment somebody has read.
+    counted: BTreeSet<usize>,
+}
+const SP: usize = 31;
+impl Registers<'_> {
+    fn get(&self, register: usize) -> Value {
+        self.all.get(register).copied().unwrap_or_default()
+    }
+    fn put(&mut self, register: usize, value: Value) {
+        if register != SP
+            && let Some(one) = self.all.get_mut(register)
+        {
+            *one = value
+        }
+    }
+    fn new_one(&mut self, is: Is) -> Value {
+        self.numbers += 1;
+        let number = self.numbers;
+        Value { number, is }
+    }
+    fn set(&mut self, register: usize, is: Is) {
+        let value = self.new_one(is);
+        self.put(register, value)
+    }
+    /// What is so far behind the address in this register.
+    fn read(&mut self, base: usize, far: u64) -> Value {
+        if base == SP {
+            let kept = self.kept.get(&far).copied();
+            return kept.unwrap_or_else(|| self.new_one(Is::Anything));
+        }
+        let from = self.get(base);
+        if let Is::Known(at) = from.is {
+            let word = self.file.word(at.wrapping_add(far));
+            return self.new_one(word.map_or(Is::Anything, Is::Known));
+        }
+        if far == ALIGNMENT {
+            self.counted.insert(from.number);
+        }
+        self.new_one(Is::Read(from.number, far))
+    }
+    fn keeps(&mut self, register: usize, base: usize, far: u64) {
+        if base == SP {
+            let value = self.get(register);
+            self.kept.insert(far, value);
+        }
+    }
+}
+fn bits(word: u32, from: u32, len: u32) -> u32 {
+    (word >> from) & !(u32::MAX << len)
+}
+/// A register's number in these five bits.
+fn register(word: u32, from: u32) -> usize {
+    bits(word, from, 5) as usize
+}
+/// A number with a sign, in the lowest `len` bits.
+fn signed(number: u32, len: u32) -> i64 {
+    let up = u32::BITS - len;
+    i64::from((number << up).cast_signed() >> up)
+}
+
+/// It goes through the code once, from its first instruction to its last, and a jump changes nothing. So it may take a register for what
+/// another way through the function has put there. No other value takes the place of an address, so that gives a call too many at most.
+pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
+    let mut registers = Registers {
+        file,
+        // What its caller has put there: each something of its own.
+        all: array::from_fn(|number| Value {
+            number,
+            is: Is::Anything,
+        }),
+        kept: BTreeMap::new(),
+        numbers: 32,
+        counted: BTreeSet::new(),
+    };
+    let mut found = Pointers::default();
+    let mut through = Vec::new();
+    let mut left = Cursor::new(code);
+    let words = iter::from_fn(|| left.take::<u32>());
+    for (n, word) in words.enumerate() {
+        let here = at.wrapping_add(n as u64 * 4);
+        let (to, base, other) = (register(word, 0), register(word, 5), register(word, 10));
+        // blr and br
+        if word & 0xffdf_fc1f == 0xd61f_0000 {
+            let instead = bits(word, 21, 1) == 0;
+            match registers.get(base).is {
+                Is::Known(at) => {
+                    found.calls.insert((at, instead));
+                }
+                Is::Read(table, far) => through.push((table, far, instead)),
+                Is::Anything => {}
+            }
+            continue;
+        }
+        // The others that go somewhere, and those for the system.
+        if bits(word, 26, 3) == 0b101 {
+            continue;
+        }
+        let pair = signed(bits(word, 15, 7), 7).wrapping_mul(8);
+        match word >> 22 {
+            // adr and adrp
+            _ if bits(word, 24, 5) == 0b10000 => {
+                let far = signed(bits(word, 5, 19) << 2 | bits(word, 29, 2), 21);
+                let at = if word >> 31 == 1 {
+                    (here & !0xfff).wrapping_add_signed(far << 12)
+                } else {
+                    here.wrapping_add_signed(far)
+                };
+                found.makes.insert(at);
+                registers.set(to, Is::Known(at))
+            }
+            // add, with a number
+            how @ (0b10_0100_0100 | 0b10_0100_0101)
+                if let Is::Known(at) = registers.get(base).is =>
+            {
+                let more = u64::from(bits(word, 10, 12)) << (12 * (how & 1));
+                let at = at.wrapping_add(more);
+                found.makes.insert(at);
+                registers.set(to, Is::Known(at))
+            }
+            // ldr, 64 bits
+            0b11_1110_0101 => {
+                let value = registers.read(base, u64::from(bits(word, 10, 12)) * 8);
+                registers.put(to, value)
+            }
+            // ldp, 64 bits
+            0b10_1010_0101 if let Ok(far) = u64::try_from(pair) => {
+                let both = [registers.read(base, far), registers.read(base, far + 8)];
+                registers.put(to, both[0]);
+                registers.put(other, both[1])
+            }
+            // str and stp, 64 bits
+            0b11_1110_0100 => registers.keeps(to, base, u64::from(bits(word, 10, 12)) * 8),
+            0b10_1010_0100 if let Ok(far) = u64::try_from(pair) => {
+                registers.keeps(to, base, far);
+                registers.keeps(other, base, far + 8)
+            }
+            // stp that moves its base, and a str that does, or whose distance is no multiple of 8
+            0b10_1010_0110 | 0b10_1010_0010 => {}
+            0b11_1110_0000 if bits(word, 21, 1) == 0 => {}
+            // mov
+            _ if word & 0xffe0_ffe0 == 0xaa00_03e0 => {
+                let value = registers.get(register(word, 16));
+                registers.put(to, value)
+            }
+            // Any other that reads from memory into a vector register, or writes from one.
+            _ if bits(word, 25, 1) == 0 && bits(word, 27, 1) == 1 && bits(word, 26, 1) == 1 => {}
+            // ldp in its other forms
+            0b10_1010_0011 | 0b10_1010_0111 => {
+                registers.set(to, Is::Anything);
+                registers.set(other, Is::Anything)
+            }
+            _ => registers.set(to, Is::Anything),
+        }
+    }
+    found.through = through
+        .into_iter()
+        .filter_map(|(table, far, instead)| {
+            let place = usize::try_from(far / 8).ok()?;
+            Some(Through {
+                place,
+                is_counted: registers.counted.contains(&table),
+                instead,
+            })
+        })
+        .collect();
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(words: &[impl carrick_wire::Record]) -> Vec<u8> {
+        let all = words.iter().flat_map(carrick_wire::bytes_of);
+        all.copied().collect()
+    }
+    /// A table at 0x3040, with two functions.
+    fn data() -> Vec<u8> {
+        let mut words = [0; 13];
+        words[8..].copy_from_slice(&[0_u64, 24, 8, 0x5000, 0x5010]);
+        bytes(&words)
+    }
+    #[test]
+    fn a_table_is_found_by_how_it_looks() {
+        let data = data();
+        let file = Contents::new(vec![(0x3000, &data)]);
+        let tables = file.tables(|at| [0x5000, 0x5010].contains(&at));
+        let found: Vec<_> = tables.iter().map(|(at, its)| (*at, &*its.places)).collect();
+        assert_eq!(found, [(0x3040, &[0, 0, 0, 0x5000, 0x5010][..])]);
+    }
+    #[test]
+    fn a_register_is_followed_to_its_call() {
+        let data = data();
+        let file = Contents::new(vec![(0x3000, &data)]);
+        let code = [
+            // adrp x8, 0x3000; add x8, x8, #0x40; ldr x9, [x8, #24]; blr x9
+            0xd000_0008_u32,
+            0x9101_0108,
+            0xf940_0d09,
+            0xd63f_0120,
+            // ldr x10, [x0, #120]; ldr x9, [x0, #16]; blr x10
+            0xf940_3c0a,
+            0xf940_0809,
+            0xd63f_0140,
+            // ldp x0, x9, [x3, #16]; blr x9
+            0xa941_2460,
+            0xd63f_0120,
+            // ldr x10, [x1, #32]; str x10, [sp, #8]; mov x10, x2; blr x10; ldr x11, [sp, #8]; br x11
+            0xf940_102a,
+            0xf900_07ea,
+            0xaa02_03ea,
+            0xd63f_0140,
+            0xf940_07eb,
+            0xd61f_0160,
+        ];
+        let found = in_arm64(0x1000, &bytes(&code), &file);
+        assert_eq!(
+            found.calls,
+            BTreeSet::from([(0x5000, false)]),
+            "it's in the file"
+        );
+        assert!(found.makes.contains(&0x3040), "the table's address");
+        let through = |place, is_counted, instead| Through {
+            place,
+            is_counted,
+            instead,
+        };
+        let all = [
+            through(3, true, false),
+            through(4, false, true),
+            through(15, true, false),
+        ];
+        assert_eq!(found.through, BTreeSet::from(all));
+    }
+}
