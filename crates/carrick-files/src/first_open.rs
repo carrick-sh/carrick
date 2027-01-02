@@ -161,7 +161,8 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             if wrong!(TheCopyBringsBackWhatWas) {
                 (own.links, own.runnable) = (before.links, before.runnable)
             }
-            if sets == Sets::Always || is_first {
+            let always = sets == Sets::Always && !wrong!(ACutOfAChangedFileHasNoTime);
+            if always || is_first {
                 own.stamp(times())
             }
             (turn, old)

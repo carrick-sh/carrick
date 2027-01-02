@@ -34,7 +34,17 @@ fn programs_change_their_root() {
     alone("mounting::tests::root::programs_change_their_root", || {
         let mut host = boot_on(1);
         let mut texts = Texts::default();
-        let [root, file, new, new_file, other, covered, pipe] = [
+        let [
+            root,
+            file,
+            new,
+            new_file,
+            other,
+            covered,
+            pipe,
+            to_file,
+            second,
+        ] = [
             "/",
             "/file",
             "/new",
@@ -42,6 +52,8 @@ fn programs_change_their_root() {
             "/other",
             "/other/covered",
             "/pipe",
+            "/to_file",
+            "/second",
         ]
         .map(|path| texts.at(path));
         let steps = [
@@ -56,6 +68,8 @@ fn programs_change_their_root() {
             call(SYS_STAT, [other, TO]),
             // Nobody has written yet how a program makes a file without a name.
             call(SYS_OPEN, [root, O_TMPFILE | O_RDWR, 0o600]),
+            call(SYS_SYMLINK, [file, to_file]),
+            call(SYS_LINK, [file, second]),
             // A list opens its folder as the first number.
             call(SYS_CLOSE, [3]),
             call(SYS_CLOSE, [4]),
@@ -108,18 +122,76 @@ fn programs_change_their_root() {
                 assert_eq!(now, all);
                 continue;
             }
-            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, ENOSYS];
-            assert_eq!(answers[..10], want, "what programs may do in their root");
+            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, ENOSYS, 0, 0];
+            assert_eq!(answers[..12], want, "what programs may do in their root");
             assert_eq!(its(stat).mode, 0o100_600, "the container's file");
             assert_eq!(size[10], USUAL, "the flags of a root");
             assert!(size[3] > 0, "there is room in it");
             let mut all: Vec<_> = of_image.into();
-            all.extend(["new", "pipe"]);
+            all.extend(["new", "pipe", "second", "to_file"]);
             all.sort();
             assert_eq!(now, all, "what is in the root now")
         }
         stop(host)
     })
+}
+/// What a program sees of a file of its image that it opens, as `copyup` has it from Linux: only an open for writing changes it, and only the time of its last
+/// change. Whoever has it open has all of it, also once its name has gone.
+#[test]
+fn an_open_for_writing_changes_a_file() {
+    alone(
+        "mounting::tests::root::an_open_for_writing_changes_a_file",
+        || {
+            /// How many bytes [`image`] has in `/other/covered`.
+            const LONG: usize = 9;
+            // Which of the words of `struct stat` it is. Of a time it's the seconds.
+            const SIZE: usize = 6;
+            const WRITTEN: usize = 11;
+            const CHANGED: usize = 13;
+            let mut host = boot_on(1);
+            let mut texts = Texts::default();
+            let [file, covered] = ["/file", "/other/covered"].map(|path| texts.at(path));
+            let stats = [file, covered].map(|path| says(SYS_STAT, path, STAT));
+            let steps = [
+                &stats[0][..],
+                &[call(SYS_OPEN, [file, 0])],
+                &stats[0],
+                &[call(SYS_OPEN, [file, O_RDWR])],
+                &stats[0],
+                &stats[1],
+                &[call(SYS_OPEN, [covered, O_CREAT | O_RDWR, 0o644])],
+                &stats[1],
+                &[call(SYS_UNLINK, [covered])],
+                &says(SYS_FSTAT, 5, STAT),
+                &[
+                    call(SYS_READ, [5, TO, LONG as u32]),
+                    call(SYS_WRITE, [1, TO, LONG as u32]),
+                ],
+            ]
+            .concat();
+            let what = with_a_root((RootIs::Writable, &[]), c"/", &steps, &texts);
+            let (said, _) = runs_in(&mut host, image(), 1, &what);
+            let (stats, bytes) = said.split_at(6 * STAT);
+            let stats = stats
+                .chunks(STAT)
+                .map(|one| -> [u64; STAT / 8] { Cursor::new(one).take().expect("all of it") });
+            let stats: Vec<_> = stats.collect();
+            // What an open for reading leaves of `/file`, then one for writing, and one with `O_CREAT` of the other file.
+            let pairs = [[0, 1], [1, 2], [3, 4]];
+            let stays = |word: usize| pairs.map(|[a, b]| stats[a][word] == stats[b][word]);
+            assert_eq!(stays(CHANGED), [true, false, false], "when it has changed");
+            assert_eq!(stays(WRITTEN), [true; 3], "when it was written");
+            assert_eq!(stays(SIZE), [true; 3], "how long it is");
+            // The number of its names is the third word.
+            assert_eq!(
+                (stats[5][2], stats[5][SIZE]),
+                (0, LONG as u64),
+                "without a name"
+            );
+            assert_eq!(bytes, [b'x'; LONG], "what it has in it");
+            stop(host)
+        },
+    )
 }
 /// A folder that a mount needs is made, and so is the one where the program begins, each with all that is missing above it. They are root's. If a file is in the
 /// way, or the root can only be read, nobody makes one.

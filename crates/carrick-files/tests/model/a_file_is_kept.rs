@@ -14,6 +14,7 @@ carrick_kernel::scenarios! {
     a_last_user_beside_the_next_one = a_last_user_beside_the_next_one::<SHIPS>, Some(3), Some(3);
     a_refused_one_beside_a_last_user = a_refused_one_beside_a_last_user::<SHIPS>, Some(3), Some(3);
     it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, Some(3), Some(3);
+    an_open_or_make_beside_a_remove = an_open_or_make_beside_a_remove::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(2), Some(2);
     one_more_name_beside_the_last_remove = one_more_name::<SHIPS>, Some(3), Some(3);
     a_name_goes_and_comes_again = a_name_goes_and_comes_again::<SHIPS>, Some(3), Some(3);
@@ -344,5 +345,28 @@ fn a_name_goes_and_comes_again<const SHIPS: bool>() {
             Some(No::NotThere),
             "it has gone, and somebody finds it"
         )
+    })
+}
+/// Two programs open `f` with `O_CREAT`, and one of them removes it after that. Both have a file each time: the one that they have found, or a new one. Nobody hears
+/// that there is none, because that is never so for somebody who would make it.
+fn an_open_or_make_beside_a_remove<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let opens_or_makes = |layer: &Real<SHIPS>| {
+            let opened = layer.finds_and_opens(F);
+            assert!(
+                opened.is_ok(),
+                "a name was found, and its file can't be opened: {opened:?}"
+            );
+            if let Ok(None) = opened {
+                let made = layer.makes(F, carrick_files::Kind::File);
+                assert!(made.is_ok(), "{made:?}")
+            }
+        };
+        let other = on_another_cpu(layer, move |layer| {
+            opens_or_makes(layer);
+            layer.removes(F)
+        });
+        opens_or_makes(layer);
+        assert_eq!(other.hears(), Ok(()))
     })
 }

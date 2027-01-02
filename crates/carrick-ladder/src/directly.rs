@@ -392,13 +392,19 @@ mod tests {
             Ok(_) => {
                 let may = |name| starts(programs::named(name));
                 assert_eq!(may("hello").is_ok(), cfg!(target_os = "linux"));
-                assert!(may("kills").is_err(), "it signals number 1");
-                assert!(may("takes").is_err(), "it takes all the memory there is");
+                // By the reason, because a Mac refuses each program of Linux.
+                let never = |name, reason: &str| {
+                    may(name).is_err_and(|why| why.to_string().contains(reason))
+                };
+                let (alone, at_all) =
+                    ("never runs without a container", "never runs on real Linux");
+                assert!(never("kills", alone), "it signals number 1");
+                assert!(never("takes", at_all), "it takes all the memory there is");
                 // Its case is called `clone3-rights`.
-                assert!(may("clone3").is_err(), "a case's name hides its program");
+                assert!(never("clone3", alone), "a case's name hides its program");
                 // One that only says something else here is no danger to anybody.
                 assert_eq!(may("orphaned_group").is_ok(), cfg!(target_os = "linux"));
-                assert!(may("any_calls").is_err(), "it makes calls of any kind");
+                assert!(never("any_calls", at_all), "it makes calls of any kind");
             }
             Err(_) => {
                 for (place, its) in [

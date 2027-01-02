@@ -2,7 +2,7 @@
 //! or copies the file, is in the model of `carrick-files`.
 use super::{
     super::{ABOUT, Cx, Node, at as path, here, in_the_kernel, memory, packed, root_of},
-    files_in, is_gone, layer, links, may, name, over, pieces,
+    files_in, layer, links, may, name, over, pieces,
 };
 use carrick_files::{
     Asker, ChangeEnd, IfThere, Keeps, Kind, Layers, NewTimes, Refused, SeenMove, Stamps, Target,
@@ -73,7 +73,9 @@ fn a_file_has_more_than_one_name() {
             }
             assert_eq!(files_in(cx, &root), all, "it still has a name");
             cx.removes(&two, Some("second")).expect("it's there");
-            assert!(is_gone(&cx.attr(&found)), "{called} has no name any more");
+            assert_eq!(links(cx, &found), 0, "{called} has no name any more");
+            drop((found, last));
+            cx.settles();
             assert_eq!(files_in(cx, &root), all - 1)
         }
         assert_eq!(cx.names(&two), ["file"]);

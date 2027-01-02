@@ -210,7 +210,7 @@ carrick_wire::mistakes! {
     /// A new name goes into the file that gets it, and not into the folder that was asked for.
     AFileIsItsOwnFolder => ["carrick-ladder shelf::two_names_of_a_file_are_two_entries" says "NoFolder"];
     /// Whoever looks something up in a container's root leaves a record of it there, and nobody takes it away again.
-    ALookUpLeavesARecord => ["carrick-ladder layer::a_look_up_takes_nothing" says "a look-up takes memory"];
+    ALookUpLeavesARecord => ["carrick-ladder layer::a_look_up_leaves_nothing" says "a look-up leaves something behind"];
     /// A file of an image has two names, and they are one entry. Whoever removes one of them removes both.
     AnEntryHasItsFilesNumber => ["carrick-ladder an_image_answers_whoever_lies_over_it" says "two names are two entries"];
     /// Two containers have one image, and a program takes their files for the same ones.
@@ -485,6 +485,18 @@ carrick_wire::mistakes! {
     ACutCopiesAll => ["carrick-ladder layer::first_open::a_cut_copies_what_stays" says "a cut needs room for what stays"];
     /// The room ends in the middle of a copy, and what is there by then is the file.
     AShortCopyIsACopy => ["carrick-ladder layer::first_open::a_copy_that_fails_changes_nothing" says "there is no room"];
+    /// Somebody takes away one of a file's names and then cuts the file by another one. Its time of writing stays the image's.
+    ACutOfAChangedFileHasNoTime => ["carrick-ladder layer::first_open::a_cut_copies_what_stays" says "when it was cut"];
+    /// A program maps a file that the container has written, and a personality that asks hears that nobody has.
+    NobodyMapsALayersFile => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look sees"];
+    /// A container writes many files, and `df` shows none of it.
+    ALayersSizeIsItsImages => ["carrick-ladder layer::first_open::a_copy_counts_for_the_container" says "how much is in it"];
+    /// A damaged image has less of a file than it says, and a program gets zeros for the rest.
+    AFileThatIsTooShortEndsInZeros => ["carrick-ladder layer::first_open::a_copy_says_why_it_failed" says "half a copy"];
+    /// The tree below can't read a page, and a program gets zeros for it.
+    ACopyLosesAReadError => ["carrick-ladder layer::first_open::a_copy_says_why_it_failed" says "half a copy"];
+    /// Whoever copies is killed, and hears that the disk is full.
+    AKillInACopyIsNoRoom => ["carrick-ladder layer::first_open::a_kill_ends_a_copy" says "why there is no copy"];
     /// Somebody gives a name to a file in a folder that has gone. The file has gone too, and is there again.
     ARenameDoesntAskTheSource => [
         "carrick-files a_folder_over_another::many::nobody_moves_out_of_a_folder_that_has_gone" says "it has a name",
@@ -497,4 +509,9 @@ carrick_wire::mistakes! {
     ARenameCountsOnlyTheLayersNames => [
         "carrick-files a_folder_over_another::many::a_rename_over_a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it",
         "carrick-files a_folder_over_another::ships::a_rename_over_a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it"];
+    /// A walk in a container's root finds a name, and keeps the file a moment later. A program that opens a file with `O_CREAT` hears that there is none, because
+    /// another one has removed it in between.
+    AFoundFileIsKeptInALaterHold => [
+        "carrick-files a_file_is_kept::many::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened",
+        "carrick-files a_file_is_kept::ships::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened"];
 }
