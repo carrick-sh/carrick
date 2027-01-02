@@ -97,7 +97,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** All of it. With `O_DIRECT` it's a pipe of packets, and only the writing end says so. A packet that goes in behind plain bytes, into their page, is part of them *(record: `pipe_packets`)*.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. `O_CREAT` and `O_TRUNC` work in the container's root and in a tree in memory. `O_TMPFILE` works in a tree in memory, and such a file gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. In the container's root `O_TMPFILE` is EOPNOTSUPP, as open(2) has it for a file system without such files: Docker's has them *(record: `second_names-root`)*. In a root that can only be read (`Container::read_only`, as with Docker's `--read-only`) a file can't be opened for writing, nor made: EROFS. A file that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in a root that can only be read. Everywhere else a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. `O_CREAT`, `O_TRUNC` and `O_TMPFILE` work in the container's root and in a tree in memory. A file that `O_TMPFILE` made gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. In a root that can only be read (`Container::read_only`, as with Docker's `--read-only`) a file can't be opened for writing, nor made: EROFS. A file that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in a root that can only be read. Everywhere else a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -1286,7 +1286,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **More of files.** A program can make files and folders in its root, write them, cut them, remove them, and change their rights,
   owners and times. Of `/proc` it can only write `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` of its own process.
-  In a container's root nothing gets another name by `rename` yet, and `O_TMPFILE` is EOPNOTSUPP there.
+  In a container's root nothing gets another name by `rename` yet.
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,

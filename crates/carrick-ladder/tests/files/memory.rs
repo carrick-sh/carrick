@@ -127,7 +127,7 @@ impl Cx<'_, '_, '_> {
         let target = to(folder, new.as_bytes(), IfThere::Refuse);
         file.link(self.at, by, target, Until::default(), &mut may_move)
     }
-    fn nameless(&mut self, folder: &Node, later: MayGetAName) -> Result<Node, ChangeEnd> {
+    pub fn nameless(&mut self, folder: &Node, later: MayGetAName) -> Result<Node, ChangeEnd> {
         let by = &Asker::nobody(self.me);
         let new = NewNameless {
             runnable: false,

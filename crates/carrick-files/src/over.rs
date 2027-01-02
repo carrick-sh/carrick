@@ -28,8 +28,8 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look,
-    LookAtChange, LookAtMove, Mapped, Mark, Name, NewTimes, Notes, OwnerBytes, Seen, SeenMove,
-    SeenNew, SeenNode, Stamps, Times, TreeId, WallTime, Whose,
+    LookAtChange, LookAtMove, Mapped, Mark, MayGetAName, Name, NewTimes, Notes, OwnerBytes, Seen,
+    SeenMove, SeenNew, SeenNode, Stamps, Times, TreeId, WallTime, Whose,
     names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
     wrong,
 };
@@ -126,6 +126,8 @@ struct Own<B: Below, S: Sys> {
     runnable: bool,
     /// Of each personality.
     owners: [OwnerBytes; 2],
+    /// Whether a file without a name may still get its first one. Only who made it so says that, and the first name takes it away.
+    later: MayGetAName,
     /// Room to write down that the file is gone. One of the tree below has it as soon as a name of the layer's own leads to it.
     gone: RoomToGo<S>,
     _share: Share<S>,
@@ -141,6 +143,7 @@ impl<B: Below, S: Sys> Own<B, S> {
             links: below.links,
             runnable: below.runnable,
             owners: [below.owner; 2],
+            later: MayGetAName::No,
             gone: None,
             _share: share,
         }
@@ -155,6 +158,7 @@ impl<B: Below, S: Sys> Own<B, S> {
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
             owners: [OwnerBytes::ZERO; 2],
+            later: MayGetAName::No,
             gone: None,
             _share: share,
         };
@@ -582,6 +586,9 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
             self.own.get(&file).is_some_and(|own| own.links > 0)
         };
         has_a_name || wrong!(AKeptFolderTakesAName) && self.kept.get(&its_record(file)).is_some()
+    }
+    fn may_get_its_first(&self, file: FileNr) -> bool {
+        (self.own.get(&file)).is_some_and(|own| own.later == MayGetAName::Yes)
     }
     /// What has no record here is the tree below's, and whoever asks has heard from that what it is.
     fn may_have_names(&self, file: FileNr) -> Result<(), FileEnd> {
@@ -1530,6 +1537,48 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         })?;
         Ok((was, entry, keeper))
     }
+    /// Makes a file that is in no folder. This is its only keeper, and it goes with the last one. It counts as a file of the tree once it has a name.
+    ///
+    /// `folder` is only for the look, and may have been removed already. `its` is what the tree below says of that.
+    #[inline(never)]
+    pub fn make_nameless<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        (folder, its): (FileNr, Option<&Attr>),
+        (new, later, whose): ((Begins, Option<B::Bytes>), MayGetAName, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<Kept<N, B, S>, ChangeEnd> {
+        let keeper = Self::keeper(this, at, None)?;
+        let mut known = Some(Vacant::new(at)?);
+        let mut room = Some(Vacant::new(at)?);
+        let (begins, mut bytes) = new;
+        this.all.with(at, |all, at| {
+            let attr = all.attr(this.id, folder, its, whose);
+            if attr.kind != Kind::Folder {
+                return Err(ChangeEnd::NoFolder);
+            }
+            let seen = Seen {
+                folder: Some(&attr),
+                node: None,
+                new: None,
+            };
+            look(at, seen)?;
+            let file = all.next.file;
+            all.next.file = file.next();
+            let share = all.share::<FileNr, Own<B, S>>();
+            let mut own = Own::new((&begins, bytes.take()), whose, share);
+            own.links = 0;
+            own.later = if wrong!(AnyNamelessFileOfALayerGetsAName) {
+                MayGetAName::Yes
+            } else {
+                later
+            };
+            all.own.insert(must(room.take(), ROOM), file, own);
+            all.counts(file, &keeper, &mut known);
+            Ok::<_, ChangeEnd>(())
+        })?;
+        Ok((NO_ENTRY, keeper))
+    }
     #[inline(never)]
     fn shows_free(
         &self,
@@ -1573,7 +1622,8 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             its_room: self.folder_room(at, place.its)?,
         })
     }
-    /// One more name for a file that somebody keeps. A folder gets none, and neither does what has lost its last one. It copies no bytes.
+    /// One more name for a file that somebody keeps, or the first one, if it may still get that. A folder gets none, and neither does what has lost its last
+    /// one. It copies no bytes.
     #[inline(never)]
     pub fn link<H: MayAllocate>(
         &self,
@@ -1597,8 +1647,15 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 own.links = own.links.saturating_add(1)
             }
             own.stamp(stamps.node);
+            let is_its_first = own.later == MayGetAName::Yes;
+            if !wrong!(AFirstNameInALayerMayComeAgain) {
+                own.later = MayGetAName::No
+            }
             if is_below && own.gone.is_none() && !wrong!(ASecondNameBringsNoRoom) {
                 own.gone = gone.take()
+            }
+            if is_its_first && !wrong!(AFirstNameInALayerIsNoFile) {
+                all.made = all.made.saturating_add(1)
             }
             let found = Found { entry, file };
             all.gets_a_name(place, &mut needs, found, (0, stamps.folder));
@@ -1625,7 +1682,8 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         if sees.attr.kind == Kind::Folder {
             return Err(ChangeEnd::NotThisKind);
         }
-        if !all.is_there(file) && !wrong!(WhatHasGoneGetsAName) {
+        let may_get_one = all.is_there(file) || all.may_get_its_first(file);
+        if !may_get_one && !wrong!(WhatHasGoneGetsAName) {
             return Err(ChangeEnd::Missing);
         }
         let to = all.attr(self.id, place.folder, place.its, whose);

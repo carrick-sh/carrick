@@ -225,6 +225,13 @@ carrick_wire::mistakes! {
     AFirstNameMayComeAgain => ["carrick-ladder memory::a_file_without_a_name_may_get_one" says "its last name has gone"];
     /// A file that is in no folder says that it's the top of its tree.
     ANamelessFileIsTheRoot => ["carrick-ladder memory::a_file_without_a_name_may_get_one" says "it's in no folder"];
+    /// The same two of a container's root.
+    AnyNamelessFileOfALayerGetsAName => ["carrick-ladder layer::nameless::a_new_file_without_a_name_may_get_one" says "this one never gets a name"];
+    AFirstNameInALayerMayComeAgain => [
+        "carrick-ladder layer::nameless::a_new_file_without_a_name_may_get_one" says "its last name has gone",
+        "carrick-files a_file_is_kept::many::two_first_names_in_a_layer" says "its last name has gone, and it gets one more"];
+    /// A file of a container's root gets its first name, and the root doesn't say that it has a file more.
+    AFirstNameInALayerIsNoFile => ["carrick-ladder layer::nameless::a_new_file_without_a_name_may_get_one" says "how many files there are"];
     /// Whether a file may get its first name is asked in a hold before the one that gives it. In between it may have had one that has gone again.
     TheFirstNameIsAskedForInAnotherHold => ["carrick-files trees::many::two_first_names_at_once" says "its last name has gone, and it gets one more"];
     /// Nobody pays for where a link leads, and that may be as much as a page.

@@ -17,6 +17,7 @@ carrick_kernel::scenarios! {
     an_open_or_make_beside_a_remove = an_open_or_make_beside_a_remove::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(2), Some(2);
     one_more_name_beside_the_last_remove = one_more_name::<SHIPS>, Some(3), Some(3);
+    two_first_names_in_a_layer = two_first_names::<SHIPS>, Some(3), Some(3);
     a_name_goes_and_comes_again = a_name_goes_and_comes_again::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_write_and_a_remove = a_look_up_beside_a_write::<SHIPS>, Some(3), Some(3);
     a_write_beside_a_last_user = a_write_beside_a_last_user::<SHIPS>, Some(3), Some(3);
@@ -33,6 +34,7 @@ carrick_kernel::scenarios! {
 const ROOT: FileNr = Image::<char>::ROOT;
 const F: (FileNr, char) = (ROOT, 'f');
 const G: (FileNr, char) = (ROOT, 'g');
+const H: (FileNr, char) = (ROOT, 'h');
 /// The image has one file, `f`.
 const ONE_FILE: Image<char> = Image(&[(ROOT, 'f', FileNr(2), Kind::File)]);
 
@@ -321,6 +323,40 @@ fn one_more_name<const SHIPS: bool>() {
         assert_eq!(layer.finds(G), Err(No::NotThere));
         let found = layer.keeps(What::Looked(nr), Use::Reads);
         assert_eq!(found.map(|it| it.nr()).err(), Some(No::NotThere))
+    })
+}
+/// Two give a file without a name its first one, and one of them removes theirs again. Each lets go of the file at its end. Either it still has the other name,
+/// or its last one has gone, and then it never gets one more.
+fn two_first_names<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let has = layer.makes_nameless();
+        let (nr, its) = (has.file(), has.clone());
+        let other = on_another_cpu(layer, move |layer| {
+            let first = layer.links(nr, G);
+            if first.is_ok() {
+                assert_eq!(layer.removes(G), Ok(()))
+            }
+            let links = layer.links_of(nr);
+            drop(its);
+            finishes::<SHIPS>();
+            (first, links)
+        });
+        let linked = layer.links(nr, H);
+        let (first, then) = other.hears();
+        assert!(first.is_ok(), "nobody takes its names away: {first:?}");
+        let found = layer.finds(H);
+        drop(has);
+        finishes::<SHIPS>();
+        let is_right = matches!(
+            (&linked, then, &found),
+            (Ok(()), 1, Ok(_)) | (Err(No::NotThere), 0, Err(No::NotThere))
+        );
+        assert!(
+            is_right,
+            "its last name has gone, and it gets one more: {linked:?}, {then} links and then {found:?}"
+        );
+        layer.is_right();
+        assert_eq!(layer.finds(H), found, "it goes with its last name")
     })
 }
 /// The name of `f` goes while somebody has it open, and a new file gets that. Whoever had it goes on with the old one, and nobody comes to them any more. When

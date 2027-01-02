@@ -1,7 +1,7 @@
 //! A container's root: a layer over a tree that nobody changes (plan of 6.6 on #5819). Each container has its own, and together they have one tree below.
 //!
-//! **Files, folders and links can be made and removed, a file can be written, and it can get other attributes and more names.** To move a name, and to make a
-//! file without one, is still [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
+//! **Files, folders and links can be made and removed, a file can be written, and it can get other attributes and more names.** To move a name is still
+//! [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
 //! **Whoever finds a file keeps it from that same hold on,** and has it as [`Which::Held`]. Only the root, and what a list or a path to the top says, goes by number:
 //! the one that the tree below has for a file, or a new one above all of those.
@@ -10,9 +10,9 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Held, Keeps, Key, Kind, Lasts, Link, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
-    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node,
-    ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes,
-    Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewNameless,
+    NewTimes, Node, ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Source, Stamps, Takes,
+    TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     memory::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
@@ -839,7 +839,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
                 folders: true,
                 links: true,
                 special: true,
-                ..Makes::NOTHING
+                nameless: true,
             },
             removes_now: Removes::Yes,
             ..Can::READ
@@ -1186,6 +1186,32 @@ impl<S: Sys> Tree<S> for Layer<S> {
         };
         let bytes = self.inside(at, new.kind)?;
         self.makes(at, &asked, ((&mut begins, bytes), by.whose), look)
+    }
+    fn make_nameless(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        new: NewNameless,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        let folder = nr::<S>(of);
+        let below = self.attr_below(at, by, folder, until)?;
+        let begins = Begins {
+            kind: Kind::File,
+            runnable: new.runnable,
+            owner: new.owner,
+            stamps: Stamps {
+                folder: NewTimes::default(),
+                node: new.times,
+            },
+        };
+        let bytes = self.inside(at, NewKind::File)?;
+        let new = ((begins, bytes), new.later, by.whose);
+        let its = (folder, below.as_ref());
+        let (entry, keeper) = Over::make_nameless(&self.names, at, its, new, look)?;
+        Ok(which(entry, keeper))
     }
     fn remove(
         &self,

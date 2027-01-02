@@ -8,8 +8,8 @@ use super::{
     over::{self, Aim, Before, Below, Names, Over, Parts, Place, Wants},
 };
 use carrick_files::{
-    Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, NewTimes, Note,
-    OwnerBytes, Refused, Seen, Stamps, Times, TreeId, WallTime, Whose,
+    Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, MayGetAName,
+    NewTimes, Note, OwnerBytes, Refused, Seen, Stamps, Times, TreeId, WallTime, Whose,
 };
 use carrick_kernel::{
     model::{
@@ -143,9 +143,10 @@ impl Pooled for Does {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 type ToFind<const SHIPS: bool> = over::ToFind<char, Under<SHIPS>, Loom<SHIPS>>;
+pub type Keeps<const SHIPS: bool> = Ref<over::Keeper<char, Under<SHIPS>, Loom<SHIPS>>>;
 /// Somebody keeps a file, and that is the note they have found or left.
 pub struct Has<const SHIPS: bool> {
-    keeper: Ref<over::Keeper<char, Under<SHIPS>, Loom<SHIPS>>>,
+    keeper: Keeps<SHIPS>,
     entry: EntryNr,
     pub note: Ref<dyn Note>,
 }
@@ -353,6 +354,26 @@ impl<const SHIPS: bool> Real<SHIPS> {
         });
         finishes::<SHIPS>();
         Ok(made?)
+    }
+    /// A file that is in no folder, and may get a name.
+    pub fn makes_nameless(&self) -> Keeps<SHIPS> {
+        let new = Begins {
+            kind: Kind::File,
+            runnable: false,
+            owner: OwnerBytes::ZERO,
+            stamps: STAMPS,
+        };
+        let root = self.below(FileNr::ROOT);
+        let its = (FileNr::ROOT, Some(&root));
+        let new = ((new, None), MayGetAName::Yes, WE);
+        let made = Over::make_nameless(&self.0, &mut top(), its, new, &mut may);
+        made.expect("there is memory").1
+    }
+    /// How many names it has, for somebody who keeps it.
+    pub fn links_of(&self, file: FileNr) -> u32 {
+        let has = (file, over::Has::TheFile);
+        let attr = self.0.attr(&mut top(), has, None, WE);
+        attr.expect("somebody keeps it").links
     }
     /// One more name for a file that somebody keeps.
     pub fn links(&self, file: FileNr, place: Name) -> Result<(), No> {

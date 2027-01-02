@@ -20,12 +20,12 @@ use std::vec::Vec;
 const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0o100;
 const O_TMPFILE: u32 = 0o20_200_000;
+const O_EXCL: u32 = 0o200;
 const PIPE: u32 = 0o010_000;
 const EROFS: i64 = -30;
 const ENOENT: i64 = -2;
 const EPERM: i64 = -1;
 const EXDEV: i64 = -18;
-const EOPNOTSUPP: i64 = -95;
 /// The current folder, for a path that begins there.
 const HERE: u32 = -100_i32 as u32;
 /// linkat(2) with `AT_EMPTY_PATH`: the file is the one that is open.
@@ -73,8 +73,6 @@ fn programs_change_their_root() {
             call(SYS_UNLINK, [covered]),
             call(SYS_RMDIR, [other]),
             call(SYS_STAT, [other, TO]),
-            // A layer has no files without a name yet. Linux says the same of a file system without them.
-            call(SYS_OPEN, [root, O_TMPFILE | O_RDWR, 0o600]),
             call(SYS_SYMLINK, [file, to_file]),
             call(SYS_LINK, [file, second]),
             // A list opens its folder as the first number.
@@ -129,8 +127,8 @@ fn programs_change_their_root() {
                 assert_eq!(now, all);
                 continue;
             }
-            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, EOPNOTSUPP, 0, 0];
-            assert_eq!(answers[..12], want, "what programs may do in their root");
+            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, 0, 0];
+            assert_eq!(answers[..11], want, "what programs may do in their root");
             assert_eq!(its(stat).mode, 0o100_600, "the container's file");
             assert_eq!(size[10], USUAL, "the flags of a root");
             assert!(size[3] > 0, "there is room in it");
@@ -163,11 +161,20 @@ fn an_open_file_gets_a_name() {
             links(4, third),
             call(SYS_MEMFD_CREATE, [file, 0]),
             links(5, third),
+            // Without a name from the start. Whoever says O_EXCL never wants one.
+            call(SYS_OPEN, [root, O_TMPFILE | O_RDWR, 0o600]),
+            call(SYS_OPEN, [root, O_TMPFILE | O_RDWR | O_EXCL, 0o600]),
+            links(6, third),
+            links(7, file),
+            call(SYS_UNLINK, [third]),
+            links(6, third),
         ];
         let what = with_a_root((RootIs::Writable, &[]), c"/", &steps, &texts);
         let (_, answers) = runs_in(&mut host, image(), 1, &what);
-        let want = [3, 0, 0, 0, 0, 0, ENOENT, 4, EPERM, 5, EXDEV];
-        assert_eq!(answers[..11], want, "names for what is open");
+        let want = [
+            3, 0, 0, 0, 0, 0, ENOENT, 4, EPERM, 5, EXDEV, 6, 7, 0, ENOENT, 0, ENOENT,
+        ];
+        assert_eq!(answers[..17], want, "names for what is open");
         stop(host)
     })
 }
@@ -236,7 +243,6 @@ fn what_gets_bytes_of_its_own() {
     alone("mounting::tests::root::what_gets_bytes_of_its_own", || {
         /// open(2).
         const O_WRONLY: u32 = 1;
-        const O_EXCL: u32 = 0o200;
         const O_TRUNC: u32 = 0o1000;
         const O_DIRECTORY: u32 = 0o200_000;
         const O_PATH: u32 = 0o10_000_000;
