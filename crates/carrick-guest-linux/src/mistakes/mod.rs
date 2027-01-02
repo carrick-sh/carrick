@@ -46,6 +46,7 @@ mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod streams;
 mod timers;
 mod told;
 mod turns;
@@ -100,6 +101,7 @@ carrick_wire::mistakes_of!(
     sleep,
     sockets,
     start,
+    streams,
     timers,
     told,
     turns,

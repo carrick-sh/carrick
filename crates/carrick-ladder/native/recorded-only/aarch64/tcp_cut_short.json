@@ -1,0 +1,48 @@
+{
+  "program": "tcp_cut_short",
+  "arch": "aarch64",
+  "program_sha256": "2c92d367ec0c2a3ea4605b2decdd757f2d78c4a0570e75c5d777c9648d803734",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 360,
+  "stdout_sha256": "b51b0d76eac4804020840678bb7ae1029a99d111d1efb3cf3a4e3174084ffbad",
+  "stdout": "the queue is full, and gets longer:\n  poll 0\n  listen 0\n  connect 0\na signal comes, and its handler doesn't ask to go on:\n  accept sleeps on 0\n  and says -4\n  connect sleeps on 0\n  and says -4\n  and once more 0\n  and then -106\nits handler asks to go on:\n  accept sleeps on 1\n  and says 0\n  connect sleeps on 1\n  and says 0\n  and once more -106\n  and then -106\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "56e635bb5547caa5244e4d967a047e0474ce53c0dbaf49ec2e41941c128f7843",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      122,
+      123,
+      124,
+      131,
+      134,
+      168,
+      172,
+      198,
+      200,
+      201,
+      202,
+      203,
+      204,
+      220,
+      222,
+      242
+    ],
+    "unnoticed": []
+  }
+}
