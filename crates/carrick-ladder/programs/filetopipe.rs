@@ -360,6 +360,8 @@ fn pipe_into_a_full_tree() {
     let full = fills_all_but(c"/b/full", 1);
     let to = file_of(c"/b/to", 0);
     let [out, into] = full_pipe();
+    // If a write above was refused for another reason, there is more room, and the first call takes all. Then nobody would ever bring the second one any more.
+    never_waits(out);
     say(b"  100000 bytes ", splices(out, to, A_LOT));
     say(b"    still in the pipe ", inside(out));
     say(b"  once more ", splices(out, to, A_LOT));
