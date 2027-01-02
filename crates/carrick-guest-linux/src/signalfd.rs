@@ -73,17 +73,19 @@ fn watches<S: Sys>(
                 What::Signals(watches) => watches,
                 // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH` *(record: `signalfd_of`)*.
                 What::Place(_) if !wrong!(APlaceIsNoSignalfd) => return Err(Errno::EBADF.into()),
-                What::Null(_)
+                What::Device(..)
                 | What::Input(_)
                 | What::Output(_)
                 | What::Reading(_)
                 | What::Writing(_)
+                | What::Named(_)
                 | What::Counter(_)
                 | What::Timer(_)
                 | What::Set(_)
                 | What::File(..)
                 | What::Folder(..)
                 | What::Somebody(_)
+                | What::Socket(_)
                 | What::Place(_) => return Err(Errno::EINVAL.into()),
             };
             // The flags say nothing here, as on Linux.
@@ -125,13 +127,13 @@ pub(crate) fn news<S: Sys>(
     let new = Ref::new(&mut cx.at, &me.process.linux.news, News::new())?;
     Ok(me.signals().has_news(&mut cx.at, new))
 }
-/// What poll(2) finds now at a signalfd with this set: signals for this thread, or for its process.
+/// What poll(2) finds now at a signalfd: signals for this thread, or for its process.
 pub(crate) fn found<S: Sys>(
     at: &mut At<'_, Top>,
     me: &LinuxThread<S>,
-    set: SignalSet,
+    watches: &Watches<S>,
 ) -> PollEvents {
-    if me.signals().has_one_of(at, set) {
+    if me.signals().has_one_of(at, watches) {
         PollEvent::IN.into()
     } else {
         PollEvents::NONE
@@ -163,8 +165,8 @@ pub(crate) fn read<S: Sys>(
     let kernel = cx.kernel();
     let mut next = Some(waits(cx, me, Cut::Restarts, |cx| {
         loop {
-            let (got, before) = news.looks(&mut cx.at, watches, |at, set| {
-                me.signals().takes_one_of(at, set, kernel)
+            let (got, before) = news.looks(&mut cx.at, |at| {
+                me.signals().takes_one_of(at, watches, kernel)
             });
             if let Some(got) = got {
                 return Ok(got);
@@ -195,8 +197,7 @@ pub(crate) fn read<S: Sys>(
                 break;
             }
         }
-        let set = watches.set(&mut cx.at);
-        next = me.signals().takes_one_of(&mut cx.at, set, kernel)
+        next = me.signals().takes_one_of(&mut cx.at, watches, kernel)
     }
     Ok(ByteCount::capped(done.saturating_mul(ONE)))
 }

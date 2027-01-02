@@ -145,6 +145,7 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
             .expect("there is memory"),
         stdio: [None, None, None],
         image: None,
+        most_threads: None,
     };
     kernel.launch(at, PLAIN, what).expect("nobody stops it")
 }

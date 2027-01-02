@@ -26,6 +26,8 @@ pub enum Event {
     /// It has to wait for the kernel's one spinlock, because another CPU has it at this moment. `a` is that CPU, and `b` says how
     /// many events that one had written when it took the lock. Only in a checked build, and only if both do something for a thread.
     WaitsForLock,
+    /// A program has asked for something that nobody has written yet: [`Count::UnknownCall`]. `a` is the number of its call.
+    UnknownCall,
 }
 impl Event {
     /// `None` if nothing was written yet, or by somebody else.
@@ -43,6 +45,7 @@ impl Event {
             ReplySeen,
             Fatal,
             WaitsForLock,
+            UnknownCall,
         ];
         all.into_iter().find(|event| *event as u32 == number)
     }
@@ -146,9 +149,12 @@ pub enum Count {
     SpaceStays,
     /// A CPU wrote a page that shows programs the time, just before it went on with a program that has it.
     ClockPageWritten,
+    /// Every CPU has been asked to flush, and this one waits for their answers next. Each is in `Flush` too, but for those of the kernel's own
+    /// stacks and tables.
+    FlushAsked,
 }
 impl Count {
-    pub const ALL: usize = Count::ClockPageWritten as usize + 1;
+    pub const ALL: usize = Count::FlushAsked as usize + 1;
 }
 
 crate::record! {
@@ -262,7 +268,7 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 31);
+    laid_out(Count::ALL == 32);
     laid_out(size_of::<TraceRing>() == 384 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 384);

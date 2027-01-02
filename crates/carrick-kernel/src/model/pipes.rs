@@ -8,11 +8,11 @@ use super::{
 };
 use crate::{
     StreamEnd, drain_here, lookout,
-    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, There, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Others, Pipes, Reader, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
-use carrick_sync::{At, Current, Ended, SizeL, Until, Watched, wait_any};
+use carrick_sync::{At, Current, Ended, StreamL, Until, Watched, wait_any};
 use carrick_wire::Racy;
 use std::{
     boxed::Box,
@@ -37,7 +37,7 @@ crate::scenarios! {
 type S<const SHIPS: bool> = Loom<SHIPS>;
 
 /// It waits for the other side, however long that takes.
-fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
     Some(Until::default())
 }
 /// A thread with two pages of its own, which it has touched. So no copy waits for memory.
@@ -278,7 +278,7 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
         let came = wait_any(&mut top(), &second.me, &set, Until::default());
         assert_eq!(came.expect("nobody ends it"), 0);
         let seen = its.look(&mut top());
-        assert!(seen.others_gone, "it wakes for a byte");
+        assert!(seen.others == Others::Gone, "it wakes for a byte");
         assert!(seen.there == There::Something, "a byte is left");
         drop((second, its));
         drains::<SHIPS>()

@@ -748,6 +748,35 @@ mod tests {
         )
         .expect_err("wrong kernel must be refused");
         assert!(why.contains("is not Linux 6.12"), "{why}");
+
+        // Early (recorded-only) cases enforce the same rules.
+        let pidfd = crate::programs::Case::plain("pidfd_wakes");
+        let now = crate::native::Linux::taken(TargetArch::X86_64, crate::early::Image::Small)
+            .expect("runner files");
+        let early_record =
+            crate::native::early_older_record_of(&pidfd, v612, TargetArch::X86_64, &now)
+                .expect("pidfd_wakes 6.12 record");
+        let early_log = format!(
+            "EARLY RECORD x86_64 pidfd_wakes-linux-6.12 {}\n",
+            serde_json::to_string(&early_record).expect("json"),
+        );
+        assert!(take(&early_log, &folder).is_ok());
+        // Unnamed early case rejected.
+        let early_unnamed = format!(
+            "EARLY RECORD x86_64 epoll-linux-6.12 {}\n",
+            serde_json::to_string(&early_record).expect("json"),
+        );
+        let why = take(&early_unnamed, &folder).expect_err("unnamed early case must be refused");
+        assert!(why.contains("does not list Linux 6.12"), "{why}");
+        // Wrong kernel release for early case rejected.
+        let mut early_wrong_kernel = early_record;
+        early_wrong_kernel.kernel = "7.0.0-1020-azure".into();
+        let early_bad_kernel = format!(
+            "EARLY RECORD x86_64 pidfd_wakes-linux-6.12 {}\n",
+            serde_json::to_string(&early_wrong_kernel).expect("json"),
+        );
+        let why = take(&early_bad_kernel, &folder).expect_err("wrong early kernel must be refused");
+        assert!(why.contains("is not Linux 6.12"), "{why}");
     }
 
     #[test]
@@ -765,5 +794,61 @@ mod tests {
             assert!(why.chars().all(fine), "the terminal obeys: {why:?}");
         }
         assert_eq!(shown(evil).matches("\\u{1b}").count(), 2);
+    }
+
+    #[test]
+    fn a_record_that_cant_go_on_is_refused() {
+        let folder = Folder::new("take-cant-go-on").expect("a folder");
+        let [must, early] = two();
+        let bad_text = "this program can't go on. It has come to line 9\n";
+        let bad_sha = crate::native::sha256_hex(bad_text.as_bytes());
+        let bad_bytes = bad_text.len() as u64;
+
+        // Rejected when present on stdout.
+        let mut bad_stdout = must.clone();
+        bad_stdout.stdout = Some(bad_text.to_owned());
+        bad_stdout.stdout_bytes = bad_bytes;
+        bad_stdout.stdout_sha256 = bad_sha.clone();
+        let why = take(&log(&bad_stdout, &early), &folder)
+            .expect_err("cant go on record must be refused");
+        assert!(why.contains("CantGoOn"), "expected CantGoOn: {why}");
+        assert!(why.contains(&must.program), "must name the case: {why}");
+
+        // Rejected when present on stderr too.
+        let mut bad_stderr = must.clone();
+        bad_stderr.stderr = Some(bad_text.to_owned());
+        bad_stderr.stderr_bytes = bad_bytes;
+        bad_stderr.stderr_sha256 = bad_sha;
+        let why = take(&log(&bad_stderr, &early), &folder)
+            .expect_err("cant go on record must be refused");
+        assert!(why.contains("CantGoOn"), "expected CantGoOn: {why}");
+        assert!(why.contains(&must.program), "must name the case: {why}");
+    }
+
+    #[test]
+    fn no_committed_record_says_cant_go_on() {
+        fn walk(dir: &Path, bad: &mut Vec<PathBuf>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, bad);
+                } else if path.extension().is_some_and(|e| e == "json")
+                    && let Ok(text) = fs::read_to_string(&path)
+                    && text.contains(crate::native::CANT_GO_ON)
+                {
+                    bad.push(path);
+                }
+            }
+        }
+        let mut bad = Vec::new();
+        walk(&records_dir(), &mut bad);
+        assert!(
+            bad.is_empty(),
+            "committed records must not contain `{}`: {bad:?}",
+            crate::native::CANT_GO_ON
+        );
     }
 }

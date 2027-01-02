@@ -121,6 +121,8 @@ carrick_wire::mistakes! {
     /// What is only open for writing can be mapped, and then read.
     AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// A mapping doesn't keep the open file that it comes from. So two pages of a file that is open twice become one mapping.
+    AMappingKeepsNoFile => ["carrick-guest-linux memory::tests::a_mapping_keeps_its_open_file" says "step 8: "];
     /// Large pages without a file may begin near the end of all numbers, as small ones may.
     LargePagesGoOnForEver => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(75)"];
     /// A program asks for large pages that have to be low, and hears that nobody has written that. There are none at all.
@@ -219,4 +221,8 @@ carrick_wire::mistakes! {
     /// A signal comes while `mmap` is at work, and the program hears of that and not where its new memory is.
     AMappingHearsOfASignal => ["carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap"
         says "a handler begins right after a long mmap"];
+    /// A program can't run a file from a mount that forbids it, but maps it as code.
+    AnyMountsFilesAreCode => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mmap to run, and programs may run there: false"];
+    /// The same with one more step: it maps the file to read, and then asks for the right to run it.
+    CodeComesLater => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mprotect to run, and programs may run there: false"];
 }

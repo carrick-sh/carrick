@@ -1,0 +1,50 @@
+{
+  "program": "tcp_forgets",
+  "arch": "aarch64",
+  "program_sha256": "443b37756b2d2fd24131897402345dc8e148d4dc80121bbbc9f6ee1ecdfd0493",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1996,
+  "stdout_sha256": "5256cc9724aaf0a4863843740684ea98cf726ce9e9a6fabe4d2474e97250368c",
+  "stdout": "it has connected, and 4 bytes have come that it hasn't read:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n  the other end:\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\n  and then:\n    it forgets once more 0\n    it connects anew 0\n    the older one closes, and poll here 4\n    it gets 5\nit has bound a port itself:\n    it connects anew 0\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\nthe one that was accepted:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\nthe other end has closed, and all is read:\n  it forgets 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n    it connects anew 0\nthe other end has broken off:\n  it forgets 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n    it connects anew 0\na new socket:\n  it forgets 0\nit has bound a port itself:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\nnobody has listened, and it hasn't heard of it yet:\n  it forgets 0\n    poll 28\n    read -111\n    write -32\n    SO_ERROR 0\nit stands at a full queue:\n  it forgets 0\n    poll 28\n    read -104\n    write -32\n    SO_ERROR 0\n    it connects anew -115\nit listens, and somebody is in its queue:\n  it forgets 0\n    its port is the same 1\n    it has none 0\n    its address is the same 1\n    poll 20\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\n  the next client -111\na thread sleeps in recv, and another one lets the socket forget:\n  it forgets 0\n  it sleeps on 0\n  recv -32\n    SO_ERROR 104\na thread sleeps in send:\n  it forgets 0\n  it sleeps on 0\n  send has sent some of it 1\n    SO_ERROR 104\na thread sleeps in accept:\n  it forgets 0\n  it sleeps on 0\n  accept -22\na thread sleeps in connect, at a full queue:\n  it forgets 0\n  it sleeps on 0\n  connect -32\n    SO_ERROR 104\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f0cc35dfd2a99d16cdb2320f9a63ad6d975ce311a44e312d3d2f56882d8a12e6",
+    "noticed": [
+      29,
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      122,
+      123,
+      124,
+      168,
+      172,
+      198,
+      200,
+      201,
+      203,
+      204,
+      206,
+      207,
+      208,
+      209,
+      220,
+      222,
+      242
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,5 +1,7 @@
 //! One of the ladder's programs on carrick, and what it does on real Linux. [`native`] compares the two.
 use crate::{
+    directly::{its_limit, its_mounts},
+    facts::{Mounted, Tasks},
     native::{self, NativeRecord, RecordStatus, RunDigest, record_of},
     packed::{tree, with_the_lines},
     programs::{
@@ -17,13 +19,16 @@ use carrick_elf::{
 use carrick_linux::{
     About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
 };
-use carrick_linux_abi::{First, HEAD, Parsed, Payload, Program, Status};
+use carrick_linux_abi::{
+    First, HEAD, MountAt, MountList, Parsed, Payload, Program, Status, TreeLimit,
+};
 use carrick_wire::{Writer, wrong};
 use std::{
     collections::HashMap,
     ffi::{CStr, CString},
     fmt::Display,
     io, iter,
+    num::NonZeroU64,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -254,6 +259,23 @@ pub fn packed(mut packer: Packer<'_>, files: Vec<InRoot>) -> Image {
     }
     Image::of(packer).expect("room for an image")
 }
+/// The folders on which these trees are mounted. Docker makes them before it starts a container, and carrick does so only in a tree where it may write.
+pub(crate) fn places_for(trees: &[Mounted], packer: &mut Packer<'_>) {
+    let about = About {
+        user: Uid(0),
+        group: Gid(0),
+        mode: Mode(0o755),
+        modified: WallTime(0),
+    };
+    for tree in trees {
+        let path = tree.at();
+        let above = path.match_indices('/').skip(1).map(|(end, _)| &path[..end]);
+        for folder in above.chain([path]) {
+            let folder = TreePath::new(folder).expect("a path");
+            packer.folder(&folder, about).expect("no file has its name")
+        }
+    }
+}
 /// One image for each case, however often it runs. A machine keeps every image that it has seen.
 fn kept(name: &str, form: Form, image: impl FnOnce() -> Image) -> Image {
     static ALL: Mutex<Option<HashMap<(String, Form), Image>>> = Mutex::new(None);
@@ -285,10 +307,30 @@ pub(crate) fn by_its_name(
     args: &[CString],
     env: &[CString],
 ) -> LaunchSpec {
+    with_trees(&[], features, image, args, env)
+}
+/// The same with these trees in memory. One that is in another comes after it, as Docker mounts them.
+pub(crate) fn with_trees(
+    trees: &[Mounted],
+    features: Features,
+    image: Image,
+    args: &[CString],
+    env: &[CString],
+) -> LaunchSpec {
+    let paths: Vec<_> = trees.iter().map(|one| text(one.at())).collect();
+    let mounts = trees.iter().zip(&paths).map(|(one, path)| MountAt {
+        path,
+        limit: NonZeroU64::new(one.limit().bytes()).map(TreeLimit),
+        programs: one.programs(),
+    });
+    let mut mounts: Vec<_> = mounts.collect();
+    mounts.sort_by_key(|one| one.path.count_bytes());
+    let mut bytes = vec![0; MountList::len(&mounts).expect("a few")];
     let first = First {
         path: args.first().expect("a name"),
         folder: c"/",
         features,
+        mounts: MountList::write(&mounts, &mut bytes).expect("a few"),
     };
     start(image, &first, args, env)
 }
@@ -339,7 +381,14 @@ fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     let env: Vec<_> = case.env.iter().map(|one| text(one)).collect();
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
-        ..by_its_name(Features::default(), image(&runs), &args, &env)
+        most_threads: its_limit(case).and_then(Tasks::most),
+        ..with_trees(
+            its_mounts(case),
+            Features::default(),
+            image(&runs),
+            &args,
+            &env,
+        )
     })
 }
 /// The form in which it really runs.
@@ -355,13 +404,12 @@ fn runs_as(case: &Case) -> Case {
 }
 /// All that its image has then.
 fn image_for(runs: &Case) -> Image {
-    match runs.files {
-        Files::NotAsked => image_of(files(runs)),
-        Files::Of(image) => {
-            let (all, _) = tree(image, host()).expect("its files are committed");
-            packed(all, files(runs))
-        }
-    }
+    let mut all = match runs.files {
+        Files::NotAsked => Packer::new(),
+        Files::Of(image) => tree(image, host()).expect("its files are committed").0,
+    };
+    places_for(its_mounts(runs), &mut all);
+    packed(all, files(runs))
 }
 /// What lies at `/` then. Its own file comes first.
 fn files(case: &Case) -> Vec<InRoot> {
@@ -456,7 +504,7 @@ mod tests {
             "no list can name both"
         );
         let its = case_of(&Witness {
-            test: "carrick-ladder cases_that_run_already_n_z",
+            test: "carrick-ladder cases_that_run_already_t_z",
             says: line,
             only_on: None,
         });

@@ -1,0 +1,55 @@
+{
+  "program": "tcp_connects",
+  "arch": "x86_64",
+  "program_sha256": "96fe63df78419aae4ce595d81ae0b8981b9b88e895a65557ed076e999aa4e14b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1400,
+  "stdout_sha256": "ffd338b3c997b5ca54a6b47b37971bcc17718be0b2f67dbc1de93d54d721454e",
+  "stdout": "nobody listens there:\n  it waits:\n    connect -111\n    poll 20\n    its error 0\n    again 0\n    poll 20\n    read -107\n    write -32\n  it doesn't wait:\n    connect -115\n    poll 8221\n    its error 111\n    again 0\n    poll 8213\n    read 0\n    write -32\n  the next connect tells the error:\n    connect -115\n    again -111\n  then it can connect to somebody else:\n    connect -111\n    to one that listens 0\nit connects, and asks again:\n  connect 0\n  again -106\n  to nobody -106\nit doesn't wait:\n  connect -115\n  its error 0\n  again 0\n  and again -106\nfrom a port of its own:\n  connect 0\n  it's still the same 1\nto the address that means all:\n  connect 0\n  the other one is at 127.0.0.1 1\n  and it itself 1\none that listens:\n  connect -106\nthe queue is full, and it doesn't wait:\n  connect -115\n  again -114\n  poll 0\n  shutdown 0\nit waits for a twentieth of a second at most:\n  connect -115\n  again -114\n  poll 0\n  then there is room:\n  connect 0\n  and again -106\na signal comes, and its handler doesn't ask to go on:\n  it sleeps on 0\n  connect -4\n  poll 0\n  its error 0\n  again -114\n  then there is room 0\n  and again -106\nits handler asks to go on:\n  it sleeps on 1\n  connect 0\n  poll 4\n  its error 0\n  then there is room -106\n  and again -106\nwhat isn't an address:\n  15 bytes -22\n  none -22\n  a length of -1 -22\n  nothing is mapped there -14\n  another family -97\n  a pipe -88\n  nothing is open there -9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "961ca79026137a3e965a95bb97949b688f050a19b967016b22ba7c211f49576b",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      24,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      52,
+      54,
+      55,
+      56,
+      61,
+      62,
+      72,
+      203,
+      204,
+      247,
+      257,
+      271,
+      288,
+      293,
+      309
+    ],
+    "unnoticed": []
+  }
+}

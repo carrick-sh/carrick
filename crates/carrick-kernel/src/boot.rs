@@ -4,7 +4,7 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Channel, Checker, Container, Copied, Ground, Kinds, Owners, Process, Program,
+    AllIdle, Begin, Channel, Container, Copied, Ground, Kinds, OneForAll, Owners, Process, Program,
     Requests, Seat, ThisCpu, Thread, ThreadId,
     control::{ROOM, control},
     job::Job,
@@ -202,6 +202,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) leaves: fn(&S::Seat, Moved, &mut At<'_, Top>),
     pub(crate) restrict_me: fn(CpuSet, &mut At<'_, Top>) -> bool,
     pub(crate) usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    /// The same for whoever holds a spinlock. No token stands for both.
+    pub(crate) usage_in_a_hold: fn(&Account, &mut At<'_, TimerL>) -> Usage,
     pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
     pub(crate) usage_here: fn() -> Usage,
     pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
@@ -250,7 +252,8 @@ impl<A: Arch> Real<A> {
         restrict: restrict::<A, MembersL>,
         restrict_me: restrict_me::<A>,
         leaves: leaves::<A>,
-        usage: usage::<A>,
+        usage: usage::<A, Drain>,
+        usage_in_a_hold: usage::<A, TimerL>,
         usage_of: usage_of::<A>,
         usage_here: usage_here::<A>,
         last_usage: last_usage::<A>,
@@ -349,8 +352,9 @@ impl<S: Sys> Kernel<S> {
         index(self.own_threads.load(Relaxed))
     }
     /// The first thread begins one more, which has the [`Rests`] and sleeps nearly always. It ends once
-    /// [that is over](Rests::is_over).
-    pub(crate) fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
+    /// [that is over](Self::ends_the_rests). A test kernel with a first thread of its own asks for it too, if its rows end a pipe or a set.
+    #[doc(hidden)]
+    pub fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
         if wrong!(NobodyHasTheRests) {
             return;
         }
@@ -362,6 +366,12 @@ impl<S: Sys> Kernel<S> {
         );
         self.own_threads.store(OWN_THREADS as u64 + 1, Relaxed);
         Thread::start(&thread, at)
+    }
+    /// Once every program has left. Whoever still leaves may leave something for that thread, so this waits for them.
+    #[doc(hidden)]
+    pub fn ends_the_rests(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) {
+        let have_left = self.waits_for_the_last(at, me);
+        self.rests.is_over(at, have_left)
     }
     /// For a new hidden thread, before its record is there.
     pub(crate) fn one_more_unseen(&'static self) -> Unseen<S> {
@@ -467,8 +477,7 @@ struct Home<A: Arch> {
     queue: Locked<RunQueue, CpuL, Real<A>>,
     /// Never written: zeros will do (`Queue::new()` is two `None`s and `0`).
     each: OfEachCpu,
-    /// Zeros will do.
-    checker: Checker,
+    one: OneForAll,
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
@@ -531,6 +540,8 @@ impl<A: Arch> Home<A> {
             );
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
+            let wall = seen::<A>(record.wall).cast().as_ref();
+            (&raw mut (*home).one.times).write(Times::new(record, wall));
             let each = &mut (*home).each;
             (&raw mut (*home).queue).write(Locked::new(RunQueue::new_in(record.cpus, each)));
         }
@@ -570,7 +581,7 @@ impl<A: Arch> Home<A> {
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
-            let (queue, checker) = (&(*home).queue, &(*home).checker);
+            let (queue, one) = (&(*home).queue, &(*home).one);
             let hz = must(
                 NonZeroU64::new(record.counter_hz),
                 "the host says that the counter stands still",
@@ -580,7 +591,7 @@ impl<A: Arch> Home<A> {
             if wrong!(ASliceIsNothing) {
                 lengths.slice = Ticks(1)
             }
-            Desk::install(desk, ground, queue, checker, crash.as_ref(), lengths)
+            Desk::install(desk, ground, queue, one, crash.as_ref(), lengths)
         }
     }
 }

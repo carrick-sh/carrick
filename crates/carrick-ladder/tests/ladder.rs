@@ -696,6 +696,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Mincore
         | Call::Sigaltstack
         | Call::Getrusage
+        | Call::Getsockname
+        | Call::Getpeername
+        | Call::Getsockopt
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
@@ -732,7 +735,35 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Access
         | Call::Faccessat
         | Call::Faccessat2
-        | Call::Statfs => true,
+        | Call::Statfs
+        | Call::Creat
+        | Call::Mkdir
+        | Call::Mkdirat
+        | Call::Mknod
+        | Call::Mknodat
+        | Call::Rmdir
+        | Call::Unlink
+        | Call::Unlinkat
+        | Call::Symlink
+        | Call::Symlinkat
+        | Call::Link
+        | Call::Linkat
+        | Call::Rename
+        | Call::Renameat
+        | Call::Renameat2
+        | Call::Chmod
+        | Call::Fchmodat
+        | Call::Fchmodat2
+        | Call::Chown
+        | Call::Lchown
+        | Call::Fchownat
+        | Call::Utime
+        | Call::Utimes
+        | Call::Futimesat
+        | Call::Utimensat
+        | Call::Truncate
+        | Call::Listxattr
+        | Call::Llistxattr => true,
         // Whether it has a terminal changes nothing, and whether 2 can wait does.
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
@@ -742,9 +773,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // So none of its descriptors stands for a process.
         Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
-        Call::Lseek | Call::Pread64 => false,
+        Call::Lseek | Call::Pread64 | Call::Pwrite64 => false,
+        // None of them is a file with bytes.
+        Call::Ftruncate | Call::Fsync | Call::Fdatasync => false,
         // None of them is a folder.
         Call::Fchdir => false,
+        // None of them is a file with a name, but for the null device. What is known of that one changes nothing for the program.
+        Call::Fchmod | Call::Fchown | Call::Flistxattr | Call::Sync => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,
@@ -779,8 +814,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no handler, so nothing would ever wake it.
         Call::Pause => true,
         Call::RtSigsuspend => args[1] == 8,
-        // There are no sockets.
-        Call::Socket | Call::Getpeername => false,
+        // Nobody else is there who could come to one that listens, or make room in its queue.
+        Call::Accept | Call::Accept4 | Call::Connect | Call::Sendto | Call::Recvfrom => true,
+        Call::Socket | Call::Bind | Call::Listen | Call::Setsockopt | Call::Shutdown => false,
         // There is nobody else in this memory who could wake it.
         Call::Futex => matches!(
             FutexOperation::from_any_arg(args[1]).what,

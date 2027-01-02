@@ -6,6 +6,9 @@
 //! `poll`, `ppoll`, `fstat`, `fstatfs`, `lseek`, `getpeername`) are prevented from targeting it:
 //! `play.rs` remaps raw `TRACE_FD` to `TRACE_FD + 1`, and the generator never spans `TRACE_FD`
 //! in `close_range` or targets `TRACE_FD` in `dup2`/`dup3`.
+#[cfg(target_os = "linux")]
+pub mod night;
+
 use crate::programs::TargetArch;
 #[cfg(target_os = "linux")]
 use crate::{
@@ -22,7 +25,11 @@ use std::{collections::BTreeMap, fmt};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::process::{CommandExt, ExitStatusExt},
+    },
+    path::PathBuf,
     process::Stdio as OsStdio,
     sync::{Arc, mpsc},
     thread,
@@ -43,6 +50,9 @@ pub const HANG_SHARE_DENOM: u64 = 10;
 /// Fixed seed budget for proving that `random-calls` catches all planted descriptor/pipe mistakes
 /// (including the 4 reviewer mistakes) from fresh sequential seeds.
 pub const PLANTED_BUDGET: u64 = 700;
+
+/// It stops the kernel as soon as a program has ended. `random-calls` has to notice that too, and its log mustn't say how.
+pub const PLANTED_STOP: &str = "carrick_kernel::ProcessKeepsItsSpace";
 
 /// Fixed seeds chosen so that `fixed_seeds_match_linux` catches all 14 planted descriptor/pipe
 /// mistakes (the 10 existing ones plus the 4 reviewer mistakes) and exercises all 4 deliberate
@@ -1696,10 +1706,33 @@ unsafe extern "C" {
     fn setrlimit(resource: i32, rlim: *const OsRlimit) -> i32;
 }
 
+/// A pipe of a process, as `/proc` calls it. Both of its ends have the same name.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+pub struct PipeName(PathBuf);
+#[cfg(target_os = "linux")]
+impl PipeName {
+    /// # Errors
+    /// If `/proc` isn't there.
+    pub fn of(end: &impl AsRawFd) -> std::io::Result<PipeName> {
+        fs::read_link(format!("/proc/self/fd/{}", end.as_raw_fd())).map(PipeName)
+    }
+    /// Is it still what this process reads its input from?
+    fn is_the_input_of(&self, pid: u32) -> bool {
+        fs::read_link(format!("/proc/{pid}/fd/0")).is_ok_and(|its| its == self.0)
+    }
+}
+
 /// Returns true when the native Linux `play` process (`pid`) is sleeping in a blocking
 /// internal pipe/poll syscall with 1 thread and 0 children, so nobody can ever wake it.
+///
+/// **Whoever still has its `input` open reads that, and it does end.** We have let go of the other end, but another thread of ours may start a
+/// program just then. That has a copy of our end, until it becomes the program. `play` closes its input before the first step.
 #[cfg(target_os = "linux")]
-fn linux_pid_is_blocked_forever(pid: u32) -> bool {
+pub fn linux_pid_is_blocked_forever(pid: u32, input: &PipeName) -> bool {
+    if input.is_the_input_of(pid) && !wrong!(TheInputNeverEnds) {
+        return false;
+    }
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
         return false;
     };
@@ -1747,7 +1780,7 @@ fn linux_pid_is_blocked_forever(pid: u32) -> bool {
         const SYS_PPOLL: i64 = 271;
         match nr {
             SYS_POLL | SYS_PPOLL => true,
-            // `stdin` is closed before the wait loop begins, so fd 0 can only be a pipe fd here.
+            // Its input is closed, so fd 0 can only be a pipe of a step.
             SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV => arg0 != TRACE_FD,
             _ => false,
         }
@@ -1873,9 +1906,11 @@ impl PlayRunner {
             .map_err(|e| format!("spawn native play failed: {e}"))?;
         let pid = child.id();
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(input);
-        }
+        let mut stdin =
+            (child.stdin.take()).ok_or_else(|| "native play stdin missing".to_owned())?;
+        let its_input = PipeName::of(&stdin).map_err(|e| format!("which pipe it reads: {e}"))?;
+        let _ = stdin.write_all(input);
+        drop(stdin);
         let mut stdout_pipe = child
             .stdout
             .take()
@@ -1907,7 +1942,7 @@ impl PlayRunner {
                     stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
                 });
             }
-            if linux_pid_is_blocked_forever(pid) {
+            if linux_pid_is_blocked_forever(pid, &its_input) {
                 let _ = child.kill();
                 let _ = child.wait();
                 let stdout_bytes = reader
@@ -2113,6 +2148,51 @@ pub struct Mismatch {
     pub carrick: Result<RunOutcome, String>,
 }
 
+impl Mismatch {
+    /// As it was found, with every step.
+    pub fn whole(
+        seed: u64,
+        seq: &Sequence,
+        diff_kind: DiffKind,
+        linux: RunOutcome,
+        carrick: Result<RunOutcome, String>,
+    ) -> Mismatch {
+        Mismatch {
+            seed,
+            original_len: seq.steps.len(),
+            diff_kind,
+            minimized: seq.clone(),
+            linux,
+            carrick,
+        }
+    }
+    /// Carrick gave no answer at all: its kernel has stopped, or it didn't go on. Everything else is only another answer than Linux's.
+    pub fn is_a_stop(&self) -> bool {
+        self.diff_kind.kind == MismatchKind::CarrickError
+    }
+}
+
+/// Who reads what the tool writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reader {
+    /// The log is public, as GitHub's are.
+    Anybody,
+    /// It runs on a machine of our own.
+    Us,
+}
+/// What the log says of a find. `seed` is what it calls that, and `run` is the number of GitHub's run.
+///
+/// A sequence that stops the kernel is a recipe, and so are its seed and the kernel's last words. If anybody can read the log, it has
+/// none of them.
+pub fn log_of(found: &Mismatch, seed: &str, reader: Reader, run: Option<&str>) -> String {
+    let is_secret = found.is_a_stop() && reader == Reader::Anybody;
+    if !is_secret || wrong!(EverybodyReadsOfAStop) {
+        return format_diff(found, seed);
+    }
+    let run = run.map(|run| format!(" (run {run})")).unwrap_or_default();
+    format!("the kernel stopped, look on our own machine{run}\n")
+}
+
 #[cfg(target_os = "linux")]
 pub fn check_sequence(
     runner: &mut PlayRunner,
@@ -2127,6 +2207,8 @@ pub fn check_sequence(
     Some((kind, linux, carrick))
 }
 
+/// The shortest sequence that still shows the same kind of difference. If carrick's kernel stops on the way, although that isn't what is looked
+/// for, that is a find of its own, and the error has it.
 #[cfg(target_os = "linux")]
 pub fn shrink(
     runner: &mut PlayRunner,
@@ -2135,7 +2217,7 @@ pub fn shrink(
     target_kind: DiffKind,
     initial_linux: RunOutcome,
     initial_carrick: Result<RunOutcome, String>,
-) -> Mismatch {
+) -> Result<Mismatch, Box<Mismatch>> {
     let original_len = seq.steps.len();
     let mut best = seq.clone();
     let mut best_linux = initial_linux;
@@ -2154,9 +2236,7 @@ pub fn shrink(
             cand.extend_from_slice(&best.steps[end..]);
             if !cand.is_empty() {
                 let cseq = Sequence { steps: cand };
-                if let Some((kind, l, c)) = check_sequence(runner, &cseq)
-                    && kind == target_kind
-                {
+                if let Some((l, c)) = same_or_stop(runner, seed, &cseq, target_kind)? {
                     best = cseq;
                     best_linux = l;
                     best_carrick = c;
@@ -2186,9 +2266,7 @@ pub fn shrink(
             let mut cand = best.steps.clone();
             cand.remove(idx);
             let cseq = Sequence { steps: cand };
-            if let Some((kind, l, c)) = check_sequence(runner, &cseq)
-                && kind == target_kind
-            {
+            if let Some((l, c)) = same_or_stop(runner, seed, &cseq, target_kind)? {
                 best = cseq;
                 best_linux = l;
                 best_carrick = c;
@@ -2202,21 +2280,44 @@ pub fn shrink(
         }
     }
 
-    Mismatch {
+    Ok(Mismatch {
         seed,
         original_len,
         diff_kind: target_kind,
         minimized: best,
         linux: best_linux,
         carrick: best_carrick,
+    })
+}
+/// What Linux says, and what carrick says, or why it says nothing.
+#[cfg(target_os = "linux")]
+type Both = (RunOutcome, Result<RunOutcome, String>);
+/// What both say if they still differ in the same way. The error is a stop that nobody was looking for.
+#[cfg(target_os = "linux")]
+fn same_or_stop(
+    runner: &mut PlayRunner,
+    seed: u64,
+    seq: &Sequence,
+    target_kind: DiffKind,
+) -> Result<Option<Both>, Box<Mismatch>> {
+    let Some((kind, linux, carrick)) = check_sequence(runner, seq) else {
+        return Ok(None);
+    };
+    if kind == target_kind {
+        return Ok(Some((linux, carrick)));
     }
+    let found = Mismatch::whole(seed, seq, kind, linux, carrick);
+    if found.is_a_stop() {
+        return Err(Box::new(found));
+    }
+    Ok(None)
 }
 
-pub fn format_diff(m: &Mismatch) -> String {
+/// `seed` is what the reader may know of it.
+pub fn format_diff(m: &Mismatch, seed: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "=== MISMATCH seed={} kind={:?} (shrunk {} -> {} steps) ===\n",
-        m.seed,
+        "=== MISMATCH seed={seed} kind={:?} (shrunk {} -> {} steps) ===\n",
         m.diff_kind,
         m.original_len,
         m.minimized.steps.len()

@@ -19,13 +19,15 @@ use carrick_kernel::{
 use carrick_linux::Packer;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
-    FramePlaces, FrameView, LINUX, LastFault, Payload, RegVal, SegmentBase, Word, X86_64, frame,
+    FramePlaces, FrameView, LINUX, LastFault, MountList, Payload, RegVal, SegmentBase, Word,
+    X86_64, frame,
 };
 use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
-    PersonalityName, Reply, Request, StartError, StreamId, Verb, bytes_of, index, wrong,
+    PersonalityName, Reply, Request, StartError, StreamId, ThreadsWord, Verb, bytes_of, index,
+    wrong,
     x86::{MxcsrBits, XSave},
 };
 use std::{
@@ -410,6 +412,7 @@ fn told(features: Features, path: &CStr, env: &[&CStr]) -> Vec<u8> {
         path,
         folder: c"/",
         features,
+        mounts: MountList::default(),
     };
     linux_first(&first, &[c"it"], env, &[]).payload
 }
@@ -706,6 +709,8 @@ pub fn short(verb: Verb, job: u32) -> Command {
         payload: 0,
         image: 0,
         image_len: 0,
+        most_threads: ThreadsWord::NO_LIMIT,
+        _spare: 0,
     }
 }
 

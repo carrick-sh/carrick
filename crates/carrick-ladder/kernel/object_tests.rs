@@ -25,6 +25,9 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_fork_leaves_shared_memory_open" => alone(cx, a_fork_leaves_shared_memory_open),
         "one_list_has_both" => alone(cx, one_list_has_both),
         "the_last_one_frees_it" => alone(cx, the_last_one_frees_it),
+        "the_last_mapping_keeps_its_pages_until_the_flush" => {
+            the_last_mapping_keeps_its_pages_until_the_flush(cx)
+        }
         "what_is_left_shows_the_same_pages" => alone(cx, what_is_left_shows_the_same_pages),
         "shared_memory_goes_elsewhere" => alone(cx, shared_memory_goes_elsewhere),
         "whose_a_place_is" => alone(cx, whose_a_place_is),
@@ -62,6 +65,7 @@ pub fn show(
         object,
         first: PageNr(0),
         most: ALL,
+        keeps: None,
     };
     let new = NewMapping {
         rights: Some(rights),
@@ -342,6 +346,91 @@ fn the_last_one_frees_it(cx: &mut Cx) {
     }
 }
 
+/// Two programs have shared memory mapped, and one of them has touched it. It unmaps that, and just before its CPUs flush the other
+/// program ends. So nobody has the memory any more, but a CPU may still remember where its pages were. They stay until every CPU has answered: the
+/// test looks before any is asked, and again when all have been and the first one hasn't heard an answer yet.
+fn the_last_mapping_keeps_its_pages_until_the_flush(cx: &mut Cx) {
+    static FLUSH: Meeting = Meeting::new("the other program ends just before the flush");
+    static ASKED: Meeting = Meeting::new("every CPU has been asked to flush");
+    /// One flush does for all of them, with a private page beside them or as a whole block. The last number is what else there is: the private
+    /// page, tables, lists, and the memory's own.
+    const SHAPES: [(usize, bool, u64); 2] = [(64, true, 6), (512, false, 5)];
+    let rounds = cx.rounds();
+    let mut stays = (cx.cpu.0 == 0).then(|| FLUSH.stays(rounds));
+    let mut comes = (cx.cpu.0 == 1).then(|| FLUSH.comes(rounds));
+    let mut asked = (cx.cpu.0 == 0).then(|| ASKED.stays(rounds));
+    let mut looks = (cx.cpu.0 == 1).then(|| ASKED.comes(rounds));
+    for round in 0..rounds {
+        let (pages, private, others) = SHAPES[round as usize % SHAPES.len()];
+        let shared = range(place(0), pages);
+        cx.drain();
+        cx.meet();
+        let before = out(Count::FrameOut, Count::FrameBack);
+        // Nobody takes a frame before all have looked.
+        cx.meet();
+        let space = Active::shared(cx).leave();
+        let made = (cx.cpu.0 == 0).then(|| {
+            Active::with(cx, &space, |cx, space| {
+                share(cx, space, shared, WRITE);
+                // Before anybody touches it. So the child has the memory, and no page of it.
+                let child = fork(cx, space);
+                if private {
+                    map(cx, space, Some(place(pages)), 1, WRITE).expect("room");
+                    write(cx, space, place(pages), 1).expect("it may be written");
+                }
+                for page in 0..pages {
+                    write(cx, space, place(page), 2).expect("it may be written");
+                }
+                child
+            })
+        });
+        let child = from_the_first(cx, made);
+        if cx.cpu.0 != 1 {
+            drop(child);
+            cx.drain();
+            cx.meet();
+            if let (Some(flush), Some(asked)) = (&mut stays, &mut asked) {
+                Active::with(cx, &space, |cx, space| {
+                    let [before, then] = [Count::Flush, Count::FlushAsked].map(Place::Counts);
+                    OneEach::during(before, &mut || flush.stay(), || {
+                        OneEach::during(then, &mut || asked.stay(), || unmap(cx, space, shared))
+                    })
+                    .expect("nobody kills it")
+                })
+            }
+        } else {
+            cx.meet();
+            if let (Some(flush), Some(asked)) = (&mut comes, &mut looks) {
+                flush.wait();
+                drop(child);
+                cx.drain();
+                let has = || out(Count::FrameOut, Count::FrameBack) - before;
+                let want = pages as u64 + others;
+                assert_eq!(
+                    has(),
+                    want,
+                    "frames before the flush, and {pages} pages may be in use"
+                );
+                flush.come();
+                asked.wait();
+                assert_eq!(
+                    has(),
+                    want,
+                    "frames when every CPU has been asked, and {pages} pages may be in use"
+                );
+                asked.come()
+            }
+        }
+        cx.meet();
+        drop(space);
+        cx.drain();
+        cx.meet();
+        let left = out(Count::FrameOut, Count::FrameBack) - before;
+        assert_eq!(left, 0, "shared memory stayed behind");
+        cx.round_done()
+    }
+}
+
 /// The kernel's file may have a page for all programs: `signal/way_back.rs` in `carrick-guest-linux`. They read it and run it, and that is all.
 /// It takes no memory, so a program that has it and ends gives back as much as it took. Each has an object of its own over it, and still both
 /// mean the same page.
@@ -359,6 +448,7 @@ fn a_program_reads_a_page_of_the_kernel(cx: &mut Cx) {
             object,
             first: PageNr(0),
             most: RUN,
+            keeps: None,
         };
         let new = NewMapping {
             rights: Some(RUN),
@@ -499,7 +589,9 @@ fn shared_memory_goes_elsewhere(cx: &mut Cx) {
             let is_right = match no {
                 Err(TouchError::Fault(_)) => page == 1,
                 Err(TouchError::PastTheEnd) => page != 1,
-                Ok(_) | Err(TouchError::Killed(_) | TouchError::NoMemory) => false,
+                Ok(_) | Err(TouchError::Killed(_) | TouchError::NoMemory | TouchError::NoRoom) => {
+                    false
+                }
             };
             assert!(is_right, "{why}")
         }

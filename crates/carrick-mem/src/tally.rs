@@ -1,8 +1,9 @@
 //! How much memory a container uses: its programs' memories, and what it holds beside them. Those are frames that no program has mapped, such
 //! as a pipe's pages and its threads' stacks in the kernel.
-use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
+use crate::{Nr, Pooled, Ref, Space, Sys, TakeError, TreeRoom};
 use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
+pub use carrick_wire::MostThreads;
 use carrick_wire::{check, index, must, wrong};
 use core::sync::atomic::Ordering::Relaxed;
 
@@ -17,6 +18,20 @@ pub struct Tally<S: Sys> {
     sum: S::U64,
     /// So many small things it has of which a container may have only so many.
     ones: S::U64,
+    /// So many threads and processes have a place ([`OneThread`]).
+    threads: S::U64,
+}
+/// The place of one thread or process in its container. It counts until it goes, and may do so under any lock.
+#[must_use = "a place counts only for as long as somebody has it"]
+pub struct OneThread<S: Sys>(Ref<Tally<S>>);
+impl<S: Sys> Drop for OneThread<S> {
+    fn drop(&mut self) {
+        self.0.threads.sub(1, Relaxed);
+        #[cfg(carrick_planted)]
+        if wrong!(AllContainersCountAsOne) {
+            S::memory().threads.sub(1, Relaxed);
+        }
+    }
 }
 /// One of them. It counts until it goes.
 pub struct OneOf<S: Sys>(Ref<Tally<S>>);
@@ -27,17 +42,17 @@ impl<S: Sys> Drop for OneOf<S> {
         }
     }
 }
-/// False if there are `most` already. Two CPUs never get the last one both.
+/// So many more, all at once, or `false` if that would be more than `most`. Two CPUs never get the last one both.
 ///
-/// Bare: a count of whatever they are.
-fn takes_one<S: Sys>(ones: &S::U64, most: usize) -> bool {
-    let mut now = ones.load(Relaxed);
-    while index(now) < most {
+/// Bare: counts of whatever they are.
+pub(crate) fn takes<S: Sys>(ones: &S::U64, some: usize, most: usize) -> bool {
+    let (mut now, some) = (ones.load(Relaxed), some as u64);
+    while now.saturating_add(some) <= most as u64 {
         if wrong!(TwoGetTheLastOne) {
-            ones.add(1, Relaxed);
+            ones.add(some, Relaxed);
             return true;
         }
-        match ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+        match ones.cas(now, now.wrapping_add(some), Relaxed, Relaxed) {
             Ok(_) => return true,
             Err(newer) => now = newer,
         }
@@ -49,16 +64,29 @@ impl<S: Sys> Tally<S> {
     ///
     /// Bare: a count of whatever they are.
     pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
-        takes_one::<S>(&this.ones, most).then(|| OneOf(this.clone()))
+        takes::<S>(&this.ones, 1, most).then(|| OneOf(this.clone()))
+    }
+    /// A place for one more thread or process. `None` if the container has `most` of them already. Without a limit they count all the same.
+    pub fn one_more_thread(this: &Ref<Self>, most: Option<MostThreads>) -> Option<OneThread<S>> {
+        let most = most.map_or(usize::MAX, |most| index(most.count().into()));
+        #[cfg(carrick_planted)]
+        if wrong!(AllContainersCountAsOne) {
+            return takes::<S>(&S::memory().threads, 1, most).then(|| {
+                this.threads.add(1, Relaxed);
+                OneThread(this.clone())
+            });
+        }
+        takes::<S>(&this.threads, 1, most).then(|| OneThread(this.clone()))
     }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
-        let [held, walk, sum, ones] = [0, none_yet.0, 0, 0].map(S::U64::new);
+        let [held, walk, sum, ones, threads] = [0, none_yet.0, 0, 0, 0].map(S::U64::new);
         let tally = Tally {
             held,
             walk,
             sum,
             ones,
+            threads,
         };
         Ref::new(at, &S::memory().tallies, tally)
     }
@@ -189,6 +217,10 @@ impl<S: Sys> Pooled for Tally<S> {
         check(
             self.ones.load(Relaxed) == 0,
             "a container has gone, and something still counts for it",
+        );
+        check(
+            self.threads.load(Relaxed) == 0,
+            "a container has gone, and a thread still has a place there",
         )
     }
 }
@@ -202,6 +234,10 @@ impl<S: Sys> Held<S> {
     /// None yet.
     pub fn nothing(by: Ref<Tally<S>>) -> Held<S> {
         Held { by, here: Pages(0) }
+    }
+    /// Whom they count for.
+    pub fn by(&self) -> &Ref<Tally<S>> {
+        &self.by
     }
     /// So many are here.
     pub fn here(&self) -> Pages {
@@ -232,15 +268,44 @@ pub struct Purse<S: Sys> {
     by: Ref<Tally<S>>,
     /// So many of those that have a limit.
     many: S::U64,
+    /// So many parts have all of those together.
+    parts: S::U64,
     /// So many bytes have all together.
     bytes: S::U64,
+    of: Of,
+}
+/// Whose things are in a purse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// A program's, say. Only their container counts them.
+    Anybody,
+    /// The names and records of a tree in memory. They take room among [all files in memory](TreeRoom), as its pages do.
+    Files,
 }
 /// One of them. It counts until it goes.
 pub struct Share<S: Sys> {
     of: Ref<Purse<S>>,
     /// Bare: a count of bytes.
     bytes: usize,
+    parts: Parts,
     has_a_limit: bool,
+}
+/// Of so many parts is one thing that has a limit, such as an operation with its pieces. All of an owner's together have a limit of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parts(pub u32);
+/// How many an owner may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Most {
+    /// Bare: a count of things.
+    pub things: usize,
+    /// In all of them together.
+    pub parts: Parts,
+}
+/// Why there is no more of something that has a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoMore {
+    Things,
+    Parts,
 }
 impl<S: Sys> Pooled for Purse<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {
@@ -253,27 +318,91 @@ impl<S: Sys> Pooled for Purse<S> {
 impl<S: Sys> Purse<S> {
     /// It counts for `by`.
     pub fn new(by: Ref<Tally<S>>) -> Purse<S> {
-        let [many, bytes] = [0, 0].map(S::U64::new);
-        Purse { by, many, bytes }
+        Purse::with(by, Of::Anybody)
     }
-    /// One more of those that have a limit. `None` if there are `most` already. Two CPUs never get the last one both.
+    /// The same for what a tree in memory keeps beside its pages.
+    pub fn of_files(by: Ref<Tally<S>>) -> Purse<S> {
+        let of = if wrong!(NamesTakeNoRoom) {
+            Of::Anybody
+        } else {
+            Of::Files
+        };
+        Purse::with(by, of)
+    }
+    fn with(by: Ref<Tally<S>>, of: Of) -> Purse<S> {
+        let [many, parts, bytes] = [0, 0, 0].map(S::U64::new);
+        Purse {
+            by,
+            many,
+            parts,
+            bytes,
+            of,
+        }
+    }
+    /// Whether all files in memory have more than they may. Something has come into this purse then, and it had no room.
+    ///
+    /// Each thing counts first, and only then does somebody ask. So two at the last place may both hear it, but together they never get more than there is.
+    pub fn is_over(&self) -> bool {
+        match self.of {
+            Of::Anybody => false,
+            Of::Files => TreeRoom::<S>::taken_of_all() > TreeRoom::<S>::of_all(),
+        }
+    }
+    /// One more of those that have a limit, without parts. `None` if there are `most` already. Two CPUs never get the last one both.
     ///
     /// Bare: a count of bytes, and one of things.
     pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
-        let most = if wrong!(APurseHasNoLimit) {
+        let (none, things) = (Parts(0), most);
+        let most = Most {
+            things,
+            parts: none,
+        };
+        Self::one_more_of(this, bytes, none, most).ok()
+    }
+    /// The same for one that has so many parts. It gets all that it needs, or nothing stays counted. For a moment it may count as one thing that is
+    /// then refused for its parts, so another CPU may hear of a full purse a little early, and never late. Whoever brings no parts is never refused for
+    /// them, whatever the others have.
+    ///
+    /// Bare: a count of bytes.
+    pub fn one_more_of(
+        this: &Ref<Self>,
+        bytes: usize,
+        parts: Parts,
+        most: Most,
+    ) -> Result<Share<S>, NoMore> {
+        let things = if wrong!(APurseHasNoLimit) {
             usize::MAX
         } else {
-            most
+            most.things
         };
-        if !takes_one::<S>(&this.many, most) {
-            return None;
+        let all_parts = if wrong!(PartsHaveNoLimit) {
+            usize::MAX
+        } else {
+            index(most.parts.0.into())
+        };
+        if !takes::<S>(&this.many, 1, things) {
+            return Err(NoMore::Things);
+        }
+        let brings_some = parts != Parts(0) || wrong!(WhoBringsNoPartsAsksForThem);
+        if brings_some && !takes::<S>(&this.parts, index(parts.0.into()), all_parts) {
+            if !wrong!(WhoIsRefusedForItsPartsCounts) {
+                this.many.sub(1, Relaxed);
+            }
+            return Err(NoMore::Parts);
         }
         this.more(bytes);
-        Some(Share {
+        Ok(Share {
             of: this.clone(),
             bytes,
+            parts,
             has_a_limit: true,
         })
+    }
+    /// So many of those that have a limit.
+    ///
+    /// Bare: a count of whatever they are.
+    pub fn many(&self) -> u64 {
+        self.many.load(Relaxed)
     }
     /// The same for something that something else limits.
     ///
@@ -283,6 +412,7 @@ impl<S: Sys> Purse<S> {
         Share {
             of: this.clone(),
             bytes,
+            parts: Parts(0),
             has_a_limit: false,
         }
     }
@@ -293,17 +423,27 @@ impl<S: Sys> Purse<S> {
     fn more(&self, bytes: usize) {
         let before = self.bytes.add(bytes as u64, Relaxed);
         let after = before.wrapping_add(bytes as u64);
-        self.by
-            .held
-            .add(frames(after).wrapping_sub(frames(before)), Relaxed);
+        let new = frames(after).wrapping_sub(frames(before));
+        self.by.held.add(new, Relaxed);
+        match self.of {
+            Of::Anybody => {}
+            Of::Files => {
+                S::memory().in_files.add(new, Relaxed);
+            }
+        }
     }
     /// Bare: a count of bytes.
     fn fewer(&self, bytes: usize) {
         let before = self.bytes.sub(bytes as u64, Relaxed);
         let after = before.wrapping_sub(bytes as u64);
-        self.by
-            .held
-            .sub(frames(before).wrapping_sub(frames(after)), Relaxed);
+        let gone = frames(before).wrapping_sub(frames(after));
+        self.by.held.sub(gone, Relaxed);
+        match self.of {
+            Of::Anybody => {}
+            Of::Files => {
+                S::memory().in_files.sub(gone, Relaxed);
+            }
+        }
     }
 }
 /// Bare: a count of bytes, and one of frames as a [`Tally`] keeps it.
@@ -317,6 +457,9 @@ impl<S: Sys> Drop for Share<S> {
         }
         if self.has_a_limit {
             self.of.many.sub(1, Relaxed);
+            if !wrong!(PartsStayCounted) {
+                self.of.parts.sub(self.parts.0.into(), Relaxed);
+            }
         }
         self.of.fewer(self.bytes)
     }

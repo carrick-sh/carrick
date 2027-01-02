@@ -1,7 +1,7 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
-    Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, Times, TreeSize,
+    Attr, Called, FileEnd, FileNr, Kind, Mark, Name, OwnerBytes, ReadEnd, Times, TreeSize,
 };
 use carrick_ladder::{
     alone::alone,
@@ -17,7 +17,7 @@ use carrick_mem::{AccessError, ImageBytes, Space, Transfer, UserRange};
 use carrick_sync::{At, Current, Top, Until};
 use carrick_wire::{
     Cursor, Gpa, Racy, Record, bytes_of,
-    image::{BLOCK, NodeNr, PackedHead, PackedName, PackedNode, Piece, Tables, What},
+    image::{BLOCK, BadImage, NodeNr, PackedHead, PackedName, PackedNode, Piece, Tables, What},
 };
 use std::{
     collections::BTreeSet,
@@ -36,6 +36,14 @@ macro_rules! wrong {
     };
 }
 
+#[path = "files/bytes.rs"]
+mod bytes;
+#[path = "files/layer.rs"]
+mod layer;
+#[path = "files/memory.rs"]
+mod memory;
+#[path = "files/piped.rs"]
+mod piped;
 #[path = "files/shelf.rs"]
 mod shelf;
 
@@ -44,6 +52,31 @@ type Node = carrick_files::Node<Fake>;
 struct Cx<'a, 'b, 'c> {
     at: &'a mut At<'b, Top>,
     me: &'a Current<'c, Fake>,
+    through: Through,
+}
+/// What a test has between itself and an image. All three say the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Through {
+    Nothing,
+    /// An empty layer, as a container has one.
+    ALayer,
+    /// The same, and somebody keeps each file that they have looked up.
+    AnOpenFile,
+}
+/// Miri looks at the pointers into an image, and a layer has none of its own.
+const EACH_WAY: &[Through] = if cfg!(miri) {
+    &[Through::Nothing]
+} else {
+    &[Through::Nothing, Through::ALayer, Through::AnOpenFile]
+};
+/// Each test that asks an image something asks an empty layer over it too.
+fn through_a_layer_too(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>) + Sync) {
+    in_the_kernel(name, |cx| {
+        for &through in EACH_WAY {
+            println!("through {through:?}");
+            test(&mut cx.through(through))
+        }
+    })
 }
 fn in_the_kernel(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>) + Sync) {
     alone(name, || {
@@ -52,7 +85,10 @@ fn in_the_kernel(name: &str, test: impl Fn(&mut Cx<'_, '_, '_>) + Sync) {
             ram: 32 << 20,
             drain: own_errands,
         };
-        Fake::run(setup, |_, at, me| test(&mut Cx { at, me }));
+        Fake::run(setup, |_, at, me| {
+            let through = Through::Nothing;
+            test(&mut Cx { at, me, through })
+        });
     })
 }
 impl Cx<'_, '_, '_> {
@@ -63,7 +99,13 @@ impl Cx<'_, '_, '_> {
     fn lookup(&mut self, folder: &Node, name: &[u8]) -> Result<Option<Node>, FileEnd> {
         let name = Name::new(name).expect("a name");
         let asker = carrick_files::Asker::nobody(self.me);
-        folder.lookup(self.at, &asker, name, Until::default())
+        let found = folder.lookup(self.at, &asker, name, Until::default())?;
+        if self.through != Through::AnOpenFile {
+            return Ok(found);
+        }
+        // Nobody can keep what is damaged, and whoever asks it hears why.
+        let keeps = |found: Node| self.keeps(&found, None).unwrap_or(found);
+        Ok(found.map(keeps))
     }
     /// A path from the root, one name after the other.
     fn go(&mut self, root: &Node, path: &str) -> Node {
@@ -124,6 +166,32 @@ impl Cx<'_, '_, '_> {
         let n = file.look_at(self.at, self.me, from, &mut to, Until::default())?;
         to.truncate(n);
         Ok(to)
+    }
+}
+impl<'b, 'c> Cx<'_, 'b, 'c> {
+    fn through(&mut self, through: Through) -> Cx<'_, 'b, 'c> {
+        let (at, me) = (&mut *self.at, self.me);
+        Cx { at, me, through }
+    }
+}
+impl Cx<'_, '_, '_> {
+    /// The root that a container would have.
+    fn root(&mut self, image: ImageBytes) -> Result<Node, BadImage> {
+        let root = Node::root_of(image)?;
+        Ok(match self.through {
+            Through::Nothing => root,
+            Through::ALayer | Through::AnOpenFile => layer::over(self, &root),
+        })
+    }
+    fn root_of(&mut self, image: &Image) -> Node {
+        (self.root(FakeCpu::image(image.file()))).expect("a good image")
+    }
+    /// The root of a damaged image, whose head and root are as they were.
+    fn damaged(&mut self, image: Vec<u8>) -> Node {
+        let mut one = Many::new();
+        one.add(&image);
+        let image = one.mapped().next().expect("the only one");
+        (self.root(image)).expect("the head and the root are as they were")
     }
 }
 /// The name, the number and the kind of each.
@@ -248,18 +316,12 @@ impl Many {
         })
     }
 }
-fn damaged(image: Vec<u8>) -> Node {
-    let mut one = Many::new();
-    one.add(&image);
-    let image = one.mapped().next().expect("the only one");
-    Node::root_of(image).expect("the head and the root are as they were")
-}
 
 /// Folders of any size, and beside each name also those that differ from it by a letter.
 #[test]
 fn every_name_is_found_and_no_other() {
     const MANY: u32 = if cfg!(miri) { 20 } else { 3000 };
-    in_the_kernel("every_name_is_found_and_no_other", |cx| {
+    through_a_layer_too("every_name_is_found_and_no_other", |cx| {
         let sizes = [0, 1, 2, 3, MANY];
         let names = |n: u32| (0..n).map(|i| format!("{:x}", i * 7919 % 100_003));
         let image = packed(|packer| {
@@ -267,7 +329,7 @@ fn every_name_is_found_and_no_other() {
                 folder_of_links(packer, &format!("/{n}"), &names(n).collect::<Vec<_>>())
             }
         });
-        let root = root_of(&image);
+        let root = cx.root_of(&image);
         for n in sizes {
             let there: BTreeSet<Vec<u8>> = names(n).map(String::into_bytes).collect();
             assert_eq!(there.len(), n as usize, "each name is another one");
@@ -297,7 +359,7 @@ fn every_name_is_found_and_no_other() {
 /// All names lie in one table, and those of the next folder come right behind a folder's own.
 #[test]
 fn a_lookup_never_leaves_its_folder() {
-    in_the_kernel("a_lookup_never_leaves_its_folder", |cx| {
+    through_a_layer_too("a_lookup_never_leaves_its_folder", |cx| {
         let folders = [("a", "12"), ("b", "3"), ("c", ""), ("d", "4"), ("e", "56")];
         let names = |all: &str| all.chars().map(String::from).collect::<Vec<_>>();
         let image = packed(|packer| {
@@ -305,7 +367,7 @@ fn a_lookup_never_leaves_its_folder() {
                 folder_of_links(packer, &format!("/{folder}"), &names(all))
             }
         });
-        let root = root_of(&image);
+        let root = cx.root_of(&image);
         for (folder, all) in folders {
             let its = cx.go(&root, folder);
             for name in names("123456") {
@@ -363,6 +425,24 @@ fn everything(cx: &mut Cx<'_, '_, '_>, root: &Node) -> Vec<String> {
     }
     says
 }
+/// The same each way, or `None` if its root is refused. Each tree has another number, so that one isn't in it.
+fn each_way_says(cx: &mut Cx<'_, '_, '_>, image: ImageBytes) -> Option<Vec<String>> {
+    let mut all = EACH_WAY.iter().map(|through| {
+        let cx = &mut cx.through(*through);
+        let root = cx.root(image).ok()?;
+        let own = format!("{:?}", root.id().tree);
+        let says = everything(cx, &root).into_iter();
+        // There are thousands of images, and each root goes before the next one comes.
+        drop(root);
+        cx.settles();
+        Some(says.map(|line| line.replace(&own, "its own")).collect())
+    });
+    let first = all.next().expect("the image itself");
+    for other in all {
+        assert_eq!(other, first, "a layer says something else than its image")
+    }
+    first
+}
 /// Each number of a small image is another one, and all that can be asked gets an answer: of this image, or that it's
 /// damaged.
 #[test]
@@ -375,7 +455,7 @@ fn each_word_changed() {
     in_the_kernel("each_word_changed", |cx| {
         let image = packed(one_of_each);
         let whole = Whole::of(&image);
-        let right = everything(cx, &root_of(&image));
+        let right = each_way_says(cx, FakeCpu::image(image.file()));
         let nodes = whole.node(1);
         let kinds: Vec<_> = (1..)
             .map_while(|nr| {
@@ -417,21 +497,9 @@ fn each_word_changed() {
         }
         let (mut refused, mut seen) = (0, BTreeSet::new());
         for (image, at) in changed.mapped().zip(&whose) {
-            let shows = match Node::root_of(image) {
-                Err(_) => {
-                    refused += 1;
-                    true
-                }
-                // Another image has another number, and nothing else in it differs.
-                Ok(root) => {
-                    let tree = |nr| format!("tree: TreeId({nr})");
-                    let own = tree(root.id().tree.get());
-                    let says = everything(cx, &root).into_iter();
-                    let says: Vec<_> = says.map(|line| line.replace(&own, &tree(1))).collect();
-                    says != right
-                }
-            };
-            if shows {
+            let says = each_way_says(cx, image);
+            refused += u32::from(says.is_none());
+            if says != right {
                 seen.insert(*at);
             }
         }
@@ -455,9 +523,9 @@ fn each_word_changed() {
 /// Damage that takes two numbers, so whoever changes one at a time never meets it.
 #[test]
 fn two_wrong_numbers_are_damage() {
-    in_the_kernel("two_wrong_numbers_are_damage", |cx| {
+    through_a_layer_too("two_wrong_numbers_are_damage", |cx| {
         let image = packed(one_of_each);
-        let (root, whole) = (root_of(&image), Whole::of(&image));
+        let (root, whole) = (cx.root_of(&image), Whole::of(&image));
         let paths = ["a", "a/b", "a/b/c", "a/file", "z"];
         let [a, b, c, file, z] = paths.map(|path| cx.go(&root, path).id().nr);
         let head: PackedHead = whole.record(Some(Piece::HEAD)).1;
@@ -501,7 +569,8 @@ fn two_wrong_numbers_are_damage() {
             ),
             ("a name is `..`", dots),
         ];
-        let is_whole = everything(cx, &damaged(whole.all.clone()));
+        let root = cx.damaged(whole.all.clone());
+        let is_whole = everything(cx, &root);
         let hears_of_damage = |says: &[String]| says.iter().any(|line| line.contains("Damaged"));
         assert!(!hears_of_damage(&is_whole), "nothing is changed yet");
         for (what, changes) in rows {
@@ -512,7 +581,7 @@ fn two_wrong_numbers_are_damage() {
                 }
             }));
             let image = changed.mapped().next().expect("the only one");
-            let noticed = match Node::root_of(image) {
+            let noticed = match cx.root(image) {
                 Ok(root) => hears_of_damage(&everything(cx, &root)),
                 Err(_) => true,
             };
@@ -565,10 +634,9 @@ fn any_numbers_get_an_answer() {
         }
         let (mut refused, mut answers) = (0, 0);
         for image in changed.mapped() {
-            match Node::root_of(image) {
-                Err(_) => refused += 1,
-                Ok(root) => {
-                    let says = everything(cx, &root);
+            match each_way_says(cx, image) {
+                None => refused += 1,
+                Some(says) => {
                     answers += u64::from(says.iter().any(|line| line.contains("Damaged")))
                 }
             }
@@ -587,9 +655,9 @@ fn any_numbers_get_an_answer() {
 /// A name leads to a folder that is somewhere else, or a folder says that it is.
 #[test]
 fn a_folder_says_the_way_to_it() {
-    in_the_kernel("a_folder_says_the_way_to_it", |cx| {
+    through_a_layer_too("a_folder_says_the_way_to_it", |cx| {
         let image = packed(one_of_each);
-        let (root, whole) = (root_of(&image), Whole::of(&image));
+        let (root, whole) = (cx.root_of(&image), Whole::of(&image));
         let nr = |cx: &mut Cx<'_, '_, '_>, path| cx.go(&root, path).id().nr;
         let [a, b, c, z] = ["a", "a/b", "a/b/c", "z"].map(|path| nr(cx, path));
         let put = |at: usize, nr: u64| {
@@ -597,7 +665,7 @@ fn a_folder_says_the_way_to_it() {
         };
         // `/a/b/c` is the root, or `/a` again, or `/a/b` itself, or `/z`, which would be in two places.
         for other in [1, a, b, z] {
-            let root = damaged(put(whole.name(b, 0) + LEADS_TO, other));
+            let root = cx.damaged(put(whole.name(b, 0) + LEADS_TO, other));
             let folder = cx.go(&root, "a/b");
             let found = cx.lookup(&folder, b"c").map(|it| it.map(|it| it.id().nr));
             let what = "this isn't the way to it";
@@ -613,7 +681,8 @@ fn a_folder_says_the_way_to_it() {
             ("a", "b", whole.node(b) + OWN, first),
         ];
         for (above, name, at, other) in wrong {
-            let folder = cx.go(&damaged(put(at, other)), above);
+            let root = cx.damaged(put(at, other));
+            let folder = cx.go(&root, above);
             let found = cx.lookup(&folder, name.as_bytes());
             let found = found.map(|it| it.map(|it| it.id().nr));
             let is_noticed = matches!(found, Err(FileEnd::Damaged));
@@ -624,8 +693,8 @@ fn a_folder_says_the_way_to_it() {
 /// Up to the root, and no further.
 #[test]
 fn the_roots_parent_is_the_root() {
-    in_the_kernel("the_roots_parent_is_the_root", |cx| {
-        let root = root_of(&packed(one_of_each));
+    through_a_layer_too("the_roots_parent_is_the_root", |cx| {
+        let root = cx.root_of(&packed(one_of_each));
         let above = cx.parent(&root).map(|above| above.id());
         let is_itself = matches!(above, Ok(id) if id == root.id());
         assert!(is_itself, "the root is in itself, and not in {above:?}");
@@ -645,10 +714,11 @@ fn the_roots_parent_is_the_root() {
 /// In parts of any size, and from each place.
 #[test]
 fn list_goes_on_where_it_was() {
-    in_the_kernel("list_goes_on_where_it_was", |cx| {
+    through_a_layer_too("list_goes_on_where_it_was", |cx| {
         let names: Vec<_> = (0..50).map(|i| format!("{i:02}")).collect();
         let folder = |packer: &mut Packer<'_>| folder_of_links(packer, "/f", &names);
-        let folder = cx.go(&root_of(&packed(folder)), "f");
+        let root = cx.root_of(&packed(folder));
+        let folder = cx.go(&root, "f");
         let all = cx
             .list(&folder, Mark::default(), usize::MAX)
             .expect("all")
@@ -674,11 +744,12 @@ fn list_goes_on_where_it_was() {
 }
 #[test]
 fn names_out_of_order_are_noticed() {
-    in_the_kernel("names_out_of_order_are_noticed", |cx| {
+    through_a_layer_too("names_out_of_order_are_noticed", |cx| {
         let names = ["1", "2", "3"].map(String::from);
         let image = packed(|packer| folder_of_links(packer, "/f", &names));
         let whole = Whole::of(&image);
-        let nr = cx.go(&root_of(&image), "f").id().nr;
+        let root = cx.root_of(&image);
+        let nr = cx.go(&root, "f").id().nr;
         let (first, second) = (whole.name(nr, 0), whole.name(nr, 1));
         let len = size_of::<PackedName>();
         let changed = whole.with(|all| {
@@ -687,7 +758,8 @@ fn names_out_of_order_are_noticed() {
         });
         let twice = whole.with(|all| all.copy_within(first..first + len, second));
         for (image, what) in [(changed, "changed"), (twice, "twice")] {
-            let folder = cx.go(&damaged(image), "f");
+            let root = cx.damaged(image);
+            let folder = cx.go(&root, "f");
             let list = cx.list(&folder, Mark::default(), 9);
             let is_noticed = matches!(list, Err(FileEnd::Damaged));
             assert!(is_noticed, "{what}, one after the other: {list:?}");
@@ -725,10 +797,10 @@ fn a_read_ends_with_the_file() {
     const LONG: usize = if cfg!(miri) { 110 } else { 10_000 };
     /// Miri takes only each seventh read. So it still meets each place and each length.
     const EACH: usize = if cfg!(miri) { 7 } else { 1 };
-    in_the_kernel("a_read_ends_with_the_file", |cx| {
+    through_a_layer_too("a_read_ends_with_the_file", |cx| {
         let text: Vec<u8> = (0..LONG).map(|n| (n % 251) as u8 + 1).collect();
         let sizes = [0, 1, PART, LONG];
-        let root = root_of(&packed(|packer| {
+        let root = cx.root_of(&packed(|packer| {
             for size in sizes {
                 let path = at(&format!("/{size}"));
                 packer.file(&path, ABOUT, here(&text[..size])).expect("new")
@@ -799,8 +871,8 @@ fn a_read_ends_with_the_file() {
 /// Each question to each kind.
 #[test]
 fn another_kind_is_an_answer() {
-    in_the_kernel("another_kind_is_an_answer", |cx| {
-        let root = root_of(&packed(one_of_each));
+    through_a_layer_too("another_kind_is_an_answer", |cx| {
+        let root = cx.root_of(&packed(one_of_each));
         let is_other = |end: Option<FileEnd>| matches!(end, Some(FileEnd::OtherKind));
         let all = [
             ("a/file", Kind::File),
@@ -834,17 +906,18 @@ fn another_kind_is_an_answer() {
 /// A path ends at a zero, so no link can have one, and whoever goes on behind it goes somewhere else.
 #[test]
 fn a_zero_in_a_link_is_damage() {
-    in_the_kernel("a_zero_in_a_link_is_damage", |cx| {
+    through_a_layer_too("a_zero_in_a_link_is_damage", |cx| {
         let image = packed(one_of_each);
         let whole = Whole::of(&image);
-        let link = cx.go(&root_of(&image), "a/link");
+        let root = cx.root_of(&image);
+        let link = cx.go(&root, "a/link");
         assert_eq!(cx.target(&link).expect("where it leads"), b"b/c");
         let nr = number(link.id().nr);
         let (_, node) = whole.record(whole.tables.node(nr));
         let Some(What::Link(way)) = whole.tables.what(nr, &node) else {
             panic!("it's a link")
         };
-        let root = damaged(whole.with(|all| all[way.at() as usize + 1] = 0));
+        let root = cx.damaged(whole.with(|all| all[way.at() as usize + 1] = 0));
         let link = cx.go(&root, "a/link");
         let end = cx.target(&link);
         let is_noticed = matches!(end, Err(FileEnd::Damaged));
@@ -874,7 +947,7 @@ fn a_tree_has_its_images_number() {
 /// `stat` and `execve` go by this. Each number here was known before anybody packed anything.
 #[test]
 fn attr_says_what_was_packed() {
-    in_the_kernel("attr_says_what_was_packed", |cx| {
+    through_a_layer_too("attr_says_what_was_packed", |cx| {
         let about = |mode, modified| About {
             mode: Mode(mode),
             modified: WallTime(modified),
@@ -896,7 +969,7 @@ fn attr_says_what_was_packed() {
                 one.expect("a new name")
             }
         });
-        let root = root_of(&image);
+        let root = cx.root_of(&image);
         let program = (Kind::File, 12, 2, true, 3, 0o100_601);
         let all = [
             ("folder", (Kind::Folder, 0, 3, false, 1, 0o040_751)),
@@ -931,7 +1004,7 @@ fn attr_says_what_was_packed() {
 /// few files to each image, so whoever goes through all of it says how many there are.
 #[test]
 fn whatever_is_in_a_tree_knows_how_much_there_is() {
-    in_the_kernel("whatever_is_in_a_tree_knows_how_much_there_is", |cx| {
+    through_a_layer_too("whatever_is_in_a_tree_knows_how_much_there_is", |cx| {
         let image = packed(|packer| {
             let null = Special::Characters(Device::NULL);
             let program = at("/folder/program");
@@ -946,7 +1019,7 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
                 one.expect("a new name")
             }
         });
-        let root = root_of(&image);
+        let root = cx.root_of(&image);
         let mut all = BTreeSet::from([root.id().nr]);
         let mut folders = vec![root.clone()];
         while let Some(folder) = folders.pop() {
@@ -961,11 +1034,8 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
         }
         let bytes = image.file().metadata().expect("its length").len();
         let files = all.len() as u64;
-        let want = TreeSize {
-            bytes,
-            files,
-            free: 0,
-        };
+        // Nobody can write to an image, and a layer over it has what all files in memory may still have.
+        let may_grow = cx.through != Through::Nothing;
         for path in ["", "folder", "folder/program", "link", "null"] {
             let there = match path {
                 "" => root.clone(),
@@ -976,9 +1046,14 @@ fn whatever_is_in_a_tree_knows_how_much_there_is() {
                 &carrick_files::Asker::nobody(cx.me),
                 Until::default(),
             );
+            let TreeSize {
+                bytes: has,
+                files: many,
+                free,
+            } = size.expect("it's whole");
             assert_eq!(
-                size.expect("it's whole"),
-                want,
+                (has, many, free > 0),
+                (bytes, files, may_grow),
                 "how much there is around /{path}"
             );
         }
@@ -1001,7 +1076,7 @@ fn takes_all<T>(what: &str, mut one: impl FnMut() -> Result<T, FileEnd>) {
 /// Only a link's way and a folder's own name take any. Without it nobody hears of damage, and later they are there again.
 #[test]
 fn without_memory_nothing_is_damaged() {
-    in_the_kernel("without_memory_nothing_is_damaged", |cx| {
+    through_a_layer_too("without_memory_nothing_is_damaged", |cx| {
         let (name, way) = ("n".repeat(255), "w".repeat(4095));
         let image = packed(|packer| {
             let folder = packer.folder(&at(&format!("/{name}")), ABOUT);
@@ -1009,7 +1084,7 @@ fn without_memory_nothing_is_damaged() {
             let link = packer.link(&at("/link"), ABOUT, way.as_bytes());
             link.expect("a new name")
         });
-        let root = root_of(&image);
+        let root = cx.root_of(&image);
         let (link, folder) = (cx.go(&root, "link"), cx.go(&root, &name));
         for _ in 0..3 {
             takes_all("a link's way", || {
@@ -1093,7 +1168,7 @@ fn writes(
                 WriteTo {
                     at: WriteAt::End,
                     most: u64::MAX,
-                    times,
+                    times: &|| times,
                 },
                 &mut from,
                 until,
@@ -1103,7 +1178,7 @@ fn writes(
                 WriteEnd::Memory(why) => panic!("nothing is copied: {why:?}"),
             })
         }
-        Op::Cut => file.cut(at, by, (0, times), until, look_at_cut),
+        Op::Cut => file.cut(at, by, (0, &|| times), until, look_at_cut),
         // There is nothing to do.
         Op::Sync => match file.sync(at, by, SyncLevel::Data, until) {
             Ok(()) => Err(ChangeEnd::ReadOnly),
@@ -1114,6 +1189,7 @@ fn writes(
         | Op::Called
         | Op::Parent
         | Op::List
+        | Op::LastMark
         | Op::Read
         | Op::LookAt
         | Op::Target
@@ -1143,12 +1219,13 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 20] = [
+    const OPS: [Op; 21] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
         Op::Parent,
         Op::List,
+        Op::LastMark,
         Op::Read,
         Op::LookAt,
         Op::Target,
@@ -1213,6 +1290,11 @@ fn every_file_op_waits_and_hears_a_kill() {
                             ControlFlow::<()>::Continue(())
                         })
                         .map(drop),
+                    Op::LastMark => {
+                        let last = dir.last_mark(at, &asker, Until::default())?;
+                        assert_eq!(last, Mark::LAST, "nobody changes an image");
+                        Ok(())
+                    }
                     Op::Read => {
                         let mut to = Transfer::new(space, range(0x10_0000, 11));
                         match file.read(at, me, 0, &mut to, Until::default()) {
@@ -1279,7 +1361,8 @@ fn every_file_op_waits_and_hears_a_kill() {
                 },
             )
             .expect("mapped");
-            let mut cx = Cx { at, me };
+            let through = Through::Nothing;
+            let mut cx = Cx { at, me, through };
             let dir = cx.go(&root, "dir");
             let file = cx.go(&root, "dir/file");
             let link = cx.go(&root, "dir/link");
@@ -3456,5 +3539,60 @@ fn an_image_hears_a_question_and_keeps_nothing() {
         for kind in [Kind::Folder, Kind::File, Kind::Link, Kind::Special] {
             assert!(kinds.contains(&kind), "nobody has asked for {kind:?}")
         }
+    })
+}
+/// What a layer over an image asks in a hold. It agrees with what everybody else hears.
+#[test]
+fn an_image_answers_whoever_lies_over_it() {
+    in_the_kernel("an_image_answers_whoever_lies_over_it", |cx| {
+        let root = root_of(&packed(|packer| {
+            one_of_each(packer);
+            (packer.same_file(&at("/a/other"), &at("/a/file"))).expect("new")
+        }));
+        let below = root.frozen().expect("nobody changes an image");
+        let name = |name: &'static str| Name::new(name.as_bytes()).expect("a name");
+        let nr = |node: &Node| FileNr(node.id().nr);
+        let free = below.free_numbers();
+        let a = nr(&cx.go(&root, "a"));
+        let [file, other] = ["file", "other"].map(|one| {
+            let found = below.entry(a, name(one)).expect("whole");
+            found.expect("it's there")
+        });
+        assert_eq!(file.file, other.file, "it's one file");
+        assert_ne!(file.entry, other.entry, "two names are two entries");
+        let mut entries = BTreeSet::new();
+        for folder in ["", "a", "a/b", "a/b/c", "z"] {
+            let folder = if folder.is_empty() {
+                root.clone()
+            } else {
+                cx.go(&root, folder)
+            };
+            let above = cx.parent(&folder).expect("it isn't damaged");
+            assert_eq!(below.folder_above(nr(&folder)).expect("whole"), nr(&above));
+            let (names, _) = cx.list(&folder, Mark::FIRST, usize::MAX).expect("whole");
+            assert_eq!(below.count(nr(&folder)).expect("whole"), names.len() as u64);
+            for (name, file, _) in names {
+                let name = Name::new(&name).expect("a name");
+                let found = below.entry(nr(&folder), name).expect("whole");
+                let found = found.expect("it's listed");
+                assert_eq!(found.file, FileNr(file));
+                assert!(found.file < free.file && found.entry < free.entry);
+                let is_new = entries.insert(found.entry);
+                assert!(is_new, "no two entries have one number");
+                assert_eq!(below.called(found.entry).expect("whole"), name);
+                let which =
+                    Node::id(&cx.go(&folder, str::from_utf8(name.bytes()).expect("letters")));
+                assert_eq!(which.nr, file)
+            }
+        }
+        assert!(below.entry(a, name("nobody")).expect("whole").is_none());
+        for end in [
+            below.count(file.file),
+            below.count(free.file),
+            below.count(FileNr(1 << 32 | 1)),
+        ] {
+            assert!(end.is_err(), "it has no names: {end:?}")
+        }
+        assert!(below.called(free.entry).is_err(), "nobody has that entry")
     })
 }

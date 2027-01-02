@@ -3,11 +3,11 @@ use super::*;
 use carrick_arch::Rights;
 use carrick_files::{Name, Node};
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
-use carrick_mem::{Leaves, Part, Shows, Whose};
-use carrick_sync::Until;
+use carrick_mem::{Leaves, Part, Pool, Pooled, Shows, Whose, WriteAt};
+use carrick_sync::{At, Drain, Until};
 use shared_tests::{dares, fork, glances, read, write};
 use space_tests::{ALL, extend, first_in, forget, from_the_first, get, map_again, put, relocate};
-use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process};
+use std::{env, fs, fs::File, ops::Range, os::unix::fs::FileExt, process, sync::LazyLock};
 
 mod pauses;
 mod random;
@@ -97,6 +97,7 @@ impl Files {
             object: self.object(cx, name),
             first: PageNr(first),
             most: ALL,
+            keeps: None,
         };
         let new = NewMapping {
             rights: Some(rights),
@@ -121,6 +122,7 @@ impl Files {
             object: self.object(cx, name),
             first: PageNr(first),
             most,
+            keeps: None,
         };
         let new = NewMapping {
             rights: Some(rights),
@@ -582,6 +584,123 @@ fn limits_stay_apart() {
         cx.drain();
     })
 }
+/// What a mapping keeps in these tests. Its pool counts those that are there.
+struct Opened;
+impl Pooled for Opened {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+static OPENED: LazyLock<Pool<Opened>> = LazyLock::new(Pool::new::<Fake>);
+fn opens(cx: &mut Cx) -> Ref<Opened> {
+    Ref::new(&mut cx.at, &OPENED, Opened).expect("room")
+}
+/// The page `nr` of the file comes to the page `nr` of the space, and its mapping keeps this.
+fn keeps(cx: &mut Cx, space: &Space, file: &Ref<MemObject<Fake>>, nr: u64, opened: &Ref<Opened>) {
+    let source = Source {
+        object: file.clone(),
+        first: PageNr(nr),
+        most: ALL,
+        keeps: Some(Ref::kept(opened.clone())),
+    };
+    let new = NewMapping {
+        rights: Some(READ),
+        mark: Mark::default(),
+        what: Mapped::Private(Some(source)),
+    };
+    map_at(cx, space, Some(pages(nr, 1).start), 1, new).expect("room");
+}
+/// Two mappings go on in one file. They become one only if both keep the same, and nobody lets go of what they keep.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn what_two_keep_stays_apart() {
+    alone_with_files("objects::what_two_keep_stays_apart", |cx| {
+        let files = Files::new(&[('a', text('a', 2 * PAGE))]);
+        let file = files.object(cx, 'a');
+        for (same, turned) in [(true, false), (false, false), (true, true), (false, true)] {
+            let space = Active::own(cx);
+            let one = opens(cx);
+            let other = if same { one.clone() } else { opens(cx) };
+            let mut both = [(0, &one), (1, &other)];
+            if turned {
+                both.reverse()
+            }
+            for (nr, opened) in both {
+                keeps(cx, &space, &file, nr, opened)
+            }
+            let first = first_in(cx, &space, pages(0, 2)).expect("both are there");
+            let wants = if same { 2 } else { 1 };
+            let why = if same {
+                "one mapping"
+            } else {
+                "two mappings, and each keeps its own"
+            };
+            assert_eq!(first.range.pages.0, wants, "{why}");
+            drop((one, other));
+            cx.drain();
+            assert_eq!(OPENED.live(), 3 - wants, "nobody else has them");
+            unmap(cx, &space, pages(0, 1)).expect("it's mapped");
+            cx.drain();
+            assert_eq!(OPENED.live(), 1, "the other page is still mapped");
+            drop(space);
+            cx.drain();
+            assert_eq!(OPENED.live(), 0, "nothing is mapped any more")
+        }
+    })
+}
+/// A mapping is cut in the middle, and a child has both parts too. What the mapping kept goes with the last of the four, whichever that is.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn the_last_part_lets_go() {
+    alone_with_files("objects::the_last_part_lets_go", |cx| {
+        let files = Files::new(&[('a', text('a', 3 * PAGE))]);
+        let file = files.object(cx, 'a');
+        for last in 0..4 {
+            let space = Active::own(cx);
+            let opened = opens(cx);
+            for nr in 0..3 {
+                keeps(cx, &space, &file, nr, &opened)
+            }
+            drop(opened);
+            unmap(cx, &space, pages(1, 1)).expect("it's mapped");
+            let child = fork(cx, &space);
+            for n in (0..4).filter(|n| *n != last) {
+                goes(cx, (&space, &child), n);
+                cx.drain();
+                assert_eq!(OPENED.live(), 1, "a part is still mapped")
+            }
+            goes(cx, (&space, &child), last);
+            cx.drain();
+            assert_eq!(OPENED.live(), 0, "that was the last part")
+        }
+    })
+}
+/// The first or the last page of the parent, or one of its child.
+fn goes(cx: &mut Cx, (parent, child): (&Space, &Space), n: u64) {
+    let page = pages(2 * (n % 2), 1);
+    let space = if n < 2 { parent } else { child };
+    unmap(cx, space, page).expect("it's mapped")
+}
+/// A `munmap` of more than goes in one hold: all of them let go, and not only the first ones.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn each_of_many_lets_go() {
+    const MANY: u64 = 1_200;
+    alone_with_files("objects::each_of_many_lets_go", |cx| {
+        let files = Files::new(&[('a', text('a', PAGE))]);
+        let file = files.object(cx, 'a');
+        let space = Active::own(cx);
+        for nr in 0..MANY {
+            let opened = opens(cx);
+            keeps(cx, &space, &file, nr, &opened)
+        }
+        cx.drain();
+        assert_eq!(OPENED.live(), MANY as usize, "each keeps its own");
+        unmap(cx, &space, pages(0, MANY as usize)).expect("it's mapped");
+        cx.drain();
+        assert_eq!(OPENED.live(), 0, "nothing is mapped any more");
+        drop(space);
+        cx.drain();
+    })
+}
 /// Only the length of the first one of two mappings says where the second one has to go on.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
@@ -837,35 +956,75 @@ fn neighbours_are_what_is_mapped_by_then() {
     })
 }
 
+/// A page that makes a call with this number.
+fn code(n: u64) -> Vec<u8> {
+    let mut page = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
+    page.resize(PAGE, 0);
+    page
+}
+/// Runs the page there, whose code says its number. Returns how many faults that took.
+fn runs(cx: &mut Cx, space: &Space, n: usize) -> usize {
+    let at = va(place(n));
+    for faults in 0..3 {
+        let (trap, regs) = space_tests::run(at);
+        match trap {
+            Trap::PageFault { va, access } => {
+                let done = space.resolve(&mut cx.at, &cx.me, va, access);
+                done.expect("it may be run");
+            }
+            Trap::Syscall { .. } => {
+                assert_eq!(regs.call[0], n as u64 + 1, "it runs other code");
+                return faults;
+            }
+            Trap::Fault(_) | Trap::Pending => panic!("it runs other code: {trap:?}"),
+        }
+    }
+    panic!("a fault that never ends")
+}
+/// A program has written code into a file in memory, and runs it from there: a page that it touches first, one that comes along, and those that could
+/// only be read before.
+#[test]
+fn a_files_code_runs() {
+    alone("objects::a_files_code_runs", || {
+        once(16 << 20, |cx| {
+            let room = file_tests::room(cx, None);
+            let file = file_tests::file(cx, &room, None);
+            let bytes = [code(1), code(2), code(3), code(4)].concat();
+            file_tests::write(cx, &file, WriteAt::End, &bytes).expect("there is room");
+            Fake::brings(Pages(2));
+            let space = Active::own(cx);
+            object_tests::show(cx, &space, pages(0, 2), RUN, file.clone());
+            let first = Source {
+                object: file,
+                first: PageNr(2),
+                most: ALL,
+                keeps: None,
+            };
+            let new = NewMapping {
+                rights: Some(READ),
+                mark: Mark::default(),
+                what: Mapped::Shared(first),
+            };
+            map_at(cx, &space, Some(va(place(2))), 2, new).expect("room");
+            assert_eq!(runs(cx, &space, 0), 1, "a fault for a page");
+            runs(cx, &space, 1);
+            for n in [2, 3] {
+                read(cx, &space, va(place(n))).expect("it may be read");
+            }
+            protect(cx, &space, pages(2, 2), Some(RUN)).expect("it's mapped");
+            for n in [2, 3] {
+                assert_eq!(runs(cx, &space, n), 0, "it was there")
+            }
+        })
+    })
+}
+
 /// The CPU runs what is in the image, also after the program was forked, and when the page could only be read before.
 #[test]
 #[cfg_attr(miri, ignore = "Miri can't map a file")]
 fn an_images_code_runs() {
     alone_with_files("objects::an_images_code_runs", |cx| {
-        let code = |n: u64| {
-            let mut page = bytes_of(&Step::Call([n, 0, 0]).words()).to_vec();
-            page.resize(PAGE, 0);
-            page
-        };
         let files = Files::new(&[('a', [code(1), code(2), code(3)].concat())]);
-        let runs = |cx: &mut Cx, space: &Space, n: usize| {
-            let at = va(place(n));
-            for faults in 0..3 {
-                let (trap, regs) = space_tests::run(at);
-                match trap {
-                    Trap::PageFault { va, access } => {
-                        let done = space.resolve(&mut cx.at, &cx.me, va, access);
-                        done.expect("it may be run");
-                    }
-                    Trap::Syscall { .. } => {
-                        assert_eq!(regs.call[0], n as u64 + 1, "it runs other code");
-                        return faults;
-                    }
-                    Trap::Fault(_) | Trap::Pending => panic!("it runs other code: {trap:?}"),
-                }
-            }
-            panic!("a fault that never ends")
-        };
         // A page that comes with another one is code too.
         Fake::brings(Pages(4));
         let space = Active::own(cx);

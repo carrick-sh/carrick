@@ -203,7 +203,8 @@ impl Takes {
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
             | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
-            | "PlaceOfCloneRecord" => &[Record, Length],
+            | "PlaceOfCloneRecord" | "NamedAddress" | "AddressForNobody" | "RoomThatIsSaid"
+            | "ValueOfAnOption" => &[Record, Length],
             "MaskBytes" => &[Length, Record],
             "Dup3Fds" | "FdRange" => &[Descriptor, Descriptor],
             "WaitsFor" => &[Choice, Whom],
@@ -214,9 +215,14 @@ impl Takes {
             | "Advice" | "MapRights" | "MapFlags" | "NewRights" | "MoveFlags" | "StatFlags"
             | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource" | "RseqAsks"
             | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily" | "SocketKind"
-            | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions"
-            | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
-            | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" => &[Choice],
+            | "Protocol" | "AcceptFlags" | "Backlog" | "OptionLevel" | "SocketOption"
+            | "MessageFlags" | "Shutdown" | "StatxFlags" | "StatxMask" | "Umask"
+            | "WaitOptions" | "WaitidOptions" | "EpollFlags" | "EpollChange" | "EventFdFlags"
+            | "PidfdFlags" | "PidfdSignalFlags" | "SignalFdFlags" | "IntervalTimer"
+            | "TimerFdFlags" | "TimerFdTime" | "Rights" | "Removes" | "KindAndRights"
+            | "NewDevice" | "ChangeFlags" | "LinkFlags" | "MayReplace" | "NewUser" | "NewGroup" => {
+                &[Choice]
+            }
             _ => return None,
         })
     }

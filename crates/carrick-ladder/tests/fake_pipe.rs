@@ -5,8 +5,9 @@
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
     StreamEnd, finishes,
+    half::{self, Half, Left, Of, Pieces, Ring},
     lookout::{self, Times},
-    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Taken, Writer},
 };
 use carrick_ladder::{
     alone::alone,
@@ -14,10 +15,10 @@ use carrick_ladder::{
     fake_cpu::{Fake, Setup},
     one_each::{NOTHING_TO_FINISH, Place, own_errands},
 };
-use carrick_mem::{STEPS_OF_A_LOOK, Space, Tally, Transfer, UserRange};
+use carrick_mem::{STEPS_OF_A_LOOK, Space, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    A_PORTION, Alerts, At, Current, ObjectL, SizeL, Top, Until, Watch, WatchSet, Watched,
-    wait_any_of,
+    A_PORTION, Alerts, At, Current, Ended, MayAllocate, ObjectL, PositionL, Round, StreamL, Ticks,
+    Top, Until, Watch, WatchSet, Watched, wait_any_of,
 };
 use carrick_wire::{Count, Racy};
 use std::{
@@ -40,7 +41,7 @@ const FOREVER: Until = Until {
     deadline: None,
     accept: Alerts::NONE,
 };
-fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
     Some(FOREVER)
 }
 
@@ -48,6 +49,8 @@ fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
 struct Ends {
     reader: Arc<Reader<Fake>>,
     writer: Arc<Writer<Fake>>,
+    /// Those that a test has closed already. An end closes once.
+    closed: Vec<Side>,
 }
 /// A CPU with a program on it.
 struct Program<'a, 'b> {
@@ -103,12 +106,23 @@ impl<'a> Program<'a, '_> {
         let ends = Ends {
             reader: Arc::new(reader),
             writer: Arc::new(writer),
+            closed: Vec::new(),
         };
         *self.ends.lock().unwrap() = Some(ends)
     }
     fn ends(&self) -> Ends {
         let ends = self.ends.lock().unwrap();
         ends.clone().expect("a pipe")
+    }
+    fn closes(&mut self, end: Side) {
+        let Ends { reader, writer, .. } = self.ends();
+        let mut ends = self.ends.lock().unwrap();
+        ends.as_mut().expect("a pipe").closed.push(end);
+        drop(ends);
+        match end {
+            Side::Readers => reader.close(&mut self.at.lend()),
+            Side::Writers => writer.close(&mut self.at.lend()),
+        }
     }
     /// It falls asleep in `body`, and there it does `comes`.
     fn falls_asleep<R>(&mut self, mut comes: impl FnMut(), body: impl FnOnce(&mut Self) -> R) -> R {
@@ -122,7 +136,7 @@ impl<'a> Program<'a, '_> {
         done
     }
     fn news(&mut self) -> [Times; 2] {
-        let Ends { reader, writer } = self.ends();
+        let Ends { reader, writer, .. } = self.ends();
         [reader.look(self.at).news, writer.look(self.at).news]
     }
     fn has_room_for(&mut self, pages: usize) {
@@ -198,9 +212,11 @@ fn on(name: &str, cpus: u32, test: impl Fn(&mut Program) + Sync) {
                 // The last one. Nobody waits for the others here, or a sleep that never ends would look like work.
                 if over.fetch_add(1, SeqCst) + 1 == cpus {
                     assert_eq!(program.pages(), 0, "the pipe should be empty");
-                    let Ends { reader, writer } = program.ends();
-                    reader.close(&mut program.at.lend());
-                    writer.close(&mut program.at.lend());
+                    for end in [Side::Readers, Side::Writers] {
+                        if !program.ends().closed.contains(&end) {
+                            program.closes(end)
+                        }
+                    }
                     *ends.lock().unwrap() = None
                 }
             })
@@ -382,10 +398,9 @@ fn a_pipe_says_how_often_there_was_news() {
         news.since(program, "it was full, and is larger", writers);
         program.reads(Begins::New, PAGE);
         news.since(program, "it's empty again", None);
-        let Ends { reader, writer } = program.ends();
-        writer.close(&mut program.at.lend());
+        program.closes(Side::Writers);
         news.since(program, "nobody writes any more", readers);
-        reader.close(&mut program.at.lend());
+        program.closes(Side::Readers);
         news.since(program, "nobody reads any more", writers)
     })
 }
@@ -451,12 +466,114 @@ fn a_byte_with_a_long_list_takes_short_holds() {
                 let looks = u64::from(STEPS_OF_A_LOOK) * lines.min(A_PORTION) as u64;
                 assert_eq!(longest, looks, "steps in one hold with {lines} lines");
                 if counts == Counts::TheEnd {
-                    let writer = program.ends().writer;
-                    writer.close(&mut program.at.lend());
+                    program.closes(Side::Writers);
                     finishes::<Fake>(&mut program.at.lend())
                 }
                 meet(&asleep)
             }
         }
+    })
+}
+/// Somebody sleeps first in line. Whoever stands behind may wait only until a time that has come already, and hears of that there.
+#[test]
+fn whoever_stands_behind_hears_of_its_time() {
+    let sleeps = Barrier::new();
+    on("whoever_stands_behind_hears_of_its_time", 2, |program| {
+        if program.cpu == 0 {
+            let reads = |program: &mut Program| program.reads(Begins::New, FULL);
+            let bytes = program.falls_asleep(|| meet(&sleeps), reads);
+            assert_eq!(bytes, b"a")
+        } else {
+            meet(&sleeps);
+            let Ends { reader, .. } = program.ends();
+            let now = Until {
+                deadline: Some(Ticks(0)),
+                accept: Alerts::NONE,
+            };
+            let mut its = program.memory(0, FULL);
+            let Moved { bytes, end } =
+                reader.read(program.at, program.me, &mut its, Begins::New, |_| Some(now));
+            let is_late = matches!(end, End::Ended(StreamEnd::Ended(Ended::TimedOut)));
+            assert!(bytes == 0 && is_late, "{bytes}: {end:?}");
+            program.writes(Begins::New, b'a', 1)
+        }
+    })
+}
+/// Whoever has a half without any gates. It only says when it is to tell the rest.
+struct Tells<'a>(&'a (dyn Fn() + Sync));
+impl half::Shows<Fake> for Tells<'_> {
+    fn shows(&self, _: &mut At<'_, StreamL>, _: Left) -> [Round; 2] {
+        Default::default()
+    }
+    fn tells_the_rest<H: MayAllocate>(&self, _: &mut At<'_, H>, _: [Round; 2]) {
+        (self.0)()
+    }
+    fn sleeps(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Current<'_, Fake>,
+        _: Of,
+        _: Until,
+    ) -> Result<(), Ended> {
+        unreachable!("nobody waits here")
+    }
+}
+/// A turn tells the rest of those who watch. Somebody else takes the next turn meanwhile, and doesn't wait for that.
+#[test]
+fn the_rest_is_told_without_the_turn() {
+    let (half, comes) = (Mutex::new(None), Barrier::new());
+    on("the_rest_is_told_without_the_turn", 2, |program| {
+        let nothing = |_: &mut Ring<Fake>, _: &mut At<'_, StreamL>| Ok::<_, Ended>(());
+        if program.cpu == 0 {
+            let by = Tally::new(program.at).expect("there is memory");
+            let new = Half::new(program.at, Pages(1), Pieces::Whole, by);
+            let its = Arc::new(new.expect("there is memory"));
+            *half.lock().unwrap() = Some(its.clone());
+            let tells = Tells(&|| {
+                meet(&comes);
+                meet(&comes)
+            });
+            let done = its.turn(program.at, program.me, &tells, nothing);
+            done.expect("nobody is killed");
+            meet(&comes)
+        } else {
+            meet(&comes);
+            let its: Arc<Half<Fake>> = half.lock().unwrap().take().expect("a half");
+            let mut slept = false;
+            let asleep = || {
+                slept = true;
+                meet(&comes)
+            };
+            let done = Fake::during(Place::FallsAsleep, asleep, || {
+                its.turn(program.at, program.me, &Tells(&|| ()), nothing)
+            });
+            done.expect("nobody is killed");
+            assert!(!slept, "the turn isn't free");
+            meet(&comes);
+            drop(its);
+            meet(&comes)
+        }
+    })
+}
+
+/// A page that was filled from a file takes nothing more. So a pipe with such pages is full sooner than its bytes say, as on Linux.
+#[test]
+fn a_short_write_stays_out_of_a_files_page() {
+    on("a_short_write_stays_out_of_a_files_page", 1, |program| {
+        let writer = program.ends().writer;
+        let mut hand = writer.hand();
+        let fill = |_: &mut At<'_, Top>, to: &Racy<'_>| {
+            to.copy_from(b"f");
+            Ok::<_, TakeError>(1)
+        };
+        hand.fills(program.at, 1, fill).expect("there is memory");
+        let taken = writer.takes(program.at, program.me, &mut hand, None);
+        let Taken { bytes, room } = taken.expect("there is room");
+        assert_eq!((bytes, room), (1, Pages(ROOM - 1)));
+        program.writes(Begins::New, b'a', 1);
+        assert_eq!(program.pages(), 2, "it has a page of its own");
+        program.writes(Begins::New, b'b', 1);
+        assert_eq!(program.pages(), 2, "a write's page takes another one");
+        assert_eq!(program.reads(Begins::New, FULL), b"fab")
     })
 }

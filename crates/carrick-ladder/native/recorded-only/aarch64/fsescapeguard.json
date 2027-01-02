@@ -1,0 +1,43 @@
+{
+  "program": "fsescapeguard",
+  "arch": "aarch64",
+  "program_sha256": "0fa14266e406ee284b58cd52c3b75c54e0b09b3049ec27268145d77a3ca313b0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 135,
+  "stdout_sha256": "47f41486836de469a4d5a9838c69d314be6d1c9ff449f116fb1c1e7f5fcc309e",
+  "stdout": "folder_enoent=true\nfile_enoent=true\nhas_something=true\nroot=true\nabove_the_root=true\nlink_above_the_root=true\nlink_above_the_root=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f1d2c1e84ed504696e3576c01050ade0fc7b6ea81a6ecd34123b56cfd56c7cf6",
+    "noticed": [
+      35,
+      36,
+      56,
+      57,
+      63,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

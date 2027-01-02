@@ -3,7 +3,7 @@ use crate::rt::object::{Operation, Ref};
 use crate::rt::park;
 use crate::rt::vv::VersionVec;
 
-use std::{any::Any, collections::HashMap, fmt, ops};
+use std::{any::Any, collections::BTreeMap, fmt, ops};
 
 use super::Location;
 pub(crate) struct Thread {
@@ -32,6 +32,9 @@ pub(crate) struct Thread {
 
     /// Version at which the thread last yielded
     pub last_yield: Option<u16>,
+
+    /// It has given way, and nobody else could go on since.
+    pub gives_way: bool,
 
     /// Number of times the thread yielded
     pub yield_count: usize,
@@ -85,9 +88,9 @@ pub(crate) enum State {
     Terminated,
 }
 
-type LocalMap = HashMap<LocalKeyId, LocalValue>;
+type LocalMap = BTreeMap<LocalKeyId, LocalValue>;
 
-#[derive(Eq, PartialEq, Hash, Copy, Clone)]
+#[derive(Eq, PartialEq, Ord, PartialOrd, Copy, Clone)]
 struct LocalKeyId(usize);
 
 struct LocalValue(Option<Box<dyn Any>>);
@@ -105,8 +108,9 @@ impl Thread {
             released: VersionVec::new(),
             dpor_vv: VersionVec::new(),
             last_yield: None,
+            gives_way: false,
             yield_count: 0,
-            locals: HashMap::new(),
+            locals: BTreeMap::new(),
         }
     }
 

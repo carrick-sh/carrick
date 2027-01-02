@@ -5,12 +5,13 @@ use crate::{
     Arg, CpuOf, Dup3Fds, LinuxRegs, PieceList, ReadOrWriteBuffer,
     args::list_of_pieces,
     arguments,
-    descriptors::{Copying, FileFlags, Files, NoChange, Numbers, OpenFile, What},
+    descriptors::{Copying, FileFlags, Files, NoChange, NoInfo, Numbers, OpenFile, What},
+    devices::{self, MemDevice},
     eventfd,
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
-    signalfd, timers,
+    signalfd, streams, timers,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -39,9 +40,12 @@ impl<S: Sys> OfProcess<S> {
         [input, out, err]: &[Option<Ref<Stream<S>>>; 3],
     ) -> Result<Self, TakeError> {
         let first = OfProcess { open: Files::new() };
-        let output = |to: &Option<_>| to.clone().map_or(What::Null(None), What::Output);
+        let output = |to: &Option<_>| {
+            to.clone()
+                .map_or(What::Device(MemDevice::Null, None), What::Output)
+        };
         let input = input.clone().filter(|_| !wrong!(NobodyHandsTheInputOver));
-        let input = input.map_or(What::Null(None), What::Input);
+        let input = input.map_or(What::Device(MemDevice::Null, None), What::Input);
         first.opens(at, pool, input, Access::Read)?;
         first.opens(at, pool, output(out), Access::Write)?;
         first.opens(at, pool, output(err), Access::Write)?;
@@ -90,7 +94,11 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
     ) -> Result<(), TakeError> {
-        let input = Ref::new(at, pool, OpenFile::new(What::Null(None), Access::Read))?;
+        let input = Ref::new(
+            at,
+            pool,
+            OpenFile::new(What::Device(MemDevice::Null, None), Access::Read),
+        )?;
         let any = Numbers {
             from: Fd::STDIN,
             below: Limit::INFINITY,
@@ -117,14 +125,16 @@ arguments! {
 fn cannot_read<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
         What::Set(_) | What::Somebody(_) => true,
-        What::Null(_)
+        What::Device(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_) => false,
@@ -215,38 +225,30 @@ fn take<S: Sys>(
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     match file.what() {
-        // Its end, before the first byte. So it never looks at the buffer's bytes.
-        What::Null(_) => Ok(ByteCount::capped(0)),
+        What::Device(device, _) => devices::read(cx, me, *device, buffers),
         What::Reading(end) => {
-            let len = if wrong!(AReadEndsWithAPage) {
-                len.min(PAGE)
-            } else {
-                len
-            };
-            let got = waits(cx, me, Cut::Restarts, |cx| {
-                let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
-                let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-                got.map_err(|why| why.early(cx, me))
-            });
+            let got = take_from_a_pipe(cx, me, file, end.takes(), len, buffers.clone());
             #[cfg(carrick_planted)]
             if wrong!(ReadLooksUpFdAgain)
                 && let Ok(other) = me.process.files.open.get(&mut cx.at, fd)
                 && let What::Reading(other_end) = other.what()
                 && other_end.id() != end.id()
             {
-                let other_got = waits(cx, me, Cut::Restarts, |cx| {
-                    let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
-                    other_end
-                        .read(&mut cx.at, &cx.me, &mut to, |at| other.waits(at))
-                        .map_err(|why| why.early(cx, me))
-                });
-                return other_got.map(ByteCount::capped);
+                return take_from_a_pipe(cx, me, &other, other_end.takes(), len, buffers);
             }
-            got.map(ByteCount::capped)
+            got
+        }
+        What::Named(named) => {
+            let end = named.takes().ok_or(Errno::EBADF)?;
+            take_from_a_pipe(cx, me, file, end, len, buffers)
         }
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
         What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
+        What::Socket(socket) => {
+            let by = streams::bytes::By::ReadOrWrite;
+            socket.receives(cx, me, streams::bytes::Moves { file, by }, len, buffers)
+        }
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
@@ -267,6 +269,27 @@ fn take<S: Sys>(
         // They are never open for reading.
         What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }
+}
+/// Bare: a count of bytes.
+fn take_from_a_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    end: pipe::Takes<'_, S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    let len = if wrong!(AReadEndsWithAPage) {
+        len.min(PAGE)
+    } else {
+        len
+    };
+    let got = waits(cx, me, Cut::Restarts, |cx| {
+        let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
+        let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
+        got.map_err(|why| why.early(cx, me))
+    });
+    got.map(ByteCount::capped)
 }
 arguments! {
     pub(crate) struct CloseArgs {
@@ -409,7 +432,7 @@ enum FcntlOne<S: Sys> {
     File(Ref<OpenFile<S>>, FcntlFileCommand, Arg),
 }
 /// `O_PATH` in open(2) refuses operations on the file itself with EBADF.
-fn not_a_place<S: Sys>(file: Ref<OpenFile<S>>) -> Result<Ref<OpenFile<S>>, Errno> {
+pub(crate) fn not_a_place<S: Sys>(file: Ref<OpenFile<S>>) -> Result<Ref<OpenFile<S>>, Errno> {
     if let What::Place(_) = file.what() {
         return Err(Errno::EBADF);
     }
@@ -533,8 +556,8 @@ where
 {
     let (now, kept) = (file.flags(&mut cx.at), file.kept());
     let (access, more) = match file.what() {
-        // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
-        What::Null(_) | What::File(..) | What::Folder(..) => {
+        // Whoever has opened it is a 64-bit program. Nobody opens a pipe without a name.
+        What::Device(..) | What::File(..) | What::Folder(..) | What::Named(_) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
         What::Input(_)
@@ -544,6 +567,7 @@ where
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
+        | What::Socket(_)
         | What::Signals(_) => (file.access(), None),
         What::Somebody(one) => (file.access(), one.flag()),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
@@ -564,27 +588,31 @@ where
         .fold(OpenFlags::new(access), OpenFlags::with)
 }
 /// `F_SETFL`. It keeps the access, and forgets what it can't change. The null device can't do without the page cache
-/// (EINVAL), and has nobody to signal. What Linux would keep and we don't have is unwritten.
+/// (EINVAL), and has nobody to signal. Nor can its like. What Linux would keep and we don't have is unwritten.
 fn set_flags<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
     file: &OpenFile<S>,
     to: OpenFlags<C>,
 ) -> Result<(), Early> {
     let unwritten = match file.what() {
-        What::Null(_) | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
+        What::Device(..) | What::Folder(..) if to.has(OpenFlag::DIRECT) => {
             return Err(Errno::EINVAL.into());
         }
-        What::Null(_) => to.has(OpenFlag::NOATIME),
+        // These two keep it, and nobody has written yet whom they would signal.
+        What::Device(MemDevice::Random | MemDevice::Urandom, _) if to.has(OpenFlag::ASYNC) => true,
+        What::Device(..) => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
         // An input or an output is a pipe to the program.
         What::Input(_)
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
+        | What::Socket(_)
         | What::Signals(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
@@ -613,12 +641,14 @@ arguments! {
 enum IoctlFile {
     Nonblocking,
     Ready,
+    SharesBlocks,
     Another,
 }
 enum IoctlOne<S: Sys> {
     Done,
     Nonblocking(Ref<OpenFile<S>>),
     Ready(Ref<OpenFile<S>>),
+    SharesBlocks(Ref<OpenFile<S>>),
 }
 fn ioctl_one<S: Sys>(
     at: &mut At<'_, Top>,
@@ -638,13 +668,19 @@ fn ioctl_one<S: Sys>(
         }
         Ok(Control::Nonblocking) => Ok(IoctlFile::Nonblocking),
         Ok(Control::Ready) => Ok(IoctlFile::Ready),
+        Ok(Control::SharesBlocks) => Ok(IoctlFile::SharesBlocks),
         Ok(Control::Another) => Ok(IoctlFile::Another),
         Err(why) => Err(why),
     };
     let file = not_a_place(open.get(at, fd)?)?;
+    let what = match (what, file.what()) {
+        (Err(_), What::Device(device, _)) => Err(device.unknown_control()),
+        (what, _) => what,
+    };
     match what? {
         IoctlFile::Nonblocking => Ok(IoctlOne::Nonblocking(file)),
         IoctlFile::Ready => Ok(IoctlOne::Ready(file)),
+        IoctlFile::SharesBlocks => Ok(IoctlOne::SharesBlocks(file)),
         IoctlFile::Another => Err(Early::Unwritten),
     }
 }
@@ -670,11 +706,13 @@ pub(crate) fn ioctl<S: Sys>(
         IoctlOne::Ready(file) => {
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
-                What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
-                What::Null(_) | What::Folder(..) | What::Place(_) => {
+                What::Reading(_) | What::Writing(_) | What::Named(_) => pipe::ready(cx, &file)?,
+                What::Device(device, _) => return Err(device.unknown_control().into()),
+                What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
+                What::Socket(socket) => socket.ready(cx, me)?,
                 // How much of its output nobody has taken yet.
                 What::Output(_)
                 | What::Counter(_)
@@ -687,8 +725,48 @@ pub(crate) fn ioctl<S: Sys>(
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
+        IoctlOne::SharesBlocks(to) => {
+            let from = open_file_of(cx, me, args.with.read())?;
+            let appends = to.flags(&mut cx.at).append;
+            return Err(shares_no_blocks(&from, (&to, appends)).into());
+        }
     }
     Ok(())
+}
+fn open_file_of<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    fd: Arg,
+) -> Result<Ref<OpenFile<S>>, Errno> {
+    not_a_place(me.process.files.open.get(&mut cx.at, fd.fd()?)?)
+}
+/// No tree here has blocks that two files can share. `cp` tries that first, and copies after EOPNOTSUPP. Which other mistakes come before it, Linux
+/// 6.12 has said, for each of a file, a folder, the null device and a pipe.
+fn shares_no_blocks<S: Sys>(from: &OpenFile<S>, (to, appends): (&OpenFile<S>, bool)) -> Errno {
+    let place = |file| match OpenFile::info(file) {
+        Err(NoInfo::Of(place)) => Some(place),
+        Ok(_) | Err(NoInfo::NobodyKnows) => None,
+    };
+    let (Some(one), Some(other)) = (place(from), place(to)) else {
+        return if place(from).is_some() || place(to).is_some() {
+            Errno::EXDEV
+        } else {
+            Errno::EINVAL
+        };
+    };
+    if one.id().tree != other.id().tree {
+        return Errno::EXDEV;
+    }
+    let either = |is: fn(&What<S>) -> bool| is(from.what()) || is(to.what());
+    if either(|what| matches!(what, What::Folder(..))) {
+        Errno::EISDIR
+    } else if either(|what| matches!(what, What::Device(..))) {
+        Errno::EINVAL
+    } else if !from.access().reads() || !to.access().writes() || appends {
+        Errno::EBADF
+    } else {
+        Errno::EOPNOTSUPP
+    }
 }
 /// `FIONREAD` of an input: what a `read` would get at once. At the end that is nothing, and so it is if the input has broken. A `read`
 /// says which of the two it is.
@@ -717,12 +795,17 @@ pub(crate) fn fadvise64<S: Sys>(
 ) -> Result<(), Early> {
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     match file.what() {
-        What::Null(_) | What::File(..) | What::Folder(..) => {}
+        What::Device(..) | What::File(..) | What::Folder(..) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Named(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::Counter(_) | What::Timer(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
+        What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Socket(_)
+        | What::Signals(_) => {
             return Err(Early::Unwritten);
         }
     }

@@ -129,6 +129,10 @@ impl Nr {
         // Nobody finds anything by it that another CPU has written.
         Nr(S::memory().numbers.fetch_add(1, Relaxed))
     }
+    /// Bare: it only tells one from all others.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// The machine's memory. There is one, at [`Sys::memory`].
@@ -144,6 +148,12 @@ pub struct Memory<S: Sys> {
     pub(crate) owners: Pool<Owners<S>>,
     all_owners: Live<S>,
     pub(crate) tallies: Pool<Tally<S>>,
+    pub(crate) rooms: Pool<crate::TreeRoom<S>>,
+    /// So many pages and lists of pages have all files in memory together, and it's never more than [`TreeRoom::of_all`](crate::TreeRoom::of_all).
+    pub(crate) in_files: S::U64,
+    /// Only for a mistake: so many threads and processes have all containers together.
+    #[cfg(carrick_planted)]
+    pub(crate) threads: S::U64,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
     /// How many [`Walk`](crate::Walk)s there are now: one or none.
@@ -180,6 +190,10 @@ impl<S: Sys> Memory<S> {
             owners: Pool::of_memory::<S>(|| &S::memory().all_owners),
             all_owners: Live(Locked::new(Ends::new())),
             tallies: Pool::new::<S>(),
+            rooms: Pool::new::<S>(),
+            in_files: S::U64::new(0),
+            #[cfg(carrick_planted)]
+            threads: S::U64::new(0),
             numbers: AtomicU64::new(0),
             walks: AtomicU64::new(0),
             images,

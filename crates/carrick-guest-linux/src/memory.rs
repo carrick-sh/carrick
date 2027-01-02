@@ -18,7 +18,7 @@ use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Cpu, Errno, Fd, Length, Limit, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewCode, NewRights, PageSize, Rlimit, Stretch,
+    MoveFlags, NewCode, NewRights, PageSize, Programs, Rlimit, Stretch,
 };
 use carrick_mem::{
     Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
@@ -631,6 +631,8 @@ struct Wanted<S: Sys> {
     file: Ref<OpenFile<S>>,
     /// `None` for what has no pages that could be mapped.
     object: Option<Result<Ref<MemObject<S>>, FileEnd>>,
+    /// Whether anybody may run what is in its mount.
+    programs: Programs,
 }
 impl<S: Sys> Wanted<S> {
     /// EBADF if nothing is open there, or only a place.
@@ -644,7 +646,27 @@ impl<S: Sys> Wanted<S> {
             },
             What::File(_, crate::descriptors::Reads::Text(_)) => None,
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF.into()),
-            What::Null(_)
+            What::Device(..)
+            | What::Input(_)
+            | What::Output(_)
+            | What::Reading(_)
+            | What::Writing(_)
+            | What::Named(_)
+            | What::Counter(_)
+            | What::Timer(_)
+            | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_)
+            | What::Socket(_)
+            | What::Folder(..)
+            | What::Place(_) => None,
+        };
+        let programs = match file.what() {
+            What::File(place, _) | What::Folder(place, ..) => {
+                me.process.paths.mounts(&mut cx.at).programs(place)
+            }
+            What::Named(named) => me.process.paths.mounts(&mut cx.at).programs(named.place()),
+            What::Device(..)
             | What::Input(_)
             | What::Output(_)
             | What::Reading(_)
@@ -654,10 +676,14 @@ impl<S: Sys> Wanted<S> {
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
-            | What::Folder(..)
-            | What::Place(_) => None,
+            | What::Socket(_)
+            | What::Place(_) => Programs::MayRun,
         };
-        Ok(Wanted { file, object })
+        Ok(Wanted {
+            file,
+            object,
+            programs,
+        })
     }
     /// Whether it can be so long.
     fn reaches(&self, offset: MapOffset, pages: Pages) -> bool {
@@ -669,7 +695,8 @@ impl<S: Sys> Wanted<S> {
     /// The object, and what anybody may do with it in a mapping of this kind.
     ///
     /// Linux's order *(asked on 6.12)*, once the kind is right: somebody who wants to write to a file that isn't open for that
-    /// (EACCES), one that isn't open for reading (EACCES), and what has no pages (ENODEV).
+    /// (EACCES), one that isn't open for reading (EACCES), code from a mount from which nobody may run any (EPERM), and what has no
+    /// pages (ENODEV).
     fn source(
         self,
         kind: MapKind,
@@ -694,11 +721,22 @@ impl<S: Sys> Wanted<S> {
         if !access.reads() && !wrong!(AWriterMapsAFile) {
             return Err(Errno::EACCES.into());
         }
+        let may_run = self.programs == Programs::MayRun || wrong!(AnyMountsFilesAreCode);
+        if rights.is_some_and(|rights| rights.execute) && !may_run {
+            return Err(Errno::EPERM.into());
+        }
         let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
+        // mmap(2): "closing the file descriptor does not unmap the region", and close(2) lets go of a lock only with the last one that has the
+        // open file. A mapping is one of them.
+        let file = (!wrong!(AMappingKeepsNoFile)).then_some(self.file);
+        let keeps = file.map(Ref::kept);
+        // `mprotect` goes by this later.
+        let execute = may_run || wrong!(CodeComesLater);
         Ok(Source {
             object,
             first,
-            most,
+            most: Rights { execute, ..most },
+            keeps,
         })
     }
 }
@@ -775,6 +813,7 @@ fn shared<S: Sys>(
                 object,
                 first: PageNr(0),
                 most: ALL,
+                keeps: None,
             });
         }
         Some(Err(_)) if wrong!(NoObjectTakesNothingAway) => {}

@@ -420,7 +420,7 @@ enum Got { Child(Pid, WaitStatus), NotYet, Nobody }        // `Nobody` is ECHILD
   | A process with more than 16 children leaves | Fork, end, wait, and leave process 1 orphans of their own. Process 1 may end | It is there until its last hold, and until then its children are its own for everybody. If process 1 goes, the other children belong to nobody. `leaving_is_one_step` compares all of that with a plain list in which an end is one step |
 
 - **`clone` looks only at the lower half of its flags,** as Linux does (asked on 6.12 and 7.0).
-- **Only memory limits how many children a container has.** One container can take all of it from the others. `RLIMIT_NPROC` comes with slice 4, and a container's own limit with slice 9 or later (`DESIGN.md`, section 11).
+- **Only memory limits how many children a container has.** One container can take all of it from the others. `RLIMIT_NPROC` comes with slice 4, and a container's own limit is `Launch::most_threads` (`DESIGN.md`, section 11).
 - **A child has its parent's features** (#4606). `LinuxProcess::features` is set where a process is made. `admit` takes it from the payload, and a fork copies the parent's, never the default. `execve` keeps the `LinuxProcess`, so it keeps them too. *Test:* a child of a program without `rseq` hasn't got it either, before and after `execve`. *Planted:* `AChildGetsEverything`.
 - **A child has its own copy of its parent's descriptors,** as they were at one moment, with the same open files behind them and with the same close-on-exec marks: fork(2). `files::OfProcess::copy` makes it, with all else that the child's `LinuxProcess` has and before the commit. `Cx::fork` knows nothing of descriptors, and takes the child's roles as they are.
 - **The order of an exit:** the last thread lets go of the files (`Files::close_all`, 2.3) and runs what that leaves behind; then `FamilyL`; then the status goes into the parent's gate, which grants its wait. If a parent hears of it, the host hears first that an output is closed, with a bell of its own. Otherwise the parent, on another CPU, could tell the host something before that. On Linux nobody can see such a thing: whoever reads both pipes finds the end of the child's no later than what its parent writes next.
@@ -1179,13 +1179,13 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 
 All three locks of a commit are held at once: `FamilyL`, `ContainerL`, `MembersL`. If the container is ending, `CpuL` is the fourth, because the parent is killed right there (`Census::tell`).
 
-**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `SizeL` 12, `LayoutL` 20, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
+**Other pieces hold locks together too.** All of these go down the list as well: `PositionL` 8, `StreamL` 13, `LayoutL` 20, `TimerL` 85, `HeapL` 95. A thread may sleep with one of the first three, and with the others it can't.
 
 | Held | Taken under it | By whom | For what |
 |---|---|---|---|
-| `PositionL` | `SizeL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
+| `PositionL` | `StreamL`, `ObjectL`, `CpuL` | whoever is first in line at a pipe | its turn, and between two turns a sleep until the other side has done something. Whoever it wakes is queued at once |
 | `PositionL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever lists a folder (slice 3) | it copies up to 256 names to its program, and nobody else moves the folder's place meanwhile |
-| `SizeL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
+| `StreamL` | `LayoutL`, `HeapL`, `ObjectL`, `CpuL` | whoever has a pipe's turn | it copies from or to its program, takes pages for the pipe, says to both sides what is there now, and wakes them |
 | `LayoutL` | `HeapL` | a fault, a copy, a fork, a mapping that comes or goes | memory for the lists. The pages and their entries need no lock of their own: they belong to the list, the pages since #4710 and the page tables since #5146 |
 | `ObjectL`, `TimerL` | `NodeL` | a gate, or the clock | it grants somebody who waits as an object. With the clock, only test kernels do that yet |
 

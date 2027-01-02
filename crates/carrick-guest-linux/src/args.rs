@@ -20,11 +20,12 @@ use crate::{CpuOf, LinuxRegs, linux::Early};
 use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
-    Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
-    CloneRecordLen, Cpu, CpuMask, EpollRoom, Errno, Event, ExitCode, Fd, FdBits, FdRange, FdWord,
-    FromAnyArg, FromArg, FutexNumber, Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal,
-    Rlimit, RseqArea, RseqCpus, RseqPlace, SetForPselect, SigInfo, SignalSet, ToGroup, WaitKind,
-    WaitidBounds, WaitsFor, Word,
+    AddressLen, Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids,
+    CloneRecord, CloneRecordLen, Cpu, CpuMask, EpollRoom, Errno, Event, ExitCode, Fd, FdBits,
+    FdRange, FdWord, FromAnyArg, FromArg, FutexNumber, Gives, InMemory, Iovec, Many, OptionLen,
+    OptionNumber, ParentTid, PollFd, Refusal, Rlimit, RoomFor as RoomSaid, RseqArea, RseqCpus,
+    RseqPlace, SetForPselect, SigInfo, SignalSet, SockaddrIn, ToGroup, WaitKind, WaitidBounds,
+    WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -355,6 +356,169 @@ impl<C: Cpu> Argument<2> for RoomForEvents<C> {
         }
         let (left, what) = (at.range(len)?, PhantomData);
         Ok(RoomForEvents { left, what })
+    }
+}
+/// An address that a program names, and how long it says that is: bind(2) and connect(2).
+pub(crate) struct NamedAddress {
+    at: Arg,
+    len: AddressLen,
+}
+impl NamedAddress {
+    /// All of it has to be there (EFAULT), also what is behind an address of IPv4, and only then it may be too short (EINVAL) *(record:
+    /// `tcp_arguments`)*.
+    pub(crate) fn get<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<SockaddrIn, Early> {
+        let mut all = [0u8; AddressLen::MOST];
+        let to = must(all.get_mut(..self.len.bytes()), "no address is longer");
+        let from = self.at.range(to.len() as u64)?;
+        Transfer::new(&cx.space, from)
+            .get(&mut cx.at, &cx.me, &Racy::of(to))
+            .map_err(|why| not_copied(cx, why))?;
+        if !self.len.is_enough() {
+            return Err(Errno::EINVAL.into());
+        }
+        Ok(must(
+            Cursor::new(&all).take(),
+            "the longest address has room for one of IPv4",
+        ))
+    }
+}
+impl Argument<2> for NamedAddress {
+    type Read = Result<NamedAddress, Errno>;
+    fn read([at, len]: [Arg; 2]) -> Self::Read {
+        let len = len.read(Errno::EINVAL)?;
+        Ok(NamedAddress { at, len })
+    }
+}
+/// An address that a call takes and then does nothing with: a stream goes only to its other end, sendto(2). A null pointer is none. All of it has to be
+/// there *(record: `tcp_messages`)*.
+pub(crate) struct AddressForNobody {
+    at: Arg,
+    len: Arg,
+}
+impl AddressForNobody {
+    pub(crate) fn has_to_be_there<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+        if self.at.0 == 0 || wrong!(NobodyLooksWhetherAnAddressIsThere) {
+            return Ok(());
+        }
+        let len: AddressLen = self.len.read(Errno::EINVAL)?;
+        let mut all = [0u8; AddressLen::MOST];
+        let to = must(all.get_mut(..len.bytes()), "no address is longer");
+        let from = self.at.range(to.len() as u64)?;
+        let copied = Transfer::new(&cx.space, from).get(&mut cx.at, &cx.me, &Racy::of(to));
+        Ok(copied.map_err(|why| not_copied(cx, why))?)
+    }
+}
+impl Argument<2> for AddressForNobody {
+    type Read = AddressForNobody;
+    fn read([at, len]: [Arg; 2]) -> AddressForNobody {
+        AddressForNobody { at, len }
+    }
+}
+/// Where a call puts an address or an option, and the place of a number that says how much room there is. Then the call says there how long it was.
+pub(crate) struct RoomThatIsSaid {
+    at: Arg,
+    len: Arg,
+}
+impl RoomThatIsSaid {
+    /// Whoever doesn't want to hear it passes a null pointer: accept(2).
+    pub(crate) fn is_wanted(&self) -> bool {
+        self.at.0 != 0
+    }
+    /// How much room there is. What a program says there is an `int`, and less than none is EINVAL.
+    pub(crate) fn looks<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<RoomLeft, Early> {
+        let RoomThatIsSaid { at, len } = self;
+        let (room, len): (RoomSaid, _) = len.place().get_to_change(cx)?;
+        room.of(0).ok_or(Errno::EINVAL)?;
+        Ok(RoomLeft { at, room, len })
+    }
+}
+impl Argument<2> for RoomThatIsSaid {
+    type Read = RoomThatIsSaid;
+    fn read([at, len]: [Arg; 2]) -> RoomThatIsSaid {
+        RoomThatIsSaid { at, len }
+    }
+}
+/// The same, once the call has looked how much that is.
+pub(crate) struct RoomLeft {
+    at: Arg,
+    room: RoomSaid,
+    len: PlaceToPut<RoomSaid>,
+}
+impl RoomLeft {
+    /// Bare: `says` takes a count of bytes.
+    fn puts<S: Sys, T: Record>(
+        self,
+        cx: &mut Cx<'_, S>,
+        record: T,
+        says: impl FnOnce(usize) -> RoomSaid,
+    ) -> Result<(), Early> {
+        let n = self.room.of(size_of::<T>()).ok_or(Errno::EINVAL)?;
+        let here = self.at.range(n as u64)?;
+        let mut to = Transfer::new(&cx.space, here);
+        let done = sent(record, |from| {
+            let from = must(from.part(0, n), "at most all of it");
+            to.put(&mut cx.at, &cx.me, &from)
+        });
+        done.map_err(|why| not_copied(cx, why))?;
+        Ok(self.len.put(cx, says(n))?)
+    }
+    /// There is no address for it, and it hears that.
+    pub(crate) fn puts_no_address<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+        Ok(self.len.put(cx, RoomSaid::NO_ADDRESS)?)
+    }
+    /// As much of an option as there is room for, and how much that was: getsockopt(2).
+    pub(crate) fn puts_option<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        value: impl Record,
+    ) -> Result<(), Early> {
+        self.puts(cx, value, RoomSaid::so_many)
+    }
+    /// An address says its whole length, also if only some of it has come: accept(2).
+    pub(crate) fn puts_address<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        address: SockaddrIn,
+    ) -> Result<(), Early> {
+        let says = |n| {
+            if wrong!(AnAddressSaysOnlyWhatCame) {
+                RoomSaid::so_many(n)
+            } else {
+                RoomSaid::AN_ADDRESS
+            }
+        };
+        self.puts(cx, address, says)
+    }
+}
+/// The value that a program gives an option, and how long it says that is: setsockopt(2).
+pub(crate) struct ValueOfAnOption {
+    at: Option<UserVa>,
+    len: OptionLen,
+}
+impl ValueOfAnOption {
+    /// Each value begins with a number. EFAULT if that isn't there, whatever the option is.
+    pub(crate) fn number<S: Sys>(&self, cx: &mut Cx<'_, S>) -> Result<OptionNumber, NotCopied> {
+        let (at, what) = (self.at, PhantomData);
+        Place { at, what }.get(cx)
+    }
+    /// EINVAL if it's shorter.
+    pub(crate) fn whole<S: Sys, T: Record>(self, cx: &mut Cx<'_, S>) -> Result<T, Early> {
+        if !self.len.has::<T>() {
+            return Err(Errno::EINVAL.into());
+        }
+        let (at, what) = (self.at, PhantomData);
+        Ok(Place { at, what }.get(cx)?)
+    }
+}
+impl Argument<2> for ValueOfAnOption {
+    /// EINVAL if there is no room for a number, before anything else.
+    type Read = Result<ValueOfAnOption, Errno>;
+    fn read([at, len]: [Arg; 2]) -> Self::Read {
+        let len = len.read(Errno::EINVAL)?;
+        Ok(ValueOfAnOption {
+            at: at.address(),
+            len,
+        })
     }
 }
 /// `dup3`'s two descriptors. The same one twice is EINVAL, even if there can't be such a descriptor: `dup3(-1, -1, 0)`

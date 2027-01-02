@@ -521,6 +521,8 @@ fn notify_wall_clock(host: &mut Host) {
         payload: 0,
         image: 0,
         image_len: 0,
+        most_threads: carrick_wire::ThreadsWord::NO_LIMIT,
+        _spare: 0,
     };
     assert!(host.command(&command, &[]), "kernel took WallClock command");
 }

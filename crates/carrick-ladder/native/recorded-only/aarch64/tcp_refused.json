@@ -1,0 +1,38 @@
+{
+  "program": "tcp_refused",
+  "arch": "aarch64",
+  "program_sha256": "89fb9a21525fc3b6f3b3fd209a32a78ca587f5416825b64f5845b5e8a36b1d88",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2976,
+  "stdout_sha256": "90b467a63c07bd243427d67ebab4d6271883cee8e52700c38800ca95867d171c",
+  "stdout": "from nowhere:\n  it waits:\n    connect -111\n    it is at 0\n    and has a port 1\n    another one binds that port 0\n   and tries again:\n    connect -111\n    its port is the same 0\n    to one that listens 0\n    its port is the same 0\n    it is at 2130706433\n    and has a port 1\n  it waits, and then it listens:\n    connect -111\n    another one binds that port 0\n    listen 0\n    it is at 0\n    and has a port 1\n    its port is the same 0\n  it waits, and then it binds another port:\n    connect -111\n    bind 0\n    it is at 2130706433\n    and has a port 1\n    bind -22\n    listen 0\n  it doesn't wait:\n    connect -115\n    it is at 2130706433\n    and has a port 1\n    another one binds that port 0\n    listen -22\n    connect -111\n    it is at 0\n    and has a port 1\n    listen 0\n  it doesn't wait, and binds another port before it has heard:\n    connect -115\n    bind 0\n    it is at 2130706433\n    and has a port 1\n    poll 8221\n    connect -111\n    its port is the same 1\n    listen 0\nfrom 127.0.0.2:\n  it waits:\n    connect -111\n    it is at 2130706434\n    and has a port 1\n    another one binds that port 0\n   and tries again:\n    connect -111\n    its port is the same 0\n    to one that listens 0\n    its port is the same 0\n    it is at 2130706434\n    and has a port 1\n  it waits, and then it listens:\n    connect -111\n    another one binds that port 0\n    listen 0\n    it is at 2130706434\n    and has a port 1\n    its port is the same 0\n  it waits, and then it binds another port:\n    connect -111\n    bind 0\n    it is at 2130706433\n    and has a port 1\n    bind -22\n    listen 0\n  it doesn't wait:\n    connect -115\n    it is at 2130706434\n    and has a port 1\n    another one binds that port 0\n    listen -22\n    connect -111\n    it is at 2130706434\n    and has a port 1\n    listen 0\n  it doesn't wait, and binds another port before it has heard:\n    connect -115\n    bind 0\n    it is at 2130706433\n    and has a port 1\n    poll 8221\n    connect -111\n    its port is the same 1\n    listen 0\nfrom all of them:\n  it waits:\n    connect -111\n    it is at 0\n    and has a port 1\n    another one binds that port 0\n   and tries again:\n    connect -111\n    its port is the same 0\n    to one that listens 0\n    its port is the same 0\n    it is at 2130706433\n    and has a port 1\n  it waits, and then it listens:\n    connect -111\n    another one binds that port 0\n    listen 0\n    it is at 0\n    and has a port 1\n    its port is the same 0\n  it waits, and then it binds another port:\n    connect -111\n    bind 0\n    it is at 2130706433\n    and has a port 1\n    bind -22\n    listen 0\n  it doesn't wait:\n    connect -115\n    it is at 2130706433\n    and has a port 1\n    another one binds that port 0\n    listen -22\n    connect -111\n    it is at 0\n    and has a port 1\n    listen 0\n  it doesn't wait, and binds another port before it has heard:\n    connect -115\n    bind 0\n    it is at 2130706433\n    and has a port 1\n    poll 8221\n    connect -111\n    its port is the same 1\n    listen 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2467fe7e1e95e756720441c0e2004a654f5749ae28eb8f32c04aa019f71724f9",
+    "noticed": [
+      57,
+      64,
+      73,
+      122,
+      123,
+      168,
+      198,
+      200,
+      201,
+      203,
+      204,
+      208
+    ],
+    "unnoticed": []
+  }
+}

@@ -82,7 +82,7 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo test --locked -p carrick-ladder --bin sort_probes
 
-  # What needs no guest to run.
+  # What needs no guest to run. In parts, because all planted lints in one job came close to the limit (#5860).
   lint:
     needs: what
     if: needs.what.outputs.code == 'true'
@@ -91,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [normal, planted]
+        part: [normal, planted-x86-mac, planted-arm-bare, kernels]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,13 +100,13 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo fmt --all --check
       # Every lint, for every target. DESIGN.md 3.1 has the reasons.
-      - run: scripts/lint.sh ${{ matrix.mode }}
-      - if: matrix.mode == 'normal'
+      - run: scripts/lint.sh ${{ matrix.part }}
+      - if: matrix.part == 'normal'
         run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86
-      - if: matrix.mode == 'normal'
+      - if: matrix.part == 'normal'
         run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64
       # The bare guest has to link, not only type-check.
-      - if: matrix.mode == 'normal'
+      - if: matrix.part == 'normal'
         run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare
 
   # In parts, because one after the other they came close to the limit (#5208). `scripts/checks.sh` says what is in each.
@@ -163,14 +163,19 @@ jobs:
         env:
           RUSTC_BOOTSTRAP: 1
 
-  # Builds the planted kernels, runner, and workspace test binaries once on full runs so the 10 `mistakes` shards
-  # share one compiled pack instead of building from scratch ten times (#5438). The artifact is kept for 1 day,
+  # Builds the planted kernels, runner, and workspace test binaries once on full runs in two parallel parts
+  # (`core` = kernels + non-ladder packages, `ladder` = carrick-ladder tests) so the `mistakes` shards
+  # share one compiled pack instead of building from scratch each time (#5438). The artifacts are kept for 1 day,
   # so re-running failed shards after a day requires re-running all jobs.
   mistakes-build:
     needs: what
     if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, ladder]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -180,16 +185,17 @@ jobs:
       - run: sudo sysctl -w kernel.core_pattern=core
       - run: scripts/mistakes.sh
         env:
-          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json
-          CARRICK_MISTAKES_PREBUILT_FILES: target/planted/manifest.files
+          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest-${{ matrix.part }}.json
+          CARRICK_MISTAKES_PREBUILT_FILES: target/planted/manifest-${{ matrix.part }}.files
+          CARRICK_MISTAKES_PREBUILT_SCOPE: ${{ matrix.part }}
       - name: Pack prebuilt planted binaries
         run: |
-          tar -cf - -T target/planted/manifest.files target/planted/manifest.json | gzip -1 > "$RUNNER_TEMP/planted.tar.gz"
-          ls -lh "$RUNNER_TEMP/planted.tar.gz"
+          tar -cf - -T "target/planted/manifest-${{ matrix.part }}.files" "target/planted/manifest-${{ matrix.part }}.json" | gzip -1 > "$RUNNER_TEMP/planted-${{ matrix.part }}.tar.gz"
+          ls -lh "$RUNNER_TEMP/planted-${{ matrix.part }}.tar.gz"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: planted-mistakes-pack
-          path: ${{ runner.temp }}/planted.tar.gz
+          name: planted-mistakes-pack-${{ matrix.part }}
+          path: ${{ runner.temp }}/planted-${{ matrix.part }}.tar.gz
           retention-days: 1
 
   # Plants each mistake that our crates list. The tests that it names must fail. The parts share them, and any number of parts will do.
@@ -201,7 +207,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1/10, 2/10, 3/10, 4/10, 5/10, 6/10, 7/10, 8/10, 9/10, 10/10]
+        part: [1/15, 2/15, 3/15, 4/15, 5/15, 6/15, 7/15, 8/15, 9/15, 10/15, 11/15, 12/15, 13/15, 14/15, 15/15]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -217,22 +223,34 @@ jobs:
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
       - name: Download prebuilt planted binaries
+        id: download-pack
         if: needs.what.outputs.full == 'true'
-        # It takes seconds, and once it took 28 of the job's 30 minutes (#5646). So it's red by itself, and nobody looks for a slow test.
-        timeout-minutes: 5
+        # It takes seconds, and once it took 28 of the job's 30 minutes (#5646). Try once more if it hangs; the first failure stays in the log.
+        timeout-minutes: 3
+        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: planted-mistakes-pack
+          pattern: planted-mistakes-pack-*
+          merge-multiple: true
+          path: ${{ runner.temp }}
+      - name: Retry download prebuilt planted binaries
+        if: needs.what.outputs.full == 'true' && steps.download-pack.outcome != 'success'
+        timeout-minutes: 3
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: planted-mistakes-pack-*
+          merge-multiple: true
           path: ${{ runner.temp }}
       - name: Unpack prebuilt planted binaries
         if: needs.what.outputs.full == 'true'
         run: |
-          gzip -dc "$RUNNER_TEMP/planted.tar.gz" | tar -xf -
+          gzip -dc "$RUNNER_TEMP/planted-core.tar.gz" | tar -xf -
+          gzip -dc "$RUNNER_TEMP/planted-ladder.tar.gz" | tar -xf -
           cargo fetch --locked
       # A quick run tries what the change is about, a full one what it can reach, and a batch tries them all (#5011).
       - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}
         env:
-          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}
+          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest-core.json,target/planted/manifest-ladder.json' || '' }}
 
   # Undefined behaviour that no ordinary run can see. `scripts/miri.list` says which tests Miri looks at, in which part and how.
   miri:
@@ -340,7 +358,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

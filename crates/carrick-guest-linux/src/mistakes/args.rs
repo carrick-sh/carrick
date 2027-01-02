@@ -1,5 +1,7 @@
 //! What can go wrong in `args.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A program has room for half of an address, and hears that the whole one is no longer than that.
+    AnAddressSaysOnlyWhatCame => ["carrick-ladder cases_that_run_already_t_z" says "tcp_arguments: not as on Linux"];
     /// A futex can be at any address, also at one that no CPU changes in one step.
     AFutexIsAnywhere => ["carrick-ladder programs_from_the_manuals" says "futex_wake: not as on Linux"];
     /// A record is copied out of a program's memory a second time, and what was checked isn't what is used.
@@ -54,4 +56,6 @@ carrick_wire::mistakes! {
     EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
     /// There is room for more events than an `int` can count the bytes of, and the call takes that.
     RoomForAnyCountOfEvents => ["carrick-ladder epolls::a_set_refuses_what_linux_refuses" says "what a set refuses"];
+    /// `sendto` with an address that isn't there sends all the same.
+    NobodyLooksWhetherAnAddressIsThere => ["carrick-ladder cases_that_run_already_t_z" says "tcp_messages: not as on Linux"];
 }

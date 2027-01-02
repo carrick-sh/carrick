@@ -1,12 +1,12 @@
 //! A packed image's tables, one record at a time.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, FileEnd, FileId, Keeps, Key, Kind, Lasts,
-    Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr, Takes, Times, Tree, TreeId, TreeSize,
-    Which,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
+    Frozen, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr,
+    SaysTimes, Takes, Times, Tree, TreeId, TreeSize, Which,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
-use carrick_sync::{At, Current, PositionL, Top, Until};
+use carrick_sync::{At, Current, PositionL, StreamL, Top, Until};
 use carrick_wire::{
     Cursor, Record,
     image::{
@@ -215,6 +215,9 @@ impl<S: Sys> Tree<S> for Image {
     fn custody(&self) -> Custody {
         Custody::Frozen
     }
+    fn frozen(&self) -> Option<&dyn Frozen<S>> {
+        Some(self)
+    }
     fn id(&self, of: &Which) -> FileId {
         FileId {
             tree: TreeId::new(self.0.number::<S>()),
@@ -359,10 +362,23 @@ impl<S: Sys> Tree<S> for Image {
         }
         Ok(Bytes::new(at, way)?)
     }
+    fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
+        // Whatever is wrong with the file, the read says it.
+        let Ok((_, What::File(file))) = self.reader().and_then(|all| all.node(nr(of))) else {
+            return;
+        };
+        let left = file.piece().len().saturating_sub(from);
+        let len = if wrong!(AReadWantsTheNextFileToo) {
+            len
+        } else {
+            usize::try_from(left).map_or(len, |left| left.min(len))
+        };
+        self.0.wanted_soon::<S>(at, file, from, len)
+    }
     /// Straight from where they are in the image.
     fn read(
         &self,
-        at: &mut At<'_, Top>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -381,12 +397,22 @@ impl<S: Sys> Tree<S> for Image {
         let rest = behind(all, from);
         let wanted = to.left();
         let some = rest.get(..wanted).unwrap_or(rest);
-        self.0.wanted_soon::<S>(at, file, from, some.len());
         to.takes(at, me, some).map_err(ReadEnd::Memory)?;
         if wrong!(ReadGoesPastTheEnd) {
             return Ok(wanted);
         }
         Ok(some.len())
+    }
+    /// Nobody ever does.
+    fn for_writing(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: &SaysTimes<'_>,
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
     }
     fn object(
         &self,
@@ -419,6 +445,54 @@ impl<S: Sys> Tree<S> for Image {
         look: &mut Look<'_>,
     ) -> Result<Which, ChangeEnd> {
         ask_where_nobody_writes(self, at, by, what, until, look)
+    }
+}
+impl Image {
+    /// A node's number has 32 bits. Any other is nobody's, and whoever looks that up hears it.
+    fn numbered(&self, file: FileNr) -> Which {
+        key(NodeNr::of(u32::try_from(file.0).unwrap_or(0)))
+    }
+}
+/// A name's place in the table of names is its entry's number, and a node's place its file's.
+impl<S: Sys> Frozen<S> for Image {
+    fn which(&self, file: FileNr) -> Which {
+        self.numbered(file)
+    }
+    fn free_numbers(&self) -> Found {
+        // It was right when the root was made.
+        let (nodes, names) =
+            (self.reader()).map_or((0, 0), |all| (all.tables.nodes(), all.tables.names()));
+        Found {
+            entry: EntryNr(names.saturating_add(1)),
+            file: FileNr(nodes.saturating_add(1)),
+        }
+    }
+    #[inline(never)]
+    fn entry(&self, folder: FileNr, name: Name<'_>) -> Result<Option<Found>, FileEnd> {
+        let of = self.numbered(folder);
+        let (reader, folder) = self.folder(&of)?;
+        let Some((name, to)) = reader.find(folder, name)? else {
+            return Ok(None);
+        };
+        reader.follow(nr(&of), name, to)?;
+        let file = FileNr(to.get().into());
+        let entry = if wrong!(AnEntryHasItsFilesNumber) {
+            EntryNr(file.0)
+        } else {
+            EntryNr(name.get().into())
+        };
+        Ok(Some(Found { entry, file }))
+    }
+    fn called(&self, entry: EntryNr) -> Result<Name<'_>, FileEnd> {
+        let nr = u32::try_from(entry.0).ok().and_then(NameNr::new);
+        Ok(self.reader()?.name(nr.ok_or(Damaged)?)?.0)
+    }
+    fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd> {
+        let (_, folder) = self.folder(&self.numbered(folder))?;
+        Ok(FileNr(folder.parent().get().into()))
+    }
+    fn count(&self, folder: FileNr) -> Result<u64, FileEnd> {
+        Ok(self.folder(&self.numbered(folder))?.1.len().into())
     }
 }
 /// Nothing if that is behind the end.

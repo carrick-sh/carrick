@@ -22,6 +22,10 @@ carrick_wire::mistakes! {
     ThePagesGoBeforeTheFlush => [
         "carrick-kernel model::cuts::many::a_touch_beside_a_cut" says "somebody uses a page that has gone",
         "carrick-kernel model::cuts::ships::a_touch_beside_a_cut" says "somebody uses a page that has gone"];
+    /// A touch brings the page beside it too, also from behind the end.
+    ANeighbourDoesntAsk => [
+        "carrick-kernel model::cuts::many::a_neighbour_beside_a_cut" says "somebody uses a page that has gone",
+        "carrick-kernel model::cuts::ships::a_neighbour_beside_a_cut" says "somebody uses a page that has gone"];
     /// A cut gives back its turn once the pages are out of the file. Somebody makes the file longer, and an old entry still shows an old page.
     TheTurnGoesBeforeTheFlush => [
         "carrick-kernel model::cuts::many::somebody_makes_it_longer_after_a_cut" says "a program finds what was cut",
@@ -93,4 +97,14 @@ carrick_wire::mistakes! {
     ACutLeavesTheRest => [
         "carrick-kernel model::cuts::many::a_cut_into_a_page_beside_a_reader" says "what was cut is still behind the end",
         "carrick-kernel model::cuts::ships::a_cut_into_a_page_beside_a_reader" says "what was cut is still behind the end"];
+    /// Somebody's write brings a page and finds no bytes. It takes the page out again, although a program has it mapped by then.
+    AWriteOfNothingAsksNobody => [
+        "carrick-kernel model::cuts::many::a_write_of_nothing_beside_a_touch" says "what the program wrote isn't in the file",
+        "carrick-kernel model::cuts::ships::a_write_of_nothing_beside_a_touch" says "what the program wrote isn't in the file",
+        "carrick-kernel model::cuts::many::a_write_of_nothing_beside_a_new_mapping" says "what the program wrote isn't in the file",
+        "carrick-kernel model::cuts::ships::a_write_of_nothing_beside_a_new_mapping" says "what the program wrote isn't in the file"];
+    /// A cut is the last who keeps a memory, and that ends before the cut does. Its open files have their end inside of the turn.
+    ACutEndsAMemory => [
+        "carrick-kernel model::cuts::many::a_program_ends_beside_a_cut" says "an open file ends inside of its file's turn",
+        "carrick-kernel model::cuts::ships::a_program_ends_beside_a_cut" says "an open file ends inside of its file's turn"];
 }

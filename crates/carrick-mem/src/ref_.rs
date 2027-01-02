@@ -10,10 +10,11 @@ use crate::{
     live::{Ends, Links, List, Live, Real, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate, Platform};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
+    any::{Any, TypeId},
     cell::Cell,
     marker::PhantomData,
     mem::{self, ManuallyDrop, offset_of},
@@ -141,6 +142,42 @@ impl<T: ?Sized> Ref<T> {
         Ref(must(NonNull::new(raw), "a `Ref` is never null"))
     }
 }
+/// What an object is, also for whoever sees only its trait. Each type has it, and none can say something else.
+pub trait Itself: Any {
+    fn its_type(&self) -> TypeId;
+}
+impl<T: Any> Itself for T {
+    fn its_type(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+}
+impl<T: Pooled> Ref<T> {
+    /// The way back from `as_dyn!`: a new `Ref` to the same object, if it's a `T`. No method, so that it hides none of `T`'s.
+    pub fn back<U: Itself + ?Sized>(this: &Ref<U>) -> Option<Ref<T>> {
+        let is = U::its_type(this) == TypeId::of::<T>() || wrong!(AnyWayBackIsRight);
+        is.then(|| {
+            let same = ManuallyDrop::new(this.clone());
+            // The same count, and the object is a `T`, as it was before `as_dyn!`.
+            Ref(same.0.cast())
+        })
+    }
+}
+/// An object whose type nobody here knows any more. Whoever has a `Ref` to it only keeps it there, and can ask whether it's the same as another
+/// one. That takes one word, and a `Ref<dyn Trait>` takes two.
+pub struct Kept(());
+impl<T: Pooled> Ref<T> {
+    /// Keeps the count, and forgets the type. No method, so that it hides none of `T`'s.
+    pub fn kept(this: Self) -> Ref<Kept> {
+        // An `Inner` begins with the same fields whatever is in it, and all that a `Kept` needs is there: the count, and how the object ends. That
+        // knows the type.
+        Ref(ManuallyDrop::new(this).0.cast())
+    }
+}
+impl Ref<Kept> {
+    pub(crate) fn is_the_same(&self, other: &Ref<Kept>) -> bool {
+        self.0 == other.0
+    }
+}
 impl<T: ?Sized> Clone for Ref<T> {
     fn clone(&self) -> Self {
         let old = self.inner().count.fetch_add(1, Relaxed);
@@ -161,19 +198,34 @@ impl<T: ?Sized> Ref<T> {
         // SAFETY: nobody uses `this` any more, or drops it.
         unsafe { Self::one_less(&mut this) }
     }
+    /// Drops it. If that was the last one, the object doesn't end at the next drain point, but once the running thread
+    /// [finishes](carrick_sync::finishes) what it has let go: before its call goes back, or before it sleeps for long. For whoever has something
+    /// that others wait for, and no idea how long this end takes.
+    pub(crate) fn ends_later<P: Platform>(this: Self) {
+        let mut this = ManuallyDrop::new(this);
+        if Self::counts_one_less(&mut this) {
+            // SAFETY: the errand is the first field, and that was the last count. It's on no list, and the object is there until it has run.
+            unsafe { P::drain_list(|list| list.push_rest(this.0.cast())) }
+        }
+    }
     /// # Safety
     /// Nobody uses this `Ref` afterwards, or drops it.
     unsafe fn one_less(this: &mut Self) -> bool {
+        let was_last = Self::counts_one_less(this);
+        if was_last {
+            // SAFETY: the errand is the first field, and that was the last count.
+            unsafe { (this.inner().pool.bury)(this.0.cast()) }
+        }
+        was_last
+    }
+    /// Says whether that was the last one. Then this has the object alone, and sees to its end.
+    fn counts_one_less(this: &mut Self) -> bool {
         let inner = this.inner();
         // Whoever ends it sees all that the others did with it before they let go.
         let order = order!(Release, ARefGoesInSilence);
         let was_last = inner.count.fetch_sub(1, order) == 1;
-        if was_last {
-            if !wrong!(TheLastRefLooksAtNothing) {
-                fence(Acquire);
-            }
-            // SAFETY: the errand is the first field, and that was the last count.
-            unsafe { (inner.pool.bury)(this.0.cast()) }
+        if was_last && !wrong!(TheLastRefLooksAtNothing) {
+            fence(Acquire);
         }
         was_last
     }

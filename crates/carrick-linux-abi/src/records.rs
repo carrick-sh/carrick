@@ -493,6 +493,17 @@ impl BitOr for PollEvents {
         PollEvents(self.0 | other.0)
     }
 }
+impl PollEvents {
+    /// Bare: a wait in the core keeps them as a number, and gives that back to [`kept`](Self::kept).
+    pub fn to_keep(self) -> u32 {
+        self.0.into()
+    }
+    /// Bare: see [`to_keep`](Self::to_keep).
+    pub fn kept(number: u32) -> PollEvents {
+        let bits = u16::try_from(number).ok();
+        PollEvents(must(bits, "`to_keep` made it from as many"))
+    }
+}
 /// How long poll(2) and ppoll(2) wait if nothing is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Patience {
@@ -656,6 +667,13 @@ impl Device {
     pub const NONE: Device = Device(0);
     /// 1:3 in null(4).
     pub const NULL: Device = Device(0x103);
+    /// 1:5 in the same page.
+    pub const ZERO: Device = Device(0x105);
+    /// 1:7 in full(4).
+    pub const FULL: Device = Device(0x107);
+    /// 1:8 and 1:9 in random(4).
+    pub const RANDOM: Device = Device(0x108);
+    pub const URANDOM: Device = Device(0x109);
 }
 record! {
     /// Which file on its device.
@@ -738,6 +756,12 @@ pub struct Umask(u32);
 impl Umask {
     /// A program's first, unless whoever starts it says otherwise: only the owner may write.
     pub const USUAL: Umask = Umask(0o022);
+    pub(crate) fn leaves(self, Mode(mode): Mode) -> Mode {
+        if wrong!(NobodyAsksTheMask) {
+            return Mode(mode);
+        }
+        Mode(mode & !self.0)
+    }
 }
 impl OnlyHere for Umask {}
 impl FromAnyArg for Umask {

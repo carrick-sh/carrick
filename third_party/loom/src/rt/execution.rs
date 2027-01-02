@@ -154,7 +154,10 @@ impl Execution {
         let curr_thread = self.threads.active_id();
         let limited = self.path.is_limited();
 
-        for (th_id, th) in self.threads.iter() {
+        // Until the last branch, this order goes the same way as the one before it. What the others may have to do earlier is
+        // noted there already.
+        let is_new = self.path.is_traversed() && !wrong!(ANewStepIsTakenForAnOldOne);
+        for (th_id, th) in self.threads.iter().filter(|_| is_new) {
             let operation = match th.operation {
                 Some(operation) => operation,
                 None => continue,
@@ -191,6 +194,17 @@ impl Execution {
                     initial = Some(i)
                 }
             }
+        }
+
+        let active = self.threads.active_id();
+        if self.threads.active().gives_way {
+            let mut all = self.threads.iter();
+            let is_taken = all.any(|(id, th)| id != active && can_go(id, th));
+            drop(all);
+            if is_taken || wrong!(AnOfferIsForgotten) {
+                self.threads.active_mut().gives_way = false;
+            }
+            self.path.is_free = is_taken && !wrong!(GivingWayCounts);
         }
 
         let path_id = self.path.pos();

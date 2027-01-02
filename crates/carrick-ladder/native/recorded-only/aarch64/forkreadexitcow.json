@@ -1,0 +1,44 @@
+{
+  "program": "forkreadexitcow",
+  "arch": "aarch64",
+  "program_sha256": "0de2e4b2b37e91889f2c6bc6723a0627ae19bc8fc69214fc4a3402d49e41b832",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1716,
+  "stdout_sha256": "046f60f59ec9bf574d5ce6e19d767e983df8a0a1d0f6bf1211a8f31cc70574f1",
+  "stdout": "child=0 exit:97\nchild=1 exit:97\nchild=2 exit:97\nchild=3 exit:97\nchild=4 exit:97\nchild=5 exit:97\nchild=6 exit:97\nchild=7 exit:97\nchild=8 exit:97\nchild=9 exit:97\nchild=10 exit:97\nchild=11 exit:97\nchild=12 exit:97\nchild=13 exit:97\nchild=14 exit:97\nchild=15 exit:97\nchild=16 exit:97\nchild=17 exit:97\nchild=18 exit:97\nchild=19 exit:97\nchild=20 exit:97\nchild=21 exit:97\nchild=22 exit:97\nchild=23 exit:97\nchild=24 exit:97\nchild=25 exit:97\nchild=26 exit:97\nchild=27 exit:97\nchild=28 exit:97\nchild=29 exit:97\nchild=30 exit:97\nchild=31 exit:97\nchild=32 exit:97\nchild=33 exit:97\nchild=34 exit:97\nchild=35 exit:97\nchild=36 exit:97\nchild=37 exit:97\nchild=38 exit:97\nchild=39 exit:97\nchild=40 exit:97\nchild=41 exit:97\nchild=42 exit:97\nchild=43 exit:97\nchild=44 exit:97\nchild=45 exit:97\nchild=46 exit:97\nchild=47 exit:97\nchild=48 exit:97\nchild=49 exit:97\nchild=50 exit:97\nchild=51 exit:97\nchild=52 exit:97\nchild=53 exit:97\nchild=54 exit:97\nchild=55 exit:97\nchild=56 exit:97\nchild=57 exit:97\nchild=58 exit:97\nchild=59 exit:97\nchild=60 exit:97\nchild=61 exit:97\nchild=62 exit:97\nchild=63 exit:97\nchild=64 exit:97\nchild=65 exit:97\nchild=66 exit:97\nchild=67 exit:97\nchild=68 exit:97\nchild=69 exit:97\nchild=70 exit:97\nchild=71 exit:97\nchild=72 exit:97\nchild=73 exit:97\nchild=74 exit:97\nchild=75 exit:97\nchild=76 exit:97\nchild=77 exit:97\nchild=78 exit:97\nchild=79 exit:97\nchild=80 exit:97\nchild=81 exit:97\nchild=82 exit:97\nchild=83 exit:97\nchild=84 exit:97\nchild=85 exit:97\nchild=86 exit:97\nchild=87 exit:97\nchild=88 exit:97\nchild=89 exit:97\nchild=90 exit:97\nchild=91 exit:97\nchild=92 exit:97\nchild=93 exit:97\nchild=94 exit:97\nchild=95 exit:97\nchild=96 exit:97\nchild=97 exit:97\nchild=98 exit:97\nchild=99 exit:97\nparents_byte=0\noffset=100\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cf8cc8b3a4ee1fdd468c133574dd4e261c57a8d721deaae9726993b33d679492",
+    "noticed": [
+      35,
+      56,
+      57,
+      62,
+      63,
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

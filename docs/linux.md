@@ -80,6 +80,7 @@ is missing.
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
 | Entries in all `epoll` sets of a container together (`max_user_watches` in epoll(7)) | As many as fit into 4 % of the machine's memory |
+| All files in memory together, with their names and records: behind that it's ENOSPC | 7/8 of the machine's memory |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
@@ -96,13 +97,85 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. `/dev/null` works. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
+
+- **`creat`, only on x86-64:** `open` to write, with `O_CREAT` and `O_TRUNC`.
+
+- **`mkdir`, only on x86-64:** The same as `mkdirat`, from the current folder.
+
+- **`mkdirat`:** All of it, in a tree in memory. The image is only for reading: EROFS, and EEXIST for what is there *(record: `makes_names`)*.
+
+- **`mknod`, only on x86-64:** The same as `mknodat`, from the current folder.
+
+- **`mknodat`:** Pipes with a name, devices, sockets' names and files, in a tree in memory *(record: `makes_special`)*. As in Docker, no device opens in a tree in memory but in `/dev`: EACCES. In `/dev` and in an image those open that are one of the five in `/dev`, and any other is ENXIO.
+
+- **`rmdir`, only on x86-64:** The same as `unlinkat` with `AT_REMOVEDIR`. A folder on which something is mounted keeps its name: EBUSY.
+
+- **`unlink`, only on x86-64:** The same as `unlinkat` without a flag.
+
+- **`unlinkat`:** All of it, in a tree in memory, for the name of a file and with `AT_REMOVEDIR` for a folder. In the image it's EROFS *(record: `makes_names`)*. A file that somebody has open stays until they close it.
+
+- **`symlink`, only on x86-64:** The same as `symlinkat`, from the current folder.
+
+- **`symlinkat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `makes_links`)*.
+
+- **`link`, only on x86-64:** The same as `linkat` without a flag.
+
+- **`linkat`:** All of it, in a tree in memory. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
+
+- **`rename`, only on x86-64:** The same as `renameat`, from the current folder.
+
+- **`renameat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `moves_names`)*.
+
+- **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL. Linux's tmpfs can do both, and a tree in memory can't yet (#5826).
+
+- **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
+
+- **`fchmod`:** The same. Of a pipe, an input or an output it's ENOSYS, and that is counted. On Linux it works.
+
+- **`fchmodat`:** The same as `chmod`.
+
+- **`fchmodat2`:** The same, and of a pipe as `fchmod`.
+
+- **`chown`, only on x86-64:** All of it, in a tree in memory. Every program is root, so it may give a file to anybody. A file no longer runs as its owner then, also if nothing else changes *(record: `changes_files`)*.
+
+- **`lchown`, only on x86-64:** The same, for a link itself.
+
+- **`fchown`:** The same. Of a pipe as `fchmod`.
+
+- **`fchownat`:** The same, and of a pipe as `fchmod`.
+
+- **`utime`, only on x86-64:** The same as `utimensat`, in whole seconds.
+
+- **`utimes`, only on x86-64:** The same, in microseconds.
+
+- **`futimesat`, only on x86-64:** The same, in microseconds, and from a folder.
+
+- **`utimensat`:** All of it, in a tree in memory. In the image it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
+
+- **`listxattr`:** There are no extended attributes, so the list is empty. The other calls for them are ENOSYS.
+
+- **`llistxattr`:** The same.
+
+- **`flistxattr`:** The same.
+
+- **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
 - **`lseek`:** All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
 
 - **`pread64`:** All of it.
+
+- **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
+
+- **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fdatasync`:** The same.
 
 - **`chdir`:** All of it.
 
@@ -114,7 +187,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`readlinkat`:** All of it.
 
-- **`write`:** To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in.
+- **`write`:** To any descriptor that is open for writing. What one call writes into a file goes in as one piece, and `RLIMIT_FSIZE` holds: whoever goes behind it gets SIGXFSZ and EFBIG *(record: `writes_files`)*. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in.
 
 - **`writev`:** Like one `write` of all its pieces.
 
@@ -140,7 +213,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`statx`:** What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so.
 
-- **`access`, only on x86-64:** All of it. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0.
+- **`access`, only on x86-64:** All of it. A file in a mount from which no program may run is EACCES for `X_OK`, whatever its mode says *(record: `never_runs`)*. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0.
 
 - **`faccessat`:** The same.
 
@@ -152,7 +225,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getdents64`:** All of it. As many names as fit always come at once. Linux may stop between two names when a signal comes, and the next call goes on there.
 
-- **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
+- **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. No two files share blocks, so `FICLONE` is EOPNOTSUPP, and `cp` then copies. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
@@ -188,13 +261,35 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`signalfd4`:** All of it, for `read`, `readv`, `poll`, `ppoll`, `select`, `dup`, `fcntl` and `close`. Whoever reads or polls there gets the signals of its own thread and process, whoever has made the descriptor. What waits is read lowest number first, as `rt_sigtimedwait` takes it. A signal that is read into a place without memory is gone. A `write` is EINVAL. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`. A child's signal says 0 for its times, as in a handler.
 
-- **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
+- **`socket`:** Streams of IPv4, with both flags. They go from one program of a container to another one, by any address of 127.0.0.0/8. ESOCKTNOSUPPORT for the other types of IPv4, such as datagrams, and EAFNOSUPPORT for every other family, also for IPv6 and Unix sockets. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know. Without the feature `internet` there is no IPv4 either. `read`, `readv`, `write` and `writev` move its bytes, and `ioctl` has `FIONBIO` and `FIONREAD`. `poll`, `ppoll`, `select` and `pselect6` wait for a socket. `epoll_ctl`, `fstat`, `sendmsg` and `recvmsg` are ENOSYS, and counted.
 
-- **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
+- **`bind`:** An address of 127.0.0.0/8, or 0.0.0.0 for all of them, and a port or 0 for a free one. Who may have a port beside whom is as on Linux, also with `SO_REUSEADDR` *(record: `tcp_binds`)*. `connect` looks at the length of the address once it knows that the descriptor is open (EBADF), and before it asks whether that is a socket (ENOTSOCK). `bind` does so after both.
+
+- **`listen`:** All of it.
+
+- **`accept`:** All of it.
+
+- **`accept4`:** All of it. An unknown flag comes after the question whether the descriptor is open (EBADF), and before the one whether it's a socket (ENOTSOCK).
+
+- **`connect`:** To any address of 127.0.0.0/8, and to 0.0.0.0, which means 127.0.0.1. Any other address is ENETUNREACH. `AF_UNSPEC` is EAFNOSUPPORT: see "Different on purpose".
+
+- **`getsockname`:** All of it.
+
+- **`getpeername`:** All of it.
+
+- **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
+
+- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. Any other option is ENOPROTOOPT, as with `setsockopt`.
+
+- **`sendto`:** For a stream, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Any other flag is forgotten, as on Linux *(record: `tcp_messages`)*, but for `MSG_OOB`: see "Different on purpose". An address has to be there, and nobody looks at what it says.
+
+- **`recvfrom`:** For a stream, with `MSG_DONTWAIT`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_WAITALL` and `MSG_ERRQUEUE`. Any other flag is forgotten, as with `sendto`, but for `MSG_OOB`.
+
+- **`shutdown`:** All of it. On a socket that still connects it ends the connect, whichever direction it names *(record: `tcp_sleepers`)*.
 
 - **`brk`:** All of it.
 
-- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
+- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
 
 - **`munmap`:** All of it.
 
@@ -246,7 +341,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
 
-- **`umask`:** It remembers the mask. Nobody can make a file yet that would need it.
+- **`umask`:** All of it, for new files and folders.
 
 - **`uname`:** All of it. See "Different on purpose" for what it says.
 
@@ -298,7 +393,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
-- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
+- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, a file that nobody may run, or one in a mount from which no program may, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. A file that somebody has open to write is ETXTBSY. A program counts as running until its memory goes, also if it has unmapped its own code, and its interpreter only until the program has started *(record: `busy_parts`)*. Different for now: whoever has closed a file and still has it mapped to write doesn't count, because nobody can write through a mapping of a file yet. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
 - **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`. `CLONE_VM` with `CLONE_VFORK` is `vfork`, on a stack of its own too: so do musl's `posix_spawn`, `system` and `popen` ask. With `CLONE_VM` alone both run in one memory, and the child has no other stack for its handlers *(records: `clone-lends`, `clone-stack`, `lent`, `lent-numbers`)*. With `CLONE_VFORK` alone the child has a copy, and its parent waits all the same *(record: `clone-vfork`)*. **With `CLONE_FS` both have one folder and one umask:** what one changes with `chdir`, `fchdir` or `umask`, the other has too, also after one of them has run another program, and as long as either lives. `CLONE_VM` alone shares neither of the two *(record: `clone-folder`)*. With `CLONE_VM` the 0 of `CLONE_CHILD_CLEARTID` is there when the child ends or runs another program, before a parent in `CLONE_VFORK` goes on *(record: `lent-zero`)*. **`CLONE_THREAD` makes a thread,** if it shares the memory, the actions, the folders and the descriptors, as `pthread_create` asks. All four flags for its number and `CLONE_SETTLS` work with it, and `CLONE_SETTLS` for a process too *(record: `lent-register`)*. `CLONE_PIDFD` gives a descriptor of the new process or thread, which goes where `CLONE_PARENT_SETTID` would write. So both together are EINVAL, and if nothing can be written there it's EFAULT, and nobody is made *(record: `clone-pidfd`)*. EINVAL for flags that Linux doesn't take together. ENOSYS for every other flag.
 
@@ -380,6 +475,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `futex` that waits, without a time | It's made once more | EINTR |
 | `futex` that waits, with a time | EINTR | EINTR |
+| `accept`, `accept4`, `connect` *(record: `tcp_cut_short`)* | It's made once more | EINTR. What a `connect` has begun goes on |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `epoll_wait`, `epoll_pwait` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -550,15 +646,15 @@ the list above.
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
 maps, and `carrick-oci` does the same with the images that it has pulled. Each program starts from
-such a file. Docker mounts several files over each image, and carrick mounts only `/proc`. So it puts these into the packed file, in place of what the image has there:
+such a file. Docker mounts several files over each image, and carrick mounts only `/proc`, `/dev`, `/dev/shm`, and what an embedder asks for. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
 |---|---|---|
-| `/dev/null` | The null device. Nothing else is in `/dev`, unless the image has it | More devices, such as `/dev/zero` and `/dev/tty` |
+| `/dev/null` | The null device. No program sees it there, because `/dev` is mounted over it | Docker mounts over it too |
 | `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
 | `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
 | `/etc/resolv.conf` | Nothing | The host's name servers |
-| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` is then mounted over it at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` and `/dev` are then mounted over theirs at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
 
 An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
 is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
@@ -702,9 +798,16 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A child stops, or goes on after that, and its parent ends without having asked. A thread of whoever gets the child sleeps in `wait4` with `WUNTRACED` or `WCONTINUED` already. Here it wakes and has the news. On Linux it sleeps on until something else happens, such as the end of another child, although a second call made at that moment would find the news at once *(record: `stop_heir-sleeps`, Linux 7.0)*. Without a sleeper both say the same.
   *Why:* The kernel checks itself that nobody sleeps beside what they wait for. To do as Linux does it would need an exception there, and a sleeper that really was forgotten could hide behind that. wait(2) doesn't promise the longer sleep.
 
-- **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
-  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
+- **A signal with a handler, while a thread waits for a file and only a kill cuts that short.**
+  If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux the signal waits for the thread that was
+  to take it *(inferred: a parent in `vfork` waits the same way, and its signal waits for it, record: `vfork_signal_sibling`; here too)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
+
+- **A thread begins `rt_sigsuspend` while a signal with a handler waits for its process,** and another thread is to take that one, but can't run a handler
+  yet, such as a parent in `vfork`. If the thread lets the signal through, it runs the handler at once. On Linux it does so only if the call changes what
+  it holds back *(records: `vfork_signal_sibling-late-changes` and `-late-opens`)*. If that stays the same, it sleeps on, and the parent runs the handler after
+  its `vfork` *(record: `vfork_signal_sibling-late`)*. Whoever sleeps already as the signal comes sleeps on here too *(record: `vfork_signal_sibling`)*.
+  *Why:* A thread that can take the signal takes it, sooner than on Linux. kill(2) promises no program which thread it will be.
 
 - **Which thread gets a signal for the process,** if several could.
   Here it's always the one that was made first. On Linux it's so only at first, and later it begins with the thread that got the process's last signal *(record: `waits_for_signals-last`)*.
@@ -806,6 +909,26 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
   *Why:* It's the same on every host, and in each run.
 
+- **A list of a folder in memory in which names change,** as soon as programs can write files (#5819).
+  Each file that nobody touches meanwhile will come exactly once. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+  *Why:* Nobody can want the other.
+
+- **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
+  A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
+  *Why:* A file has one content.
+
+- **Opening a file of the image for writing with a low `RLIMIT_FSIZE`,** as soon as programs can write files (#5819).
+  It will just open. In Docker the open copies the file, and if that is longer than the limit allows, the program gets SIGXFSZ and the open says EFBIG *(record: `copyup-limited`)*.
+  *Why:* The program writes nothing by that open. On no other file system does an open hear of this limit.
+
+- **A file of the image that a program has open for reading, and that then loses its name,** as soon as programs can write files (#5819).
+  `fstat` will say 0 links, and the file can be opened for writing through `/proc/self/fd/N`. In Docker `fstat` still says 1 link, and that open says EEXIST *(record: `copyup-nameless`)*.
+  *Why:* It's the same as on a tmpfs, and the name has gone.
+
+- **Changing a file of the image when there is no room left,** as soon as programs can write files (#5819).
+  `chmod`, `rename`, `link` and a cut to nothing will copy none of the file's bytes, so they need no room for those. What they say in Docker on a full disk hasn't been asked.
+  *Why:* None of them needs the old bytes.
+
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
   *Why:* An image has only that one. So a program finds the same in each run.
@@ -817,6 +940,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **What `statfs` says of an image.**
   Its kind is a number of our own, `0x63617272`. Its size is that of the packed image, it counts all files, folders and links, and nothing in it is free. Its flags say that nobody can write there and that no reading changes a time. In Docker an image is an overlayfs, `0x794c7630`, as large as the host's disk, and `/dev` is a tmpfs of its own.
   *Why:* No kind of Linux's is like this one, and a program that goes by the kind could rely on something that isn't there. A number that it doesn't know tells it to rely on nothing. `tail -f` of Debian treats it as it treats overlayfs, and looks again and again *(Linux 6.12)*. `stat -f` prints the number.
+
+- **How large a tree in memory without a limit is.**
+  `statfs` says what is in it and what the container could still get. On Linux a tmpfs has half of the machine's memory as its limit, unless somebody gives it one.
+  *Why:* Whoever mounts one here says whether it has a limit, and no number of ours goes in between.
 
 - **Whoever is next at a pipe looks before it sleeps.**
   Some writes that wait at a full pipe go through where they would sleep on under Linux. And if somebody else has been faster, a waiting program stays the first in line. On Linux it usually goes to the back.
@@ -831,7 +958,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
-  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
+  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. Two of one file are alike only if both come from one open file, here as on Linux. But if the file is one of the image, Linux joins them only once their rights have changed *(record: `opened_twice`)*. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
 
 - **`MAP_HUGETLB` with a second mistake.**
@@ -974,8 +1101,34 @@ Nobody has chosen these for good. Don't rely on them.
 - **Every program is only in root's group.**
   Docker also reads the image's `/etc/group`, and puts root into each group that names it. In Debian's image that is none, so `getgroups` says the same. In Alpine's image there are ten more, such as `bin` and `wheel`. A program can't tell by what it may do, because root may do it anyway.
 
-- **No sockets.**
+- **A socket can't forget its peer.**
+  On Linux a `connect` to an address of the family `AF_UNSPEC` takes a stream back to what it was before *(record: `tcp_forgets`)*. Here it's EAFNOSUPPORT, and nothing changes. No program that we know asks for it, and it would end a connection in the middle of other threads' calls.
+
+- **No socket meets itself.**
+  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. Nobody has asked real Linux yet.
+
+- **No stream waits at an address of many machines.**
+  Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
+
+- **A linger of less than no seconds** comes back from `getsockopt` as it was set. Linux gives another number then, which depends on how it was built.
+
+- **When the port of a refused client is free.**
+  A client that doesn't wait stands at a full queue, and the listener closes. The client hears that as on Linux. But its port is free only once a call has told the program, or once the socket is closed. If nobody has listened from the beginning, the port is free at once *(record: `tcp_refused`)*.
+
+- **No urgent data.**
+  `sendto` with `MSG_OOB` is EOPNOTSUPP, and `recvfrom` with it is EINVAL, as if none had come.
+
+- **A look doesn't wait for all of it.**
+  `recvfrom` with `MSG_PEEK` and `MSG_WAITALL` shows what is there, and waits only if that is nothing. recv(2) says that Linux waits until as much is there as the program has asked for.
+
+- **A `shutdown` that is refused changes nothing.**
+  On Linux one that is refused on a socket whose connect an earlier `shutdown` has ended changes what `poll` says there, from 28 to 8221 *(seen on Linux 6.12 and 7.0)*.
+
+- **No Unix sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
+
+- **An end of a pair that is on its way through another pair.**
+  There are no pairs yet. They come with step N5b of [NETWORK.md](design/NETWORK.md), and then a program can pass descriptors through them, as on Linux. Two things will be ETOOMANYREFS, and Linux lets both in *(record: `unix_ring`)*: to send an end that has other ends on their way to it, and to send an end to one that is on its way itself. Otherwise two ends could keep each other open for ever, after every program has closed them. Linux looks for such rings and clears them away. nginx sends neither, but browsers and systemd do. Slice 7 decides whether carrick clears rings away too.
 
 - **What `getrusage` says of faults, of memory, of switches and of files.**
   It says of each fault that nobody had to read a file for it (`ru_minflt`), and `ru_majflt` is always 0, because nobody counts which touch had to ask the host. Linux tells the two apart. The first touch of a page may bring more pages with it, so the number is another one than on Linux. A page that the kernel has to bring in the middle of a call, for a program's buffer, is no fault here. A forked child begins with as much memory as its parent has at that moment. But it has none of its copies yet, and each counts when it's made, as does what the child takes itself. `ru_maxrss` is the higher of the two numbers. On Linux the child has it all from the start, so what it takes comes on top. What a process still does after its files are closed, such as leaving its children to somebody else, is in nobody's time. Linux counts that too: a process that had 3,000 children took about 9 ms for its end, and its parent heard of them. Here the number has to be there before the process leaves its parent, and that leaving is what takes the time. Its clock stands still from there on, so it never shows more than the parent hears. A thread that moves another one with `sched_setaffinity` may have to wait until that one has left its CPU. Each such wait is a switch of its own accord (`ru_nvcsw`). Linux counts them so too, but waits less often: of 1,000 moves on Linux 7.0, between 50 and 71 were counted. `ru_inblock` and `ru_oublock` are 0: a machine has no block device of its own.
@@ -1037,8 +1190,20 @@ Nobody has chosen these for good. Don't rely on them.
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
 
+- **What is in `/dev`.**
+  `null`, `zero`, `full`, `random`, `urandom`, and `shm`, which is a tree in memory of 64 MiB as in Docker. Docker also has `tty`, `pts` with `ptmx`, `mqueue`, and the links `fd`, `stdin`, `stdout`, `stderr` and `core`. `/dev` belongs to the container and hides what the image has there, as in Docker. An embedder's own mount on `/dev` hides these too. Docker puts them into it.
+
+- **The devices in `/dev` that are only memory.**
+  `mmap` of `/dev/zero` is ENODEV. Linux has pages of zeros for it. `/dev/random` can't be put into an `epoll` set, which is ENOSYS, and all its own commands for `ioctl` are EINVAL, such as the one that says how good its numbers are. What a program writes there is read and dropped. Linux mixes it into its random numbers.
+
 - **Almost all files are on one file system.**
-  Only `/proc` is mounted as its own device; everything else has the root image's device and cannot be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
+  Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
+
+- **Trees in memory over an image.**
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
+
+- **When something was last read.**
+  `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
@@ -1050,7 +1215,10 @@ Nobody has chosen these for good. Don't rely on them.
   `Image::pack` makes a link out of each name. So each has another inode, and says that it has one name. Files keep all their names.
 
 - **Files from after April 2262, or before September 1677.**
-  They have the last time, or the first one, that a packed image can hold.
+  They have the last time, or the first one, that a packed image can hold. So has a file to which a program gives such a time. On Linux it goes by the file system: one in memory keeps any time.
+
+- **Rights and owners in `/proc`.**
+  Nobody can change them: EPERM. Linux takes a `chmod`, `chown` or `utimensat` of most files there, and the file forgets it sooner or later.
 
 - **A `read` that stops early.**
   It does at a hole in its memory, or if a signal ends its process while it copies more than 1 MiB. If another process reads through the same descriptor meanwhile, the bytes behind that place are passed over, and neither gets them. The other one can also hear that the file has ended while there are bytes left. On Linux it reads them. If it seeks meanwhile to just where this read would have ended, the next read still begins where this one stopped.
@@ -1060,6 +1228,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Writing to a program that runs.**
   Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written.
+
+- **A new file that somebody runs at once.**
+  If that happens right after `open` with `O_CREAT` has made it and before `open` is over, its maker hears ETXTBSY, and the file stays there, empty. Nobody has asked Linux what it does then.
 
 - **A damaged image.**
   Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there.
@@ -1079,6 +1250,17 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/exe` and `/proc/self/exe`.**
   Reports a symlink (`0o120777`, size `0`) to the resolved canonical path of the running ELF executable (inherited across `fork`, shared under `CLONE_VM`, updated on `execve`, and cleared when a process ends so `lstat` succeeds while `readlink`/`stat`/`open` return `ENOENT`). Following the link (`stat`, `open`, `execve`) resolves that stored path name rather than keeping a handle to the original file, so it opens whatever currently has that name; this is accurate while container images are read-only, and will need to keep the file itself once files can be renamed, removed, or mounted over (slice 6). If the canonical path exceeds 4,096 bytes, `execve` still succeeds and reading the link returns `ENAMETOOLONG`. Once a process's first thread has ended while sibling threads still live, reading `/proc/<pid>/exe` returns `ENOENT` (or `EACCES` for an undumpable process from another process). Who may read another process's link goes by the same rule as `get_robust_list` and `/proc/<pid>/syscall`, returning `EACCES` on `readlink`/`stat`/`open` (including for an undumpable zombie). `/proc/<pid>/task/<tid>/exe` is not exposed yet. Nobody has recorded a renamed or removed executable yet because our test containers run with a read-only root until writable filesystems arrive in slice 6.
 
+- **`mounts` and `mountinfo` below `/proc/<pid>` and `/proc/<pid>/task/<tid>`, and the link `/proc/mounts`.**
+  They list all that is mounted in the container, in the order in which it was mounted, as on Linux *(record: `shows_mounts`)*. These things differ:
+  - The image's kind and source are both `carrick`, for the reason that `statfs` has. In Docker they are `overlay`.
+  - The source of a tree in memory is `tmpfs`. Docker writes `shm` for `/dev/shm`.
+  - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
+  - `/proc` is `rw` and nothing else, as `statfs` has it. No program runs from there all the same. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
+  - A mount inside a tree in memory keeps the path that it had at the container's start, also if a folder on the way has another name now.
+  - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
+
+  `poll` says nothing of a change, because none can happen yet: there is no `mount`.
+
 - **`/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.**
   Reports mode `0o100444` and size `0`, emitting only the lines currently read by tests and probes: `Name` (escaping `\n` as `\n` and `\` as `\\`, leaving all other bytes verbatim as on Linux), `State` (`R (running)`, `S (sleeping)`, `D (disk sleep)`, `T (stopped)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Threads`, `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`. Every other line of `proc_pid_status(5)` (`Uid`/`Gid`, `Vm*`, `Cap*`, `Cpus_allowed`, `Seccomp`, etc.) is omitted until its subsystem exists. A zombie process or exited leader keeps `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`, while `SigPnd` is `0` (matching Linux 7.0; Linux 6.12 keeps `SigPnd`, recorded in `proc_status-linux-6.12.json`). While a thread sleeps in `rt_sigtimedwait(2)`, `SigBlk` leaves out the signals that it waits for, as on Linux *(record: `proc_status-sigtimedwait`)*.
 
@@ -1089,14 +1271,15 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
   make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
-  Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
+  Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
+  `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
   `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`
   exist
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
-  `memfd_create`, no `/dev/shm`, and no System V shared memory.
+  `memfd_create` and no System V shared memory. `/dev/shm` is there, and `shm_open` makes a file in it, but `ftruncate` is ENOSYS, so the file stays empty.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

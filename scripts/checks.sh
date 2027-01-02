@@ -7,8 +7,11 @@
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
 # `split` has words that take some of the kernel's tests out of `kernel`, each with the part that gets them. A test goes with the first word
 # that is in its name. `guest-models` has those tests of `guests` that have the word of `models`.
-# How long the models take differs a lot from one of GitHub's machines to the next: the part `models` took 9 minutes, and on another
-# machine 13 with the same code.
+# `net` has the crates whose own models take the longest. `others` had them too, until it reached its 15 minutes with every test green (#5883).
+# How long the models take differs a lot from one of GitHub's machines to the next: `models` reached its 15-minute limit on slower
+# machines (#5872), so `operations` (`model::operations::`) has a part of its own beside `pages` and `turns`.
+# And then it has three, because their models try more orders now: `long-operations` has those of the mode that ships, and `ends-of-operations` takes
+# those of them whose names begin with `the_`. In `turns` there was no more room for `model::sleeps::`.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -16,16 +19,19 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel waits pages turns models long-models guests guest-models others"
+parts="memory native programs kernels ladder kernel waits pages pieces turns operations long-operations ends-of-operations models long-models guests guest-models net others"
 memory="fake_linux fake_memory habits beside slice3"
 native="linux native stumble frames stacks space only_builds"
 programs="children embedder forms jobs ladder line streams"
+kernels="any_calls d_scripts elsewhere kernel reasons tiers whole_stacks"
 kernel="carrick-kernel"
 models="::ships::"
-split="pages=model::memory:: pages=model::pieces:: pages=model::pockets:: turns=model::sleeps:: turns=::turns::
+split="pages=model::memory:: pieces=model::pieces:: pieces=model::pockets:: long-models=model::sleeps:: turns=::turns::
+    ends-of-operations=model::operations::ships::the_ long-operations=model::operations::ships:: operations=model::operations::
     long-models=model::exits::ships:: long-models=model::by_key::ships:: models=$models
     waits=model::exits:: waits=model::by_key::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
+net="carrick-mem carrick-net"
 part=${1-}
 
 red=0
@@ -45,6 +51,7 @@ part_of() {
     case " $memory " in *" $1 "*) echo memory; return ;; esac
     case " $native " in *" $1 "*) echo native; return ;; esac
     case " $programs " in *" $1 "*) echo programs; return ;; esac
+    case " $kernels " in *" $1 "*) echo kernels; return ;; esac
     echo ladder
 }
 # Checks that the kernel has such a test. The first argument says which, and the others are for cargo.
@@ -78,9 +85,9 @@ parts)
     # ["one", "two"]
     printf '"%s"\n' $parts | paste -sd, - | sed 's/.*/[&]/'
     ;;
-memory | native | programs | ladder)
+memory | native | programs | kernels | ladder)
     all=$(files)
-    for name in $memory $native $programs; do
+    for name in $memory $native $programs $kernels; do
         echo "$all" | grep -qx "$name" || { echo "checks.sh has \"$name\", and the ladder has no such file of tests" >&2; exit 1; }
     done
     set -- -p carrick-ladder
@@ -90,7 +97,7 @@ memory | native | programs | ladder)
     done
     tests "$@"
     ;;
-kernel | waits | pages | turns | models | long-models)
+kernel | waits | pages | pieces | turns | operations | long-operations | ends-of-operations | models | long-models)
     of_the_kernel
     ;;
 guests | guest-models)
@@ -102,9 +109,14 @@ guests | guest-models)
     if [ "$part" = guests ]; then set -- "$@" --all-targets -- --skip "$models"; else set -- "$@" --all-targets -- "$models"; fi
     tests "$@"
     ;;
+net)
+    set --
+    for crate in $net; do set -- "$@" -p "$crate"; done
+    tests "$@" --all-targets
+    ;;
 others)
     set --
-    for crate in carrick-sync carrick-ladder $kernel $guests; do set -- "$@" --exclude "$crate"; done
+    for crate in carrick-sync carrick-ladder $kernel $guests $net; do set -- "$@" --exclude "$crate"; done
     tests --workspace "$@" --all-targets
     # Only with this variable does a stable compiler check that a `compile_fail` test fails with the error it names.
     export RUSTC_BOOTSTRAP=1

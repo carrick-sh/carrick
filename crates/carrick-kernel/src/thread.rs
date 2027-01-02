@@ -15,8 +15,8 @@ use carrick_arch::{
     Access, Arch, CpuId, Left, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa,
 };
 use carrick_mem::{
-    AccessError, Bytes, Held, NoAccess, NotTaken, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
-    Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, Held, NoAccess, NotTaken, OneThread, Pool, Pooled, Ref, Refusal, Space,
+    SpaceNr, Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -140,7 +140,7 @@ pub(crate) enum Begin<S: Sys> {
     /// The bytes say which. If a running program has given them, they count for its container until the load is over.
     Load(Ref<Bytes<S>>, Option<Held<S>>),
     /// It goes on as a copy of another program.
-    Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
+    Copy(Ref<Copied<S>>),
     /// It's a process's [hidden thread](HiddenRole).
     Hidden(Unseen<S>),
 }
@@ -156,29 +156,41 @@ impl<S: Sys> Begin<S> {
         }
     }
 }
-/// The vector state and the thread pointer that a copy begins with. They are large, and only a fork has them. In the
-/// [`Thread`] itself every thread would pay for them all its life.
-pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
+/// The registers, the vector state and the thread pointer that a copy begins with. They are large, and only a fork has them. In the
+/// [`Thread`] itself every thread would pay for them all its life, and so would the frame of each function that they go through on the
+/// way there (STACK, #6012).
+pub(crate) struct Copied<S: Sys> {
+    regs: <S::A as Arch>::Regs,
+    extra: <S::A as Arch>::Extra,
+}
 impl<S: Sys> Copied<S> {
-    /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
+    /// With nothing in it yet. Apart, so that the compiler makes it right where it stays, and not on the stack first (STACK).
     #[inline(never)]
-    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, TakeError> {
-        Copied::with(at, kernel, |_| {})
+    fn blank() -> Self {
+        let nowhere = must(UserVa::new(0), "zero is a user address");
+        Copied {
+            regs: UserRegs::start(nowhere, nowhere),
+            extra: Default::default(),
+        }
     }
-    /// The same, and `change` says what is different in them.
+    /// These registers, and what else this CPU has now, as `change` leaves both. A function of its own, so that a fork doesn't keep the room
+    /// for them (STACK).
     #[inline(never)]
     pub(crate) fn with(
         at: &mut At<'_, Top>,
         kernel: &Kernel<S>,
-        change: impl FnOnce(&mut <S::A as Arch>::Extra),
+        regs: &<S::A as Arch>::Regs,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra),
     ) -> Result<Ref<Self>, TakeError> {
         Ref::made(
             at,
             kernel.copies,
-            || Copied(Default::default()),
+            Self::blank,
+            // Both come only now that it has its place. Before that, all of it would lie on this stack first.
             |copied| {
-                S::A::save_extra(&mut copied.0);
-                change(&mut copied.0)
+                copied.regs.clone_from(regs);
+                S::A::save_extra(&mut copied.extra);
+                change(&mut copied.regs, &mut copied.extra)
             },
         )
     }
@@ -431,7 +443,8 @@ impl<S: Sys> Thread<S> {
                 let mut regs = UserRegs::start(nowhere, nowhere);
                 Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(payload, held));
             }
-            Begin::Copy(mut regs, copied) => {
+            Begin::Copy(copied) => {
+                let mut regs = copied.regs.clone();
                 Self::run_program(this, at, me, &raw mut regs, |cx| cx.go_on(copied));
             }
             Begin::Hidden(_unseen) => Self::lives_hidden(this, at, me),
@@ -739,7 +752,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// From where the other program was. It may have been killed by now, and [`run`](Cx::run) sees that.
     fn go_on(&mut self, copied: Ref<Copied<S>>) -> bool {
         if !wrong!(ChildSeesOldVectors) {
-            S::A::load_extra(&copied.0)
+            S::A::load_extra(&copied.extra)
         }
         drop(copied);
         if wrong!(ChildSkipsTheLook) {
@@ -948,6 +961,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                         }
                         self.has_trouble(Trouble::PastTheEnd { va, access, cause })
                     }
+                    Err(TouchError::NoRoom) => {
+                        self.has_trouble(Trouble::NoRoom { va, access, cause })
+                    }
                     Err(TouchError::Fault(why)) => {
                         if !wrong!(FaultEndsNobody) {
                             self.has_trouble(Trouble::Memory {
@@ -1033,8 +1049,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(RetiresWithTheMemory) {
             let goes = process.retires(&mut at, thread.id(), Retires::OfTheProgram);
             space.leave(thread, &mut at);
-            if let Goes::Last(end) = goes {
-                process.last_out(at, thread, end)
+            if let Goes::Last(end, counts) = goes {
+                process.last_out(at, thread, (end, counts))
             }
             return;
         }
@@ -1061,7 +1077,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     loan.release(&mut at)
                 }
             }
-            Goes::Last(end) => process.last_out(at, thread, end),
+            Goes::Last(end, counts) => process.last_out(at, thread, (end, counts)),
         }
     }
 }
@@ -1088,6 +1104,15 @@ impl<'a, S: Sys> Exiting<'a, S> {
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
         self.process.is_ending(&mut self.at)
+    }
+    /// The place that this thread has in its container. It counts until whoever takes it here drops it, and otherwise until the thread retires. So a
+    /// personality that lets others see when a thread has gone can give the place back by then. `None` if somebody has taken it before, and for a thread
+    /// that is its process's place too: that one [stays longer](crate::LastOut::place).
+    pub fn place(&mut self) -> Option<OneThread<S>> {
+        if wrong!(AThreadTakesNoPlaceAlong) {
+            return None;
+        }
+        self.process.place_of(&mut self.at.lend(), self.thread.id())
     }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.
@@ -1215,7 +1240,9 @@ fn user_u32_in<S: Sys>(
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
-                    TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+                    TouchError::Fault(_) | TouchError::PastTheEnd | TouchError::NoRoom => {
+                        AccessError::Fault { done: 0 }
+                    }
                 })?;
                 Ok(None)
             },

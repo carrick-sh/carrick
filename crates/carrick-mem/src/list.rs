@@ -5,12 +5,12 @@
 )]
 use crate::{
     Counted, NoMemory, PageRef, Sys,
-    counts::Names,
+    counts::{InAList, Names},
     frames::{ListCount, Marked, bury_list},
     space::Settled,
 };
 use carrick_arch::{Arch, Frame, PAGE, Pages, Rights, VaRange};
-use carrick_wire::{check, laid_out, must, wrong};
+use carrick_wire::{Racy, check, laid_out, must, wrong};
 use core::{
     hint,
     marker::PhantomData,
@@ -246,7 +246,7 @@ impl SlotWord {
 }
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
-pub(crate) struct PageSlot<S: Sys> {
+pub struct PageSlot<S: Sys> {
     /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
     word: AtomicU64,
     from: PhantomData<fn() -> S>,
@@ -309,6 +309,11 @@ impl<S: Sys> PageSlot<S> {
     }
     pub(crate) fn frame(&self) -> Option<Frame> {
         self.word().frame()
+    }
+    /// All that is in its page. Whoever else has the page may write there at the same moment.
+    pub(crate) fn bytes(&self) -> Option<Racy<'_>> {
+        // SAFETY: the slot keeps the frame, and nobody makes a reference to what is in it.
+        (self.counted()).map(|frame| unsafe { Racy::new(S::A::window(frame), PAGE) })
     }
     /// Its frame of RAM, which is counted.
     pub(crate) fn counted(&self) -> Option<Frame> {
@@ -402,6 +407,8 @@ pub(crate) struct Turn<'a, S: Sys> {
     pub(crate) others: Others<'a, S>,
     /// Some entry of this space may allow a write in this block, to a page that isn't everybody's.
     pub(crate) is_open: &'a mut bool,
+    /// What the block's list names, and how many entries of files there are beside it.
+    pub(crate) names: &'a mut InAList,
 }
 impl<S: Sys> Turn<'_, S> {
     /// What a program may do with this page of it now. On the exclusive path `Tables` always asks here, whatever rights

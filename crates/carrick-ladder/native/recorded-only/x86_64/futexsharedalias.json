@@ -1,0 +1,49 @@
+{
+  "program": "futexsharedalias",
+  "arch": "x86_64",
+  "program_sha256": "b326721280f390b353fbf1a2e3a8fe2973a27a5be3f79209411b1ce44abaeb66",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 53,
+  "stdout_sha256": "78e29bd9a90444e16d561f3bfa1296a525e3a2ba00a3551ddb0d834377141365",
+  "stdout": "woken_at_a=1\nfirst=exit:0\nwoken_at_b=1\nsecond=exit:0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "329c00e65626843ebf887a456d2afd58f08c2a003a652e5c9be07b3b79a8ba88",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      57,
+      61,
+      77,
+      87,
+      158,
+      202
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ],
+    "sometimes": [
+      24
+    ]
+  }
+}

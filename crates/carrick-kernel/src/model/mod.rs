@@ -16,6 +16,9 @@
 //! two end a process, because no scenario asks. And a child that a CPU takes while its parent's call or a kill still goes on:
 //! here it begins only when the others have stopped. The lists of mistakes name other tests for these.
 //!
+//! The count in a `Ref` is one of memory's atomics. So two CPUs that only meet there look independent to loom: it may leave out an order, and with
+//! `every_order` it may call the end of an object a race. With a count of loom's, `shown`'s `a_thing_goes_while_it_has_a_rest` has neither.
+//!
 //! | Meeting | Where |
 //! |---|---|
 //! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
@@ -36,6 +39,7 @@
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
 //! | something that is watched, beside whoever takes it, a second one, and every kind of end (`SLICE5.md` 5.7) | `lookouts.rs` |
 //! | what is shown of a thing, beside a newer change, whoever looks, and the kernel's thread (`SLICE5.md` 5.7) | `shown.rs` |
+//! | a board that two threads change, with more who wait than one hold looks at | `boards.rs` |
 //! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipes.rs` |
 //! | an operation on a pipe that goes on after its call has returned, before its code: beside news, a cancel, the last handle, the end of its program and an exec (#5219) | `operations.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
@@ -75,8 +79,22 @@ macro_rules! scenarios {
 mod about;
 #[cfg(test)]
 mod alone;
+/// What `about.rs` takes from Linux's own crate. No scenario here has a file.
+#[cfg(test)]
+mod at_file {
+    use carrick_mem::{Pooled, Sys};
+    use carrick_sync::{At, Drain};
+    use std::marker::PhantomData;
+    /// Nobody makes one here.
+    pub(super) struct Running<S: Sys>(PhantomData<fn() -> S>);
+    impl<S: Sys> Pooled for Running<S> {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+}
 #[cfg(test)]
 mod bells;
+#[cfg(test)]
+mod boards;
 #[cfg(test)]
 mod by_key;
 #[cfg(test)]
@@ -122,6 +140,8 @@ pub mod machine;
 mod marked;
 #[cfg(test)]
 mod memory;
+#[cfg(test)]
+mod named_pipes;
 #[cfg(test)]
 #[path = "../../../carrick-guest-linux/src/news.rs"]
 #[expect(dead_code, reason = "no scenario watches for a signal")]
@@ -197,4 +217,12 @@ fn queues() -> Ordering {
 /// `carrick-sync` has a planted mistake here.
 fn lock_comes_first() -> bool {
     true
+}
+/// The same.
+fn a_pause_wants_a_step() -> bool {
+    false
+}
+/// The same.
+fn a_pause_does_nothing() -> bool {
+    false
 }

@@ -1665,10 +1665,19 @@ fn a_mistyped_name_is_an_error() {
             format!("--exact {right}"),
             format!("--exact {right} --skip nobody --test-threads 1"),
             "--exact --include-ignored stand_in::always_passes".to_owned(),
+            // Substring filter without `--exact` that matches a test still passes.
+            right.to_owned(),
         ] {
             let (code, said) = by_cargo(alone, &args);
             assert_eq!(code, Some(0), "{alone}, {args}: {said}");
         }
+        // Substring filter without `--exact` that matches no test is red at once.
+        let (code, said) = by_cargo(alone, "a_filter_that_matches_nothing");
+        assert_eq!(code, Some(1), "{alone} empty filter: {said}");
+        assert!(
+            said.contains("has no test matching a_filter_that_matches_nothing, so nothing ran"),
+            "{alone}: {said}"
+        );
     }
     for several in [
         "test",
@@ -2766,4 +2775,82 @@ jobs:
         let error = format!("night.yml: `mistakes` has `{more}`");
         assert_eq!(parts_missing(&some, &bad), [error], "nobody notices")
     }
+}
+
+#[test]
+fn needed_ladder_kernels_selects_only_kernels_for_chosen_tests() {
+    use carrick_ladder::plant::{TestBinary, needed_ladder_kernels};
+    use std::path::PathBuf;
+
+    let mk = |package: &str, target: &str, uses_vm: bool, tests: &[&str]| TestBinary {
+        package: package.to_owned(),
+        target: target.to_owned(),
+        exe: PathBuf::from(target),
+        manifest_dir: PathBuf::from("."),
+        manifest_path: PathBuf::from("Cargo.toml"),
+        tests: tests.iter().map(|s| (*s).to_owned()).collect(),
+        uses_vm,
+    };
+    let binaries = vec![
+        mk("carrick-guest-linux", "door", false, &["t_door"]),
+        mk("carrick-ladder", "plant", false, &["t_plant"]),
+        mk(
+            "carrick-ladder",
+            "stumble",
+            true,
+            &["a_clone_may_end_its_caller"],
+        ),
+        mk("carrick-ladder", "kernel_family", true, &["t_rows"]),
+        mk("carrick-ladder", "space", true, &["t_memory"]),
+        mk("carrick-ladder", "frames", false, &["t_frames"]),
+    ];
+
+    // Non-ladder and non-VM ladder tests need no kernel build.
+    assert!(
+        needed_ladder_kernels(
+            &binaries,
+            ["carrick-guest-linux t_door", "carrick-ladder t_plant"]
+        )
+        .is_empty()
+    );
+    // VM ladder test requests `kernel-test` only (not `rows` or `memory`).
+    assert_eq!(
+        needed_ladder_kernels(&binaries, ["carrick-ladder a_clone_may_end_its_caller"])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec!["kernel-test"]
+    );
+    // `kernel_family` -> `rows`, `space` -> `memory`, `frames` -> `kernel-test`.
+    assert_eq!(
+        needed_ladder_kernels(&binaries, ["carrick-ladder t_rows"])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec!["rows"]
+    );
+    assert_eq!(
+        needed_ladder_kernels(&binaries, ["carrick-ladder t_memory"])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec!["memory"]
+    );
+    assert_eq!(
+        needed_ladder_kernels(&binaries, ["carrick-ladder t_frames"])
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec!["kernel-test"]
+    );
+    // Multiple chosen tests combine into the deduplicated set.
+    assert_eq!(
+        needed_ladder_kernels(
+            &binaries,
+            [
+                "carrick-ladder a_clone_may_end_its_caller",
+                "carrick-ladder t_rows",
+                "carrick-ladder t_memory",
+            ]
+        )
+        .into_iter()
+        .collect::<Vec<_>>(),
+        vec!["kernel-test", "memory", "rows"]
+    );
 }

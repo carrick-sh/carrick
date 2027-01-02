@@ -87,7 +87,8 @@ impl FromAnyArg for RelativeTo {
 pub struct Position(u64);
 impl Position {
     pub const START: Position = Position(0);
-    const LAST: u64 = i64::MAX as u64;
+    /// No file is longer.
+    pub const LAST: u64 = i64::MAX as u64;
     /// `None` if no file reaches that far.
     ///
     /// Bare: a count of bytes, and this makes the type of it.
@@ -116,6 +117,12 @@ impl Offset {
     /// Counted from the beginning. `None` below 0.
     pub fn as_a_place(self) -> Option<Position> {
         Position::START.moved(self)
+    }
+    /// As it stands in a register, where a place below 0 is a large number.
+    ///
+    /// Bare: a register.
+    pub(crate) fn raw(self) -> u64 {
+        self.0.cast_unsigned()
     }
 }
 impl OnlyHere for Offset {}

@@ -25,6 +25,9 @@ export CARGO_TARGET_DIR="$PWD/target/planted"
 # Nobody looks into these builds with a debugger. Without what it needs, they take three quarters of the time and a quarter
 # of the space (#4994).
 export CARGO_PROFILE_DEV_DEBUG=0
+# Here the kernel's tests aren't optimised. Most models end soon after a planted mistake, and one job builds all these tests: optimised, that
+# took it near its limit (#5935). `UNOPTIMISED` in plant.rs says the same for the tests, or the kernel would be built twice.
+unoptimised="--config=profile.dev.package.carrick-kernel.opt-level=0"
 # `RUSTFLAGS` replaces what `.cargo/config.toml` says for the kernels, so that is here too.
 tables="-C force-unwind-tables=yes"
 arm="--cfg carrick_planted -C target-feature=+lse $tables"
@@ -39,21 +42,32 @@ if [ -n "${CARRICK_MISTAKES_PREBUILT_WRITE-}" ] && [ "${1-}" = "" ]; then
     set -- build
 fi
 case "${1-}" in
-miri | list) ;;
+miri | list | check) ;;
 build)
     RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
     export RUSTUP_TOOLCHAIN
-    RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
-    RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
-    case "$(uname -m)" in
-    arm64 | aarch64)
-        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test --bin rows --bin memory
+    case "${CARRICK_MISTAKES_PREBUILT_SCOPE-}" in
+    ladder)
+        RUSTFLAGS="$planted" cargo build "$unoptimised" --locked -p carrick-ladder --bin mistakes
+        ;;
+    "" | all | core)
+        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
+        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+        case "$(uname -m)" in
+        arm64 | aarch64)
+            RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test --bin rows --bin memory
+            ;;
+        *)
+            RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
+            ;;
+        esac
+        RUSTFLAGS="$planted" cargo build "$unoptimised" --locked -p carrick-ladder --bin mistakes --bin on-linux -p carrick-frames --bin large-frames
         ;;
     *)
-        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
+        echo "CARRICK_MISTAKES_PREBUILT_SCOPE must be core, ladder, or all, got \"${CARRICK_MISTAKES_PREBUILT_SCOPE}\"" >&2
+        exit 1
         ;;
     esac
-    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin on-linux -p carrick-frames --bin large-frames
     exec env CARRICK_MISTAKES_PREBUILT_WRITE="${CARRICK_MISTAKES_PREBUILT_WRITE:-$CARGO_TARGET_DIR/manifest.json}" \
         CARRICK_MISTAKES_PREBUILT_FILES="${CARRICK_MISTAKES_PREBUILT_FILES:-$CARGO_TARGET_DIR/manifest.files}" \
         RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
@@ -72,7 +86,7 @@ aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target 
     fi
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
-    RUSTFLAGS="$planted" cargo build --locked -p carrick-frames --bin large-frames
+    RUSTFLAGS="$planted" cargo build "$unoptimised" --locked -p carrick-frames --bin large-frames
     ;;
 esac
 # The tests build the kernel of the machine that they run on.
@@ -80,4 +94,4 @@ case "$(uname -m)" in
 arm64 | aarch64) planted="$arm" ;;
 esac
 export RUSTFLAGS="$planted"
-exec cargo run --locked -p carrick-ladder --bin mistakes -- "$@"
+exec cargo run "$unoptimised" --locked -p carrick-ladder --bin mistakes -- "$@"

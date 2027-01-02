@@ -607,6 +607,11 @@ fn agrees(
     let time = NewRecords::begin();
     // Refuses it each of its calls too, and prints what the record has to be.
     let new_record = |case: &Case, run: &RunDigest, observed: NativeRecord, why: RecordError| {
+        if native::says_cant_go_on(&observed) {
+            return Err(RecordError::CantGoOn {
+                case: case.name.to_owned(),
+            });
+        }
         linux.is_where_it_belongs(case, run, true)?;
         let path = record_path_for_linux(case, arch, &observed.kernel);
         let mut is_here = true;
@@ -821,6 +826,12 @@ fn who_needs_a_container_and_why() {
         ("writes into its root folder", |why| {
             matches!(why, Container::WithARootToWrite(_))
         }),
+        ("finds trees in memory beside its root", |why| {
+            matches!(why, Container::WithMounts(..))
+        }),
+        ("may have only so many threads and processes", |why| {
+            matches!(why, Container::WithAtMost(..))
+        }),
         ("somebody else's program, in an image of theirs", |why| {
             matches!(why, Container::Official)
         }),
@@ -838,7 +849,7 @@ fn who_needs_a_container_and_why() {
     assert_eq!(names.len(), list.len(), "one of them is there twice");
     assert_eq!(
         words.lines().count(),
-        list.len() + 4,
+        list.len() + 6,
         "one of them is in no part:\n{words}"
     );
 }
@@ -932,6 +943,13 @@ fn without_a_container_a_program_finds_the_same() {
         let never = linux
             .run_without_a_container(&named("copyup"), MOST)
             .expect_err("its root would be a folder of the machine");
+        assert!(
+            never.to_string().contains("never runs without a container"),
+            "{never}"
+        );
+        let never = linux
+            .run_without_a_container(&named("mount_edges"), MOST)
+            .expect_err("its trees would be mounted in the machine");
         assert!(
             never.to_string().contains("never runs without a container"),
             "{never}"

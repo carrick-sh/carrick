@@ -1,86 +1,40 @@
-//! How long the lock of a tree in memory is held at most, counted in steps before its code is written (plan of slice 6 on #5439, section 2). It runs the
-//! sketch that the models have (`tests/model/names.rs` in `carrick-files`), on the fake CPU.
+//! How long the lock of a tree in memory is held at most, counted in steps (plan of slice 6 on #5439, section 2). It's the kernel's own tree, on the fake
+//! CPU.
+use carrick_files::{
+    Asker, IfThere, Letter, Limits, Made, Mark, MemoryTrees, Name, New, NewKind, NewTimes, NewTree,
+    Node, OwnerBytes, SameNames, Stamps, Target, TreeId, Whose,
+};
+use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, Setup},
     one_each::own_errands,
 };
-use carrick_mem::{Pool, STEPS_IN_ONE_HOLD, Sys};
-use carrick_sync::{At, Top};
-use std::cmp::Ordering;
+use carrick_mem::{STEPS_IN_ONE_HOLD, Tally};
+use carrick_sync::{At, Top, Until};
+use std::ops::ControlFlow;
 
-/// As in `main.rs` beside that sketch.
-macro_rules! wrong {
-    ($name:ident) => {
-        carrick_wire::planted()
-            == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
-    };
-}
-#[expect(dead_code, reason = "the models use the rest")]
-#[path = "../../carrick-files/tests/model/names.rs"]
-mod names;
-use names::{Few, FileNr, Kind, Mark, More, Names};
-
+static TREES: MemoryTrees<Fake> = MemoryTrees::new();
 /// So many folders are in each of the two folders.
 const MANY: u32 = 50_000;
 /// A map with this many levels has more than 2^32 entries: it's never higher than 1.44 times the logarithm.
 const HIGHEST: u64 = 47;
 /// And no map with [`MANY`] entries or more has fewer levels than this.
 const AT_LEAST: u64 = 16;
-/// As the plan has it, but for the names of a list: it has no number there.
-const FEW: Few = Few {
-    climbs: 64,
-    lists: 16,
-    ends: 32,
-};
+const OFTEN: u32 = 500;
 
-/// A name of 255 bytes that differs from the others only at its end. A look at eight bytes of two names counts as a step.
-#[derive(Clone, Copy, Debug)]
-struct Long {
-    hash: u64,
-    end: u32,
+/// 255 bytes that differ from the others only at their end.
+fn long(n: u32) -> String {
+    format!("{n:0>255}")
 }
-impl Long {
-    const WORDS: u32 = 255_u32.div_ceil(8);
-    fn new(end: u32) -> Long {
-        // It mixes well enough to stand for a hash with a key.
-        let mut hash = u64::from(end).wrapping_add(0x9e37_79b9_7f4a_7c15);
-        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        hash ^= hash >> 31;
-        if wrong!(NamesAreOrderedByTheirBytes) {
-            hash = 0
-        }
-        Long { hash, end }
-    }
-}
-impl Ord for Long {
-    fn cmp(&self, other: &Long) -> Ordering {
-        self.hash.cmp(&other.hash).then_with(|| {
-            (0..Self::WORDS).for_each(|_| Fake::step());
-            self.end.cmp(&other.end)
-        })
-    }
-}
-impl PartialOrd for Long {
-    fn partial_cmp(&self, other: &Long) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for Long {
-    fn eq(&self, other: &Long) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-impl Eq for Long {}
-
 /// The longest hold of each, and what it would be with the highest maps that there can be.
 fn short<R>(at: &mut At<'_, Top>, what: &str, mut does: impl FnMut(&mut At<'_, Top>, u32) -> R) {
     // Many of them, so that some go to the lowest level of each map.
     let steps = (0..OFTEN).map(|n| {
         let (_, steps) = Fake::longest_hold(|| {
-            does(at, n);
-            own_errands(&mut at.lend())
+            let done = does(at, n);
+            own_errands(&mut at.lend());
+            done
         });
         steps
     });
@@ -92,64 +46,164 @@ fn short<R>(at: &mut At<'_, Top>, what: &str, mut does: impl FnMut(&mut At<'_, T
         "too many steps in one hold: {what}, {at_most}"
     )
 }
-const OFTEN: u32 = 500;
 
 #[test]
 fn no_change_of_a_name_is_a_long_hold() {
     alone("no_change_of_a_name_is_a_long_hold", || {
+        holds_are_short(SameNames::Bytes)
+    })
+}
+/// Where `a` and `A` are one name, each letter of it is looked at by itself.
+#[test]
+fn no_change_of_a_name_with_letters_is_a_long_hold() {
+    alone("no_change_of_a_name_with_letters_is_a_long_hold", || {
+        holds_are_short(SameNames::Letters(|rest| Letter {
+            is: rest.first().map_or(0, u8::to_ascii_uppercase).into(),
+            long: 1,
+        }))
+    })
+}
+fn holds_are_short(same: SameNames) {
+    {
         let setup = Setup {
             cpus: 1,
-            ram: 512 << 20,
+            ram: 1 << 30,
             drain: own_errands,
         };
         Fake::run(setup, |_, at, me| {
-            let files = Box::leak(Box::new(Pool::new::<Fake>()));
-            let (names, root) = Names::<Long, Fake>::new(at, files, FEW).expect("there is memory");
-            let makes = |at: &mut At<'_, Top>, folder: FileNr, name: u32| {
-                let made = names.make(at, (folder, Long::new(name)), Kind::Folder, |_, _| Ok(()));
-                let nr = made.expect("there is memory").1.file.nr;
-                own_errands(&mut at.lend());
-                nr
+            let (by, until) = (&Asker::nobody(me), Until::default());
+            let new = NewTree {
+                id: TreeId::new(9300),
+                limits: Limits {
+                    files: None,
+                    bytes: None,
+                },
+                by: Tally::new(at).expect("there is memory"),
+                secret: Secret::new([3, 4]),
+                same,
+                owner: (Whose::First, OwnerBytes::ZERO),
+                times: NewTimes::default(),
             };
-            let [from, to] = [0, 1].map(|name| makes(at, root, name));
+            let root = TREES.grow(at, new).expect("there is memory");
+            let makes_called = |at: &mut At<'_, Top>, folder: &Node<Fake>, name: &str| {
+                let new = New {
+                    name: Name::new(name.as_bytes()).expect("a name"),
+                    kind: NewKind::Folder,
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                    stamps: Stamps::default(),
+                };
+                match folder.make(at, by, new, until, &mut |_, _| Ok(())) {
+                    Ok(Made::New(node)) => node,
+                    Ok(Made::There(_)) => panic!("{name} is there already"),
+                    Err(why) => panic!("{name}: {why:?}"),
+                }
+            };
+            let makes =
+                |at: &mut At<'_, Top>, folder: &Node<Fake>, n| makes_called(at, folder, &long(n));
+            // Each of these is alone in its folder, so nothing but its length makes a difference.
+            let [one, all] = ["1", &long(1)].map(|name| {
+                let folder = makes_called(at, &root, &format!("for {}", name.len()));
+                makes_called(at, &folder, name);
+                let name = Name::new(name.as_bytes()).expect("a name");
+                let (found, steps) =
+                    Fake::longest_hold(|| folder.lookup(at, by, name, until).expect("it's there"));
+                assert!(found.is_some(), "it's there");
+                steps
+            });
+            let more = match same {
+                SameNames::Bytes => 255_u64.div_ceil(8) - 1,
+                SameNames::Letters(_) => 255 - 1,
+            };
+            assert!(
+                all >= one + more,
+                "a long name counts as long as it takes: {all}, and a short one {one}"
+            );
+            let [from, to] = [0, 1].map(|name| makes(at, &root, name));
             for n in 0..MANY {
-                makes(at, from, n);
-                makes(at, to, n);
+                makes(at, &from, n);
+                makes(at, &to, n);
             }
             // As deep as one hold climbs, and a little more.
-            let deep = (0..70).fold(to, |above, n| makes(at, above, MANY + n));
-            let renames = |at: &mut At<'_, Top>, from: (FileNr, u32), to: (FileNr, u32)| {
-                let places = [from, to].map(|(folder, name)| (folder, Long::new(name)));
-                let done = names.rename(at, me, places.into(), |_, _, _| Ok(()));
-                assert_eq!(done, Ok(()))
-            };
+            let deep = (0..70).fold(to.clone(), |above, n| makes(at, &above, MANY + n));
+            let renames =
+                |at: &mut At<'_, Top>, from: (&Node<Fake>, u32), to: (&Node<Fake>, u32)| {
+                    let names = [from.1, to.1].map(long);
+                    let [old, new] = names.each_ref().map(|name| Name::new(name.as_bytes()));
+                    let target = Target {
+                        folder: to.0,
+                        name: new.expect("a name"),
+                        there: IfThere::Replace,
+                        stamps: Stamps::default(),
+                    };
+                    let old = Some(old.expect("a name"));
+                    let done = (from.0).rename(at, by, old, target, until, &mut |_, _| Ok(()));
+                    done.unwrap_or_else(|why| panic!("a rename: {why:?}"))
+                };
             let far = |n: u32| n * (MANY / OFTEN);
             short(at, "a folder replaces one in another folder", |at, n| {
-                renames(at, (from, far(n)), (to, far(n) + 1))
+                renames(at, (&from, far(n)), (&to, far(n) + 1))
             });
             short(at, "a folder gets a new name in another folder", |at, n| {
-                renames(at, (from, far(n) + 2), (to, 2 * MANY + n))
+                renames(at, (&from, far(n) + 2), (&to, 2 * MANY + n))
             });
             short(at, "a folder gets a new name in its own", |at, n| {
-                renames(at, (from, far(n) + 3), (from, 2 * MANY + n))
+                renames(at, (&from, far(n) + 3), (&from, 2 * MANY + n))
             });
             short(at, "a folder moves far down", |at, n| {
-                renames(at, (from, far(n) + 4), (deep, n))
+                renames(at, (&from, far(n) + 4), (&deep, n))
             });
-            short(at, "a new folder", |at, n| makes(at, from, 3 * MANY + n));
+            short(at, "a new folder", |at, n| {
+                makes(at, &from, 3 * MANY + n);
+            });
+            let file = match from.make(
+                at,
+                by,
+                New {
+                    name: Name::new(b"file").expect("a name"),
+                    kind: NewKind::File,
+                    runnable: false,
+                    owner: OwnerBytes::ZERO,
+                    stamps: Stamps::default(),
+                },
+                until,
+                &mut |_, _| Ok(()),
+            ) {
+                Ok(Made::New(node)) => node,
+                Ok(Made::There(_)) => panic!("the file is there already"),
+                Err(why) => panic!("the file: {why:?}"),
+            };
+            short(at, "a file gets one more name", |at, n| {
+                let name = long(4 * MANY + n);
+                let target = Target {
+                    folder: &to,
+                    name: Name::new(name.as_bytes()).expect("a name"),
+                    there: IfThere::Refuse,
+                    stamps: Stamps::default(),
+                };
+                let done = file.link(at, by, target, until, &mut |_, _| Ok(()));
+                done.expect("the name is free")
+            });
+            drop(file);
             short(at, "a folder goes", |at, n| {
-                let place = (from, Long::new(far(n) + 5));
-                assert_eq!(names.remove(at, place, |_, _| Ok(())), Ok(()))
+                let name = long(far(n) + 5);
+                let what = (Name::new(name.as_bytes()).ok(), Stamps::default());
+                let done = from.remove(at, by, what, until, &mut |_, _| Ok(()));
+                done.expect("it's there and empty")
             });
-            let mut behind = Mark::START;
-            short(at, "16 names of a list", |at, _| {
-                let next = names.list(at, to, behind, &mut |_, _| ());
-                behind = next.expect("it's there").unwrap_or(Mark::START)
+            let mut after = Mark::default();
+            short(at, "a part of a list", |at, _| {
+                let end = to.list(at, by, after, until, |_, one| {
+                    after = one.mark;
+                    ControlFlow::Break(())
+                });
+                end.expect("it's there");
             });
-            short(at, "a part of its end", |at, _| names.ends_a_little(at));
-            while names.ends_a_little(at).0 == More::Yes {
-                own_errands(&mut at.lend())
-            }
+            drop((from, to, deep, root));
+            short(at, "a part of its end", |at, _| {
+                own_errands(&mut at.lend());
+                finishes::<Fake>(&mut at.lend())
+            })
         });
-    })
+    }
 }

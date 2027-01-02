@@ -3,17 +3,42 @@
 //!
 //! | Meeting | Where |
 //! |---|---|
-//! | names of a tree in memory: a rename beside another one, a look, a list and a remove, before their code (#5439, plan 2) | `trees.rs`, and the sketch in `names.rs` |
+//! | names of a tree in memory: a rename beside another one, a look, a list and a remove (#5439, plan 2) | `trees.rs` |
+//! | a container's root, a layer over an image (#5819, plan of 6.6): who keeps a file, and who may not | `a_file_is_kept.rs` |
+//! | folders of the image that go, come again and move, whoever works in one that goes, and lists | `a_folder_over_another.rs` |
+//! | the first write to a file of the image, and cuts | `a_first_write.rs` |
+//!
+//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter.
+//!
+//! **Of a container's root, what is built runs as it is:** `over.rs` comes in by its path too, and `real.rs` puts it over a small image. That's for making,
+//! removing, lists, and who keeps a file. Writes, rights and renames still run in the sketch in `layers.rs`, which goes as the code comes.
 //!
 //! `src/mistakes.rs` says what each scenario must notice.
 
-/// As in `carrick_wire`, but the mistakes are in the library's own list.
-macro_rules! wrong {
-    ($name:ident) => {
-        carrick_wire::planted()
-            == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
-    };
+mod instead {
+    /// As in `carrick_wire`, but the mistakes are in the library's own list.
+    macro_rules! wrong {
+        ($name:ident) => {
+            carrick_wire::planted()
+                == carrick_wire::mistake_number(concat!("carrick_files::", stringify!($name)))
+        };
+    }
+    pub(crate) use wrong;
 }
+use instead::wrong;
 
+mod a_file_is_kept;
+mod a_first_write;
+mod a_folder_over_another;
+mod layers;
+mod machine;
+#[path = "../../src/names.rs"]
+#[expect(dead_code, reason = "the tree around it uses the rest")]
 mod names;
+#[path = "../../src/over.rs"]
+#[expect(dead_code, reason = "the layer around it uses the rest")]
+mod over;
+mod real;
 mod trees;
+// What that file takes from its crate.
+use carrick_files::*;

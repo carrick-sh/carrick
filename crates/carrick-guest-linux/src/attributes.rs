@@ -4,23 +4,26 @@
 //! Each call asks the file again.
 use crate::descriptors::NoInfo;
 use crate::{
-    CpuOf, LinuxRegs, Place, Text, arguments,
+    CpuOf, LinuxRegs, Place, RoomForNames, Text, arguments,
     linux::{Early, LinuxThread},
     node::Place as NodePlace,
     paths::{Last, Who, find, find_there, may_with, path_of},
 };
 use carrick_arch::Arch;
-use carrick_files::{Attr, FileId, Kind, OwnerBytes, Writable};
+use carrick_files::{Attr, FileId, Kind, OwnerBytes, TreeId, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind, Inode, Links,
-    Mode, Owner, PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask, Wanted,
+    AccessFlags, Blocks, ByteCount, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind,
+    Inode, Links, Mode, Owner, PathFlags, Programs, RelativeTo, StatFlags, Statx, StatxFlags,
+    StatxMask, Wanted,
 };
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 
 /// Trees count from 1, and the null device and all pipes are on devices of their own, with small numbers.
 const BEFORE_THE_TREES: u64 = 0x100;
+/// So many numbers are there for trees in memory.
+const ALL_IN_MEMORY: u64 = 0xd_0000;
 /// How much a program had best read at once. It's also what every folder has as its size.
 const PAGE: u32 = 4096;
 
@@ -55,8 +58,12 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
         changed: file.times.changed.into(),
     })
 }
-fn kind_at<S: Sys>(me: &LinuxThread<S>, place: &NodePlace<S>) -> FileSystemKind {
-    me.process.paths.mounts().kind_of(place)
+fn kind_at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &NodePlace<S>,
+) -> FileSystemKind {
+    me.process.paths.mounts(&mut cx.at).kind_of(place).is
 }
 /// Each tree is a device of its own, and all that is in it is on that one.
 pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
@@ -64,6 +71,12 @@ pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
         1
     } else {
         tree.get()
+    };
+    // A program sees 20 bits. Those of trees in memory come round some day, and never to the numbers of an image or of `/proc`. No
+    // test makes so many trees.
+    let tree = match tree.checked_sub(TreeId::IN_MEMORY) {
+        Some(nr) => TreeId::IN_MEMORY.saturating_add(nr % ALL_IN_MEMORY),
+        None => tree,
     };
     Device::unnamed(tree.saturating_add(BEFORE_THE_TREES))
 }
@@ -78,7 +91,7 @@ pub(crate) fn mode_of(file: &Attr) -> Result<Mode, Errno> {
     let kind = kind_of(file.kind, &file.owner).ok_or(Errno::EIO)?;
     Ok(file.owner.read::<Owner>().mode.of_a(kind))
 }
-/// What an image says about the kind counts more than what its owner's bytes say, but for a device or a named pipe: only those say
+/// What an image says about the kind counts more than what its owner's bytes say, but for a device, a named pipe or a socket: only those say
 /// which. `None` if they name anything else, and then the image is damaged.
 pub(crate) fn kind_of(kind: Kind, owner: &OwnerBytes) -> Option<FileKind> {
     match kind {
@@ -88,7 +101,7 @@ pub(crate) fn kind_of(kind: Kind, owner: &OwnerBytes) -> Option<FileKind> {
         Kind::Special => {
             let kind = owner.read::<Owner>().mode.kind()?;
             let is_special = match kind {
-                FileKind::Pipe | FileKind::Characters | FileKind::Blocks => true,
+                FileKind::Pipe | FileKind::Characters | FileKind::Blocks | FileKind::Socket => true,
                 FileKind::Folder | FileKind::File | FileKind::Link => false,
             };
             (is_special || wrong!(ADeviceMayBeAFolder)).then_some(kind)
@@ -115,7 +128,7 @@ fn at<S: Sys>(
     match path {
         Some(path) => {
             let there = find_there(cx, me, to, &path, last)?;
-            info_of(&there.attr, kind_at(me, &there.place)).map_err(Early::from)
+            info_of(&there.attr, kind_at(cx, me, &there.place)).map_err(Early::from)
         }
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
@@ -143,7 +156,7 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
         Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
         Err(NoInfo::Of(node)) => {
             let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-            info_of(&attr, kind_at(me, node)).map_err(Early::from)
+            info_of(&attr, kind_at(cx, me, node)).map_err(Early::from)
         }
     }
 }
@@ -155,7 +168,7 @@ fn now<S: Sys>(
     let attr = file.attr(cx, me);
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
-    info_of(&attr, kind_at(me, file)).map_err(Early::from)
+    info_of(&attr, kind_at(cx, me, file)).map_err(Early::from)
 }
 
 arguments! {
@@ -306,22 +319,36 @@ pub(crate) fn faccessat2<S: Sys>(
     let (want, AccessFlags(flags)) = (args.want.read()?, args.flags.read()?);
     may_they(cx, me, args.folder.read(), args.path.read(), want, flags)
 }
+/// What `access` has to know of a thing.
+struct MayBe {
+    mode: Mode,
+    writable: Writable,
+    programs: Programs,
+}
 #[inline(never)]
-fn itself_mode_and_writable<S: Sys>(
+fn itself_may_be<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: RelativeTo,
-) -> Result<(Mode, Writable), Early> {
+) -> Result<MayBe, Early> {
     match folder {
         RelativeTo::Descriptor(fd) => {
             let file = me.process.files.open.get(&mut cx.at, fd)?;
             match file.info() {
-                Ok(info) => Ok((info.mode, Writable::No)),
+                Ok(info) => Ok(MayBe {
+                    mode: info.mode,
+                    writable: Writable::No,
+                    programs: Programs::MayRun,
+                }),
                 Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
                 Err(NoInfo::Of(node)) => {
                     let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-                    let writable = me.process.paths.mounts().writable(node);
-                    Ok((mode_of(&attr)?, writable))
+                    let mounts = me.process.paths.mounts(&mut cx.at);
+                    Ok(MayBe {
+                        mode: mode_of(&attr)?,
+                        writable: mounts.writable(node),
+                        programs: mounts.programs(node),
+                    })
                 }
             }
         }
@@ -329,20 +356,24 @@ fn itself_mode_and_writable<S: Sys>(
         RelativeTo::WorkingFolder => {
             let place = me.process.paths.now(&mut cx.at);
             let mode = now(cx, me, &place.folder)?.mode;
-            let writable = me.process.paths.mounts().writable(&place.folder);
-            Ok((mode, writable))
+            let mounts = me.process.paths.mounts(&mut cx.at);
+            Ok(MayBe {
+                mode,
+                writable: mounts.writable(&place.folder),
+                programs: mounts.programs(&place.folder),
+            })
         }
     }
 }
 
 #[inline(never)]
-fn find_mode_and_writable<S: Sys>(
+fn what_is_there<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: RelativeTo,
     path: &crate::paths::Path<S>,
     flags: PathFlags,
-) -> Result<(Mode, Writable), Early> {
+) -> Result<MayBe, Early> {
     let last = if flags.follow {
         Last::Follow
     } else {
@@ -351,7 +382,12 @@ fn find_mode_and_writable<S: Sys>(
     let found = find(cx, me, folder, path, last)?;
     let writable = found.writable;
     let there = found.there()?;
-    Ok((mode_of(&there.attr)?, writable))
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    Ok(MayBe {
+        mode: mode_of(&there.attr)?,
+        writable,
+        programs: mounts.programs(&there.place),
+    })
 }
 
 /// EACCES for a file that nobody may run comes before EROFS.
@@ -363,12 +399,24 @@ fn may_they<S: Sys>(
     want: Wanted,
     flags: PathFlags,
 ) -> Result<(), Early> {
-    let (mode, writable) = match path_of(cx, path)? {
-        Some(path) => find_mode_and_writable(cx, me, folder, &path, flags)?,
-        None if flags.may_be_empty => itself_mode_and_writable(cx, me, folder)?,
+    let MayBe {
+        mode,
+        writable,
+        programs,
+    } = match path_of(cx, path)? {
+        Some(path) => what_is_there(cx, me, folder, &path, flags)?,
+        None if flags.may_be_empty => itself_may_be(cx, me, folder)?,
         None => return Err(Errno::ENOENT.into()),
     };
     may_with(Who::Root, mode, want)?;
+    // Whoever goes into a folder runs nothing.
+    if want.run
+        && mode.is_a(FileKind::File)
+        && programs == Programs::NeverRun
+        && !wrong!(AccessIgnoresItsMount)
+    {
+        return Err(Errno::EACCES.into());
+    }
     // What is behind a device or a pipe isn't on a read-only mount.
     let is_on_the_mount = [FileKind::File, FileKind::Folder, FileKind::Link]
         .into_iter()
@@ -380,6 +428,55 @@ fn may_they<S: Sys>(
         return Err(Errno::EROFS.into());
     }
     Ok(())
+}
+
+arguments! {
+    pub(crate) struct ListxattrArgs {
+        path: Text,
+        #[expect(dead_code, reason = "no file has any")]
+        to(at, len): RoomForNames,
+    }
+    pub(crate) struct FlistxattrArgs {
+        fd: Fd | EBADF,
+        #[expect(dead_code, reason = "no file has any")]
+        to(at, len): RoomForNames,
+    }
+}
+/// listxattr(2). No file has such an attribute, so the list is empty: nobody looks where it would go *(asked: a null pointer, and room for 100,000
+/// bytes)*.
+pub(crate) fn listxattr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ListxattrArgs,
+) -> Result<ByteCount, Early> {
+    lists_none(cx, me, args.path.read(), Last::Follow)
+}
+pub(crate) fn llistxattr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ListxattrArgs,
+) -> Result<ByteCount, Early> {
+    lists_none(cx, me, args.path.read(), Last::Itself)
+}
+fn lists_none<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    path: Text,
+    last: Last,
+) -> Result<ByteCount, Early> {
+    let path = path_of(cx, path)?.ok_or(Errno::ENOENT)?;
+    find_there(cx, me, RelativeTo::WorkingFolder, &path, last)?;
+    Ok(ByteCount::capped(0))
+}
+/// Only a place in the tree is EBADF.
+pub(crate) fn flistxattr<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: FlistxattrArgs,
+) -> Result<ByteCount, Early> {
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    crate::files::not_a_place(file)?;
+    Ok(ByteCount::capped(0))
 }
 
 #[cfg(test)]

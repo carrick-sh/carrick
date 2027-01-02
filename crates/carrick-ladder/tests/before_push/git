@@ -1,0 +1,50 @@
+#!/bin/sh
+# Stand-in for `git` used by `tests/before_push.rs`.
+set -eu
+echo "git $*" >> "$ROOM/calls"
+case "${1-}" in
+rev-parse)
+    case "${2-}" in
+    --git-common-dir)
+        mkdir -p "$ROOM/git-common"
+        echo "$ROOM/git-common"
+        ;;
+    HEAD)
+        if [ -n "${FAKE_HEAD_SECOND-}" ] && [ -f "$ROOM/head-seen" ]; then
+            echo "$FAKE_HEAD_SECOND"
+        else
+            : > "$ROOM/head-seen"
+            echo "${FAKE_HEAD:-1111111111111111111111111111111111111111}"
+        fi
+        ;;
+    *)
+        [ "${FAKE_BAD_BASE-}" != "1" ]
+        ;;
+    esac
+    ;;
+merge-base)
+    [ "${FAKE_BAD_BASE-}" != "1" ]
+    echo "${FAKE_MERGE_BASE:-fake-merge-base}"
+    ;;
+symbolic-ref)
+    echo "${FAKE_BRANCH:-work/fake}"
+    ;;
+status)
+    if [ -n "${FAKE_DIRTY-}" ]; then
+        printf '%s\n' "$FAKE_DIRTY"
+    fi
+    ;;
+diff)
+    if [ -n "${FAKE_DIFF-}" ]; then
+        printf '%s\n' "$FAKE_DIFF"
+    fi
+    ;;
+ls-files)
+    if [ -n "${FAKE_UNTRACKED-}" ]; then
+        printf '%s\n' "$FAKE_UNTRACKED"
+    fi
+    ;;
+*)
+    exit 0
+    ;;
+esac

@@ -5,6 +5,7 @@
 
 mod collections;
 mod counts;
+mod file;
 mod frames;
 mod free_list;
 mod heap;
@@ -27,6 +28,9 @@ mod tally;
 mod transfer;
 
 pub use collections::*;
+pub use file::{
+    Cut, CutEnd, Maps, NextBytes, NextPiece, Piece, TreeRoom, WriteAt, WriteEnd, WriteTurn, Written,
+};
 pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
@@ -43,7 +47,7 @@ use carrick_arch::{Arch, OwnerCount, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
-use carrick_wire::{Count, Doing, Noted, Ticks};
+use carrick_wire::{Count, Doing, Noted, Ticks, WallTime};
 use core::sync::atomic::Ordering::SeqCst;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -67,6 +71,10 @@ pub trait Sys: Platform {
     fn may_allocate() -> bool {
         true
     }
+    /// What the wall clock showed when the counter said that. The machine of a test without such a clock shows the counter.
+    fn wall_at(then: Ticks) -> WallTime {
+        WallTime(i64::try_from(then.0).unwrap_or(i64::MAX))
+    }
     /// How many pages of an image one fault may bring: the one that somebody reads, and those around it. A power of two, and no
     /// more than a page table has. 1 brings no other, until programs have been measured with more (SLICE3.md, section 4, item 1).
     fn pages_at_once() -> Pages {
@@ -75,7 +83,7 @@ pub trait Sys: Platform {
     /// The running thread is in the middle of something long, such as a change of a gigabyte. This CPU does what others want of
     /// it, and then it's their turn. It may be another CPU on which this one goes on.
     ///
-    /// Whoever calls it may have the `change` of its space, and nothing else that others wait for. So first the pages go that every
+    /// Whoever calls it may have the `change` of its space, or the turn of a file that it writes, and nothing else that others wait for. So first the pages go that every
     /// CPU has let go of, and not after the wait. It says nothing of a kill: whoever goes on looks for one.
     fn pauses(at: &mut At<'_, ChangeL>);
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while

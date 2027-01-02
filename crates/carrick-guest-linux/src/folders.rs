@@ -40,16 +40,18 @@ pub(crate) fn getdents64<S: Sys>(
     let (folder, next) = match file.what() {
         What::Folder(folder, next) => (folder, next),
         What::Place(_) => return Err(Errno::EBADF.into()),
-        What::Null(_)
+        What::Device(..)
         | What::File(..)
         | What::Input(_)
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
+        | What::Socket(_)
         | What::Signals(_) => {
             return Err(Errno::ENOTDIR.into());
         }
@@ -78,7 +80,7 @@ pub(crate) fn getdents64<S: Sys>(
                     signal::breathe(cx, me)?
                 }
                 if wrong!(ASeekInThePauseIsMissed) {
-                    last = Some(in_turn(cx, me, next, |next, _| next.0)?)
+                    last = Some(in_turn(cx, me, next, |next, _| next.at())?)
                 }
                 continue;
             }
@@ -171,7 +173,11 @@ pub(crate) struct Turn<'a, 'c, S: Sys> {
     process: &'a Process<S>,
     thread: &'a Thread<S>,
 }
-impl<S: Sys> Turn<'_, '_, S> {
+impl<'a, S: Sys> Turn<'a, '_, S> {
+    /// The memory of the program whose turn it is.
+    pub(crate) fn space(&self) -> &'a Space<S> {
+        self.space
+    }
     /// Copies `bytes` into `buffers` in the caller's address space, returning `(copied, result)`.
     ///
     /// Bare: raw bytes to copy to user memory, and count of bytes copied before any fault.
@@ -218,16 +224,16 @@ fn stretch<S: Sys>(
     last: Option<Position>,
 ) -> Result<Stretch, Early> {
     if wrong!(TwoGetTheSameNames) {
-        let from = in_turn(cx, me, next, |next, _| next.0)?;
+        let from = in_turn(cx, me, next, |next, _| next.at())?;
         let (process, thread) = (cx.process(), cx.thread());
         let space = &*cx.space;
         let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
         let some = copied(&mut at, me, space, folder, from, to, done);
-        in_turn(cx, me, next, |next, _| next.0 = some.behind)?;
+        in_turn(cx, me, next, |next, _| next.set(some.behind))?;
         return Ok(some);
     }
     in_turn(cx, me, next, |next, mut turn| {
-        let from = next.0;
+        let from = next.at();
         if last.is_some_and(|last| last != from) && !wrong!(AListGoesOnElsewhere) {
             let (bytes, end, behind) = (0, End::NoMore, from);
             return Stretch { bytes, end, behind };
@@ -235,7 +241,7 @@ fn stretch<S: Sys>(
         let space = turn.space;
         let some = copied(&mut turn, me, space, folder, from, to, done);
         if !wrong!(AListForgetsWhereItWas) {
-            next.0 = some.behind
+            next.set(some.behind);
         }
         some
     })

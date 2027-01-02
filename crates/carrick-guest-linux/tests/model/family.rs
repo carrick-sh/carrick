@@ -162,6 +162,7 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
             .expect("there is memory"),
         stdio: [None, None, None],
         image: None,
+        most_threads: None,
     };
     kernel.launch(at, KIN, what).expect("nobody stops it")
 }
@@ -460,7 +461,9 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         }
         member.takes_no_more(&mut exiting.at(), called.nth());
         let goes = who(exiting);
-        while let Err(before) = member.thread_goes(&mut exiting.at(), called, goes) {
+        let mut place = exiting.place();
+        while let Err(before) = member.thread_goes_with(&mut exiting.at(), called, goes, &mut place)
+        {
             while !member.sorts(&mut exiting.at(), before) {}
         }
         while !member.sorts(&mut exiting.at(), called.row()) {}

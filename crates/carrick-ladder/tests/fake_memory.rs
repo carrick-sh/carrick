@@ -2,8 +2,12 @@
 //! only a fake one can force.
 #[path = "../kernel/cx.rs"]
 mod cx;
+#[path = "../kernel/file_tests.rs"]
+mod file_tests;
 #[path = "fake_memory/forgets.rs"]
 mod forgets;
+#[path = "../kernel/mapped_file_tests.rs"]
+mod mapped_file_tests;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
 #[path = "fake_memory/most.rs"]
@@ -40,10 +44,10 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
-    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, Pinned,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Itself, Leaves, Lone, Loose,
+    Map, MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, Pinned,
     PocketCpus, PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError,
-    TouchError, Transfer, Vacant,
+    TouchError, Transfer, Vacant, as_dyn,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -127,6 +131,8 @@ mod rows {
             shared_tests::row,
             move_tests::row,
             object_tests::row,
+            file_tests::row,
+            mapped_file_tests::row,
             new_pages_tests::row,
         ];
         let known = rows.iter().any(|row| row(cx, name));
@@ -224,6 +230,7 @@ mod rows {
         a_fork_leaves_shared_memory_open: 20;
         one_list_has_both: 2;
         the_last_one_frees_it: 20;
+        the_last_mapping_keeps_its_pages_until_the_flush: 20;
         what_is_left_shows_the_same_pages: 20;
         shared_memory_goes_elsewhere: 20;
         whose_a_place_is: 20;
@@ -236,6 +243,41 @@ mod rows {
         a_read_stays_in_its_mapping: 20;
         a_read_leaves_what_has_an_entry: 20;
         a_read_beside_a_read: 50;
+        a_file_does_what_bytes_do: 20;
+        a_longer_file_shows_zeros: 2;
+        a_private_write_is_a_copy: 1;
+        a_cut_takes_copies_too: 1;
+        a_childs_copies_stay: 1;
+        a_fork_looks_at_the_parents_mappings: 1;
+        a_fork_beside_a_cut_of_copies: 100;
+        a_mapping_ends_with_its_file: 10;
+        a_hole_needs_room: 10;
+        a_cut_takes_pages_from_programs: 2;
+        a_cut_finds_a_file_behind_many_others: 2;
+        a_files_pages_count_while_they_are_there: 5;
+        a_files_pages_move_and_fork: 2;
+        a_write_of_nothing_leaves_nothing: 5;
+        a_file_copies_from_itself: 10;
+        a_cut_beside_another_cpu: 20;
+        a_touch_beside_a_cut: 20;
+        a_touch_where_a_cut_has_been: 20;
+        the_last_mapping_keeps_its_file: 10;
+        a_memory_ends_after_the_cut: 20;
+        a_full_tree_says_how_much_is_in: 20;
+        all_files_leave_some_memory: 1;
+        where_a_file_ends: 5;
+        bytes_come_before_the_length: 5;
+        a_kill_ends_a_long_write: 1;
+        a_long_read_gives_way_and_ends: 1;
+        a_list_takes_room_too: 1;
+        a_refusal_gives_room_back: 1;
+        a_cut_gives_room_back_last: 1;
+        a_long_cut_in_a_block_takes_all: 1;
+        a_cut_keeps_the_turn: 200;
+        a_wait_for_the_turn_ends: 200;
+        two_at_the_end_lose_nothing: 200;
+        two_write_with_one_position: 200;
+        a_file_is_written_from_a_file: 2;
         new_pages_in_order_come_together: 3;
         new_pages_here_and_there_come_alone: 3;
         a_new_page_takes_few_holds: 2;
@@ -870,6 +912,42 @@ fn a_ref_dropped_under_a_lock() {
             cx.drain();
             let ended = SHELF.with(&mut cx.at, |shelf, _| shelf.ended);
             assert_eq!((ended, LATE.live()), (1, 0));
+            nothing_is_out(cx, "it")
+        })
+    })
+}
+
+/// A `Ref` to a trait leads back to the object itself, and never to another type.
+#[test]
+fn the_way_back_is_checked() {
+    trait Seen: Itself + Send + Sync {}
+    struct One(u64);
+    struct Two(u64);
+    impl Pooled for One {
+        fn last(&mut self, _: &mut At<'_, Drain>) {
+            ENDED.fetch_add(1, SeqCst);
+        }
+    }
+    impl Pooled for Two {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Seen for One {}
+    static ONES: LazyLock<Pool<One>> = LazyLock::new(Pool::new::<Fake>);
+    alone("the_way_back_is_checked", || {
+        once(SMALL, |cx| {
+            let one = Ref::new(&mut cx.at, &ONES, One(1)).expect("room");
+            let one = as_dyn!(one, dyn Seen);
+            let back = Ref::<One>::back(&one).expect("it's one");
+            drop(one);
+            cx.drain();
+            assert_eq!(ENDED.load(SeqCst), 0, "the way back keeps it");
+            assert_eq!(back.0, 1, "the same object");
+            let wrong = Ref::<Two>::back(&as_dyn!(back.clone(), dyn Seen));
+            let wrong = wrong.map(|it| it.0);
+            assert_eq!(wrong, None, "a `Ref` says that it's another type");
+            drop(back);
+            cx.drain();
+            assert_eq!((ENDED.load(SeqCst), ONES.live()), (1, 0));
             nothing_is_out(cx, "it")
         })
     })
@@ -3904,6 +3982,7 @@ fn nobody_gets_a_copy_of_shared_memory() {
                     object: object.clone(),
                     first: PageNr(0),
                     most: WRITE,
+                    keeps: None,
                 };
                 let new = NewMapping {
                     rights,
@@ -4800,6 +4879,7 @@ fn a_parent_comes_in(name: &str, childs: Does) {
                 Forks => match space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too) {
                     Ok(_) => true,
                     Err(NoFork::NoMemory) => false,
+                    Err(NoFork::TooMany) => unreachable!("there is no limit"),
                     Err(NoFork::Killed(_)) => panic!("nobody kills anybody here"),
                 },
                 Ends => unreachable!("an end wants no memory"),

@@ -123,8 +123,8 @@ record! {
     ///
     /// Bare: `secs` and `micros` are one's two numbers, and only a program reads them.
     pub struct TimeVal {
-        secs: u64,
-        micros: u64,
+        pub(crate) secs: u64,
+        pub(crate) micros: u64,
     }
     /// `struct timezone` of gettimeofday(2). Nobody goes by it any more: the C library has a time zone of its own, from a file.
     ///

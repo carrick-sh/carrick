@@ -1,0 +1,49 @@
+{
+  "program": "cluster10errno",
+  "arch": "x86_64",
+  "program_sha256": "d1bfe75fcef7f9619c3ce20ad87631174357b6a7a0c62b2f20221d2ae50094b0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 247,
+  "stdout_sha256": "9ed828abcaf8183f8e6a58679417f47df095417ab6b9589c6199a4808ca30131",
+  "stdout": "pidfd_open_ok=true\npidfd_cloexec=true\nfadvise_bad_advice_einval=true\nfadvise_normal_ok=true\nfadvise_pipe_espipe=true\nftruncate_ro_einval=true\nftruncate_ro_leaves=2\nfdatasync_devnull_einval=true\nfdatasync_badfd_ebadf=true\nfdatasync_regular_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d1b00037ab1e78096b89cd7aaf208018ee625604996a31242cbd4493aae49b37",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      8,
+      9,
+      10,
+      13,
+      22,
+      39,
+      72,
+      75,
+      77,
+      87,
+      158,
+      221,
+      434
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

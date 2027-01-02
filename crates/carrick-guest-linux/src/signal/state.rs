@@ -5,14 +5,14 @@
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{
     Member, ProcSyscall, Remains, fewer_in_the_model,
-    news::News,
+    news::{News, Watches},
     tests_beside,
     told::{self, Ear},
     wrong,
 };
 use carrick_arch::Ticks;
 use carrick_kernel::{
-    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Was,
+    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Usage, Was,
 };
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, Interval, Limit, MaskChange, Pid, SaidInfo,
@@ -306,11 +306,27 @@ impl<S: Sys> AtWork<S> {
         its: &ItsWork<'_, S>,
         of: WhichWork,
     ) -> Interval {
-        let used = its.used(&mut at.lend(), of);
-        self.timers.with(at, |timers, _| timers.of(of).when(used))
+        self.beside_its_work(at, its, of, |timers, _, used| timers.of(of).when(used))
     }
-    /// It's set to this from now on. Says what was left of the old one. What is used meanwhile counts for the new one, so by what the program can
-    /// know it's never early.
+    /// What is used is read in the hold that looks at the timers, and nobody can bring an older number along: a ring that came between the two would
+    /// have set the timer to its next time already, and more would seem to be left than there ever was.
+    fn beside_its_work<R>(
+        &self,
+        at: &mut At<'_, Top>,
+        its: &ItsWork<'_, S>,
+        of: WhichWork,
+        does: impl FnOnce(&mut WorkTimers<S>, &mut At<'_, SignalsL>, Moment) -> R,
+    ) -> R {
+        let older = wrong!(WhatIsUsedIsReadBeforeTheHold)
+            .then(|| its.moment(of, its.kernel.used(its.process, &mut at.lend())));
+        self.timers.with(at, |timers, at| {
+            let used =
+                older.unwrap_or_else(|| its.moment(of, its.kernel.used_in_a_hold(its.process, at)));
+            does(timers, at, used)
+        })
+    }
+    /// It's set to this from now on. Says what was left of the old one. Both go by what is used in this very moment, and the call ends after it. So by
+    /// what the program can know, it's never early.
     pub(crate) fn sets(
         this: &Ref<Self>,
         at: &mut At<'_, Top>,
@@ -318,9 +334,8 @@ impl<S: Sys> AtWork<S> {
         of: WhichWork,
         new: Interval,
     ) -> Interval {
-        let used = its.used(&mut at.lend(), of);
         let Interval { every, left } = new;
-        this.timers.with(at, |timers, at| {
+        this.beside_its_work(at, its, of, |timers, at, used| {
             let old = timers.of(of).when(used);
             let new = if left.is_zero() && wrong!(AWorkTimerThatIsOffForgetsAll) {
                 WorkTimer::NONE
@@ -356,6 +371,9 @@ impl<S: Sys> AtWork<S> {
     }
     /// The process has used so much. If that is enough for the timer, this is the signal that comes. The timer goes on at once, in the same hold. So one
     /// ring brings one signal, however many times have been missed.
+    ///
+    /// `used` is from before this hold, and may be older than what the timer was set by. That does no harm: it only says "enough for the time that is set
+    /// now", and a time that was set since then is later than it.
     fn rings(
         this: &Ref<Self>,
         at: &mut At<'_, FamilyL>,
@@ -413,12 +431,11 @@ pub(crate) struct ItsWork<'a, S: Sys> {
     pub(crate) process: &'a Process<S>,
 }
 impl<S: Sys> ItsWork<'_, S> {
-    /// How much is used.
-    fn used(&self, at: &mut At<'_, Drain>, of: WhichWork) -> Moment {
-        let used = self.kernel.used(self.process, at).time;
+    /// So much is used, as a moment of the timer's clock.
+    fn moment(&self, of: WhichWork, used: Usage) -> Moment {
         let ticks = match of {
-            WhichWork::All => used.all(),
-            WhichWork::Program => used.program,
+            WhichWork::All => used.time.all(),
+            WhichWork::Program => used.time.program,
         };
         Moment::since_zero(self.kernel.time_of(ticks))
     }
@@ -735,17 +752,17 @@ impl<'a, S: Sys> ForThread<'a, S> {
     pub(crate) fn counts_a_new_set(self, at: &mut At<'_, Top>) {
         self.process().counts_a_new_set(at)
     }
-    pub(crate) fn has_one_of(self, at: &mut At<'_, Top>, set: SignalSet) -> bool {
-        self.process().has_one_of(at, self.nth, set)
+    pub(crate) fn has_one_of(self, at: &mut At<'_, Top>, watches: &Watches<S>) -> bool {
+        self.process().has_one_of(at, self.nth, watches)
     }
     pub(crate) fn takes_one_of(
         self,
         at: &mut At<'_, Top>,
-        set: SignalSet,
+        watches: &Watches<S>,
         kernel: &'static Kernel<S>,
     ) -> Option<(Signal, TakenInfo)> {
         self.process()
-            .takes_one_of(at, self.nth, set, &self.timer(kernel))
+            .takes_one_of(at, self.nth, watches, &self.timer(kernel))
     }
     pub(crate) fn frame_mask(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process().frame_mask(at, self.nth)
@@ -3819,25 +3836,32 @@ impl<S: Sys> OfProcess<S> {
             }
         })
     }
-    /// Whether one of these waits for this thread or for its process. Nobody loses it.
-    pub(crate) fn has_one_of(&self, at: &mut At<'_, Top>, nth: Nth, set: SignalSet) -> bool {
-        self.all.with(at, |all, _| {
+    /// Whether one that this signalfd watches for waits for this thread or for its process. Nobody loses it. As in
+    /// [`takes_one_of`](Self::takes_one_of), one hold sees both.
+    pub(crate) fn has_one_of(&self, at: &mut At<'_, Top>, nth: Nth, watches: &Watches<S>) -> bool {
+        self.all.with(at, |all, at| {
+            let set = watches.set(at);
             let key = all.key_of(nth);
             all.forgets_void_stops(key);
             let all_that_wait = all.one(key).for_thread.with(all.for_process);
             !all_that_wait.and(set).is_empty()
         })
     }
-    /// Takes the next one of these, for a `read` of a signalfd. No handler hears of it. If it's the process's SIGALRM, the timer goes on *(record:
+    /// Takes the next one that this signalfd watches for, for a `read`. The set is the one of this very hold. Otherwise somebody could set another one
+    /// and then send a signal that isn't in it, and the read would take that.
+    ///
+    /// No handler hears of it. If it's the process's SIGALRM, the timer goes on *(record:
     /// `signalfd_alarm`)*.
     pub(crate) fn takes_one_of(
         &self,
         at: &mut At<'_, Top>,
         nth: Nth,
-        set: SignalSet,
+        watches: &Watches<S>,
         its_timer: &ItsTimer<'_, S>,
     ) -> Option<(Signal, TakenInfo)> {
+        let before = wrong!(TheSetIsReadBeforeTheHold).then(|| watches.set(at));
         let (its, some_are_gone) = self.all.with(at, |all, at| {
+            let set = before.unwrap_or_else(|| watches.set(at));
             let its = all.takes_one_of(nth, set).map(|(signal, info, gone)| {
                 if !wrong!(AnAlarmForAReadIsTheLast) {
                     all.is_heard(at, gone, its_timer)

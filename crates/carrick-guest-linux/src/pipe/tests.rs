@@ -108,7 +108,9 @@ impl Program<'_, '_> {
         let mut done = 0;
         loop {
             let nobody = |_: &mut At<'_, _>| ();
-            let sent = end.write(self.at, self.me, &mut from, &mut done, |_| until, nobody);
+            let sent = end
+                .puts()
+                .write(self.at, self.me, &mut from, &mut done, |_| until, nobody);
             if let Some(sent) = sent.transpose() {
                 return said(sent);
             }
@@ -119,7 +121,7 @@ impl Program<'_, '_> {
             panic!("not a reading end")
         };
         let mut to = Transfer::new(self.space, range);
-        said(end.read(self.at, self.me, &mut to, |_| until))
+        said(end.takes().read(self.at, self.me, &mut to, |_| until))
     }
     fn read(&mut self, from: &File, most: usize, until: Option<Until>) -> Result<Vec<u8>, Said> {
         let range = self.range(0, most);
@@ -738,9 +740,9 @@ fn what_comes_as_a_poller_falls_asleep() {
                 let counts = wanted.with(PollEvent::ERR).with(PollEvent::HUP);
                 let polls = |program: &mut Program| {
                     let watch = match its.what() {
-                        What::Reading(end) => end.watch(program.me, counts),
-                        What::Writing(end) => end.watch(program.me, counts),
-                        What::Null(_)
+                        What::Reading(end) => end.takes().watch(program.me, counts),
+                        What::Writing(end) => end.puts().watch(program.me, counts),
+                        What::Device(..)
                         | What::Input(_)
                         | What::Output(_)
                         | What::File(..)
@@ -750,6 +752,8 @@ fn what_comes_as_a_poller_falls_asleep() {
                         | What::Set(_)
                         | What::Somebody(_)
                         | What::Signals(_)
+                        | What::Named(_)
+                        | What::Socket(_)
                         | What::Place(_) => panic!("not an end of a pipe"),
                     };
                     let watch = pin!(watch.expect("something of that may come"));
@@ -758,7 +762,7 @@ fn what_comes_as_a_poller_falls_asleep() {
                     let heard = watch.as_ref().got().expect("it has won");
                     let of_the_end = wanted == PollEvents::NONE;
                     assert!(
-                        !of_the_end || heard.others_gone,
+                        !of_the_end || heard.others == Others::Gone,
                         "it woke too early: {name}"
                     );
                     Ok::<_, Ended>(its.found(program.at))

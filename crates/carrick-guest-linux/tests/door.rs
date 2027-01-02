@@ -102,7 +102,7 @@ fn a_call_is_its_features_on_both_cpus() {
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4. The fourth row is
 /// #4698's.
-const SLICE: [&str; 16] = [
+const SLICE: [&str; 20] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
@@ -136,28 +136,51 @@ const SLICE: [&str; 16] = [
     "rt_sigtimedwait rt_sigqueueinfo rt_tgsigqueueinfo select pselect6 eventfd eventfd2 epoll_create epoll_create1 \
      epoll_ctl epoll_wait epoll_pwait epoll_pwait2 alarm setitimer getitimer timerfd_create \
      timerfd_settime timerfd_gettime times signalfd signalfd4 pidfd_open pidfd_send_signal",
+    // Slice 6: names, and what is known of a file. `sync` and the lists are what `tar` and `cp` ask beside that (#5819, 6.4).
+    "creat mkdir mkdirat mknod mknodat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
+     futimesat utimensat sync listxattr llistxattr flistxattr",
+    // Slice 6: bytes into a file, and how long it is (#5819, 6.4).
+    "pwrite64 truncate ftruncate fsync fdatasync",
+    // Slice 6: links, and more than one name (#5819, 6.5).
+    "symlink symlinkat link linkat rename renameat renameat2",
+    // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
+    "bind listen accept accept4 connect getsockname setsockopt getsockopt sendto recvfrom shutdown",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 20] = [
+const ONLY_X86: [&str; 34] = [
     "access",
     "alarm",
     "arch_prctl",
+    "chmod",
+    "chown",
+    "creat",
     "dup2",
     "epoll_create",
     "epoll_wait",
     "eventfd",
     "fork",
+    "futimesat",
     "getpgrp",
+    "lchown",
+    "link",
     "lstat",
+    "mkdir",
+    "mknod",
     "open",
     "pause",
     "pipe",
     "poll",
     "readlink",
+    "rename",
+    "rmdir",
     "select",
     "signalfd",
     "stat",
+    "symlink",
     "time",
+    "unlink",
+    "utime",
+    "utimes",
     "vfork",
 ];
 

@@ -17,7 +17,7 @@
 //!
 //! `src/bin/on-linux.rs` does the part that needs root.
 use crate::{
-    facts::{self, Container, Facts, Files, Form, Image},
+    facts::{self, Container, Facts, Files, Form, Image, Mounted, Tasks},
     folder::Folder,
     programs::{self, Case, TargetArch},
 };
@@ -75,10 +75,10 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         return Some(Container::Otherwise(NO_FACTS));
     };
     match its.case.files {
-        Files::Of(Image::Official(_)) => {
+        Files::Of(Image::Official(_)) if its.container.is_none() => {
             return Some(Container::Official);
         }
-        Files::NotAsked | Files::Of(Image::Small | Image::Yardstick) => {}
+        Files::NotAsked | Files::Of(Image::Small | Image::Yardstick | Image::Official(_)) => {}
     }
     if case.form == Form::Child
         && its.container.is_none()
@@ -99,7 +99,42 @@ pub fn may_write_its_root(case: &Case) -> bool {
     }
     match needs_a_container(case) {
         Some(Container::WithARootToWrite(_)) => true,
-        Some(Container::Never(_) | Container::Otherwise(_) | Container::Official) | None => false,
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithMounts(..)
+            | Container::WithAtMost(..)
+            | Container::Official,
+        )
+        | None => false,
+    }
+}
+/// The trees in memory that this case finds beside its root. Most have none.
+pub fn its_mounts(case: &Case) -> &'static [Mounted] {
+    match needs_a_container(case) {
+        Some(Container::WithMounts(all, _)) => all,
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithAtMost(..)
+            | Container::Official,
+        )
+        | None => &[],
+    }
+}
+/// How many threads and processes this case's container may have, if that is for it alone.
+pub fn its_limit(case: &Case) -> Option<Tasks> {
+    match needs_a_container(case) {
+        Some(Container::WithAtMost(most, _)) => Some(most),
+        Some(
+            Container::Never(_)
+            | Container::Otherwise(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithMounts(..)
+            | Container::Official,
+        )
+        | None => None,
     }
 }
 /// Every case that has a container on every machine, and why. This is the whole list, wherever each of them stands in the facts.
@@ -113,9 +148,14 @@ pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)
 /// be one program, and compared with the record of a child if there is such a one.
 pub fn shows_whether_it_needs_one(case: &Case) -> bool {
     its_facts(case).is_some_and(|its| match its.container {
-        None | Some(Container::Never(_) | Container::WithARootToWrite(_) | Container::Official) => {
-            false
-        }
+        None
+        | Some(
+            Container::Never(_)
+            | Container::WithARootToWrite(_)
+            | Container::WithMounts(..)
+            | Container::WithAtMost(..)
+            | Container::Official,
+        ) => false,
         Some(Container::Otherwise(_)) => match its.otherwise_in_a_child {
             Some(_) => case.form == Form::Child,
             None => case.form == Form::First,
@@ -324,6 +364,7 @@ impl Drop for Unpacked {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::Mib;
 
     fn needs(name: &str, form: Form) -> Option<Container> {
         let its = facts::cases().find(|its| its.case.name == name);
@@ -334,6 +375,7 @@ mod tests {
     fn away_from_github_nobody_gets_a_program_to_start() {
         const NAME: &str = "directly::tests::away_from_github_nobody_gets_a_program_to_start";
         const WHERE: &str = "CARRICK_WHERE";
+        const LEFT_OUT: &str = "what `hello` says";
         let linux = || programs::all().filter(|spec| spec.kind == programs::ProgramKind::Linux);
         let starts = |spec| programs::starts_here(spec, TargetArch::X86_64);
         match env::var(WHERE).as_deref() {
@@ -343,14 +385,26 @@ mod tests {
                     let name = spec.name;
                     assert!(starts(spec).is_err(), "somebody may start {name} here");
                 }
+                let why = starts(programs::named("hello")).expect_err("nobody starts it here");
+                why.says_so(LEFT_OUT);
             }
             // Nobody starts what this gives out.
             Ok(_) => {
                 let may = |name| starts(programs::named(name));
                 assert_eq!(may("hello").is_ok(), cfg!(target_os = "linux"));
-                assert!(may("kills").is_err(), "it signals number 1");
-                assert!(may("takes").is_err(), "it takes all the memory there is");
-                assert!(may("any_calls").is_err(), "it makes calls of any kind");
+                // By the reason, because a Mac refuses each program of Linux.
+                let never = |name, reason: &str| {
+                    may(name).is_err_and(|why| why.to_string().contains(reason))
+                };
+                let (alone, at_all) =
+                    ("never runs without a container", "never runs on real Linux");
+                assert!(never("kills", alone), "it signals number 1");
+                assert!(never("takes", at_all), "it takes all the memory there is");
+                // Its case is called `clone3-rights`.
+                assert!(never("clone3", alone), "a case's name hides its program");
+                // One that only says something else here is no danger to anybody.
+                assert_eq!(may("orphaned_group").is_ok(), cfg!(target_os = "linux"));
+                assert!(never("any_calls", at_all), "it makes calls of any kind");
             }
             Err(_) => {
                 for (place, its) in [
@@ -372,6 +426,9 @@ mod tests {
                     let all = String::from_utf8_lossy(&all).replace('\n', "\n    ");
                     assert!(said.status.success(), "{place}: {all}");
                     assert!(all.contains("1 passed"), "nobody asked {place}: {all}");
+                    let says_so = all.contains(&format!("NOT CHECKED: {LEFT_OUT}, because only"));
+                    let is_left_out = place != "on GitHub";
+                    assert_eq!(says_so, is_left_out, "nobody hears what is left out: {all}");
                 }
             }
         }
@@ -422,6 +479,31 @@ mod tests {
         for form in [Form::Child, Form::Execed] {
             assert_eq!(writes(form), as_first, "{form:?}")
         }
+    }
+    /// The same for mounts: a case that has some is in a container in each form, and each has its limit. No other case gets any.
+    #[test]
+    fn who_has_mounts_has_a_container_in_each_form() {
+        for form in [Form::First, Form::Child, Form::Execed] {
+            let options = |name| {
+                let its = facts::cases()
+                    .find(|its| its.case.name == name)
+                    .expect("a case of ours");
+                let mounts = its_mounts(&its.case.as_a(form)).iter();
+                mounts.map(Mounted::option).collect::<Vec<_>>()
+            };
+            assert_eq!(
+                options("mount_edges"),
+                [
+                    "--tmpfs=/a/in/b:size=1m,mode=1777",
+                    "--tmpfs=/a:size=1m,mode=1777"
+                ],
+                "what Docker gets for mount_edges, {form:?}"
+            );
+            assert!(options("hello").is_empty(), "hello has no mounts");
+            assert!(options("copyup").is_empty(), "copyup has no mounts");
+        }
+        let runs = Mounted::new("/a", Mib(2)).may_run();
+        assert_eq!(runs.option(), "--tmpfs=/a:size=2m,mode=1777,exec");
     }
     /// Whoever has a signal for process 1 may never be root beside the machine's own programs, in whatever form.
     #[test]

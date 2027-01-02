@@ -1,0 +1,43 @@
+{
+  "program": "openbrokensymlinkcreate",
+  "arch": "aarch64",
+  "program_sha256": "19cf913ee03d689dc6280d7a0ba25c5c720585c304da7092971b5aca1ab79f1a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 100,
+  "stdout_sha256": "9a453a1bab2de6f8a289c2cb76340c895afcc2951225d740170c523b5f2118d7",
+  "stdout": "open_enoent=true\nexcl_eexist=true\nstill_no_target=true\ntarget_materialised=true\nlink_unchanged=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0709e31ebc06ca13f41854d5316b97dfbca01cd4d53f09b90ebc841c3b1da3fc",
+    "noticed": [
+      35,
+      36,
+      56,
+      57,
+      63,
+      64,
+      73,
+      79,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "program": "mmapfile",
+  "arch": "x86_64",
+  "program_sha256": "d93b7a02cfa374007ed9510bef5c8fb33d4916a31ead0d5e487e195ce70dacad",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "4cdd52cc59b40642d847b05db9891a66f3ace0493314b2496de213c882bdba41",
+  "stdout": "store=0x1122334455667788\nadd=0 then 1\nadd_at_64=0 then 7\nexchange=Ok(1)\nno_exchange=Err(42)\nfile_has=[42, 7]\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "288397b02c46a534829fa3a025920bfe02eaaf424097d2b57645b88be970eac9",
+    "noticed": [
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      17,
+      26,
+      77,
+      87,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

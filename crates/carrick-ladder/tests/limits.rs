@@ -627,7 +627,17 @@ fn a_split_word_that_no_test_has_is_red() {
         ("NO_TURNS", "no test has only the word \"model::pieces::\""),
         ("NO_OTHER", "no test has none of them"),
     ] {
-        for part in ["kernel", "waits", "pages", "turns", "models", "long-models"] {
+        for part in [
+            "kernel",
+            "waits",
+            "pages",
+            "turns",
+            "operations",
+            "long-operations",
+            "ends-of-operations",
+            "models",
+            "long-models",
+        ] {
             let mut sh = checks(&root(), part);
             sh.env(env_var, "yes");
             let out = sh.output().expect("sh");

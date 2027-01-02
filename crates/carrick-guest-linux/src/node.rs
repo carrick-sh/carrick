@@ -4,22 +4,30 @@
 //! `carrick-guest-linux`, so no caller can pass `Until::default()` and miss a fatal signal while
 //! waiting on the host.
 use crate::{
-    linux::{Early, LinuxThread},
-    load::Loader,
+    at_file::{AtAFile, AtFiles, Running, Writes, at_a_file},
+    fifo::Fifo,
+    launch::no_file,
+    linux::{Early, Linux, LinuxThread},
+    load::{Loader, Steps},
+    paths::WalkEnd,
     signal::{self, AtWait},
+    write_file::Unwritten,
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, ChangeEnd, Data, FileEnd, FileId, Listed, ListedEnd, Mark, MayWrite,
-    MountAs, MountWord, Name, PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
+    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
+    Name, New, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
+    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Errno, FileSystemKind, Pid, Tid};
+use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
 use carrick_mem::{
-    AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
+    AccessError, Bytes, ImageBytes, MemObject, NoMemory, Pool, Pooled, Ref, Sys, Transfer,
+    UserRange,
 };
-use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, Until};
-use carrick_wire::{must, stop, wrong};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, StreamL, Top, TreeL, Until};
+use carrick_wire::{Racy, StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
 /// Context passed through [`Asker::who`] when generating a made-up file's text.
@@ -41,6 +49,30 @@ impl<S: Sys> Clone for Node<S> {
         Node(self.0.clone())
     }
 }
+/// The pipe of one with a name, and its file.
+type PipeAt<S> = (Ref<Fifo<S>>, Node<S>);
+impl<S: Sys> Node<S> {
+    /// Makes what a mount needs there: a folder, or a device in `/dev`. Only the launch does that, and nobody else can be in the tree yet.
+    pub(crate) fn make_for_a_mount(
+        &self,
+        by: &mut Steps<'_, '_, S>,
+        new: New<'_>,
+    ) -> Result<(), StartError> {
+        let mut refused = None;
+        let made = by.file_wait(|at, asker, until| {
+            match self.0.make(at, asker, new, until, &mut |_, _| Ok(())) {
+                Ok(_) => Ok(()),
+                Err(ChangeEnd::File(why)) => Err(why),
+                Err(why) => {
+                    refused = Some(why);
+                    Ok(())
+                }
+            }
+        });
+        made.map_err(|why| no_file(WalkEnd::File(why)))?;
+        refused.map_or(Ok(()), |_| Err(StartError::BadMount))
+    }
+}
 
 /// A folder's parent place and its own name there (crossing mount boundaries upward).
 pub(crate) struct Called<S: Sys> {
@@ -57,6 +89,10 @@ impl<S: Sys> Clone for Place<S> {
     }
 }
 impl<S: Sys> Place<S> {
+    /// Which mount it is in.
+    pub(crate) fn mount(&self) -> carrick_files::MountNr {
+        self.0.mount()
+    }
     pub(crate) fn id(&self) -> FileId {
         self.0.id()
     }
@@ -65,6 +101,145 @@ impl<S: Sys> Place<S> {
     }
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
+    }
+    /// Whether something there may go by itself, as what is told of a process.
+    pub(crate) fn may_go(&self) -> bool {
+        self.can().nodes == carrick_files::Lasts::MayGo
+    }
+    /// What its tree can do.
+    pub(crate) fn can(&self) -> Can {
+        self.0.node().can()
+    }
+    /// Makes something in this folder, or finds what has the name by now.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn make<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        new: New<'_>,
+        look: &mut Look<'_>,
+    ) -> Result<Made<Place<S>>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let made = self.0.make(tok, asker, new, until, look)?;
+            Ok(made.map(Place))
+        })
+    }
+    /// Takes a name out of this folder.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn remove<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (name, stamps): (Name<'_>, Stamps),
+        look: &mut Look<'_>,
+    ) -> Result<(), NodeStays> {
+        let what = (Some(name), stamps);
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.node().remove(tok, asker, what, until, look)
+        })
+    }
+    /// Whether both were found in the same mount. A file never gets a name in another one, also if that has the same tree: link(2).
+    pub(crate) fn in_one_mount(&self, other: &Place<S>) -> bool {
+        self.0.mount() == other.0.mount()
+    }
+    /// What a walk gives out may be only a number, and only what is kept can be changed.
+    fn kept<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<carrick_files::Node<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
+            (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing)
+        })
+    }
+    /// One more name for this file, in `folder`.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn link<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (folder, name, stamps): (&Place<S>, Name<'_>, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        let kept = self.kept(at, me)?;
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there: IfThere::Refuse,
+                stamps,
+            };
+            kept.link(tok, asker, to, until, look)
+        })
+    }
+    /// What has this name in this folder gets another one, there or in another folder of the same tree.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn rename<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        old: Name<'_>,
+        (folder, name, there, stamps): (&Place<S>, Name<'_>, IfThere, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there,
+                stamps,
+            };
+            (self.0.node()).rename(tok, asker, Some(old), to, until, look)
+        })
+    }
+    /// Changes what is known of this file, whatever names it has by now.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn change<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), NodeStays> {
+        let kept = self.kept(at, me)?;
+        wait_to_change(at, me, |tok, asker, until| {
+            kept.change(tok, asker, until, look)
+        })
+    }
+    /// What a walk gives out may be only a number. This is the file itself, where it was found, and it can't end as long as somebody has it, whatever becomes of its
+    /// names.
+    pub(crate) fn is_kept<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Place<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps(tok, asker, until).map(Place)
+        })
+    }
+    /// For somebody who keeps it and opens it for writing. The file has bytes then that may change. `times` are only for the first time.
+    pub(crate) fn for_writing<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        times: &dyn Fn() -> NewTimes,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.node().for_writing(tok, asker, times, until)
+        })
+    }
+    /// The same for whoever changes more than one thing of it.
+    pub(crate) fn keeps<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Node<S>, NodeStays> {
+        self.kept(at, me).map(Node)
     }
     /// How its bytes are read.
     pub(crate) fn data(&self) -> Data {
@@ -209,10 +384,34 @@ impl<S: Sys> Place<S> {
 }
 
 /// What Linux mounts.
-const MOUNTED: [FileSystemKind; 2] = [FileSystemKind::Image, FileSystemKind::Proc];
+const MOUNTED: [FileSystemKind; 4] = [
+    FileSystemKind::Image,
+    FileSystemKind::Proc,
+    FileSystemKind::Memory,
+    FileSystemKind::Devices,
+];
+/// This bit is above all kinds.
+const NO_PROGRAMS: u32 = 1 << 8;
+/// What Linux knows of a mount, and the core doesn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MountKind {
+    /// Which file system a program sees there.
+    pub(crate) is: FileSystemKind,
+    pub(crate) programs: Programs,
+}
+impl From<FileSystemKind> for MountKind {
+    fn from(is: FileSystemKind) -> MountKind {
+        let programs = Programs::MayRun;
+        MountKind { is, programs }
+    }
+}
 /// [`Mounts::kind_of`] is the other way.
-fn word_of(kind: FileSystemKind) -> MountWord {
-    MountWord(kind as u32)
+fn word_of(MountKind { is, programs }: MountKind) -> MountWord {
+    let programs = match programs {
+        Programs::MayRun => 0,
+        Programs::NeverRun => NO_PROGRAMS,
+    };
+    MountWord(is as u32 | programs)
 }
 
 /// Linux's handle on a container's mount table.
@@ -225,11 +424,16 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        let word = word_of(FileSystemKind::Image);
+        let word = word_of(FileSystemKind::Image.into());
         Mounts(carrick_files::Mounts::new(
             root.0,
             MountAs { writable, word },
         ))
+    }
+    /// The root of a table that has nothing else. A table with the same root has the same place.
+    #[inline(never)]
+    pub(crate) fn only_root(root: Node<S>) -> Place<S> {
+        Mounts::new(root, Writable::No).root()
     }
     pub(crate) fn mount(
         &mut self,
@@ -238,29 +442,51 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         covered: Option<&Node<S>>,
         root: Node<S>,
-        (writable, kind): (Writable, FileSystemKind),
+        (writable, kind): (Writable, impl Into<MountKind>),
     ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
         let how = MountAs {
             writable,
-            word: word_of(kind),
+            word: word_of(kind.into()),
         };
         self.0
             .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, how)
     }
-    /// Which file system a program sees there. Whoever has mounted it has said so.
-    pub(crate) fn kind_of(&self, place: &Place<S>) -> FileSystemKind {
-        let word = self.0.word(&place.0);
+    /// The root of each mount, and in which one it is: the first of all in none.
+    pub(crate) fn all(&self) -> impl Iterator<Item = (Place<S>, Option<carrick_files::MountNr>)> {
+        self.0
+            .all()
+            .map(|carrick_files::Mounted { root, on }| (Place(root), on))
+    }
+    /// Whether anybody may run a file of this mount. Nobody else decides that: `execve`, `access` and `mmap` ask here.
+    pub(crate) fn programs(&self, place: &Place<S>) -> Programs {
+        self.kind_of(place).programs
+    }
+    /// Whoever has mounted it has said so.
+    pub(crate) fn kind_of(&self, place: &Place<S>) -> MountKind {
+        let MountWord(word) = self.0.word(&place.0);
         if wrong!(EachMountIsAnImage) {
-            return FileSystemKind::Image;
+            return FileSystemKind::Image.into();
         }
-        let kind = MOUNTED.into_iter().find(|kind| word_of(*kind) == word);
-        must(kind, "each word is one that we gave out")
+        let mut kinds = MOUNTED.into_iter();
+        let is = kinds.find(|kind| *kind as u32 == word & !NO_PROGRAMS);
+        MountKind {
+            is: must(is, "each word is one that we gave out"),
+            programs: if word & NO_PROGRAMS == 0 {
+                Programs::MayRun
+            } else {
+                Programs::NeverRun
+            },
+        }
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())
     }
     pub(crate) fn writable(&self, place: &Place<S>) -> Writable {
         self.0.writable(&place.0)
+    }
+    /// Whether something is mounted on this name. Nobody can take such a name away.
+    pub(crate) fn is_mounted_on(&self, folder: &Place<S>, name: Name<'_>) -> bool {
+        self.0.is_mounted_on(&folder.0, name)
     }
     pub(crate) fn lookup_by(
         &self,
@@ -324,12 +550,86 @@ impl NodeEnd {
     }
 }
 
+/// Why nothing has changed.
+pub(crate) enum NodeStays {
+    Early(Early),
+    Because(ChangeEnd),
+}
+impl NodeStays {
+    /// What that is for a program. `refused` is what [the look](crate::names::looks) has kept for itself.
+    pub(crate) fn into_early(self, refused: Option<Errno>) -> Early {
+        let why = match self {
+            NodeStays::Early(early) => return early,
+            NodeStays::Because(why) => why,
+        };
+        let why = match why {
+            ChangeEnd::File(why) => return NodeEnd::File(why).into_early(Errno::ENOTDIR),
+            ChangeEnd::Refused(_) => must(refused, "a look that refuses says why"),
+            // Such as a file of `/proc`.
+            ChangeEnd::ReadOnly | ChangeEnd::NotThisKind => Errno::EPERM,
+            ChangeEnd::Missing | ChangeEnd::FolderGone => Errno::ENOENT,
+            ChangeEnd::Taken => Errno::EEXIST,
+            ChangeEnd::NoFolder => Errno::ENOTDIR,
+            ChangeEnd::NotEmpty => Errno::ENOTEMPTY,
+            ChangeEnd::IntoItself => Errno::EINVAL,
+            ChangeEnd::OtherTree => Errno::EXDEV,
+            ChangeEnd::NoRoom => Errno::ENOSPC,
+            ChangeEnd::TooLarge => Errno::EFBIG,
+        };
+        why.into()
+    }
+}
+/// As [`wait_file`].
+fn wait_to_change<S: Sys, W: AtWait<S>, T>(
+    at: &mut W,
+    me: &LinuxThread<S>,
+    mut op: impl FnMut(&mut At<'_, W::Level>, &Asker<'_, S>, Until) -> Result<T, ChangeEnd>,
+) -> Result<T, NodeStays> {
+    let mut stays = None;
+    let done = wait_file(at, me, |tok, asker, until| match op(tok, asker, until) {
+        Ok(done) => Ok(Some(done)),
+        Err(ChangeEnd::File(why)) => Err(why),
+        Err(why) => {
+            stays = Some(why);
+            Ok(None)
+        }
+    });
+    match done {
+        Ok(Some(done)) => Ok(done),
+        Ok(None) => Err(NodeStays::Because(must(stays, "it has said why"))),
+        Err(NodeEnd::Early(early)) => Err(NodeStays::Early(early)),
+        Err(NodeEnd::File(why)) => Err(NodeStays::Because(why.into())),
+    }
+}
+
 /// Why reading a file into user memory failed.
 pub(crate) enum NodeReadEnd {
     Memory(AccessError),
     Node(NodeEnd),
 }
 
+/// A program's bytes on their way into a file, and whether a page of the program had no memory.
+struct Notes<F> {
+    from: F,
+    lacks: Option<NoMemory>,
+}
+impl<S: Sys, F: Gives<S>> Gives<S> for Notes<F> {
+    fn left(&self) -> usize {
+        self.from.left()
+    }
+    fn gives(
+        &mut self,
+        at: &mut At<'_, StreamL>,
+        me: &Current<'_, S>,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        let done = self.from.gives(at, me, to);
+        if matches!(done, Err(AccessError::NoMemory)) && !wrong!(AWriteForgetsWhyItEnded) {
+            self.lacks = Some(NoMemory);
+        }
+        done
+    }
+}
 fn until_for_file(until: Until) -> Until {
     if wrong!(AFileWaitIsDeafToSignals) {
         Until::default()
@@ -413,6 +713,86 @@ impl<S: Sys> Node<S> {
         })
     }
 
+    /// Somebody has it open to write from now on. ETXTBSY if it runs. `None` where nobody can leave a note, and there nobody writes.
+    pub(crate) fn is_written(
+        &self,
+        by: &mut impl Loader<S>,
+        notes: &'static Pool<AtAFile<S>>,
+    ) -> Result<Option<Writes<S>>, WalkEnd> {
+        let used = self.is_used(by, notes, AtAFile::is_written)?;
+        Ok(used.map(|(writes, _)| writes))
+    }
+    /// Somebody runs it from now on. ETXTBSY if it's open to write. `None` where nobody can leave a note, and there nobody writes.
+    pub(crate) fn is_run(
+        &self,
+        by: &mut impl Loader<S>,
+        at_files: &'static AtFiles<S>,
+    ) -> Result<Option<Ref<Running<S>>>, WalkEnd> {
+        let Some((runs, file)) = self.is_used(by, &at_files.notes, AtAFile::is_run)? else {
+            return Ok(None);
+        };
+        let running = Running::new(runs, file);
+        Ok(Some(
+            by.with(|at, _| Ref::new(at, &at_files.running, running))?,
+        ))
+    }
+    /// Where a pipe with a name keeps its pipe, and the file, which whoever has it open keeps too. `None` where nobody can leave a note.
+    pub(crate) fn pipe(
+        &self,
+        by: &mut impl Loader<S>,
+        linux: &'static Linux<S>,
+    ) -> Result<Option<PipeAt<S>>, WalkEnd> {
+        let note = self.is_used(by, &linux.at_files.notes, |note| Ok(note.clone()))?;
+        let Some((note, file)) = note else {
+            return Ok(None);
+        };
+        let pipe = by.with(|at, _| note.pipe(at, &linux.fifos))?;
+        Ok(Some((pipe, Node(file))))
+    }
+    /// It's counted in the hold in which the tree shows the file, and whoever counts has the file that the tree keeps for them.
+    #[inline(never)]
+    fn is_used<R>(
+        &self,
+        by: &mut impl Loader<S>,
+        notes: &'static Pool<AtAFile<S>>,
+        counts: fn(&Ref<AtAFile<S>>) -> Result<R, Errno>,
+    ) -> Result<Option<(R, carrick_files::Node<S>)>, WalkEnd> {
+        if self.0.can().notes == TakesNotes::No {
+            return Ok(None);
+        }
+        let new = by.with(|at, _| Ref::new(at, notes, AtAFile::new()))?;
+        let mut said = None;
+        let kept = by.file_wait(|at, asker, until| {
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                let note = seen.node.and_then(|mut node| at_a_file(&mut node, &new));
+                let got = counts(&must(note, "the tree has said that it takes notes"));
+                let may = got.is_ok().then_some(()).ok_or(Refused);
+                said = Some(got);
+                may
+            };
+            match self.0.ask(at, asker, None, Keeps::File, until, look) {
+                Ok(file) => Ok(Some(file)),
+                Err(ChangeEnd::File(why)) => Err(why),
+                Err(ChangeEnd::Refused(_)) => Ok(None),
+                Err(
+                    ChangeEnd::ReadOnly
+                    | ChangeEnd::Missing
+                    | ChangeEnd::Taken
+                    | ChangeEnd::FolderGone
+                    | ChangeEnd::NoFolder
+                    | ChangeEnd::NotEmpty
+                    | ChangeEnd::IntoItself
+                    | ChangeEnd::OtherTree
+                    | ChangeEnd::NotThisKind
+                    | ChangeEnd::NoRoom
+                    | ChangeEnd::TooLarge,
+                ) => stop("whoever only asks about a file changes nothing"),
+            }
+        })?;
+        let used = must(said, "the tree has asked the look")?;
+        Ok(kept.map(|file| (used, file)))
+    }
+
     pub(crate) fn attr<W: AtWait<S>>(
         &self,
         at: &mut W,
@@ -449,6 +829,74 @@ impl<S: Sys> Node<S> {
             self.0.list(tok, asker, after, until, |tok, one| {
                 each(tok, asker.me, one)
             })
+        })
+    }
+    /// [`carrick_files::Node::write`]: where to, how long the file may get by it, and its new times. `from` gives all of the bytes each time: if a wait
+    /// has ended before the first one was in, it begins again.
+    ///
+    /// Beside what is in, it says whether a page of the program had no memory. That ends the program, also if some bytes are in.
+    ///
+    /// Bare: a file's length in bytes.
+    pub(crate) fn write<'s, W: AtWait<S>, L: Iterator<Item = UserRange>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (to, most, times): (WriteAt, u64, &SaysTimes<'_>),
+        from: &mut dyn FnMut() -> Transfer<'s, S, L>,
+    ) -> Result<(Written, Option<NoMemory>), Unwritten>
+    where
+        S: 's,
+    {
+        let mut memory = None;
+        let done = wait_to_change(at, me, |tok, asker, until| {
+            let to = WriteTo {
+                at: to,
+                most,
+                times,
+            };
+            let mut from = Notes {
+                from: from(),
+                lacks: None,
+            };
+            let done = self.0.write(tok, asker, to, &mut from, until);
+            match done {
+                Ok(done) => Ok(Some((done, from.lacks))),
+                Err(WriteEnd::Change(why)) => Err(why),
+                Err(WriteEnd::Memory(why)) => {
+                    memory = Some(why);
+                    Ok(None)
+                }
+            }
+        });
+        match done {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => Err(Unwritten::Memory(must(memory, "it has said why"))),
+            Err(why) => Err(Unwritten::Stays(why)),
+        }
+    }
+    /// [`carrick_files::Node::cut`].
+    ///
+    /// Bare: a file's length in bytes.
+    pub(crate) fn cut<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        to: (u64, &SaysTimes<'_>),
+        look: &mut LookAtCut<'_>,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.cut(tok, asker, to, until, look)
+        })
+    }
+    /// [`carrick_files::Node::sync`].
+    pub(crate) fn sync<W: AtWait<S, Level = Top>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        level: SyncLevel,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.sync(tok, asker, level, until)
         })
     }
     /// `Ended` only comes before anything has been handed out, so retrying from `from` after a

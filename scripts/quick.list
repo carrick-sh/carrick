@@ -24,6 +24,7 @@ crates/carrick-ladder/tests/
 # But not the tests of the checks themselves: what they miss, no other line on GitHub shows.
 not crates/carrick-ladder/tests/ask_linux.rs
 not crates/carrick-ladder/tests/bare.rs
+not crates/carrick-ladder/tests/before_push.rs
 not crates/carrick-ladder/tests/d_scripts.rs
 not crates/carrick-ladder/tests/embedder.rs
 not crates/carrick-ladder/tests/fake_cpu.rs
@@ -37,6 +38,7 @@ not crates/carrick-ladder/tests/native.rs
 not crates/carrick-ladder/tests/only_builds.rs
 not crates/carrick-ladder/tests/plant.rs
 not crates/carrick-ladder/tests/reasons.rs
+not crates/carrick-ladder/tests/run_bg.rs
 not crates/carrick-ladder/tests/soft_arm64.rs
 not crates/carrick-ladder/tests/stumble.rs
 not crates/carrick-ladder/tests/stumble_script.rs
@@ -57,7 +59,7 @@ crates/carrick-ladder/src/yardstick.rs
 # The lists of planted mistakes. Each run tries those whose entry has changed.
 crates/carrick-guest-linux/src/mistakes/
 crates/carrick-kernel/src/mistakes/
-crates/carrick-ladder/src/mistakes.rs
+crates/carrick-ladder/src/mistakes/
 crates/carrick-linux-abi/src/mistakes.rs
 crates/carrick-mem/src/mistakes.rs
 crates/carrick-sync/src/mistakes.rs

@@ -6,22 +6,26 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    at_file::Writes,
     bell::Bell,
     counter::{Counter, Seen},
+    devices::MemDevice,
     epoll::{Set, Watchers},
     fewer_in_the_model,
     news::Watches,
     node::{Place, Shown},
     pidfd::Somebody,
-    pipe::{PipeId, Reading, Writing},
-    signal, tests_beside, wrong,
+    pipe::{Named, PipeId, Reading, Writing},
+    signal,
+    streams::Socket,
+    tests_beside, wrong,
 };
 use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
-use carrick_mem::{Apart, Array, Map, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Apart, Array, Map, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, Mutex, ObjectL, PositionL, State,
     Top, Until,
@@ -35,6 +39,8 @@ use super::Attr;
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
 pub(crate) struct OpenFile<S: Sys> {
+    /// Nobody can run the file that it may write to. It's the first part, so it goes before the file does.
+    _writes: Option<Writes<S>>,
     what: What<S>,
     /// What it was opened for. That never changes.
     access: Access,
@@ -48,9 +54,9 @@ pub(crate) struct OpenFile<S: Sys> {
     kept_attr: Option<Attr>,
 }
 pub(crate) enum What<S: Sys> {
-    /// null(4). If somebody has opened it by its path, it's still the file that is there: `cp` looks whether `stat` and `fstat` mean the
-    /// same one.
-    Null(Option<Place<S>>),
+    /// null(4) and its like. Whoever has opened one by its path has still the file that is there: `cp` looks whether `stat` and `fstat` mean
+    /// the same one. Without a place it's the null device that a program begins with, if nobody has given it an input or wants its output.
+    Device(MemDevice, Option<Place<S>>),
     /// The program's standard input, from the host.
     Input(Ref<Stream<S>>),
     /// Its standard output or its error output, to the host.
@@ -58,6 +64,8 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// fifo(7): a pipe with a name. One open file may have both of its ends.
+    Named(Named<S>),
     /// eventfd(2).
     Counter(Ref<Counter<S>>),
     /// timerfd_create(2). A clock has the timer too, and may still call as the file goes.
@@ -68,6 +76,8 @@ pub(crate) enum What<S: Sys> {
     Somebody(Somebody<S>),
     /// signalfd(2). It has only a set: the signals are those of whoever reads.
     Signals(Watches<S>),
+    /// socket(2). What poll(2) says of it is in its face, and this has the rest.
+    Socket(Ref<Socket<S>>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -78,7 +88,7 @@ pub(crate) enum What<S: Sys> {
 }
 /// Per-open read state for [`What::File`]: in-place (image) or generated text (made-up).
 pub(crate) enum Reads<S: Sys> {
-    InPlace(Locked<Next, ObjectL, S>),
+    InPlace(Mutex<Next, PositionL, S>),
     Text(Mutex<TextState<S>, PositionL, S>),
 }
 /// Buffered generated text and current read position for one open made-up file.
@@ -90,8 +100,41 @@ impl<S: Sys> Law for TextState<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 /// Where the next read begins. After a `dup` and a fork there is still only one of these, because it belongs to the open file.
-#[derive(Clone, Copy)]
-pub(crate) struct Next(pub(crate) Position);
+pub(crate) struct Next {
+    at: Position,
+    sets: Sets,
+}
+/// How often somebody has set a position. A read that puts one back asks whether its own set was the last. The place alone can't say that, because somebody
+/// may have gone to the very same one since.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Sets(u64);
+impl Next {
+    pub(crate) fn beginning() -> Next {
+        Next {
+            at: Position::START,
+            sets: Sets(0),
+        }
+    }
+    pub(crate) fn at(&self) -> Position {
+        self.at
+    }
+    /// Each of these counts, also one to where it is already. What comes back stands for this one.
+    pub(crate) fn set(&mut self, to: Position) -> Sets {
+        self.at = to;
+        self.sets.0 = self.sets.0.wrapping_add(1);
+        self.sets
+    }
+    /// One that came to nothing goes back to where it was, and doesn't count: as if nobody had been there. Only for the last one, [`Next::is_as_of`].
+    /// Its number is given again, and by then nobody asks for it any more.
+    pub(crate) fn undo(&mut self, set: Sets, was: Position) {
+        self.at = was;
+        self.sets.0 = set.0.wrapping_sub(1);
+    }
+    /// Nobody has set it since then.
+    pub(crate) fn is_as_of(&self, sets: Sets) -> bool {
+        self.sets == sets
+    }
+}
 impl Law for Next {
     /// It may be behind the end, wherever that is now.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -126,12 +169,14 @@ impl<S: Sys> Pooled for OpenFile<S> {
         // First, so that no set hears of this file's own end.
         self.watchers.close(at);
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) => {}
-            What::Counter(_) | What::Somebody(_) | What::Signals(_) => {}
+            What::Device(..) | What::Input(_) | What::Output(_) => {}
+            // A socket closes with the last of those who have it.
+            What::Counter(_) | What::Somebody(_) | What::Signals(_) | What::Socket(_) => {}
             What::Timer(bell) => bell.close(at),
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
+            What::Named(named) => named.close(at),
             What::Set(set) => set.close(at),
         }
     }
@@ -139,6 +184,23 @@ impl<S: Sys> Pooled for OpenFile<S> {
 impl<S: Sys> OpenFile<S> {
     pub(crate) fn new(what: What<S>, access: Access) -> OpenFile<S> {
         OpenFile::opened(what, access, FileFlags::default(), Kept::default())
+    }
+    /// The first descriptor can have it now. Without memory it goes here as it would at its end, because others may know of it already: whoever waits
+    /// for the other end of its pipe.
+    pub(crate) fn has_a_place(
+        self,
+        at: &mut At<'_, Top>,
+        all: &'static Pool<OpenFile<S>>,
+    ) -> Result<Ref<OpenFile<S>>, TakeError> {
+        let mut file = Some(self);
+        let take = || must(file.take(), "it's made once");
+        let made = Ref::made(at, all, take, |_| ());
+        if let Some(mut file) = file
+            && !wrong!(AFileWithoutRoomStaysOpen)
+        {
+            file.last(&mut at.lend())
+        }
+        made
     }
     /// By its path.
     pub(crate) fn opened(
@@ -149,6 +211,7 @@ impl<S: Sys> OpenFile<S> {
     ) -> OpenFile<S> {
         let flags = Locked::new(flags);
         OpenFile {
+            _writes: None,
             what,
             access,
             flags,
@@ -157,6 +220,10 @@ impl<S: Sys> OpenFile<S> {
             #[cfg(carrick_planted)]
             kept_attr: None,
         }
+    }
+    /// Until its last user has gone.
+    pub(crate) fn writes_to(&mut self, writes: Option<Writes<S>>) {
+        self._writes = writes
     }
     #[cfg(carrick_planted)]
     pub(crate) fn with_kept_attr(mut self, attr: Attr) -> Self {
@@ -169,6 +236,24 @@ impl<S: Sys> OpenFile<S> {
     }
     pub(crate) fn what(&self) -> &What<S> {
         &self.what
+    }
+    /// Where it is in a tree, for whoever is still opening it. A pipe with a name has kept its file already.
+    pub(crate) fn place_mut(&mut self) -> Option<&mut Place<S>> {
+        match &mut self.what {
+            What::Device(_, place) => place.as_mut(),
+            What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place),
+            What::Input(_)
+            | What::Output(_)
+            | What::Reading(_)
+            | What::Writing(_)
+            | What::Counter(_)
+            | What::Timer(_)
+            | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_)
+            | What::Named(_)
+            | What::Socket(_) => None,
+        }
     }
     pub(crate) fn watchers(&self) -> &Watchers<S> {
         &self.watchers
@@ -206,20 +291,22 @@ impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
     pub(crate) fn info(&self) -> Result<FileInfo, NoInfo<'_, S>> {
         Ok(match &self.what {
-            What::Null(None) => the_null_device(),
-            What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
+            What::Device(_, None) => the_null_device(),
+            What::Device(_, Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
             What::Input(stream) | What::Output(stream) => a_stream(stream.id()),
             What::Reading(end) => a_pipe(end.id()),
             What::Writing(end) => a_pipe(end.id()),
+            What::Named(named) => return Err(NoInfo::Of(named.place())),
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
-            | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
+            | What::Device(_, Some(place)) => return Err(NoInfo::Of(place)),
             What::Counter(_)
             | What::Timer(_)
             | What::Set(_)
             | What::Somebody(_)
-            | What::Signals(_) => {
+            | What::Signals(_)
+            | What::Socket(_) => {
                 return Err(NoInfo::NobodyKnows);
             }
         })
@@ -228,19 +315,25 @@ impl<S: Sys> OpenFile<S> {
     /// by how late it is, so their own files say that.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
+            // Only its bytes, and nothing about room *(Linux 6.12)*.
+            What::Device(MemDevice::Random, _) if !wrong!(RandomIsPolledAsAnyFile) => {
+                PollEvent::IN.with(PollEvent::RDNORM)
+            }
             // Whoever reads or writes there never waits.
-            What::Null(_) | What::File(..) | What::Folder(..) => PollEvent::IN
+            What::Device(..) | What::File(..) | What::Folder(..) => PollEvent::IN
                 .with(PollEvent::RDNORM)
                 .with(PollEvent::OUT)
                 .with(PollEvent::WRNORM),
             What::Place(_) => PollEvent::NVAL.into(),
             What::Input(from) => found_in(from.look_for_bytes(at)),
             What::Output(to) => found_at(to.look(at)),
-            What::Reading(end) => end.look(at),
-            What::Writing(end) => end.look(at),
+            What::Reading(end) => end.takes().look(at),
+            What::Writing(end) => end.puts().look(at),
+            What::Named(named) => named.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
             What::Set(set) => set.look(at),
             What::Somebody(one) => one.look(at),
+            What::Socket(one) => one.look(at),
             What::Signals(_) | What::Timer(_) => PollEvents::NONE,
         }
     }

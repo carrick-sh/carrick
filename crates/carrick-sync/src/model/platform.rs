@@ -2,7 +2,7 @@
 //! its CPU is idle.
 //!
 //! `carrick-kernel` compiles this file too, for its own model. So whatever is this crate's comes through `super`.
-use super::{lock_comes_first, queues, sync::*};
+use super::{a_pause_does_nothing, a_pause_wants_a_step, lock_comes_first, queues, sync::*};
 use carrick_wire::{CpuId, Stumble};
 use loom::{
     cell::UnsafeCell,
@@ -10,7 +10,7 @@ use loom::{
         Mutex,
         atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, fence},
     },
-    thread::{Thread, current, park, yield_now},
+    thread::{Thread, current, give_way, park, yield_now},
 };
 use std::{
     alloc::{Layout, dealloc},
@@ -171,6 +171,8 @@ impl Seat {
         }
     }
 }
+/// In the story of an order: a thread has let go of its CPU, and waits until somebody lets it go on.
+pub const SLEEPS: &str = "sleeps";
 /// A number that several CPUs see.
 struct Number(AtomicU32);
 impl carrick_wire::Shared for Number {
@@ -279,6 +281,7 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         // SAFETY: loom checks it.
         seat.saved.with_mut(|s| unsafe { *s = Some(current()) });
         if wait() {
+            carrick_model::note(SLEEPS);
             if let Some(desk) = DESK.get() {
                 (desk.sleeps)()
             }
@@ -343,7 +346,7 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {
         PAUSES.set(PAUSES.get().wrapping_add(1));
         MANY_PAUSES.with(|many| many.set(many.get() + 1));
-        yield_now()
+        lets_others_go()
     }
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
@@ -351,7 +354,18 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         if let Some(flag) = LATE_FLAG.with(|f| f.borrow().clone()) {
             flag.store(true, Release);
         }
-        yield_now();
+        lets_others_go()
+    }
+}
+/// Others may go on here, and nobody has to: this thread waits for nobody. With a limit on forced switches, a switch here doesn't count.
+///
+/// `yield_now` is for whoever waits. It asks for a step of another thread first, if one can go on. So no other CPU would ever stand still while this one
+/// goes from one part of its work to the next.
+fn lets_others_go() {
+    if a_pause_wants_a_step() {
+        yield_now()
+    } else if !a_pause_does_nothing() {
+        give_way()
     }
 }
 

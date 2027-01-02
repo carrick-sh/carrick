@@ -235,6 +235,7 @@ fn each_kind_is_linuxs() {
         (libc::S_IFBLK, libc::DT_BLK, FileKind::Blocks),
         (libc::S_IFREG, libc::DT_REG, FileKind::File),
         (libc::S_IFLNK, libc::DT_LNK, FileKind::Link),
+        (libc::S_IFSOCK, libc::DT_SOCK, FileKind::Socket),
     ];
     for bits in 0..16 {
         let mode = bits << 12;
@@ -286,7 +287,16 @@ fn a_device_has_the_number_that_the_libc_crate_gives_it() {
         assert_eq!(ours, Device(libc::makedev(major, minor)), "{major}:{minor}");
         assert_eq!(ours.numbers(), [major, minor]);
     }
-    assert_eq!(Device::new(1, 3), Some(Device::NULL));
+    let named = [
+        (3, Device::NULL),
+        (5, Device::ZERO),
+        (7, Device::FULL),
+        (8, Device::RANDOM),
+        (9, Device::URANDOM),
+    ];
+    for (minor, device) in named {
+        assert_eq!(Device::new(1, minor), Some(device), "1:{minor}");
+    }
     for (major, minor) in [(1 << 12, 0), (0, 1 << 20)] {
         assert_eq!(Device::new(major, minor), None, "{major}:{minor}");
     }

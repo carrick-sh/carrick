@@ -197,6 +197,7 @@ impl<S: Sys> Crowded<S> {
                 payload: Bytes::new(&mut cx.at, &[n as u8])?.share(&mut cx.at)?,
                 stdio: [None, None, None],
                 image: None,
+                most_threads: None,
             };
             drop(cx.kernel().launch(&mut cx.at, CROWDED, ender)?)
         }
@@ -396,6 +397,7 @@ impl<S: Sys> Crowded<S> {
                     object: all.zeros(at, pages.pages)?,
                     first: PageNr(0),
                     most: may,
+                    keeps: None,
                 };
                 let new = NewMapping {
                     rights: Some(may),

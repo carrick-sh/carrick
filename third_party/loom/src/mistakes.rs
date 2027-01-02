@@ -11,6 +11,12 @@ carrick_wire::mistakes! {
     /// A thread that has just yielded isn't tried at an earlier point. 0.7.3 had this one.
     YieldStaysBehind => ["loom a_thread_that_has_yielded_can_still_come_before_a_later_step"
         says "yield, fetch_add: the model doesn't reach [["];
+    /// With a limit, leaving a thread that gives way counts as a forced switch.
+    GivingWayCounts => ["loom whoever_gives_way_may_go_on"
+        says "limit 0: the model doesn't reach [["];
+    /// A thread gives way while nobody else can go on. Once somebody can, nobody remembers.
+    AnOfferIsForgotten => ["loom an_offer_stands_until_somebody_can_take_it"
+        says "what the other one finds"];
     /// With a limit, nobody tries to run a thread until it has to wait for a lock.
     WaitingIsNoStep => ["loom a_thread_can_run_until_it_needs_a_lock_that_is_held"
         says "limit 1: the model doesn't reach [["];
@@ -74,4 +80,8 @@ carrick_wire::mistakes! {
         says "it doesn't reach [0, 2, 0, 0, 12, 1], only {"];
     /// Two threads that spin take turns for ever.
     NobodyIsFair => ["loom acq_rel" says "Model exceeded maximum number of branches"];
+    /// A step that no order has made before counts as one of the last order's. So nobody notes what the others have to do earlier.
+    ANewStepIsTakenForAnOldOne => ["loom loads_and_stores_are_seen_in_the_usual_ways" says "the model doesn't reach [[1, 0, 1], [1, 1, 1]], and reaches []"];
+    /// A store is known to come after another one, and nobody works out what that means for the values that were taken at once.
+    NobodyAsksWhatFollows => ["loom a_store_beside_a_read_modify_write_is_not_lost" says "store, fetch_add: the model doesn't reach []"];
 }

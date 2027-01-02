@@ -5,7 +5,7 @@ use crate::{
     StallReport, Stream, random::Random, shown::Rests,
 };
 use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
+use carrick_mem::{Bytes, ImageBytes, MostThreads, NoAccess, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{
     Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
@@ -79,6 +79,8 @@ pub trait HiddenRole<S: Sys>: Any + Send + Sync {
 pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Runs once, on the last thread out. That may be the [hidden one](HiddenRole), which no other role has ever seen. So this asks nothing about
     /// the thread that it runs on.
+    ///
+    /// The process still has its [place](LastOut::place) in the container. Unless this takes that, it goes as soon as this returns.
     ///
     /// The process's streams go here. The object may stay for a while, and as long as it has an input, that looks as if a program outside
     /// of the job read from it. So the job would be over without a word of the host about its last `Recv`.
@@ -292,6 +294,10 @@ pub struct Launch<S: Sys> {
     pub stdio: [Option<Ref<Stream<S>>>; 3],
     /// The files that the program starts with, if it comes with an image.
     pub image: Option<ImageBytes>,
+    /// So many threads and processes may its container have together, as with Docker's `--pids-limit`. `None` is no limit.
+    ///
+    /// A process counts as one, and each thread beside its first as one more. A [hidden](HiddenRole) thread doesn't count.
+    pub most_threads: Option<MostThreads>,
 }
 /// A new process, and its first thread.
 pub struct Roles<S: Sys> {
@@ -329,6 +335,13 @@ pub enum Trouble {
     },
     /// It may do that there, but what is mapped has no such page: [`TouchError::PastTheEnd`](carrick_mem::TouchError).
     PastTheEnd {
+        va: UserVa,
+        access: Access,
+        cause: Cause,
+    },
+    /// It may do that there, and the file is so long. But nobody has written there yet, and there is no room for one more page:
+    /// [`TouchError::NoRoom`](carrick_mem::TouchError).
+    NoRoom {
         va: UserVa,
         access: Access,
         cause: Cause,

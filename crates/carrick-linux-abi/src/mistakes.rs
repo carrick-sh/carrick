@@ -1,5 +1,9 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// No program may run from a mount, and `statfs` says nothing of it.
+    StatfsForgetsNoexec => ["carrick-linux-abi a_file_system_says_what_it_is" says "a tree in memory: NeverRun"];
+    /// `statfs` says of `/dev` that nobody can open a device there.
+    NoDeviceOpensInDev => ["carrick-linux-abi a_file_system_says_what_it_is" says "Devices with 0 bytes"];
     /// A handler puts the program counter into the kernel's half. The program hears that its frame is bad, and not where it has gone.
     NobodyGoesToTheKernelsHalf => ["carrick-linux-abi forged_x86_and_arm64_frames_are_rejected"
         says "the program goes to 0xffff800000000000"];
@@ -101,6 +105,14 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// `splice` moves bytes although it doesn't know what it was asked for.
+    SpliceTakesAnyFlag => ["carrick-linux-abi a_splice_takes_four_flags" says "flags 0x10"];
+    /// `copy_file_range` the same, and it has no flag at all.
+    ACopyTakesAnyFlag => ["carrick-linux-abi a_copy_takes_no_flag" says "flags 0x1"];
+    /// `sendfile` is asked for more bytes than any file has, and sends what there is.
+    AnyLengthIsSent => ["carrick-linux-abi a_place_and_a_length" says "sendfile and splice, 0 and 0xffffffffffffffff"];
+    /// `copy_file_range` is asked for so many bytes that the place behind them is a small number again, and nobody notices.
+    ACopyIsNeverTooLong => ["carrick-linux-abi a_place_and_a_length" says "copy_file_range, 1 and 0xffffffffffffffff"];
     /// A long name has 16 letters, and no zero behind them.
     ANameWithoutItsZero => ["carrick-linux-abi a_name_has_15_letters_at_most" says "sixteen letters!"];
     /// `arch_prctl` takes the thread pointer for the other one.
@@ -179,7 +191,7 @@ carrick_wire::mistakes! {
     /// A program that nobody has said anything about finds a Linux without `rseq`.
     RseqIsOffAtFirst => [
         "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "Rseq at first",
-        "carrick-ladder cases_that_run_already_n_z" says "rseq: not as on Linux"];
+        "carrick-ladder cases_that_run_already_n_r" says "rseq: not as on Linux"];
     /// A thread has a sequence and isn't in it, and is sent out of it all the same.
     SentBackOutsideIt => ["carrick-linux-abi a_thread_is_in_the_middle_or_not" says "at 0xfff, with 0x20 bytes from 0x1000 on"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
@@ -262,6 +274,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// `linkat` gives the name to what a link leads to, and nobody has asked for that.
+    ASecondNameFollowsALink => ["carrick-linux-abi linkat_follows_only_if_asked" says "linkat with 0x0"];
     /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
     ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
     /// A program asks `fstatat` of a descriptor with a flag that nobody knows, and doesn't hear that. Linux 7.0 is like this, and 6.12
@@ -372,6 +386,28 @@ carrick_wire::mistakes! {
     ASocketTakesAnyFlag => [
         "carrick-linux-abi only_two_flags_stand_beside_a_type" says "a type of 0x10",
         "carrick-ladder programs_from_the_manuals" says "no_sockets: not as on Linux"];
+    /// A program asks for a protocol with a negative number, and hears that there isn't this one. On Linux the number means nothing.
+    AnyNumberIsAProtocol => ["carrick-linux-abi a_protocol_is_for_a_stream_or_not" says "protocol 0x107"];
+    /// accept4(2) takes flags that Linux doesn't know, and a program that asks whether there are new ones hears yes.
+    AnAcceptTakesAnyFlag => ["carrick-linux-abi an_accept_takes_two_flags" says "a flag of 0x1"];
+    /// A program asks for port 80, and gets port 20480.
+    APortIsAsTheCpuHasIt => ["carrick-linux-abi an_address_lies_as_ip_says" says "port 80"];
+    /// A program forgets the family of its address. Linux says so at a bind, but for an address that means all.
+    NoFamilyIsIpv4 => ["carrick-linux-abi a_family_may_be_missing_for_all_addresses" says "127.0.0.1 without a family"];
+    /// A program passes 15 bytes of an address.
+    HalfAnAddressIsEnough => ["carrick-linux-abi an_address_has_so_many_bytes" says "0 bytes are an address"];
+    /// A program passes an address of 129 bytes, and Linux knows none that is so long.
+    AnAddressHasAnyLength => ["carrick-linux-abi an_address_has_so_many_bytes" says "a length of 0x81"];
+    /// A program says that it has room for -1 bytes. All of an address goes there.
+    LessThanNoRoomForAnAddress => ["carrick-linux-abi room_is_never_negative" says "room for 0x80000000"];
+    /// `listen(1)` lets one client wait, and two on Linux.
+    AQueueIsAsLongAsItSays => ["carrick-linux-abi a_queue_has_room_for_one_more" says "a backlog of 0x1"];
+    /// A program sets an option with one byte of its value.
+    AnOptionHasAnyLength => ["carrick-linux-abi an_option_is_a_number_at_least" says "a value of 0x0 bytes"];
+    /// A program switches SO_LINGER off, and the seconds that it has asked for before are gone.
+    ALingerThatIsOffHasSeconds => ["carrick-linux-abi a_linger_keeps_its_seconds" says "off"];
+    /// A program gives its close three seconds, and the close throws everything away.
+    AnyLingerBreaksOff => ["carrick-linux-abi only_no_time_breaks_off" says "3 seconds"];
     /// A program hears that it could write to an image, and finds out otherwise.
     AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
     /// The size of a file system is in bytes, and Linux counts blocks.
@@ -402,4 +438,12 @@ carrick_wire::mistakes! {
     OneShotIsLikeTheOthers => ["carrick-linux-abi epoll::tests::a_file_is_asked_for_what_poll_has" says "OnceAsked"];
     /// The two halves of a program's number stand the wrong way round. On x86-64 an event has no gap, so they are two numbers here.
     TheHalvesAreMixedUp => ["carrick-linux-abi epoll::tests::an_event_is_as_long_as_the_cpus" says "left == right"];
+    /// A new file has every right that somebody asked for, whatever the program's umask says.
+    NobodyAsksTheMask => ["carrick-guest-linux names::tests::what_is_new_has_its_rights" says "the rights, the user and the group"];
+    /// `mkdir` takes "set user ID" and "set group ID" from whoever asks, and the second only ever comes from the folder above.
+    AFolderKeepsAllBits => ["carrick-guest-linux names::tests::what_is_new_has_its_rights" says "the rights, the user and the group"];
+    /// A file that runs as its owner gets another one, and runs as that one from then on.
+    AChownLeavesTheModeAlone => ["carrick-guest-linux change::tests::an_owner_goes_with_what_he_may" says "the rights, the user and the group"];
+    /// A time with a whole second of nanoseconds is one for a file too, and it's the next second.
+    AFilesTimeHasASecondOfNanoseconds => ["carrick-guest-linux change::tests::a_program_sets_the_times" says "no such nanosecond"];
 }
