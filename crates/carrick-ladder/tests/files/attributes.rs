@@ -6,8 +6,8 @@ use carrick_files::{
     Limits, ListedEnd, NewAttribute, NewTimes, OwnerBytes, PutIf, Refused, Seen, TreeSize,
     WallTime, Whose,
 };
-use carrick_ladder::one_each::own_errands;
-use carrick_mem::{Bytes, Tally};
+use carrick_ladder::{fake_cpu::Fake, one_each::own_errands};
+use carrick_mem::{Bytes, Tally, TreeRoom};
 use carrick_sync::{At, TreeL, Until};
 use std::ops::ControlFlow;
 
@@ -304,6 +304,68 @@ fn they_count_as_files() {
         cx.removes(&root, Some("other")).expect("it's there");
         cx.settles();
         assert_eq!(cx.size(&root).files, 3, "they go with the file");
+    })
+}
+
+/// What all files in memory may have together is their limit too. If that is full, no new one comes and no value gets longer. What is there can still be
+/// read, gets a shorter value, and goes.
+#[test]
+fn they_take_room_as_pages_do() {
+    in_the_kernel("attributes::they_take_room_as_pages_do", |cx| {
+        const MANY: usize = 60;
+        // Fewer than ten of them have what the last two frames can have left.
+        const FEW: usize = 20;
+        let taken = || TreeRoom::<Fake>::taken_of_all().0;
+        let all = TreeRoom::<Fake>::of_all().0;
+        let root = cx.tree();
+        let (file, large) = (cx.file(&root, "file"), cx.file(&root, "large"));
+        let old: Vec<_> = (0..MANY).map(|n| format!("old {n}")).collect();
+        for name in &old {
+            cx.puts(&file, name.as_bytes(), &[1; 100])
+                .expect("there is room")
+        }
+        cx.settles();
+        cx.fills_all(&large);
+
+        let new = |n| format!("new {n}");
+        let mut more = (0..MANY).map(|n| cx.puts(&file, new(n).as_bytes(), &[1; 1000]));
+        let made = more.by_ref().take_while(Result::is_ok).count();
+        assert!(made < FEW, "there is always room for a new one: {made}");
+        let full = more.next().expect("most of them are left");
+        assert!(matches!(full, Err(ChangeEnd::NoRoom)), "{full:?}");
+        drop(more);
+        let none = cx.gets(&file, new(MANY - 1).as_bytes());
+        assert_eq!(none, None, "a refused one isn't there");
+
+        let mut more = old
+            .iter()
+            .map(|name| cx.puts(&file, name.as_bytes(), &[2; 1000]));
+        let longer = more.by_ref().take_while(Result::is_ok).count();
+        assert!(
+            longer < FEW,
+            "there is always room for a longer value: {longer}"
+        );
+        let full = more.next().expect("most of them are left");
+        assert!(matches!(full, Err(ChangeEnd::NoRoom)), "{full:?}");
+        drop(more);
+        let last = cx.gets(&file, old[MANY - 1].as_bytes());
+        assert_eq!(last, Some(vec![1; 100]), "the old value stays");
+        cx.settles();
+        assert!(taken() <= all, "never more than there is: {}", taken());
+
+        for name in &old {
+            cx.puts(&file, name.as_bytes(), &[3; 99])
+                .expect("a shorter value needs nothing")
+        }
+        for name in &old {
+            cx.takes(&file, name.as_bytes()).expect("it's there")
+        }
+        cx.settles();
+        cx.puts(&file, b"one more", &[1; 1000])
+            .expect("there is room again");
+        drop((file, large, root));
+        cx.settles();
+        assert_eq!(taken(), 0, "the tree has gone")
     })
 }
 
