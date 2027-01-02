@@ -1723,6 +1723,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         Ok(needs)
     }
     /// A name goes. A folder has to be empty.
+    #[inline(never)]
     pub fn remove<H: Level>(
         &self,
         at: &mut At<'_, H>,
