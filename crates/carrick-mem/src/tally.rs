@@ -491,7 +491,7 @@ impl<S: Sys> Drop for Share<S> {
         if wrong!(AShareStaysCounted) {
             return;
         }
-        if self.many != 0 {
+        if self.many != 0 && !wrong!(WhatHasGoneTakesAPlace) {
             self.of.many.sub(self.many as u64, Relaxed);
         }
         if self.parts != Parts(0) && !wrong!(PartsStayCounted) {

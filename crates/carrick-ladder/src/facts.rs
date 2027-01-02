@@ -338,6 +338,13 @@ impl Mounted {
             may_run: false,
         }
     }
+    /// The same without a limit, for a test of ours. No fact has one: Docker is never asked about it.
+    pub(crate) const fn without_a_limit(self) -> Mounted {
+        Mounted {
+            limit: Mib(0),
+            ..self
+        }
+    }
     /// Programs may run from it. Without this none does, as in Docker.
     pub const fn may_run(self) -> Mounted {
         Mounted {

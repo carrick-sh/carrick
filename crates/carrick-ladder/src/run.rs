@@ -375,8 +375,14 @@ pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
 pub fn launch_case(case: &Case) -> LaunchSpec {
     case_with(case, |runs| kept(runs.name, runs.form, || image_for(runs)))
 }
+/// Whether a case's trees have the limits that its facts say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limits {
+    AsInItsFacts,
+    Nowhere,
+}
 /// This case's program, its files and its trees, and other arguments.
-pub fn launch_case_with(case: &Case, args: &[&str]) -> LaunchSpec {
+pub fn launch_case_with(case: &Case, args: &[&str], limits: Limits) -> LaunchSpec {
     let image = kept(case.name, case.form, || image_for(case));
     let started = case.started();
     let args = started
@@ -385,13 +391,12 @@ pub fn launch_case_with(case: &Case, args: &[&str]) -> LaunchSpec {
         .take(1)
         .chain(args.iter().copied());
     let args: Vec<_> = args.map(text).collect();
-    with_output(with_trees(
-        its_mounts(case),
-        Features::default(),
-        image,
-        &args,
-        &[],
-    ))
+    let trees = its_mounts(case).iter().map(|tree| match limits {
+        Limits::AsInItsFacts => *tree,
+        Limits::Nowhere => tree.without_a_limit(),
+    });
+    let trees: Vec<_> = trees.collect();
+    with_output(with_trees(&trees, Features::default(), image, &args, &[]))
 }
 /// The same as [`launch_case`] for whoever runs each case once. Its image goes with its machine: each one is an open file, and a Mac allows 256.
 pub fn launch_case_once(case: &Case) -> LaunchSpec {

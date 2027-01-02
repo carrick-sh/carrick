@@ -590,7 +590,11 @@ impl<N: Called, S: Sys> All<N, S> {
         });
         Gone {
             _room: room,
-            _place: self.places.take(&entry.is.entry),
+            _place: if wrong!(AGoneNameStaysKnown) {
+                None
+            } else {
+                self.places.take(&entry.is.entry)
+            },
             _folder: folder,
             _entry: entry,
         }

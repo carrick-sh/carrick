@@ -556,6 +556,8 @@ carrick_wire::mistakes! {
     ARenameCountsOnlyTheLayersNames => [
         "carrick-files a_folder_over_another::many::a_rename_over_a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it",
         "carrick-files a_folder_over_another::ships::a_rename_over_a_folder_that_only_the_image_fills" says "a folder is replaced with what the image has in it"];
+    /// The tree still knows where a name was after that has gone.
+    AGoneNameStaysKnown => ["carrick-ladder nothing_is_left_after_two_thousand_rounds_with_files" says "what is in use after 1,000 rounds of names"];
     /// The host hears before a file in memory is read, as for a file of an image. All of it is there.
     AFileInMemoryIsWantedSoon => ["carrick-ladder a_file_in_memory_costs_exactly_this" says "WantedSoon: 1 in each round, and not 0"];
 }

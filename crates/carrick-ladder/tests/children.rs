@@ -18,8 +18,8 @@ use carrick_ladder::{
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
     run::{
-        ANSWERS, beside_the_code, launch, launch_case, launch_case_with, launch_timed, status,
-        watched,
+        ANSWERS, Limits, beside_the_code, launch, launch_case, launch_case_with, launch_timed,
+        status, watched,
     },
     times::MEMORY,
     toy::{InUse, WAS_APART},
@@ -1534,17 +1534,24 @@ impl Parent {
             brings,
             ..Case::plain(program)
         };
+        Parent::starts(machine, launch_case(&case))
+    }
+    /// The same for a program that is launched in this way.
+    fn starts(machine: &Machine, launch: LaunchSpec) -> (Parent, String) {
         let launch = LaunchSpec {
             stdout: Stdio::Piped,
             stderr: Stdio::Piped,
-            ..launch_case(&case)
+            ..launch
         };
         let mut running = machine.run(launch).expect("a launch");
         let out = running.take_stdout().expect("a pipe");
         let mut said = String::new();
-        BufReader::new(out)
-            .read_line(&mut said)
-            .expect("it says so");
+        let mut out = BufReader::new(out);
+        out.read_line(&mut said).expect("it says so");
+        // It ends then, and the next line has the reason.
+        if said.starts_with("this program can't go on") {
+            out.read_to_string(&mut said).expect("it says why");
+        }
         // Its output has ended without a word, so it's over, or the whole machine is. Then that has the reason.
         assert!(!said.is_empty(), "it says nothing: {:?}", running.wait());
         let fills = running.take_stderr().expect("a pipe");
@@ -1808,6 +1815,54 @@ mod threads_leave_nothing {
             stop(machine);
         }
     }
+}
+
+/// Files that come and go leave nothing behind: not a frame, and no piece of the heap. A piece is a name, its record, a file, a folder or what the
+/// tree has counted for one. And `statfs` says the same as before, with a limit and without one:
+/// `programs/files_left.rs` looks itself, and says what each kind does.
+///
+/// Each kind runs once before anything is compared. So a program after no round has as much as one after a thousand, and after two thousand. The
+/// kernel is asked while the program lives, and its tree with it: once that has gone, nobody would see what has stayed in there.
+#[test]
+fn nothing_is_left_after_two_thousand_rounds_with_files() {
+    alone(|| {
+        let mut early = SLICES.iter().flat_map(|early| early.run(host()));
+        let case = early.find(|case| case.name == "files_left");
+        let case = case.expect("it runs already");
+        for cpus in [1, 4] {
+            let machine = machine(cpus, 64 << 20);
+            for limits in [Limits::AsInItsFacts, Limits::Nowhere] {
+                for kind in ["names", "nameless", "killed"] {
+                    let had = ["0", "1000", "2000"].map(|rounds| {
+                        let before = in_use(&machine);
+                        let launch = launch_case_with(case, &[kind, rounds], limits);
+                        let (parent, said) = Parent::starts(&machine, launch);
+                        let want = format!("rounds after which the tree says the same: {rounds}\n");
+                        assert_eq!(said, want, "{kind} on {cpus} CPUs, limits: {limits:?}");
+                        let now = in_use(&machine);
+                        parent.ends();
+                        (now, before)
+                    });
+                    eprintln!("{kind} on {cpus} CPUs, limits: {limits:?}: {had:?}");
+                    let [first, .., last] = had.map(|(_, before)| before);
+                    assert_eq!(
+                        first, last,
+                        "two containers have gone, and their files with them: {kind} on {cpus} CPUs"
+                    );
+                    let [none, half, all] = had.map(|(now, _)| now);
+                    assert_eq!(
+                        half, all,
+                        "what is in use after 1,000 rounds of {kind}, and after 2,000, on {cpus} CPUs"
+                    );
+                    assert_eq!(
+                        none, half,
+                        "after none, and after 1,000: {kind} on {cpus} CPUs"
+                    )
+                }
+            }
+            stop(machine);
+        }
+    })
 }
 
 /// A container ends beside another one that goes on, and the kernel has exactly as much in use as before it came.
@@ -2535,7 +2590,9 @@ fn a_file_in_memory_costs_exactly_this() {
         let case = case.expect("it runs already");
         for cpus in [1, 2] {
             for (kind, [calls, copies, frames, faults]) in kinds {
-                let starts = |rounds: u64| launch_case_with(case, &[kind, &rounds.to_string()]);
+                let starts = |rounds: u64| {
+                    launch_case_with(case, &[kind, &rounds.to_string()], Limits::AsInItsFacts)
+                };
                 let rounds =
                     Rounds::started_so(starts, ROUNDS, cpus, &[], |_, counts| counts.clone());
                 let name = format!("{kind} on {cpus} CPUs");

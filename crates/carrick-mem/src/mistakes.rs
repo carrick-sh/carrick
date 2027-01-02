@@ -56,6 +56,8 @@ carrick_wire::mistakes! {
     ALongReadIsDeaf => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "pages read after a kill"];
     /// Somebody reads a file from one end to the other, and no other thread gets the CPU meanwhile.
     ALongReadKeepsItsCpu => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "how often it gives way"];
+    /// A file that has gone still takes a place among those that fit into its tree. What `statfs` says shows it.
+    WhatHasGoneTakesAPlace => ["carrick-ladder nothing_is_left_after_two_thousand_rounds_with_files" says "names on 1 CPUs, limits: AsInItsFacts"];
     /// What a program writes to a file goes to a page of its own first, and from there into the file's.
     AWriteTakesADetour => ["carrick-ladder a_file_in_memory_costs_exactly_this" says "100 rounds of write on 1 CPUs"];
     /// What a program reads from a file goes to a page of its own first, and from there to the program.
