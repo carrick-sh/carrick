@@ -306,6 +306,8 @@ pub struct Keeper<N: Called, B: Below, S: Sys> {
 }
 /// What somebody has who keeps a file.
 pub type Keeps<N, B, S> = Ref<Keeper<N, B, S>>;
+/// What somebody has found, by which entry, and that they keep it.
+pub type Kept<N, B, S> = (EntryNr, Keeps<N, B, S>);
 /// What has a name now, and whether it was there before.
 pub type MadeHere<N, B, S> = (Was, EntryNr, Keeps<N, B, S>);
 /// The names of one layer. Each keeper keeps them.
@@ -1036,7 +1038,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         folder: FileNr,
         name: N::Asked<'_>,
         below: Option<Found>,
-    ) -> Result<Option<(EntryNr, Keeps<N, B, S>)>, FileEnd> {
+    ) -> Result<Option<Kept<N, B, S>>, FileEnd> {
         let keeper = Self::keeper(this, at, Some(folder))?;
         // What isn't used goes back after the hold.
         let mut room = Some(Vacant::new(at)?);
@@ -1062,7 +1064,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         at: &mut At<'_, H>,
         (folder, name, below): (FileNr, N::Asked<'_>, Option<Found>),
         (keeper, mut room): KeepsIn<N, B, S>,
-    ) -> Result<Option<(EntryNr, Keeps<N, B, S>)>, FileEnd> {
+    ) -> Result<Option<Kept<N, B, S>>, FileEnd> {
         let here = (self.all).with(at, |all, _| all.found(folder, name, below))?;
         let Some(here) = here else {
             return Ok(None);
