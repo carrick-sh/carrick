@@ -806,11 +806,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let mut owner = new.owner;
             let will_be = SeenNew {
                 file: file.id(self.id),
-                entry: if wrong!(ALookHearsTheEntryBefore) {
-                    EntryNr(all.next_entry.0.wrapping_sub(1))
-                } else {
-                    all.next_entry
-                },
+                entry: all.will_be(),
                 owner: &mut owner,
             };
             self.shows(all, at, its, Err(will_be), whose, look)?;
@@ -1480,6 +1476,13 @@ impl<N: Called, S: Sys> Ends<S> for Names<N, S> {
     }
 }
 impl<N: Called, S: Sys> All<N, S> {
+    /// The number of the next name.
+    fn will_be(&self) -> EntryNr {
+        if wrong!(ALookHearsTheEntryBefore) {
+            return EntryNr(self.next_entry.0.wrapping_sub(1));
+        }
+        self.next_entry
+    }
     /// Something new. Its memory is there, and the name is free. `stamp` is for its folder.
     fn adds(
         &mut self,
