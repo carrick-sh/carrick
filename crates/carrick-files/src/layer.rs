@@ -21,7 +21,7 @@ use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
     Array, Bytes, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, SizeL, Top, Until};
+use carrick_sync::{At, Current, Drain, MayAllocate, PositionL, StreamL, Top, Until};
 use carrick_wire::must;
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
 
@@ -727,7 +727,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
     /// Nothing is in a new file yet.
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,

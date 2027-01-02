@@ -1,0 +1,36 @@
+{
+  "program": "tcp_to_many",
+  "arch": "aarch64",
+  "program_sha256": "3f6802e95c63444472f6b43048ca9878fa492926131592ca867813d1db3aff46",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 170,
+  "stdout_sha256": "fd0a64d607b81a62dcab85ca8b0f2a182e0347479344c7a93b4d6d8515012eae",
+  "stdout": "to a group, 224.0.0.1:\n  bind 0\n  its name is that address 1\n  listen 0\n  poll 0\nto everybody, 255.255.255.255:\n  bind 0\n  its name is that address 1\n  listen 0\n  poll 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1d62b4ad8b9273a362074ebd2f562827d465ef7dd29c0683d3747b2082c5e067",
+    "noticed": [
+      57,
+      64,
+      73,
+      122,
+      123,
+      168,
+      198,
+      200,
+      201,
+      204
+    ],
+    "unnoticed": []
+  }
+}

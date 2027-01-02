@@ -1,0 +1,42 @@
+{
+  "program": "tcp_messages",
+  "arch": "x86_64",
+  "program_sha256": "71ef96b33aef045ddd55f2dd10b116ebd5235e778ca63e69593cb22d464b1f53",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3275,
+  "stdout_sha256": "f76cbaa40d5469250be72da148549e0a059271a9b83d06dacb3aa1be912b7f21",
+  "stdout": "which mistake comes first:\n  no descriptor \n    shutdown -9\n    send -9\n    recv -9\n  no socket \n    shutdown -88\n    send -88\n    recv -88\nshutdown, by its number:\n  0\n    a new one -107\n    a client 0\n  1\n    a new one -107\n    a client 0\n  2\n    a new one -107\n    a client 0\n  3\n    a new one -22\n    a client -22\n  -1\n    a new one -22\n    a client -22\n  4294967296\n    a new one -107\n    a client 0\nsend and recv with one flag, 5 bytes each:\n  flag 2\n    send 5\n    recv 5\n    and what is left 5\n  flag 4\n    send 5\n    recv 5\n    and what is left -11\n  flag 8\n    send 5\n    recv 5\n    and what is left -11\n  flag 16\n    send 5\n    recv 5\n    and what is left -11\n  flag 32\n    send 5\n    recv 5\n    and what is left -11\n  flag 64\n    send 5\n    recv 5\n    and what is left -11\n  flag 128\n    send 5\n    recv 5\n    and what is left -11\n  flag 256\n    send 5\n    recv 5\n    and what is left -11\n  flag 512\n    send 5\n    recv 5\n    and what is left -11\n  flag 1024\n    send 5\n    recv 5\n    and what is left -11\n  flag 2048\n    send 5\n    recv 5\n    and what is left -11\n  flag 4096\n    send 5\n    recv 5\n    and what is left -11\n  flag 8192\n    send 5\n    recv -11\n    and what is left 5\n  flag 16384\n    send 5\n    recv 5\n    and what is left -11\n  flag 65536\n    send 5\n    recv 5\n    and what is left -11\n  flag 131072\n    send 5\n    recv 5\n    and what is left -11\n  flag 262144\n    send 5\n    recv 5\n    and what is left -11\n  flag 524288\n    send 5\n    recv 5\n    and what is left -11\n  flag 1048576\n    send 5\n    recv 5\n    and what is left -11\n  flag 2097152\n    send 5\n    recv 5\n    and what is left -11\n  flag 4194304\n    send 5\n    recv 5\n    and what is left -11\n  flag 8388608\n    send 5\n    recv 5\n    and what is left -11\n  flag 16777216\n    send 5\n    recv 5\n    and what is left -11\n  flag 33554432\n    send 5\n    recv 5\n    and what is left -11\n  flag 134217728\n    send 5\n    recv 5\n    and what is left -11\n  flag 268435456\n    send 5\n    recv 5\n    and what is left -11\n  flag 1073741824\n    send 5\n    recv 5\n    and what is left -11\n  flag 2147483648\n    send 5\n    recv 5\n    and what is left -11\nsend and recv where nobody is at the other end:\n  send -32\n  send, from nowhere -32\n  recv -107\n  recv, to nowhere -107\n  read 0\n  send -32\n  send, from nowhere -32\n  recv -107\n  recv, to nowhere -107\n  read -107\n  a listener: send -32\n  a listener: recv -107\nsend to an address, and recv with a place for one:\n  the right one 1\n  from nowhere -14\n  a length of -1 -22\n  a length of 0 1\n  before a connect -32\n  recv gets some 1\n    the length is 0\n    bytes that came 0\n  nowhere for the length -14\n    and then 4\nSO_ERROR, by the length that it's given:\n  0\n    it says 0\n    the length is 0\n    bytes that came 0\n  1\n    it says 0\n    the length is 1\n    bytes that came 1\n  3\n    it says 0\n    the length is 3\n    bytes that came 3\n  4\n    it says 0\n    the length is 4\n    bytes that came 4\n  5\n    it says 0\n    the length is 4\n    bytes that came 4\n  8\n    it says 0\n    the length is 4\n    bytes that came 4\n  2147483647\n    it says 0\n    the length is 4\n    bytes that came 4\n  2147483648\n    it says -22\n    the length is 2147483648\n    bytes that came 0\n  4294967295\n    it says -22\n    the length is 4294967295\n    bytes that came 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "fdcaa7b82317eadbfecffadaf7706c917c52efc67a83d45e38a7fdae3a10f94d",
+    "noticed": [
+      0,
+      1,
+      3,
+      16,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      55,
+      271,
+      288,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -30,12 +30,9 @@ if [ "${CARRICK_REPORT_TIME-}" != 0 ] && { [ -n "${CARRICK_REPORT_TIME-}" ] || [
         ;;
     esac
 fi
+exact=
 case " $* " in
-*" --exact "*) ;;
-*)
-    if [ -n "$report_time" ]; then exec env RUSTC_BOOTSTRAP=libtest "$@"; fi
-    exec "$@"
-    ;;
+*" --exact "*) exact=yes ;;
 esac
 
 # Whether cargo was asked for this test program and no other. With several, each of them gets all names, and has only its own.
@@ -99,6 +96,13 @@ is_the_only_one() {
     [ "$packages" -eq 0 ] && [ "$have" -eq 1 ]
 }
 
+alone=
+if is_the_only_one; then alone=yes; fi
+if [ -z "$exact" ] && [ -z "$alone" ]; then
+    if [ -n "$report_time" ]; then exec env RUSTC_BOOTSTRAP=libtest "$@"; fi
+    exec "$@"
+fi
+
 if [ -n "$report_time" ]; then
     RUSTC_BOOTSTRAP=libtest "$@"
 else
@@ -111,7 +115,7 @@ case " $* " in
 *) ignored=$("$1" --list --ignored --format terse) || exit ;;
 esac
 all=
-if is_the_only_one; then all=$("$1" --list --format terse) || exit; fi
+if [ -n "$alone" ]; then all=$("$1" --list --format terse) || exit; fi
 program=$1
 shift
 before=
@@ -126,11 +130,16 @@ for word in "$@"; do
     case $word in
     -*) ;;
     *)
-        if printf '%s\n' "$ignored" | grep -qxF -e "$word: test"; then
-            echo "error: $word didn't run, because this build ignores it. The line above says why" >&2
-            end=1
-        elif [ -n "$all" ] && ! printf '%s\n' "$all" | grep -qxF -e "$word: test"; then
-            echo "error: $(basename "$program") has no test with the whole name $word, so that didn't run" >&2
+        if [ -n "$exact" ]; then
+            if printf '%s\n' "$ignored" | grep -qxF -e "$word: test"; then
+                echo "error: $word didn't run, because this build ignores it. The line above says why" >&2
+                end=1
+            elif [ -n "$all" ] && ! printf '%s\n' "$all" | grep -qxF -e "$word: test"; then
+                echo "error: $(basename "$program") has no test with the whole name $word, so that didn't run" >&2
+                end=1
+            fi
+        elif [ -n "$all" ] && ! printf '%s\n' "$all" | grep -qF -e "$word"; then
+            echo "error: $(basename "$program") has no test matching $word, so nothing ran" >&2
             end=1
         fi
         ;;

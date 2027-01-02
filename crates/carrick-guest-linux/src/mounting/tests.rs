@@ -363,6 +363,17 @@ fn a_mount_says_whether_programs_run() {
                 ("open to read", call(SYS_OPEN, [*file, 0]), FILE.into()),
                 ("execve", call(SYS_EXECVE, [*file, 0, 0]), no(*runs)),
                 (
+                    "open to write",
+                    call(SYS_OPEN, [*file, 2]),
+                    i64::from(FILE) + 1,
+                ),
+                (
+                    "execve of a file that is open to write",
+                    call(SYS_EXECVE, [*file, 0, 0]),
+                    no(if may { Errno::ETXTBSY } else { Errno::EACCES }),
+                ),
+                ("nobody writes", call(SYS_CLOSE, [FILE + 1]), 0),
+                (
                     "access to a file",
                     call(SYS_ACCESS, [*file, TO_RUN]),
                     or(0, &Errno::EACCES),
