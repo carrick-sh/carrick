@@ -1,10 +1,10 @@
 //! Who lets go of a space (#6087). These scenarios come before the code: they say whether its plan can stand.
 //!
-//! The space, its tables and what a CPU remembers are sketches with only what these scenarios need. The locks are the kernel's own. These
+//! The space, its tables, a file and what a CPU remembers are sketches with only what these scenarios need. The locks are the kernel's own. These
 //! are the plan's rules:
 //!
 //! 1. A space has contents, which are its mappings and its lists of pages, and it has tables. **The contents belong to the programs that have the
-//!    space, and the tables to whoever has a count on it.** A CPU has such a count until it goes to another space.
+//!    space, and the tables to whoever has a count on it.** A CPU has such a count until it goes to another space, long after its thread has left.
 //! 2. Programs are counted under one lock, and only one of them ever hears that nobody has the space any more. That one takes the contents out, in one
 //!    hold of the layout. From then on they're its own.
 //! 3. It ends them before it tells anybody that it has ended, or become another program: neither its parent, nor a maker who waits for it, nor whoever
@@ -15,13 +15,16 @@
 //! 5. So a CPU forgets all that it remembers of a space before a program runs on it in another one.
 //! 6. Others may have a count and come to the layout: a cut of a file, and a look for unused pages. Both look again in each hold, and in an emptied space
 //!    they find nothing.
+//! 7. Whoever stands in line for memory waits until the tables are back too, and that's when a space closes. Otherwise he'd hear that nothing
+//!    comes any more, and somebody else would end for it. It's soon. A CPU leaves the space the next time that it looks for a thread.
+//!    A cut, a look and a walk go on to the end of what they do there, and wait for nobody who wants memory.
 //!
-//! **What must never happen:** somebody has heard of an end, and a page of it still counts. A CPU walks a table that has gone. A program
+//! **What must never happen:** somebody has heard of an end, and a page or an open file of it is still there. A CPU walks a table that has gone. A program
 //! finds a page that isn't its own.
 //!
-//! A page that a look for unused ones has taken just before is on that CPU's way back. Whoever stands in line for memory counts on it already.
+//! A page that a cut or a look for unused ones has taken just before is on that CPU's way back. Whoever stands in line for memory counts on it already.
 //!
-//! **What this leaves out.** A space has one place, with a mapping and one page. What ends in parts here ends at once. Memory never runs out, and nobody
+//! **What this leaves out.** A space has one place, with one page or one file there. What ends in parts here ends at once. Memory never runs out, and nobody
 //! is killed while he waits. Loom tries every order, and in the last two scenarios those with five forced switches at most.
 use super::platform::{Loom, Seat, World, cpu, go, join, top, whole};
 use carrick_sync::{
@@ -48,11 +51,13 @@ type FrameNr = usize;
 #[derive(Default)]
 struct Truth {
     pages: Vec<Stands>,
+    /// For each open file, whether it's closed.
+    files: Vec<bool>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stands {
     IsThere,
-    /// A look for unused pages has it. Whoever stands in line for memory knows of it and waits.
+    /// A cut or a look for unused pages has it. Whoever stands in line for memory knows of it and waits, and no file's count has it.
     OnItsWay,
     HasGone,
 }
@@ -68,6 +73,13 @@ impl Ram {
         let nr = truth.pages.len() - 1;
         let ram = self.clone();
         Page { nr, ram }
+    }
+    fn file(&self) -> Open {
+        let mut truth = self.truth();
+        truth.files.push(false);
+        let nr = truth.files.len() - 1;
+        let ram = self.clone();
+        Open { nr, ram }
     }
     fn has_gone(&self, nr: FrameNr) -> bool {
         self.truth().pages[nr] == Stands::HasGone
@@ -86,13 +98,23 @@ impl Drop for Page {
         }
     }
 }
+/// What a program has opened and mapped, and closed.
+struct Open {
+    nr: usize,
+    ram: Ram,
+}
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.ram.truth().files[self.nr] = true
+    }
+}
+
 // ---- spaces -------------------------------------------------------------------------------------
 
-/// A file is mapped at the one place.
-struct Mapping;
 /// Goes with the program.
 struct Contents {
-    mapping: Option<Mapping>,
+    /// The mapping keeps it.
+    file: Option<Open>,
     /// Nobody else has it.
     page: Option<Page>,
 }
@@ -106,7 +128,7 @@ struct Tables {
 struct Owners {
     /// Bare: so many programs.
     have_it: u32,
-    /// Whoever stands in line for memory still waits for this one.
+    /// The space hasn't closed, and whoever stands in line for memory still waits for something of it.
     is_awaited: bool,
 }
 impl Law for Owners {
@@ -139,6 +161,13 @@ enum Goes {
     /// Whoever made it and waits for it goes on.
     BecomesAnother,
 }
+/// What a space has had, for whoever hears of its end.
+#[derive(Clone, Copy)]
+struct Had {
+    page: FrameNr,
+    /// Bare: as [`Open::nr`].
+    file: usize,
+}
 struct Machine<const SHIPS: bool> {
     ram: Ram,
     /// What each CPU remembers of an entry.
@@ -160,9 +189,12 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         unsafe { Current::new(&self.words[cpu as usize]) }
     }
     /// So many programs have it. They have touched its page.
-    fn space(&self, have_it: u32) -> (Arc<Space<SHIPS>>, FrameNr) {
-        let page = self.ram.page();
-        let had = page.nr;
+    fn space(&self, have_it: u32) -> (Arc<Space<SHIPS>>, Had) {
+        let (page, file) = (self.ram.page(), self.ram.file());
+        let had = Had {
+            page: page.nr,
+            file: file.nr,
+        };
         let space = Space {
             owners: Locked::new(Owners {
                 have_it,
@@ -174,7 +206,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
                 have_gone: ByStep::new(false),
             },
             layout: RwMutex::new(Contents {
-                mapping: Some(Mapping),
+                file: Some(file),
                 page: Some(page),
             }),
         };
@@ -203,7 +235,20 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     fn drops(&self, space: Arc<Space<SHIPS>>) {
         // So loom sees that it counts who is last.
         drop(self.ram.truth());
-        drop(space)
+        let Some(space) = Arc::into_inner(space) else {
+            return;
+        };
+        let was_awaited = (space.owners).with(&mut top(), |owners, _| {
+            replace(&mut owners.is_awaited, false)
+        });
+        assert!(
+            was_awaited,
+            "nobody waits any more, and page tables are still to come"
+        )
+    }
+    /// A cut or a look has taken this page out, and will give it back.
+    fn is_on_its_way(&self, page: &Page) {
+        self.ram.truth().pages[page.nr] = Stands::OnItsWay
     }
     /// A program uses the page that it has at the one place. It runs in the space, and has the page.
     fn uses(&self, cpu: Cpu, space: &Space<SHIPS>, its: FrameNr) {
@@ -239,7 +284,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         (space.owners).with(&mut top(), |owners, _| goes(owners))
     }
     /// A program that ran on this CPU doesn't need its space any more. The CPU has left it already.
-    fn goes(&self, cpu: Cpu, space: Arc<Space<SHIPS>>, had: FrameNr, goes: Goes) {
+    fn goes(&self, cpu: Cpu, space: Arc<Space<SHIPS>>, had: Had, goes: Goes) {
         *self.know[cpu as usize].lock().unwrap() = None;
         let still = self.lets_go(&space);
         let is_mine = still == Still::Nobody || wrong!(TheFirstWhoGoesTakesAll);
@@ -253,15 +298,8 @@ impl<const SHIPS: bool> Machine<SHIPS> {
             self.hears(goes, still, had)
         }
         drop(contents);
-        if still == Still::Nobody && !wrong!(ItCountsUntilItsTablesGo) {
+        if still == Still::Nobody && wrong!(ASpaceClosesBeforeItsTables) {
             (space.owners).with(&mut top(), |owners, _| owners.is_awaited = false)
-        }
-        if still == Still::Nobody {
-            let is_awaited = (space.owners).with(&mut top(), |owners, _| owners.is_awaited);
-            assert!(
-                !is_awaited,
-                "somebody waits for a memory that has nothing any more"
-            )
         }
         self.hears(goes, still, had);
         self.drops(space)
@@ -269,7 +307,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     fn takes_out(&self, cpu: Cpu, space: &Space<SHIPS>) -> Contents {
         let me = self.me(cpu);
         let its = (space.layout).write(&mut top(), &me, |its, _| Contents {
-            mapping: its.mapping.take(),
+            file: its.file.take(),
             page: its.page.take(),
         });
         if wrong!(TheTablesGoWithTheContents) {
@@ -278,21 +316,21 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         its
     }
     /// From here on somebody else may look, on any CPU. So what they'd find is asked for right here.
-    fn hears(&self, goes: Goes, still: Still, had: FrameNr) {
+    fn hears(&self, goes: Goes, still: Still, had: Had) {
         if still == Still::AProgram {
             return;
         }
         let truth = self.ram.truth();
-        let it_has_gone = truth.pages[had] != Stands::IsThere;
+        let all_has_gone = truth.pages[had.page] != Stands::IsThere && truth.files[had.file];
         drop(truth);
         match goes {
             Goes::Ends => assert!(
-                it_has_gone,
-                "its parent has heard of the end, and a page of it still counts"
+                all_has_gone,
+                "its parent has heard of the end, and something of it is still there"
             ),
             Goes::BecomesAnother => assert!(
-                it_has_gone,
-                "its maker goes on, and a page of the old memory still counts"
+                all_has_gone,
+                "its maker goes on, and something of the old memory is still there"
             ),
         }
     }
@@ -310,7 +348,7 @@ fn a_cpu_still_has_it<const SHIPS: bool>(goes: Goes) {
         go!([] {
             it.walks(Cpu::B, &space);
             it.leaves(Cpu::B, space);
-            it.uses(Cpu::B, &another, its)
+            it.uses(Cpu::B, &another, its.page)
         })
     };
     it.goes(Cpu::A, space, had, goes);
@@ -328,10 +366,10 @@ fn two_go<const SHIPS: bool>() {
     join(b);
     // The space is still there.
     assert!(
-        it.ram.has_gone(had),
+        it.ram.has_gone(had.page),
         "both have gone, and nobody took what they had"
     );
-    drop(space)
+    it.drops(space)
 }
 /// The other one runs on, and uses what both had.
 fn another_one_stays<const SHIPS: bool>() {
@@ -341,15 +379,15 @@ fn another_one_stays<const SHIPS: bool>() {
         let (it, space) = (it.clone(), space.clone());
         go!([] {
             for _ in 0..2 {
-                it.uses(Cpu::B, &space, had)
+                it.uses(Cpu::B, &space, had.page)
             }
         })
     };
     it.goes(Cpu::A, space.clone(), had, Goes::Ends);
     join(b);
-    it.uses(Cpu::B, &space, had)
+    it.uses(Cpu::B, &space, had.page)
 }
-/// The file gets shorter as the last program that maps it ends. The cut has a count on the space, and holds its file's turn all the while. The parent needn't
+/// The file gets shorter as the last program that maps it ends, and the program has a copy of the page. The cut has a count on the space, and holds its file's turn all the while. The parent needn't
 /// wait for it.
 fn a_cut<const SHIPS: bool>() {
     let it = Machine::<SHIPS>::new();
@@ -361,18 +399,21 @@ fn a_cut<const SHIPS: bool>() {
             let me = it.me(Cpu::B);
             let done = turn.with(&mut top(), &me, Until::default(), |(), at| {
                 space.change.with_prompt(at, &me, |(), at| {
-                    let before = (space.layout).write(at, &me, |its, _| its.mapping.is_some());
-                    (space.layout).write(at, &me, |its, _| {
+                    let before = (space.layout).write(at, &me, |its, _| its.file.is_some());
+                    let copy = (space.layout).write(at, &me, |its, _| {
                         let is_there = if wrong!(ACutLooksOnlyOnce) {
                             before
                         } else {
-                            its.mapping.is_some()
+                            its.file.is_some()
                         };
                         if is_there {
-                            let _its = (its.mapping.as_ref()).expect("a cut finds no mapping");
-                            *space.tables.entry.lock().unwrap() = None
+                            let _its = (its.file.as_ref()).expect("a cut finds no mapping");
+                            *space.tables.entry.lock().unwrap() = None;
+                            return its.page.take().inspect(|page| it.is_on_its_way(page));
                         }
-                    })
+                        None
+                    });
+                    drop(copy)
                 });
                 // It may be the last who has the space, and ends the tables alone.
                 it.drops(space)
@@ -397,7 +438,7 @@ fn a_look<const SHIPS: bool>() {
         let page = (seen.layout).write(&mut top(), &me, |it, _| {
             let page = it.page.take();
             if let Some(page) = &page {
-                its.ram.truth().pages[page.nr] = Stands::OnItsWay
+                its.is_on_its_way(page)
             }
             if wrong!(ALookTrustsWhatItSaw) {
                 return Some(page.expect("a look finds no page"));

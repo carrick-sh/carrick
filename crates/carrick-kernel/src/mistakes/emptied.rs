@@ -2,10 +2,10 @@
 carrick_wire::mistakes! {
     /// The contents go with the last count on the space, as the tables do.
     TheContentsStayWithTheSpace => [
-        "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and a page of it still counts",
-        "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and a page of it still counts",
-        "carrick-kernel model::emptied::many::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and a page of the old memory still counts",
-        "carrick-kernel model::emptied::ships::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and a page of the old memory still counts"];
+        "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and something of it is still there",
+        "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and something of it is still there",
+        "carrick-kernel model::emptied::many::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and something of the old memory is still there",
+        "carrick-kernel model::emptied::ships::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and something of the old memory is still there"];
     /// Whoever takes the contents gives the tables back with them.
     TheTablesGoWithTheContents => [
         "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "a CPU walks a table that has gone",
@@ -16,12 +16,12 @@ carrick_wire::mistakes! {
         "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "a program finds a page that isn't its own"];
     /// An end is told, and then the contents go.
     AParentHearsBeforeTheContentsGo => [
-        "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and a page of it still counts",
-        "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and a page of it still counts"];
+        "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and something of it is still there",
+        "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "its parent has heard of the end, and something of it is still there"];
     /// An `execve` lets its maker go on, and then the old contents go.
     AMakerGoesOnBeforeTheContentsGo => [
-        "carrick-kernel model::emptied::many::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and a page of the old memory still counts",
-        "carrick-kernel model::emptied::ships::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and a page of the old memory still counts"];
+        "carrick-kernel model::emptied::many::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and something of the old memory is still there",
+        "carrick-kernel model::emptied::ships::an_execve_and_a_cpu_still_has_the_old_space" says "its maker goes on, and something of the old memory is still there"];
     /// A program looks whether it's the last one, and then it lets go. Two that do it together both find the other one.
     ItLooksAndThenLetsGo => [
         "carrick-kernel model::emptied::many::the_last_two_programs_go_at_once" says "both have gone, and nobody took what they had",
@@ -30,10 +30,10 @@ carrick_wire::mistakes! {
     TheFirstWhoGoesTakesAll => [
         "carrick-kernel model::emptied::many::one_of_two_programs_goes" says "a program's page has gone",
         "carrick-kernel model::emptied::ships::one_of_two_programs_goes" says "a program's page has gone"];
-    /// Whoever stands in line for memory waits until the tables have gone too.
-    ItCountsUntilItsTablesGo => [
-        "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "somebody waits for a memory that has nothing any more",
-        "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "somebody waits for a memory that has nothing any more"];
+    /// A space closes as its contents go, and a CPU still has its tables. Whoever stands in line for memory would hear that nothing comes any more.
+    ASpaceClosesBeforeItsTables => [
+        "carrick-kernel model::emptied::many::a_program_ends_and_a_cpu_still_has_its_space" says "nobody waits any more, and page tables are still to come",
+        "carrick-kernel model::emptied::ships::a_program_ends_and_a_cpu_still_has_its_space" says "nobody waits any more, and page tables are still to come"];
     /// A cut relies on a mapping that it has found in an earlier hold.
     ACutLooksOnlyOnce => [
         "carrick-kernel model::emptied::many::a_cut_beside_an_end" says "a cut finds no mapping",
