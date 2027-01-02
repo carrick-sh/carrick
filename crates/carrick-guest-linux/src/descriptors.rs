@@ -896,12 +896,13 @@ impl<S: Sys> Files<S> {
     }
 
     /// For close_range(2). Each descriptor is a hold of its own, as on Linux, so what another thread opens meanwhile may
-    /// stay. Only marks them for `execve` if `only_on_exec`. What is left of the range is for the next stretch.
+    /// stay. Only marks them for `execve` if `only_on_exec`. What is left of the range is for the next stretch. If it's to be closed only for the caller, that one
+    /// has a table of its own by now.
     pub(crate) fn close_range<H: Level>(
         &self,
         at: &mut At<'_, H>,
         FdRange { first, last }: FdRange,
-        CloseRangeFlags { only_on_exec }: CloseRangeFlags,
+        CloseRangeFlags { only_on_exec, .. }: CloseRangeFlags,
     ) -> Option<FdRange> {
         let first = self.walk(at, first, |table, fd| {
             if fd > last && !wrong!(RangeHasNoEnd) {

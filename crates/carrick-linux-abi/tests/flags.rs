@@ -331,20 +331,22 @@ fn a_range_of_descriptors() {
         assert_eq!(got, want, "{first} to {last}");
     }
 }
-const CLOSE_RANGE: [(u64, Option<bool>); 8] = [
-    (0, Some(false)),
+/// What it takes: whether that is only for the thread itself, and only once it runs another program.
+const CLOSE_RANGE: [(u64, Option<(bool, bool)>); 8] = [
+    (0, Some((false, false))),
     (1, None),
-    (2, Some(false)),
-    (4, Some(true)),
-    (6, Some(true)),
+    (2, Some((true, false))),
+    (4, Some((false, true))),
+    (6, Some((true, true))),
     (8, None),
-    (HIGH, Some(false)),
+    (HIGH, Some((false, false))),
     (1 << 31, None),
 ];
 #[test]
 fn how_a_range_is_closed() {
     for (raw, want) in CLOSE_RANGE {
-        let got = CloseRangeFlags::from_arg(raw).map(|flags| flags.only_on_exec);
+        let got = CloseRangeFlags::from_arg(raw);
+        let got = got.map(|flags| (flags.only_for_itself, flags.only_on_exec));
         assert_eq!(got, want, "flags {raw:#x}");
     }
 }

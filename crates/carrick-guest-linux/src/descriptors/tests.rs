@@ -771,6 +771,7 @@ fn two_copies_beside_any_change() {
                     12 => {
                         let (range, marks) = (FdRange { first: n, last: n }, true);
                         let marks = CloseRangeFlags {
+                            only_for_itself: false,
                             only_on_exec: marks,
                         };
                         close_range(at, &files, range, marks)
@@ -1030,7 +1031,7 @@ fn a_range_is_closed_or_marked() {
                 let (first, last) = (fd(first), fd(last));
                 FdRange { first, last }
             };
-            let marks = |only_on_exec| CloseRangeFlags { only_on_exec };
+            let marks = |only_on_exec| CloseRangeFlags { only_for_itself: false, only_on_exec };
             close_range(at, &files, range(1, 2), marks(true));
             let marked = (0..6).map(|n| files.closes_on_exec(at, fd(n)));
             let marked: Vec<_> = marked.collect();
@@ -1084,7 +1085,7 @@ fn a_reserved_number_is_nobodys() {
                     at,
                     &files,
                     FdRange { first, last },
-                    CloseRangeFlags { only_on_exec },
+                    CloseRangeFlags { only_for_itself: false, only_on_exec },
                 );
                 let next = files.closes_on_exec(at, fd(3)).ok();
                 let want = only_on_exec.then_some(CLOSES);
@@ -1391,7 +1392,7 @@ fn no_hold_is_long() {
                     at,
                     &files,
                     FdRange { first, last },
-                    CloseRangeFlags { only_on_exec },
+                    CloseRangeFlags { only_for_itself: false, only_on_exec },
                 )
             });
             // All of the range is closed, and nothing else, however many stretches it took.

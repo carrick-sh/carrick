@@ -1,5 +1,7 @@
 //! What can go wrong in `files.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// `close_range` takes `CLOSE_RANGE_UNSHARE` and does nothing for it. So the other threads lose their files too.
+    ACloseRangeNeverUnshares => ["carrick-ladder cases_that_run_already_n_r" says "one_table-unshared: not as on Linux"];
     /// `readv` without any bytes looks at what it would read from.
     NoBytesOfAFolder => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes" says "no pieces of a folder"];
     /// `readv` stops once it has read a page.

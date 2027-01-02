@@ -13,6 +13,15 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("one_table"))
         },
         Facts {
+            due: Due::AlreadyIn(Slice(6)),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "one_table-unshared",
+                args: &["unshared"],
+                ..Case::plain("one_table")
+            })
+        },
+        Facts {
             due: Due::Later {
                 slice: Slice(6),
                 until: Until::AProgramNeedsIt,

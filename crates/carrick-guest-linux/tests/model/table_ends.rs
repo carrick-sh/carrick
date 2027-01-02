@@ -30,6 +30,7 @@ carrick_kernel::scenarios! {
     the_last_two_go_beside_another_process = the_last_two_go::<true, SHIPS>, Some(3);
     the_last_two_have_children = the_last_two_have_children::<SHIPS>, Some(3);
     an_execve_beside_the_other_ones_end = an_execve_beside_an_end::<SHIPS>, None;
+    a_close_range_beside_the_other_ones_end = a_close_range_beside_an_end::<SHIPS>, Some(3);
     a_new_one_goes_at_once = a_new_one_goes_at_once::<SHIPS>, Some(2);
     a_new_one_beside_a_kill = a_new_one_beside_a_kill::<SHIPS>, Some(4);
 }
@@ -269,6 +270,37 @@ fn an_execve_beside_an_end<const SHIPS: bool>() {
         have_been_closed();
         drop((looks, uses));
         drain();
+        leaves(cx, its)
+    })
+}
+/// Of two threads that have one table, one wants its own (`CLOSE_RANGE_UNSHARE`), and the other one goes. Whoever is the last at the old one closes that: the first
+/// one as it goes over, or the other one, whose process still goes on. The first one then goes with the table that it has by then.
+fn a_close_range_beside_an_end<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        let (pool, files) = (tables(), with_two_files(&mut cx.at));
+        let table = a_table_with(cx, pool, files);
+        let other = has_another(cx, its, &table).expect("nobody ends it");
+        let us = Process::of(2);
+        let (member, process, its_table) = (its.member().clone(), us.clone(), table.clone());
+        beside::<SHIPS>(move || process.thread_goes(&member, &other, its_table));
+        let uses = Uses::new(table);
+        let now = uses.now(&mut cx.at);
+        if !now.is_only_mine(&mut cx.at) {
+            let own = copy_of(&mut cx.at, &now.open);
+            let own = a_table_with(cx, pool, own);
+            closes(uses.goes_over_to(&mut cx.at, own))
+        }
+        drop(now);
+        let now = uses.now(&mut cx.at);
+        both_are_open(&now);
+        drop(uses);
+        us.thread_goes(its.member(), &Called::as_the_first(Pid::FIRST), now);
+        join_all::<SHIPS>();
+        have_been_closed();
+        drain();
+        assert_eq!(pool.live(), 0, "a process that has ended keeps its table");
+        drop(us);
+        run_the_last::<SHIPS>();
         leaves(cx, its)
     })
 }

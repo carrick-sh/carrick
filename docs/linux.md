@@ -193,7 +193,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`close`:** All of it.
 
-- **`close_range`:** All of it.
+- **`close_range`:** All of it. With `CLOSE_RANGE_UNSHARE` the calling thread has a table of its own from then on, and whoever else has used the same one keeps all, also the other threads of its process. ENOMEM if there is no memory for that, and then nothing is closed *(record: `one_table-unshared`)*.
 
 - **`dup`:** All of it.
 

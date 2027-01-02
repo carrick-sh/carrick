@@ -14,7 +14,8 @@
 //! children over (`Member::thread_goes_with`). The table goes to its place in that same hold.
 //!
 //! **Two processes may have the same table** (`CLONE_FILES`). A new program never shares one: after its `execve` a thread goes over to a copy, unless it was the
-//! only user. Nobody can become one in between, because only who uses a table lets somebody else use it.
+//! only user. `close_range` with `CLOSE_RANGE_UNSHARE` does the same for one thread, and the others of its process keep the old table. Nobody can become a user in
+//! between, because only who uses a table lets somebody else use it.
 //!
 //! A loom model compiles this file too, by its path (`tests/model/table_ends.rs`).
 use super::{
@@ -75,7 +76,7 @@ impl<S: Sys> Table<S> {
             users.0 = must(users.0.checked_add(1), "so many threads use one table")
         })
     }
-    /// Nobody uses it but the caller, whose process has no other thread. That stays so until the caller lets somebody else use it.
+    /// Nobody uses it but the calling thread. That stays so until the caller lets somebody else use it.
     pub(crate) fn is_only_mine(&self, at: &mut At<'_, Top>) -> bool {
         if wrong!(AnExecveCopiesForNobody) {
             return false;
@@ -191,6 +192,10 @@ impl<'a, S: Sys> Going<'a, S> {
         if self.has_left_it && !wrong!(ALastThreadClosesItself) {
             return None;
         }
-        self.table.one_less(at)
+        let closing = self.table.one_less(at);
+        if wrong!(OnlyAProcessCloses) {
+            return None;
+        }
+        closing
     }
 }

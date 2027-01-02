@@ -272,11 +272,10 @@ impl FromArg for Dup3Flags {
     }
 }
 /// What close_range(2) takes. Any other flag is EINVAL.
-///
-/// `CLOSE_RANGE_UNSHARE` isn't in here, because it changes nothing: no thread shares its table with another process yet.
-/// Whoever brings `CLONE_FILES` has to ask for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CloseRangeFlags {
+    /// `CLOSE_RANGE_UNSHARE`: the thread has a table of its own first, so whoever else has used the same one keeps all.
+    pub only_for_itself: bool,
     /// `CLOSE_RANGE_CLOEXEC`: they stay open until the process starts another program.
     pub only_on_exec: bool,
 }
@@ -287,6 +286,7 @@ impl FromArg for CloseRangeFlags {
         const CLOEXEC: u32 = 4;
         let flags = low_half(raw);
         (flags & !(UNSHARE | CLOEXEC) == 0).then_some(CloseRangeFlags {
+            only_for_itself: flags & UNSHARE != 0,
             only_on_exec: flags & CLOEXEC != 0,
         })
     }

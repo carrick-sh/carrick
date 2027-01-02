@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     AnExecveCopiesForNobody => ["carrick-guest-linux table_ends::ships::an_execve_beside_the_other_ones_end" says "a copy, and nobody else has the table"];
     /// A new program has a copy, and still counts where it came from. So nobody is the last there.
     AnExecveStaysCounted => ["carrick-guest-linux table_ends::ships::an_execve_beside_the_other_ones_end" says "a process has ended, and its files are open"];
+    /// A thread is the last one at a table, and others of its process have gone over to one of their own. It closes nothing, because its process goes on.
+    OnlyAProcessCloses => ["carrick-guest-linux table_ends::ships::a_close_range_beside_the_other_ones_end" says "a process has ended, and its files are open"];
     /// A new thread is there, and only then it counts. It may have gone by then, as the only user that anybody knew of.
     ANewOneIsCountedLate => ["carrick-guest-linux table_ends::ships::a_new_one_goes_at_once" says "a file is closed, and somebody uses the table"];
     /// A process has ended and closed its files, and keeps the table until somebody has waited for it.

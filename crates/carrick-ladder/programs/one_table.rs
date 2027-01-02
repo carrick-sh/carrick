@@ -6,6 +6,7 @@
 //!
 //! - `one_table` asks about two limits at one table, who closes it in the end, and about an `execve` by a second thread, by a `vfork` child, and with very many
 //!   descriptors.
+//! - `one_table unshared` asks about `close_range` with `CLOSE_RANGE_UNSHARE`, by a thread and by a process.
 //! - `one_table shown` asks what `/proc/PID/fd` has once the first thread of a process has gone, and others go on.
 
 use core::{
@@ -19,6 +20,7 @@ use shared::*;
 use shared_signals::*;
 
 const DUP3: u64 = number(292, 24);
+const CLOSE_RANGE: u64 = number(436, 436);
 const GETDENTS64: u64 = number(217, 61);
 const F_DUPFD: u64 = 0;
 const F_GETFD: u64 = 1;
@@ -216,6 +218,86 @@ fn with_very_many() {
     }
 }
 
+const UNSHARE: u64 = 2;
+const CLOEXEC: u64 = 4;
+/// Three numbers: what the thread closes, what it leaves, and what it opens.
+const GOES_HERE: u64 = 210;
+const STAYS_HERE: u64 = 211;
+const COMES_HERE: u64 = 212;
+fn close_range(number: u64, flags: u64) -> i64 {
+    call(CLOSE_RANGE, [number, number, flags])
+}
+#[track_caller]
+fn opens_two() {
+    for number in [GOES_HERE, STAYS_HERE] {
+        must(call(DUP3, [1, number, 0]));
+    }
+}
+/// 0 for a number that is there, 1 if an `execve` closes it, or the error.
+fn says_what_is_left(whose: &[u8]) {
+    say(whose, 0);
+    say(b"    the number that it has closed ", flag(GOES_HERE));
+    say(b"    one that it has left alone ", flag(STAYS_HERE));
+    say(b"    one that it has opened since ", flag(COMES_HERE));
+}
+extern "C" fn closes_one(flags: u64) {
+    say(b"    it says ", close_range(GOES_HERE, flags));
+    call(DUP3, [1, COMES_HERE, 0]);
+    says_what_is_left(b"  then that thread has ")
+}
+extern "C" fn closes_none(_: u64) {
+    say(
+        b"    backwards ",
+        call(CLOSE_RANGE, [STAYS_HERE, GOES_HERE, UNSHARE]),
+    );
+    say(b"    a wrong flag ", close_range(GOES_HERE, UNSHARE | 1));
+    must(call(CLOSE, [GOES_HERE]));
+}
+/// Where a thread and its maker are.
+static STEP: AtomicU32 = AtomicU32::new(0);
+extern "C" fn keeps_an_end(number: u64) {
+    must(close_range(GOES_HERE, UNSHARE));
+    STEP.store(1, Ordering::SeqCst);
+    until(|| STEP.load(Ordering::SeqCst) == 2);
+    say(b"  a thread has closed nothing of it ", flag(number))
+}
+fn unshared() {
+    title(b"close_range by a thread, for itself");
+    for (words, flags) in [
+        (&b"  closes "[..], UNSHARE),
+        (b"  marks for an `execve` ", UNSHARE | CLOEXEC),
+        (b"  closes for all ", 0),
+    ] {
+        opens_two();
+        say(words, flags as i64);
+        Thread::new(closes_one, flags).join();
+        says_what_is_left(b"  and the others have ");
+        call(CLOSE, [COMES_HERE]);
+    }
+    title(b"with a mistake it stays as it was");
+    opens_two();
+    Thread::new(closes_none, 0).join();
+    say(b"  what the thread has closed then ", flag(GOES_HERE));
+
+    title(b"a thread ends, and its own table with it");
+    let (end, other) = Pipe::ends();
+    let thread = Thread::new(keeps_an_end, other.0);
+    until(|| STEP.load(Ordering::SeqCst) == 1);
+    other.close();
+    say(b"  the pipe says ", poll(end.0));
+    STEP.store(2, Ordering::SeqCst);
+    thread.join();
+    end.wait();
+    say(b"  the thread has ended. It says ", poll(end.0));
+    end.close();
+
+    title(b"close_range by a process, for itself");
+    opens_two();
+    let child = with_my_table(|| closes_one(UNSHARE));
+    ended(child, 0);
+    says_what_is_left(b"  and the other one has ")
+}
+
 /// So many files `/proc` shows of a process, or of one of its threads, or the error.
 fn shown(process: u64, thread: Option<u64>) -> i64 {
     let mut path = Path([0; 64], 0);
@@ -320,6 +402,7 @@ fn main(start: Start) {
         b"threads" => threads(),
         b"vfork" => vfork(),
         b"many" => say(b"  the new program has ", how_many()),
+        b"unshared" => unshared(),
         b"shown" => what_is_shown(),
         _ => no_such_part(),
     }

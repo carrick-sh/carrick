@@ -97,25 +97,24 @@ impl<S: Sys> OfThread<S> {
         let tables = &me.process.linux.tables;
         Ok(Self::with(&mut cx.at, tables, open)?)
     }
-    /// For a new program, whose process has no other thread any more. If another process has the same table, this one has a copy from now on: execve(2).
-    ///
-    /// The old program is gone. So if there is no memory for that, the process ends.
+    /// For a new program, whose process has no other thread any more: execve(2). The old one is gone. So if there is no memory for a copy, the process ends.
+    fn of_a_new_program(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
+        self.has_its_own(cx, me).map_err(|why| match why {
+            Early::Dying => Early::Dying,
+            _ => not_copied(cx, AccessError::NoMemory).into(),
+        })
+    }
+    /// From now on nobody but this thread uses its table. If somebody does, in this process or in another one, this one goes on with a copy. Without memory for
+    /// that nothing has changed.
     #[inline(never)]
     fn has_its_own(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
         let now = self.table(&mut cx.at);
         if now.is_only_mine(&mut cx.at) {
             return Ok(());
         }
-        // It has no handlers any more, so only a kill can end this.
-        let own = copy_of(cx, me, &now.open, |cx, _| Ok(cx.breathe()?)).and_then(|open| {
-            let tables = &me.process.linux.tables;
-            Ok(Ref::new(&mut cx.at, tables, Table::of_one(open))?)
-        });
-        let own = match own {
-            Ok(own) => own,
-            Err(Early::Dying) => return Err(Early::Dying),
-            Err(_) => return Err(not_copied(cx, AccessError::NoMemory).into()),
-        };
+        // Only a kill ends this. A new program has no handlers yet, and a `close_range` goes on all the same.
+        let open = copy_of(cx, me, &now.open, |cx, _| Ok(cx.breathe()?))?;
+        let own = Ref::new(&mut cx.at, &me.process.linux.tables, Table::of_one(open))?;
         // The others may have gone meanwhile.
         let mut closing = self.uses.goes_over_to(&mut cx.at, own);
         while closing.as_mut().is_some_and(Closing::goes_on) {
@@ -366,20 +365,24 @@ arguments! {
         flags: CloseRangeFlags | EINVAL,
     }
 }
-/// close_range(2). Both of its errors are EINVAL, and there is none for a range where nothing is open.
+/// close_range(2). EINVAL for both of its arguments, and ENOMEM if it's to have a table of its own and there is no memory for that. Then nothing is closed. A range
+/// where nothing is open is no error.
 pub(crate) fn close_range<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: CloseRangeArgs,
 ) -> Result<(), Early> {
     let (which, flags) = (args.which.read()?, args.flags.read()?);
+    if flags.only_for_itself && !wrong!(ACloseRangeNeverUnshares) {
+        me.files.has_its_own(cx, me)?
+    }
     let table = me.files.table(&mut cx.at);
     let open = &table.open;
     in_stretches(cx, which, |at, which| open.close_range(at, which, flags))
 }
 /// For `execve`: the new program has none of the descriptors with close-on-exec. They stay open for another process that has had the same table.
 pub(crate) fn close_for_exec<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
-    me.files.has_its_own(cx, me)?;
+    me.files.of_a_new_program(cx, me)?;
     let table = me.files.table(&mut cx.at);
     let open = &table.open;
     in_stretches(cx, Fd::STDIN, |at, first| open.close_for_exec(at, first))
