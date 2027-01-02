@@ -1,0 +1,37 @@
+{
+  "program": "device_zeros",
+  "arch": "x86_64",
+  "program_sha256": "0084f795564d289552fea0baafa29328efa0e8610ffc1022ddeb473f22a327ea",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1176,
+  "stdout_sha256": "f5ffe8614fe462d51848641f980bb418b64918ad4c89cf2a1d8a900f738722ed",
+  "stdout": "private\n  there is 00\n  a child has 0a\n  once a child has written there is 0a\n  and in a second mapping 00\n  and the device says 0\n  it gets longer 0\nshared\n  there is 00\n  a child has 0a\n  once a child has written there is ca\n  and in a second mapping 00\n  and the device says 0\n  it gets longer 0\nhow it was opened\n  to read\n    private 0\n    shared -13\n    shared, only to read 0\n    and mprotect to write -13\n  to write\n    private -13\n    shared -13\n    shared, only to read -13\n  for both\n    private 0\n    shared 0\n    shared, only to read 0\n    and mprotect to write 0\nflags, places and rights\n  private\n    from the second page on 0\n    from inside a page -22\n    from far behind a file's last place 0\n    up to an end that goes round -75\n    to run 0\n    GROWSDOWN -22\n  shared\n    from the second page on 0\n    from inside a page -22\n    from far behind a file's last place 0\n    up to an end that goes round -75\n    to run 0\n    GROWSDOWN -22\n  SHARED_VALIDATE 0\n  neither of them -22\ntwo pages from the second page on, and a child touches each\n  private\n    its signal 0\n    its signal 0\n    there is 00\n  shared\n    its signal 0\n    its signal 7\n    there is b-\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d5caf38bec771098a2947136f1906a4dc0885de884d5a5fbc7453ccfa74a2c32",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      10,
+      25,
+      56,
+      61,
+      157,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}
