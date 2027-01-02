@@ -101,8 +101,8 @@ carrick_wire::mistakes! {
         "carrick-ladder the_program_ends_beside_a_first_try" says "a program that has ended hears of an operation"];
     /// The thread takes an entry whose first operation a call is just trying, and tries it too.
     TheThreadTriesWhatACallTries => [
-        "carrick-kernel model::operations::many::a_call_tries_and_the_thread_comes" says "whoever is being done stays in the row",
-        "carrick-kernel model::operations::ships::a_call_tries_and_the_thread_comes" says "whoever is being done stays in the row"];
+        "carrick-kernel model::operations::many::a_call_tries_and_the_thread_comes" says "whoever has tried gives back what the operation asks for",
+        "carrick-kernel model::operations::ships::a_call_tries_and_the_thread_comes" says "whoever has tried gives back what the operation asks for"];
     /// A row is in the program's list before its entry is in the lookout. Another thread finds it there, and asks for an entry that nobody knows.
     TheRowIsThereBeforeItsEntry => [
         "carrick-kernel model::operations::many::two_first_reads_at_one_side" says "a thread sleeps for ever",
