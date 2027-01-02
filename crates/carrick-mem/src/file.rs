@@ -34,8 +34,8 @@ use crate::{
 };
 use carrick_arch::{Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, Mutex, PagesL,
-    PositionL, SizeL, StreamL, Until,
+    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, MayWaitForever,
+    Mutex, PagesL, PositionL, SizeL, StreamL, Until,
 };
 use carrick_wire::{Racy, check, index, must, stop, wrong};
 use core::{
@@ -624,9 +624,9 @@ impl<S: Sys> Data<S> {
         Ok(done)
     }
     /// See [`MemObject::turn`].
-    fn write_turn<R>(
+    fn write_turn<R, H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
         f: impl FnOnce(&WriteTurn<'_, S>, &mut At<'_, SizeL>) -> R,
@@ -906,9 +906,9 @@ impl<S: Sys> Data<S> {
     /// See [`MemObject::cut`].
     ///
     /// Bare: a file's length in bytes.
-    fn cut<R>(
+    fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
@@ -1043,9 +1043,9 @@ impl<S: Sys> MemObject<S> {
         })?
     }
     /// The file's turn, for one write or several. Whoever takes the bytes out of something that has a turn of its own takes that in here.
-    pub fn turn<R>(
+    pub fn turn<R, H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
         f: impl FnOnce(&WriteTurn<'_, S>, &mut At<'_, SizeL>) -> R,
@@ -1063,9 +1063,9 @@ impl<S: Sys> MemObject<S> {
     /// changed the cut has happened, and the pages behind the end have to go, whoever is killed. It gives way between two blocks of them.
     ///
     /// Bare: a file's length in bytes.
-    pub fn cut<R>(
+    pub fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
