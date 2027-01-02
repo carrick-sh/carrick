@@ -213,7 +213,7 @@ impl<S: Sys> Socket<S> {
             _share,
         };
         // Only files that are there count for themselves.
-        let files = Ref::new(at, &self.belongs.from.files, files)
+        let files = Ref::new(at, &self.belongs.from.pairs.files, files)
             .inspect_err(|_| counts.fewer(at, many))?;
         Ok(Ready { place, files })
     }

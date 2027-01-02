@@ -58,13 +58,31 @@ pub(crate) struct Streams<S: Sys> {
     internets: Pool<Internet<S>>,
     purses: Pool<Purse<S>>,
     sockets: Pool<Socket<S>>,
+    pairs: &'static OfPairs<S>,
+}
+/// The same for what only a pair of Unix sockets needs. It's an object of its own, so that neither is large on the stack.
+struct OfPairs<S: Sys> {
     incoming: Pool<Portions<Incoming<S>, S>>,
     files: Pool<Files<S>>,
     on_their_way: Pool<OnTheirWay<S>>,
     tells: Pool<TellsItsOwner<S>>,
 }
-impl<S: Sys> Default for Streams<S> {
+impl<S: Sys> Default for OfPairs<S> {
     fn default() -> Self {
+        OfPairs {
+            incoming: Pool::new::<S>(),
+            files: Pool::new::<S>(),
+            on_their_way: Pool::new::<S>(),
+            tells: Pool::new::<S>(),
+        }
+    }
+}
+impl<S: Sys> Streams<S> {
+    pub(crate) fn kept(at: &mut At<'_, Top>) -> Result<&'static Self, TakeError> {
+        let pairs = S::memory().keep(at, OfPairs::default())?;
+        S::memory().keep(at, Self::with(pairs))
+    }
+    fn with(pairs: &'static OfPairs<S>) -> Self {
         Streams {
             faces: Faces::default(),
             ways: Ways::default(),
@@ -73,10 +91,7 @@ impl<S: Sys> Default for Streams<S> {
             internets: Pool::new::<S>(),
             purses: Pool::new::<S>(),
             sockets: Pool::new::<S>(),
-            incoming: Pool::new::<S>(),
-            files: Pool::new::<S>(),
-            on_their_way: Pool::new::<S>(),
-            tells: Pool::new::<S>(),
+            pairs,
         }
     }
 }
@@ -110,7 +125,7 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn new(at: &mut At<'_, Top>, from: &'static Streams<S>) -> Result<Self, TakeError> {
         let network = Ref::new(at, &from.networks, Network::default())?;
         let counts = Locked::new(Counts(None));
-        let on_their_way = Ref::new(at, &from.on_their_way, OnTheirWay::default())?;
+        let on_their_way = Ref::new(at, &from.pairs.on_their_way, OnTheirWay::default())?;
         let internet = Internet {
             network,
             on_their_way,
@@ -432,7 +447,7 @@ impl<S: Sys> Socket<S> {
         let mut comes = || {
             Ref::new(
                 &mut cx.at,
-                &from.incoming,
+                &from.pairs.incoming,
                 Portions::new(Incoming::default()),
             )
         };
@@ -442,7 +457,11 @@ impl<S: Sys> Socket<S> {
             let len =
                 size_of::<Portions<Incoming<S>, S>>().saturating_add(size_of::<TellsItsOwner<S>>());
             let _share = Purse::also(&belongs.itself, len);
-            let tells = Ref::new(&mut cx.at, &from.tells, TellsItsOwner::new(face.clone()))?;
+            let tells = Ref::new(
+                &mut cx.at,
+                &from.pairs.tells,
+                TellsItsOwner::new(face.clone()),
+            )?;
             let rights = Rights {
                 comes,
                 goes,
