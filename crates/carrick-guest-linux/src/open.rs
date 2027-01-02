@@ -168,11 +168,7 @@ fn opens<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<Ref<OpenFile<S>>, Early> {
     let changes = found.makes_files && made == Came::WasThere;
-    // What the walk found has left the stack by then. A pipe's other end may be long in coming.
-    let mut file = match its_file((found, made), how, flags)? {
-        AtTheEnd::Open(file) => file,
-        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags))?,
-    };
+    let mut file = an_open_file(cx, me, (found, made), how, flags)?;
     if changes {
         keeps(cx, me, &mut file)?
     }
@@ -208,6 +204,21 @@ fn opens<S: Sys, C: Cpu>(
 enum Came {
     New,
     WasThere,
+}
+/// A function of its own, so that an open file is on the stack of [`opens`] only once.
+#[inline(never)]
+fn an_open_file<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    found: (Found<S>, Came),
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
+    // What the walk found has left the stack by then. A pipe's other end may be long in coming.
+    match its_file(found, how, flags)? {
+        AtTheEnd::Open(file) => Ok(file),
+        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags)),
+    }
 }
 #[inline(never)]
 fn its_file<S: Sys, C: Cpu>(
