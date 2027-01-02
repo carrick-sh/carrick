@@ -370,8 +370,6 @@ impl<'a> Entry<'a> {
     }
 }
 /// A folder's own two, `.` and `..`, come before a tree's.
-///
-/// Bare: a count of names.
 const OWN: u64 = 2;
 /// The place behind the name that has this mark.
 fn behind(mark: Mark) -> Position {
