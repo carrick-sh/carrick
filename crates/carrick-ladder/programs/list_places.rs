@@ -89,7 +89,14 @@ impl List {
     }
 }
 
-pub fn main(_: Start) {
+pub fn main(start: Start) {
+    match start.part {
+        b"" => places(),
+        b"gone" => one_goes(),
+        _ => no_such_part(),
+    }
+}
+fn places() {
     let new = Name::new(b'n', 1);
     title(b"a name that comes after the open:");
     stands_in(c"/a/opened", 3);
@@ -136,7 +143,13 @@ pub fn main(_: Start) {
     };
     renames(other, new);
     say(b"  it has another name, and the others are ", list.rest());
-    list.goes_to(0);
+    list.close();
+}
+/// The list stands right before a file that somebody removes. Each of the others may come once more or not, and that is up to the file system.
+fn one_goes() {
+    title(b"what hasn't come yet goes:");
+    stands_in(c"/a/opened", 3);
+    let list = List::new();
     must(i64::from(list.next().is_none()).wrapping_neg());
     goes(first_left(&list));
     say(b"  one of them has gone, and the others are ", list.rest());

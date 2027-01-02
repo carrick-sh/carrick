@@ -1,7 +1,7 @@
 {
   "program": "unix_pair",
   "arch": "x86_64",
-  "program_sha256": "727071a4cd70d1a69822e9b2dd1d604a5982f0f60fa02959efe187fafbbdc87c",
+  "program_sha256": "62e65e3e1d450e2826f9d8094b216c5a5dc8b69a5455fcaea8cc71532acab7e3",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -11,25 +11,20 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 995,
-  "stdout_sha256": "31fd7ed19fac4de54afe28284365b94b8f2979ce71b6e68b3c013a664315725b",
-  "stdout": "bytes both ways\n  write a->b 2\n  read b 2\n  b matches 1\n  write b->a 2\n  read a 2\n  a matches 1\nclose without unread\n  poll after close 8213\n  read after close 0\n  write after close -32\n  poll after write 8213\nclose with unread on peer\n  write a->b 2\n  poll after close 8221\n  first read -104\n  second read 0\n  write after close -32\n  poll after read 8213\nclose after writing to peer\n  write b->a 2\n  poll before read 8213\n  first read 2\n  matches 1\n  second read 0\nepoll with EPOLLIN|EPOLLRDHUP|EPOLLET\n  before close 0\n  after close 1\n      for 1\n        events 8209\n  second wait 0\nprotocols and family\n  AF_UNIX proto 0\n    rc 0\n  AF_UNIX proto 1\n    rc 0\n  AF_UNIX proto 2\n    rc -93\n  AF_INET stream rc -95\nFIOASYNC and F_SETOWN SIGIO\n  FIONBIO 0\n  F_SETOWN 0\n  FIOASYNC 0\n  before anything 0\n  other writes 1\n      29\n  mine reads 0\n  mine writes 0\n  other reads 0\n  fill hit -11\n  after fill 0\n  other drains full 1\n      29\n  other closes 1\n      29\n  other shutdown SHUT_WR 1\n      29\n",
+  "stdout_bytes": 713,
+  "stdout_sha256": "7d16f8208d559b6c8f9284fc34b6569ca53833051af3a1e6e6239e8f0dca710b",
+  "stdout": "bytes both ways\n  write a->b 2\n  read b 2\n  b matches 1\n  write b->a 2\n  read a 2\n  a matches 1\nclose without unread\n  poll after close 8213\n  read after close 0\n  write after close -32\n  poll after write 8213\nclose with unread on peer\n  write a->b 2\n  poll after close 8221\n  first read -104\n  second read 0\n  write after close -32\n  poll after read 8213\nclose after writing to peer\n  write b->a 2\n  poll before read 8213\n  first read 2\n  matches 1\n  second read 0\nepoll with EPOLLIN|EPOLLRDHUP|EPOLLET\n  before close 0\n  after close 1\n      for 1\n        events 8209\n  second wait 0\nprotocols and family\n  AF_UNIX proto 0\n    rc 0\n  AF_UNIX proto 1\n    rc 0\n  AF_UNIX proto 2\n    rc -93\n  AF_INET stream rc -95\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9c07051625aeae76798b78865cab9de391096d11415d3ba765b8f44ce4045dcb",
+    "by_sha256": "0bf6e71a62ee68c27884e7d97c10931ab4522491d721f62793d13deabb9d5d11",
     "noticed": [
       0,
       1,
       3,
       13,
-      14,
-      16,
-      39,
-      48,
       53,
-      72,
       233,
       271,
       281,
