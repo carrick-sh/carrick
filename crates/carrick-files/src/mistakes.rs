@@ -101,6 +101,8 @@ carrick_wire::mistakes! {
     BothSeeTheSameAttributes => ["carrick-ladder attributes::they_belong_to_the_file" says "the other one's name is free here"];
     /// A program fills all memory with attributes, and nobody pays for it.
     AttributesCountForNobody => ["carrick-ladder attributes::nothing_of_them_stays" says "whose memory"];
+    /// A file's record of its attributes doesn't count like its other parts.
+    TheRecordOfAttributesCountsDifferently => ["carrick-ladder attributes::small_ones_count_too" says "a file's first one"];
     /// Somebody has limited the files of a tree, and attributes take as much as they like.
     AttributesTakeNoFiles => ["carrick-ladder attributes::they_count_as_files" says "what they take"];
     /// A longer value has no room, since the old one still counts.

@@ -641,8 +641,8 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Gives<S> for Transfer<'_, S, L> {
     }
 }
 /// Gets one name after the other, and breaks off when it has enough.
-pub type EachAttribute<'a> =
-    dyn FnMut(&mut At<'_, PositionL>, AttributeName<'_>) -> ControlFlow<()> + 'a;
+pub type EachAttribute<'a, S> =
+    dyn FnMut(&mut At<'_, PositionL>, &Ref<AttributeText<S>>) -> ControlFlow<()> + 'a;
 /// Gets one name after the other, and breaks off when it has enough.
 pub type Each<'a> = dyn FnMut(&mut At<'_, PositionL>, Listed<'_>) -> ControlFlow<()> + 'a;
 
@@ -995,15 +995,16 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<AttributeNames, FileEnd> {
         Ok(AttributeNames::default())
     }
-    /// All names. One that stays comes exactly once, whatever comes and goes meanwhile. So they may be more than [`Self::attribute_names`] has said.
+    /// All names behind `after`, which is one that this has given before. One that stays comes exactly once, whatever comes and goes meanwhile. So they may be more than [`Self::attribute_names`] has said.
     /// No lock is held as `each` gets them.
     fn attributes(
         &self,
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
+        _after: Option<&Ref<AttributeText<S>>>,
         _until: Until,
-        _each: &mut EachAttribute<'_>,
+        _each: &mut EachAttribute<'_, S>,
     ) -> Result<ListedEnd<()>, FileEnd> {
         Ok(ListedEnd::Done)
     }

@@ -81,6 +81,8 @@ pub struct All<S: Sys> {
     both: Locked<Both<S>, ObjectL, S>,
     /// Bare: so many go in one part of its end.
     ends: usize,
+    /// It counts like the file's other parts.
+    _share: Share<S>,
 }
 pub type Record<S> = Portions<All<S>, S>;
 impl<S: Sys> Ends<S> for All<S> {
@@ -127,13 +129,21 @@ impl<S: Sys> Attributes<S> {
         &'static self,
         at: &mut At<'_, H>,
         ends: usize,
+        purse: &Ref<Purse<S>>,
     ) -> Result<Ref<Record<S>>, TakeError> {
         let none = || Its {
             all: Map::new(),
             names: AttributeNames::default(),
         };
         let both = Locked::new(Both([none(), none()]));
-        Ref::new(at, &self.records, Portions::new(All { both, ends }))
+        let all = if wrong!(TheRecordOfAttributesCountsDifferently) {
+            0
+        } else {
+            size_of::<Record<S>>()
+        };
+        let _share = Purse::also(purse, all);
+        let all = All { both, ends, _share };
+        Ref::new(at, &self.records, Portions::new(all))
     }
 }
 /// Whose memory an attribute counts for, and how much of its limit the tree has.
@@ -144,10 +154,11 @@ pub struct Counts<'a, S: Sys> {
 }
 /// How many names of a list one hold finds. Each of them is a way down, and with long names that's many steps.
 pub const LISTS: usize = 3;
-/// What the limit counts for one, beside its name and its value. With that, 812 empty ones take 39 files of 1,024 each, as on a tmpfs of Linux *(asked)*.
+/// What the limit counts for one, beside its name and its value, as a tmpfs of Linux does *(asked with names of 10 to 255 bytes and values of up to 1,000;
+/// record: `file_attributes`)*.
 ///
 /// Bare: a count of bytes.
-const EACH: usize = 41;
+const EACH: usize = 40;
 /// Bare: a count of bytes.
 fn weighs(name: &[u8], value: &[u8]) -> usize {
     if wrong!(AttributesTakeNoFiles) {
@@ -227,7 +238,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         // A file that has one keeps its record until its end.
         let spare = match file.attributes(at) {
             Some(_) => None,
-            None => Some(from.record(at, self.few().ends)?),
+            None => Some(from.record(at, self.few().ends, counts.purse)?),
         };
         #[cfg(carrick_planted)]
         let when = if wrong!(WhetherItsThereIsAskedBefore) && when == PutIf::Free {
