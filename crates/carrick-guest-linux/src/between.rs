@@ -524,8 +524,8 @@ fn through_a_pipe<S: Sys>(
     match (&Is::of(source), &Is::of(target)) {
         (Is::Pipe(one), Is::Pipe(other)) if one.is_of_the_same(other) => Err(Errno::EINVAL.into()),
         (Is::Pipe(one), Is::Pipe(other)) => {
-            let ends = ((source, one.to_read()?), (target, other.to_write()?));
-            from_pipe_to_pipe(cx, me, ends, how, Stay::Gone)
+            let (from, to) = ((source, one.to_read()?), (target, other.to_write()?));
+            from_pipe_to_pipe(cx, me, from, to, how, Stay::Gone)
         }
         (Is::File(file, _), Is::Pipe(pipe)) => {
             let to = (target, pipe.to_write()?);
@@ -583,8 +583,8 @@ pub(crate) fn tee<S: Sys>(
     }
     match (&Is::of(&source), &Is::of(&target)) {
         (Is::Pipe(one), Is::Pipe(other)) if !one.is_of_the_same(other) => {
-            let ends = ((&*source, one.to_read()?), (&*target, other.to_write()?));
-            from_pipe_to_pipe(cx, me, ends, (len, flags), Stay::There)
+            let (from, to) = ((&*source, one.to_read()?), (&*target, other.to_write()?));
+            from_pipe_to_pipe(cx, me, from, to, (len, flags), Stay::There)
         }
         _ => Err(Errno::EINVAL.into()),
     }
@@ -685,7 +685,8 @@ fn throws_away<S: Sys>(
 fn from_pipe_to_pipe<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    ((source, from), (target, to)): ((&OpenFile<S>, &Reader<S>), (&OpenFile<S>, &Writer<S>)),
+    (source, from): (&OpenFile<S>, &Reader<S>),
+    (target, to): (&OpenFile<S>, &Writer<S>),
     (len, flags): (ToMove, SpliceFlags),
     stay: Stay,
 ) -> Result<ByteCount, Early> {
