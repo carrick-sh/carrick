@@ -2,8 +2,8 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr,
-    Takes, Times, Tree, TreeId, TreeSize, Which,
-    tree::{self, ask_where_nobody_writes},
+    Sought, Takes, Times, Tree, TreeId, TreeSize, Which,
+    tree::{self, ask_where_nobody_writes, without_holes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
 use carrick_sync::{At, Current, PositionL, SizeL, Top, Until};
@@ -253,6 +253,7 @@ impl<S: Sys> Tree<S> for Image {
                 What::Link(way) => way.len(),
                 What::Folder(_) | What::Special => 0,
             },
+            pages: None,
             links: if wrong!(EachFileHasOneName) {
                 1
             } else {
@@ -402,6 +403,21 @@ impl<S: Sys> Tree<S> for Image {
             return Ok(wanted);
         }
         Ok(some.len())
+    }
+    /// An image has all bytes of its files.
+    fn finds(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        match self.reader()?.node(nr(of))?.1 {
+            What::File(file) => Ok(without_holes(file.piece().len(), from, sought)),
+            What::Folder(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
+        }
     }
     fn object(
         &self,

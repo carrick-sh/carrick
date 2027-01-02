@@ -573,6 +573,7 @@ fn stat_tells_the_times_apart() {
         },
         kind: Kind::File,
         size: 0,
+        pages: None,
         links: 1,
         times: carrick_files::Times {
             made: WallTime(SECOND),

@@ -4,8 +4,8 @@ use carrick_arch::{PAGE, Pages};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Array, Counted, CutEnd, MemObject, Piece, Ref, Sys, Tally, TreeRoom, WriteAt,
-    WriteEnd, Written,
+    AccessError, Array, Counted, CutEnd, Grows, KeptRoom, MemObject, Piece, Ref, Sought, Sys,
+    Tally, TreeRoom, WriteAt, WriteEnd, Written,
 };
 use carrick_sync::{Alert, Alerts, At, Current, Ended, Mutex, PagesL, PositionL, SizeL, Until};
 use carrick_wire::{Count, Racy};
@@ -30,6 +30,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_file_does_what_bytes_do" => alone(cx, a_file_does_what_bytes_do),
         "a_longer_file_shows_zeros" => alone(cx, a_longer_file_shows_zeros),
         "a_full_tree_says_how_much_is_in" => alone(cx, a_full_tree_says_how_much_is_in),
+        "there_is_room_for_all_or_none" => alone(cx, there_is_room_for_all_or_none),
         "a_list_takes_room_too" => alone(cx, a_list_takes_room_too),
         "a_refusal_gives_room_back" => alone(cx, a_refusal_gives_room_back),
         "all_files_leave_some_memory" => alone(cx, all_files_leave_some_memory),
@@ -113,6 +114,27 @@ pub fn cut(cx: &mut Cx, file: &File, to: u64) {
     );
     cut.expect("nobody refuses")
 }
+/// Room for so many bytes from there on. It says whether the file's times would move.
+pub fn keeps_room(
+    cx: &mut Cx,
+    file: &File,
+    (from, len): (u64, usize),
+    most: u64,
+    end: Grows,
+) -> (Result<(), WriteEnd>, bool) {
+    let room = KeptRoom {
+        from,
+        len: len as u64,
+        most,
+        end,
+    };
+    let (at, mut moves) = (&mut cx.at.lend(), false);
+    let done = file.keeps_room(at, &cx.me, room, Until::default(), |_| moves = true);
+    (done, moves)
+}
+pub fn finds(cx: &mut Cx, file: &File, from: u64, sought: Sought) -> Option<u64> {
+    file.finds(&mut cx.at.lend(), &cx.me, from, sought)
+}
 /// Says that so many bytes came, and brings none.
 fn nothing(
     _: &mut At<'_, SizeL>,
@@ -123,13 +145,13 @@ fn nothing(
 }
 
 /// Writes, reads and cuts at random places, and beside the file an array on which the same is done. They always agree: in the bytes, in the length,
-/// in what a look at a cut hears, and in which pages there are.
+/// in what a look at a cut hears, in which pages there are, and in where the next bytes are and the next hole.
 fn a_file_does_what_bytes_do(cx: &mut Cx) {
     /// The array is so much of the file, and begins here: two pages in one block and two in the next. Before it there is a hole.
     const PAGES: usize = 4;
     const ALL: usize = PAGES * PAGE;
     const BEGINS: u64 = 510 * PAGE as u64;
-    const STEPS: usize = 60;
+    const STEPS: usize = 80;
     let tally = Tally::new(&mut cx.at).expect("room");
     let room = room(cx, None);
     let file = file(cx, &room, Some(&tally));
@@ -141,11 +163,12 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
         }
         all
     });
-    let (mut len, mut there) = (0, [false; PAGES]);
+    // Which pages are there, and which of them have bytes. The others only keep room.
+    let (mut len, mut there, mut written) = (0, [false; PAGES], [false; PAGES]);
     for step in 0..STEPS {
         let place = cx.below(ALL);
         let some = 1 + cx.below((ALL - place).min(2 * PAGE + 9));
-        match cx.below(8) {
+        match cx.below(10) {
             0..4 => {
                 let first = 1 + cx.below(255);
                 for (n, byte) in comes[..some].iter_mut().enumerate() {
@@ -197,7 +220,9 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                 if most > 0 {
                     has[place..place + most].copy_from_slice(&comes[..most]);
                     len = len.max(place + most);
-                    there[place / PAGE..=(place + most - 1) / PAGE].fill(true)
+                    for pages in [&mut there, &mut written] {
+                        pages[place / PAGE..=(place + most - 1) / PAGE].fill(true)
+                    }
                 }
             }
             4 | 5 => {
@@ -225,12 +250,24 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                         has[to..].fill(0);
                         len = to;
                         for (page, there) in there.iter_mut().enumerate() {
-                            *there &= page * PAGE < to
+                            *there &= page * PAGE < to;
+                            written[page] &= *there
                         }
                     }
                     Err(CutEnd::Refused(())) => assert!(refuses, "nobody refused"),
                     Err(why) => panic!("a cut: {why:?}"),
                 }
+            }
+            6 | 7 => {
+                let end = [Grows::Yes, Grows::No][cx.below(2)];
+                let to = (BEGINS + place as u64, some);
+                let (kept, moves) = keeps_room(cx, &file, to, ANY, end);
+                kept.expect("there is room");
+                assert!(moves, "what comes after it");
+                if end == Grows::Yes {
+                    len = len.max(place + some)
+                }
+                there[place / PAGE..=(place + some - 1) / PAGE].fill(true)
             }
             _ => {
                 let got = read(cx, &file, BEGINS + place as u64, &mut reads[..some]);
@@ -255,11 +292,48 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
             (pages..=pages + 2).contains(&held),
             "what its container holds: {held} frames for {pages} pages"
         );
+        let from = cx.below(ALL);
+        for (sought, words) in [
+            (Sought::Bytes, "where the next bytes are"),
+            (Sought::AHole, "where the next hole is"),
+        ] {
+            let is_it = |page: &usize| written[*page] == (sought == Sought::Bytes);
+            let next = (from / PAGE..PAGES).find(is_it);
+            let next = next
+                .map(|page| from.max(page * PAGE))
+                .filter(|next| *next < len);
+            let next = match sought {
+                Sought::Bytes => next,
+                Sought::AHole => Some(next.unwrap_or(len)),
+            };
+            let next = next.filter(|_| from < len).map(|next| BEGINS + next as u64);
+            assert_eq!(
+                finds(cx, &file, BEGINS + from as u64, sought),
+                next,
+                "{words}"
+            )
+        }
         let got = read(cx, &file, BEGINS, &mut reads);
         assert_eq!(got, len, "how long it is");
         same(&reads[..got], &has)
     }
-    // The hole before it.
+    // The hole before it, which is almost a whole block, and the one behind it, which is many.
+    cut(cx, &file, 0);
+    write(cx, &file, WriteAt::Place(BEGINS), b"x").expect("there is room");
+    let far = (5000 * BLOCK * PAGE) as u64;
+    write(cx, &file, WriteAt::Place(far), b"x").expect("there is room");
+    for (from, sought, next) in [
+        (0, Sought::AHole, Some(0)),
+        (0, Sought::Bytes, Some(BEGINS)),
+        (BEGINS, Sought::AHole, Some(BEGINS + PAGE as u64)),
+        (BEGINS + PAGE as u64, Sought::Bytes, Some(far)),
+        (far, Sought::AHole, Some(far + 1)),
+        (far + 1, Sought::AHole, None),
+        (ANY, Sought::Bytes, None),
+    ] {
+        let found = finds(cx, &file, from, sought);
+        assert_eq!(found, next, "{sought:?} from {from} on")
+    }
     let got = read(cx, &file, BEGINS - 100, &mut reads[..100]);
     assert!(
         reads[..got].iter().all(|byte| *byte == 0),
@@ -315,6 +389,55 @@ fn a_longer_file_shows_zeros(cx: &mut Cx) {
     }
 }
 
+/// If there isn't room for all of it, nothing has changed: no page has come, no time moves, and the file is as long as before. Also where more is asked for
+/// than any machine has. And no file gets longer than whoever asks may make it, unless it is already.
+fn there_is_room_for_all_or_none(cx: &mut Cx) {
+    const ROOM: usize = 700;
+    let room = room(cx, Some(Pages(ROOM)));
+    let file = file(cx, &room, None);
+    let first = (3 * PAGE) as u64;
+    write(cx, &file, WriteAt::Place(first), b"x").expect("there is room");
+    for (len, most, end) in [
+        ((ROOM + 1) * PAGE, ANY, "a page more than there is"),
+        (1 << 50, ANY, "more than any machine has"),
+        (4 * PAGE, first, "longer than it may be"),
+    ] {
+        let (kept, moves) = keeps_room(cx, &file, (0, len), most, Grows::Yes);
+        let is_right = match kept {
+            Err(WriteEnd::TooLarge) => most < ANY,
+            Err(WriteEnd::NoRoom) => most == ANY,
+            _ => false,
+        };
+        assert!(is_right, "{end}: {kept:?}");
+        assert!(!moves, "{end}: a time has moved");
+        assert_eq!(room.taken(), Pages(1), "{end}: what is there after a no");
+        assert_eq!(file.len(&mut cx.at), first + 1, "{end}: how long it is");
+    }
+    let (kept, _) = keeps_room(cx, &file, (0, PAGE), 1, Grows::Yes);
+    kept.expect("it's longer already");
+    let (kept, _) = keeps_room(cx, &file, (0, ROOM * PAGE), ANY, Grows::No);
+    kept.expect("there is room for all of it");
+    assert_eq!(room.taken(), Pages(ROOM), "two blocks of it");
+    assert_eq!(file.len(&mut cx.at), first + 1, "it stays as long");
+    let again = keeps_room(cx, &file, (0, ROOM * PAGE), ANY, Grows::Yes);
+    again.0.expect("it has all of them");
+    write(cx, &file, WriteAt::Place(0), b"x").expect("its room is there");
+    let end = write(cx, &file, WriteAt::End, b"x");
+    assert!(matches!(end, Err(WriteEnd::NoRoom)), "a full tree: {end:?}");
+    // Room behind the end goes with the next cut, also if the file stays as long.
+    let (kept, _) = keeps_room(cx, &file, (0, PAGE), ANY, Grows::No);
+    kept.expect("it's there");
+    cut(cx, &file, first);
+    assert_eq!(room.taken(), Pages(3), "what a cut leaves");
+    keeps_room(cx, &file, (first, PAGE), ANY, Grows::No)
+        .0
+        .expect("there is room");
+    cut(cx, &file, first);
+    assert_eq!(room.taken(), Pages(3), "what is behind the end goes");
+    drop(file);
+    cx.drain();
+    assert_eq!(room.taken(), Pages(0), "its room goes with it")
+}
 /// At the limit a write says how much is in, and the next one that there is no room. A page that is there can still be written. And there is room again
 /// once something has gone.
 fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {

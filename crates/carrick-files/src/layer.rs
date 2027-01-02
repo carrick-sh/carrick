@@ -10,8 +10,8 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Made, Makes, Mark, MayWrite,
-    Name, Named, New, NewKind, Node, ReadEnd, Removes, RowNr, SameNames, Stamps, Takes, TakesNotes,
-    Tree, TreeId, TreeSize, What, Which, Whose,
+    Name, Named, New, NewKind, Node, ReadEnd, Removes, RowNr, SameNames, Sought, Stamps, Takes,
+    TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose,
     memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted},
     names::{Begins, NO_ENTRY, Was},
     over::{self, Above, Aim, Before, Below, Has, Names, Over, Parts, Place, Removals, Wants},
@@ -742,6 +742,25 @@ impl<S: Sys> Tree<S> for Layer<S> {
         match attr.kind {
             Kind::File => Ok(0),
             Kind::Folder | Kind::Link | Kind::Special => Err(FileEnd::OtherKind.into()),
+        }
+    }
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        until: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        let file = nr::<S>(of);
+        if let Some(which) = self.is_below(file) {
+            return self.below().finds(at, by, &which, from, sought, until);
+        }
+        let attr = (self.names).attr(at, (file, has(of)), None, Whose::First)?;
+        match attr.kind {
+            Kind::File => Ok(None),
+            Kind::Folder | Kind::Link | Kind::Special => Err(FileEnd::OtherKind),
         }
     }
     /// The pages are those of the tree below. So all containers over one image share them.

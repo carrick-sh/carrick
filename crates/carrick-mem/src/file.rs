@@ -87,22 +87,26 @@ impl<S: Sys> TreeRoom<S> {
     pub fn taken_of_all() -> Pages {
         Pages(index(S::memory().in_files.load(Relaxed)))
     }
-    /// Room for what a page `lacks`, if there is enough in the tree and in the machine. Two CPUs never get the last place both.
+    /// Room for what a page `lacks`: see [`many`](Self::many).
     fn one(&self, lacks: Lacks) -> Option<NewRoom<'_, S>> {
+        self.many(lacks.takes())
+    }
+    /// Room for all of these, if there is enough in the tree and in the machine, and otherwise for none. Two CPUs never get the last place both.
+    fn many(&self, places: Places) -> Option<NewRoom<'_, S>> {
         let most = self.most.unwrap_or(Pages(usize::MAX));
-        if !takes::<S>(&self.taken, 1, most.0) {
+        if !takes::<S>(&self.taken, places.pages.0, most.0) {
             return None;
         }
-        let (all, some) = (&S::memory().in_files, lacks.takes().in_all().0);
+        let (all, some) = (&S::memory().in_files, places.in_all().0);
         if wrong!(EachTreeHasAllForItself) && self.taken() <= TreeRoom::<S>::of_all() {
             all.add(some as u64, Relaxed);
         } else if !takes::<S>(all, some, TreeRoom::<S>::of_all().0) {
-            self.taken.sub(1, Relaxed);
+            self.taken.sub(places.pages.0 as u64, Relaxed);
             return None;
         }
         Some(NewRoom {
             room: self,
-            takes: lacks.takes(),
+            takes: places,
         })
     }
     /// Whether there is room for what a page `lacks` just now.
@@ -202,6 +206,30 @@ pub struct Written {
     pub end: u64,
     /// Bare: so many bytes are in.
     pub count: usize,
+}
+/// What somebody looks for in a file: [`MemObject::finds`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sought {
+    Bytes,
+    /// A place that nobody has written to, also if there is room for it. The end of a file counts as one.
+    AHole,
+}
+/// Room for bytes that come later: [`MemObject::keeps_room`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeptRoom {
+    /// Bare: a place in the file.
+    pub from: u64,
+    /// Bare: a count of bytes.
+    pub len: u64,
+    /// Bare: a file's length in bytes. It gets no longer than that, and if it's longer already, it stays so.
+    pub most: u64,
+    pub end: Grows,
+}
+/// Whether a file gets longer with the room behind its end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grows {
+    Yes,
+    No,
 }
 /// Why nothing has been written.
 #[derive(Debug)]
@@ -308,6 +336,19 @@ pub enum CutEnd<R> {
 fn page_of(place: u64) -> (PageNr, usize) {
     (PageNr(place / PAGE as u64), index(place % PAGE as u64))
 }
+/// The pages from `from` to `to`, block by block: the first of each part, and the one behind it.
+fn blocks(from: PageNr, to: PageNr) -> impl Iterator<Item = (PageNr, PageNr)> {
+    let mut next = from;
+    core::iter::from_fn(move || {
+        let from = next;
+        next = BlockNr::of_page(from).0.next().page(0).min(to);
+        (from < to).then_some((from, next))
+    })
+}
+/// A page that comes with bytes.
+fn its_own<S: Sys>(page: Counted<S>) -> PageSlot<S> {
+    PageSlot::new(PageRef::Everybodys(page))
+}
 /// What ends a wait for the file's turn.
 fn hears(until: Until) -> Until {
     if wrong!(AWaitForTheTurnIsDeaf) {
@@ -341,6 +382,14 @@ struct Has<S: Sys> {
 impl<S: Sys> Law for Has<S> {
     /// Nobody waits for a page or a length.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// What one look at a block has found.
+enum Searched {
+    At(PageNr),
+    /// Nothing there. It goes on from this page.
+    OnFrom(PageNr),
+    /// There is no more of it in the whole file.
+    NoMore,
 }
 /// What a place without a page needs for one.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -384,6 +433,7 @@ impl<S: Sys> Has<S> {
         page: Counted<S>,
         list: &mut Option<NewBlock<S>>,
         room: &mut NewRoom<'_, S>,
+        of: fn(Counted<S>) -> PageSlot<S>,
     ) {
         let (block, place) = BlockNr::of_page(nr);
         let lacks = self.lacks(nr);
@@ -409,7 +459,53 @@ impl<S: Sys> Has<S> {
             slot.frame().is_none(),
             "PAGE: a file has two pages for one place",
         );
-        *slot = PageSlot::new(PageRef::Everybodys(page))
+        *slot = of(page)
+    }
+    /// The page there isn't only room any more.
+    fn has_bytes_now(&mut self, nr: PageNr) {
+        let (block, place) = BlockNr::of_page(nr);
+        let slots = self.all.get_mut(&block).and_then(List::slots_mut);
+        if let Some(slot) = slots.and_then(|slots| slots.get_mut(place)) {
+            slot.has_bytes_now()
+        }
+    }
+    /// From this page on, and no farther than to the end of a block. It looks at each of its places.
+    fn searched(&self, from: PageNr, sought: Sought) -> Searched {
+        let (block, place) = BlockNr::of_page(from);
+        let (block, place, list) = match (self.all.starting_at(&block), sought) {
+            (Some((nr, list)), _) if *nr == block => (block, place, list),
+            (_, Sought::AHole) => return Searched::At(from),
+            (Some((nr, list)), Sought::Bytes) => (*nr, 0, list),
+            (None, Sought::Bytes) => return Searched::NoMore,
+        };
+        let mut places = list.slots().iter().enumerate().skip(place);
+        let found = places.find(|(_, slot)| {
+            S::step();
+            slot.has_bytes() == (sought == Sought::Bytes)
+        });
+        match found {
+            Some((nth, _)) => Searched::At(block.page(nth)),
+            None => Searched::OnFrom(block.next().page(0)),
+        }
+    }
+    /// What the places from `from` to `to` lack, which are in one block.
+    fn lack(&self, from: PageNr, to: PageNr) -> Places {
+        let (block, place) = BlockNr::of_page(from);
+        let many = Pages(index(to.0 - from.0));
+        let Some(list) = self.all.get(&block) else {
+            return Places {
+                pages: many,
+                lists: Pages(1),
+            };
+        };
+        let slots = list.slots().iter().skip(place).take(many.0);
+        let lacking = slots
+            .inspect(|_| S::step())
+            .filter(|slot| slot.frame().is_none());
+        Places {
+            pages: Pages(lacking.count()),
+            lists: Pages(0),
+        }
     }
     /// What is behind the end in its last page is zeros from now on, as far as `to`.
     ///
@@ -718,6 +814,7 @@ impl<S: Sys> Data<S> {
         drop(page);
         let gone = self.has.with(at, |has, _| {
             if copied > 0 {
+                has.has_bytes_now(nr);
                 self.grows(has, start, start + copied as u64);
                 return None;
             }
@@ -756,7 +853,7 @@ impl<S: Sys> Data<S> {
                 return Ok((page, Came::Before));
             }
             let page = must(page.take(), "it's there");
-            has.brings(nr, page, &mut list, &mut room);
+            has.brings(nr, page, &mut list, &mut room, its_own);
             Ok((must(has.page(nr)?, "it has just come"), Came::Now))
         })
     }
@@ -817,6 +914,8 @@ impl<S: Sys> Data<S> {
                 return Err(NoFilePage::PastTheEnd);
             }
             if let Some(frame) = has.frame(nr) {
+                // Nobody hears of a write there any more.
+                has.has_bytes_now(nr);
                 return Ok((frame, Came::Before));
             }
             let lacks = has.lacks(nr);
@@ -830,7 +929,7 @@ impl<S: Sys> Data<S> {
             }
             let mut room = self.room.one(lacks).ok_or(NoFilePage::NoRoom)?;
             let page = must(brings.pages.next(), "it's there");
-            has.brings(nr, page, brings.block, &mut room);
+            has.brings(nr, page, brings.block, &mut room, its_own);
             Ok((must(has.frame(nr), "it has just come"), Came::Now))
         })
     }
@@ -865,11 +964,141 @@ impl<S: Sys> Data<S> {
                 let places = rest.iter_mut().take(left.saturating_sub(done));
                 for (frame, slot) in places.zip(slots) {
                     S::step();
-                    *frame = slot.frame()
+                    // Where there is only room, whoever writes has to touch it, so that it's bytes from then on.
+                    let is_shown = slot.has_bytes() || wrong!(ANeighbourMayBeOnlyRoom);
+                    *frame = slot.frame().filter(|_| is_shown)
                 }
                 done += many
             }
         })
+    }
+    /// See [`MemObject::finds`].
+    ///
+    /// Bare: places in the file.
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        me: &Current<'_, S>,
+        from: u64,
+        sought: Sought,
+    ) -> Option<u64> {
+        let mut nr = page_of(from).0;
+        loop {
+            let look = |has: &mut Has<S>, _: &mut At<'_, PagesL>| {
+                (self.len_in(has), has.searched(nr, sought))
+            };
+            let (len, searched) = self.has.with(at, look);
+            if from >= len {
+                return None;
+            }
+            let starts = |nr: PageNr| from.max(nr.0 * PAGE as u64);
+            let found = match searched {
+                Searched::At(nr) => Some(starts(nr)),
+                Searched::OnFrom(next) if starts(next) < len && me.word().alive().is_ok() => {
+                    nr = next;
+                    S::pauses(&mut at.lend());
+                    continue;
+                }
+                Searched::OnFrom(_) | Searched::NoMore => None,
+            };
+            let found = found.filter(|place| *place < len || wrong!(AHoleMayBeBehindTheEnd));
+            return match sought {
+                Sought::Bytes => found,
+                Sought::AHole => Some(found.unwrap_or(len)),
+            };
+        }
+    }
+    /// See [`MemObject::keeps_room`].
+    fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        me: &Current<'_, S>,
+        room: KeptRoom,
+        until: Until,
+        then: impl FnOnce(&mut At<'_, SizeL>),
+    ) -> Result<(), WriteEnd> {
+        self.turn.with(at, me, hears(until), |(), at| {
+            let end = room.from.checked_add(room.len);
+            let end = end.filter(|end| *end <= MemObject::<S>::LONGEST);
+            let end = end.ok_or(WriteEnd::TooLarge)?;
+            if end > room.most && end > self.len(at) {
+                return Err(WriteEnd::TooLarge);
+            }
+            let pages = (page_of(room.from).0, PageNr(end.div_ceil(PAGE as u64)));
+            self.brings_room(at, me, pages)?;
+            self.has.with(at, |has, _| {
+                let len = self.len_in(has);
+                if end > len && room.end == Grows::Yes {
+                    has.clears(len, end);
+                    self.ends_at(has, end)
+                }
+            });
+            then(at);
+            Ok(())
+        })?
+    }
+    /// A page for each place from `from` to `to`, with the turn. First it takes the room for all of them, and if there isn't so much, nothing has changed.
+    ///
+    /// A frame may still be lacking then, or a kill come in between. What is there by then stays, as room that the file has.
+    fn brings_room(
+        &self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        (from, to): (PageNr, PageNr),
+    ) -> Result<(), WriteEnd> {
+        let wanted = to.0.saturating_sub(from.0);
+        let has = self.has.with(at, |has, _| has.takes.has.pages.0 as u64);
+        // So that nobody looks at more blocks than all files can have.
+        if wanted.saturating_sub(has) > TreeRoom::<S>::of_all().0 as u64 {
+            return Err(WriteEnd::NoRoom);
+        }
+        let mut lacks = Places::NONE;
+        for (from, to) in blocks(from, to) {
+            lacks.more(self.has.with(at, |has, _| has.lack(from, to)));
+            S::pauses(&mut at.lend())
+        }
+        // Nobody but whoever has the file mapped brings another page meanwhile, and nobody takes one away. So it's enough.
+        let Some(mut room) = self.room.many(lacks) else {
+            if wrong!(ARefusalKeepsSomeRoom)
+                && let Some(mut one) = self.room.one(Lacks::AListToo)
+            {
+                self.brings_one(at, from, &mut one)?
+            }
+            return Err(WriteEnd::NoRoom);
+        };
+        for (from, to) in blocks(from, to) {
+            let pages = index(to.0 - from.0);
+            for nr in (0..pages).map(|nth| from.behind(Pages(nth))) {
+                self.brings_one(at, nr, &mut room)?
+            }
+            me.word().alive()?;
+            S::pauses(&mut at.lend())
+        }
+        Ok(())
+    }
+    fn brings_one(
+        &self,
+        at: &mut At<'_, SizeL>,
+        nr: PageNr,
+        room: &mut NewRoom<'_, S>,
+    ) -> Result<(), WriteEnd> {
+        let look = |has: &mut Has<S>, _: &mut At<'_, PagesL>| (has.frame(nr), has.lacks(nr));
+        let (there, lacks) = self.has.with(at, look);
+        if there.is_some() {
+            return Ok(());
+        }
+        let mut page = Some(S::memory().frames.take(at)?);
+        let mut list = match lacks {
+            Lacks::APage => None,
+            Lacks::AListToo => Some(NewBlock::take(at, Need::CanDoWithout)?),
+        };
+        self.has.with(at, |has, _| {
+            if has.frame(nr).is_none() {
+                let page = must(page.take(), "it's there");
+                has.brings(nr, page, &mut list, room, PageSlot::kept)
+            }
+        });
+        Ok(())
     }
     /// Whether the page is there, in front of the end.
     pub(crate) fn has_page<H: Level>(&self, at: &mut At<'_, H>, nr: PageNr) -> bool {
@@ -991,6 +1220,35 @@ impl<S: Sys> MemObject<S> {
         to: &mut NextPiece<'_, S>,
     ) -> Result<usize, AccessError> {
         self.data().read(at, me, from, wanted, to)
+    }
+    /// Where the next bytes are from there on, or the next hole. `None` from the end on, and where no more bytes come. It takes no turn, so what it finds may be
+    /// old as soon as it says so.
+    ///
+    /// It looks at one block in each hold. A kill ends it, and then the answer means nothing.
+    ///
+    /// Bare: places in the file.
+    pub fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        me: &Current<'_, S>,
+        from: u64,
+        sought: Sought,
+    ) -> Option<u64> {
+        self.data().finds(at, me, from, sought)
+    }
+    /// Keeps room, in one turn: each page there is the file's from now on. Where nobody has written yet it's zeros, and a [hole](Sought::AHole). `then`
+    /// comes right after that, still in the turn.
+    ///
+    /// If the tree or the machine hasn't got room for all of it, nothing has changed.
+    pub fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        me: &Current<'_, S>,
+        room: KeptRoom,
+        until: Until,
+        then: impl FnOnce(&mut At<'_, SizeL>),
+    ) -> Result<(), WriteEnd> {
+        self.data().keeps_room(at, me, room, until, then)
     }
     /// Writes `len` bytes that come `from` somebody, in one turn. No byte goes behind `most`.
     ///

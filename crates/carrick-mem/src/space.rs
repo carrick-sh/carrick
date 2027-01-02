@@ -1442,6 +1442,12 @@ impl BlockNr {
     pub(crate) fn of_page(PageNr(nr): PageNr) -> (BlockNr, usize) {
         (BlockNr(index(nr) / SLOTS), index(nr) % SLOTS)
     }
+    /// The page at a place in it.
+    ///
+    /// Bare: an index into the block.
+    pub(crate) fn page(self, place: usize) -> PageNr {
+        PageNr((self.0 * SLOTS + place) as u64)
+    }
 }
 /// Nobody can write to the `old` one meanwhile, because more than one has it. Or it's a file's, and then somebody may.
 fn copy_page<S: Sys>(old: Copied, new: &Counted<S>) {

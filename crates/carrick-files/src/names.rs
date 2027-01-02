@@ -210,6 +210,7 @@ impl<S: Sys> File<S> {
             id: self.id(tree),
             kind: self.kind,
             size,
+            pages: None,
             links: kept.links,
             times: kept.times,
             runnable: kept.runnable,

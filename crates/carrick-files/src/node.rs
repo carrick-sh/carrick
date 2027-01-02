@@ -1,11 +1,12 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Frozen, Gives, IfThere, Keeps, Lasts, Link,
-    Look, LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless,
-    NewTimes, OwnerBytes, SaysTimes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose,
-    WriteEnd, WriteTo, Written,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Frozen, Gives, IfThere, Keeps, KeptRoom, Lasts,
+    Link, Look, LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless,
+    NewTimes, OwnerBytes, SaysTimes, Sought, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which,
+    Whose, WriteEnd, WriteTo, Written,
     image::{self, Damaged, Image},
 };
+use carrick_arch::Pages;
 use carrick_mem::{
     AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError,
 };
@@ -116,6 +117,9 @@ pub struct Attr {
     pub kind: Kind,
     /// Bare: how many bytes a file has, or the way of a link. 0 for all else.
     pub size: u64,
+    /// So many pages of a file are there, if its tree can have less or more of them than its size says: a hole has none, and room behind the end has some.
+    /// `None` for all else, and in a [look](crate::Look), which has the tree's own hold and asks no file for its pages there.
+    pub pages: Option<Pages>,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     pub links: u32,
     pub times: Times,
@@ -545,6 +549,21 @@ impl<S: Sys> Node<S> {
             ReadEnd::Memory(_) => stop("the kernel can write to its own memory"),
         })
     }
+    /// [`Tree::finds`].
+    ///
+    /// Bare: places in the file.
+    pub fn finds<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        from: u64,
+        sought: Sought,
+        until: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Finds, until)?;
+        self.ask_its_tree(|tree, which| tree.finds(&mut at.lend(), by, which, from, sought, until))
+    }
     /// [`Tree::object`], for a mapping of a file. Whoever maps it twice gets pages that agree.
     pub fn object<H: MayWaitForever>(
         &self,
@@ -749,6 +768,18 @@ impl<S: Sys> Node<S> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Cut, until)?;
         self.ask_its_tree(|tree, which| tree.cut(&mut at.lend(), by, which, to, until, look))
+    }
+    /// [`Tree::keeps_room`].
+    pub fn keeps_room<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        room: (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::KeepsRoom, until)?;
+        self.ask_its_tree(|tree, which| tree.keeps_room(&mut at.lend(), by, which, room, until))
     }
     /// [`Tree::sync`].
     pub fn sync(

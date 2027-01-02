@@ -7,9 +7,9 @@ use carrick_files::{
     Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
     Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, ReadEnd, Refused,
-    Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Stamps, SyncLevel,
-    Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which, Whose,
-    WriteAt, WriteEnd, WriteTo, Written,
+    Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Sought, Stamps,
+    SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What, Which,
+    Whose, WriteAt, WriteEnd, WriteTo, Written, without_holes,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -128,6 +128,7 @@ fn new_shelf(at: &mut At<'_, Top>, nr: u64) -> Node<Fake> {
         id: FileId { tree: id, nr: 1 },
         kind: Kind::Folder,
         size: 0,
+        pages: None,
         links: 2,
         times: Times::all(WallTime(0)),
         runnable: false,
@@ -354,6 +355,18 @@ impl Tree<Fake> for Shelf {
         });
         to.takes(at, me, &bytes).map_err(ReadEnd::Memory)?;
         Ok(bytes.len())
+    }
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        _: &Asker<'_, Fake>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        let len = record(of).bytes.with(at, |Contents(bytes), _| bytes.len());
+        Ok(without_holes(len as u64, from, sought))
     }
     fn object(
         &self,

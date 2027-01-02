@@ -2,10 +2,10 @@
 //! [`MemObject`] of its own, with its own locks, and the names know nothing of it but its length.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Gives,
-    Held, Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made,
-    Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node,
-    OwnerBytes, ReadEnd, Removes, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId,
-    TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Held, Keeps, KeptRoom, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
+    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless,
+    NewTimes, Node, OwnerBytes, ReadEnd, Removes, SaysTimes, SeenCut, Sought, Stamps, Takes,
+    TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
     names::{
         Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
@@ -18,7 +18,7 @@ use carrick_mem::{
     TreeRoom, as_dyn,
 };
 use carrick_sync::{At, Current, Drain, Level, MayAllocate, PagesL, PositionL, SizeL, Top, Until};
-use carrick_wire::{Racy, image::LONGEST_TARGET, must, wrong};
+use carrick_wire::{Racy, image::LONGEST_TARGET, must, stop, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
 /// How many names, folders and records one hold or one part goes over. `no_change_of_a_name_is_a_long_hold` counts the steps of that.
@@ -530,7 +530,12 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         of: &Which,
         _: Until,
     ) -> Result<Attr, FileEnd> {
-        Ok(file::<S>(of).attr(at, self.names.id, by.whose))
+        let file = file::<S>(of);
+        let mut attr = file.attr(at, self.names.id, by.whose);
+        if let Inside::Bytes(data) = &file.has {
+            attr.pages = Some(data.pages(at))
+        }
+        Ok(attr)
     }
     fn alive(
         &self,
@@ -647,6 +652,17 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             Piece::Zeros(zeros) => to.takes(at, me, zeros),
         });
         read.map_err(ReadEnd::Memory)
+    }
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        Ok(data::<S>(of)?.finds(at, by.me, from, sought))
     }
     fn object(
         &self,
@@ -849,13 +865,23 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             (before.saturating_sub(from.left()), end)
         };
         let written = data.writes_after(at, by.me, to_write, until, begins, gives);
-        let carrick_mem::Written { end, count } = written.map_err(|why| match why {
-            carrick_mem::WriteEnd::NoRoom => ChangeEnd::NoRoom.into(),
-            carrick_mem::WriteEnd::TooLarge => ChangeEnd::TooLarge.into(),
-            carrick_mem::WriteEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)).into(),
-            carrick_mem::WriteEnd::Memory(why) => WriteEnd::Memory(why),
-        })?;
+        let carrick_mem::Written { end, count } = written.map_err(not_written)?;
         Ok(Written { end, count })
+    }
+    fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        (room, times): (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        let stamps = |at: &mut At<'_, SizeL>| file::<S>(of).stamps(at, times());
+        let done = data::<S>(of)?.keeps_room(at, by.me, room, until, stamps);
+        done.map_err(|why| match not_written(why) {
+            WriteEnd::Change(why) => why,
+            WriteEnd::Memory(_) => stop("nobody gives it bytes"),
+        })
     }
     fn cut(
         &self,
@@ -881,6 +907,14 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             CutEnd::TooLarge => ChangeEnd::TooLarge,
             CutEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)),
         })
+    }
+}
+fn not_written(why: carrick_mem::WriteEnd) -> WriteEnd {
+    match why {
+        carrick_mem::WriteEnd::NoRoom => ChangeEnd::NoRoom.into(),
+        carrick_mem::WriteEnd::TooLarge => ChangeEnd::TooLarge.into(),
+        carrick_mem::WriteEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)).into(),
+        carrick_mem::WriteEnd::Memory(why) => WriteEnd::Memory(why),
     }
 }
 impl<S: Sys> One<S> {

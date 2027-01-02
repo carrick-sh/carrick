@@ -14,6 +14,7 @@ use crate::{
 use carrick_mem::{
     AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
 };
+pub use carrick_mem::{Grows, KeptRoom, Sought};
 use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
 };
@@ -438,6 +439,15 @@ pub enum WriteAt {
     /// Wherever that is by then. It's found and written under one turn, so two who write there never write over each other.
     End,
 }
+/// What [`Tree::finds`] says of a file without holes that is so long: all of it is bytes, and the only hole is its end.
+///
+/// Bare: a file's length in bytes, and places in it.
+pub fn without_holes(len: u64, from: u64, sought: Sought) -> Option<u64> {
+    (from < len).then_some(match sought {
+        Sought::Bytes => from,
+        Sought::AHole => len,
+    })
+}
 /// Where bytes go, and what goes with them.
 #[derive(Clone, Copy)]
 pub struct WriteTo<'a> {
@@ -758,6 +768,21 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         to: &mut dyn Takes<S>,
         until: Until,
     ) -> Result<usize, ReadEnd>;
+    /// Where the next bytes of a file are from there on, or the next [hole](Sought::AHole). `None` from its end on, and where no more bytes come. What
+    /// it says may be old as soon as it has.
+    ///
+    /// A tree that knows of no holes answers with [`without_holes`]. Nobody may leave it out, or a tree over another one could lose them in silence.
+    ///
+    /// Bare: places in the file.
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        until: Until,
+    ) -> Result<Option<u64>, FileEnd>;
     /// For a mapping, of something [kept](Self::ask). Whoever maps a file twice gets pages that agree.
     ///
     /// For one that may write, the file's bytes have to be the tree's own. So a layer copies them up first, and that may find no room. A mapping that
@@ -942,6 +967,17 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         (_len, _times): (u64, &SaysTimes<'_>),
         _until: Until,
         _look: &mut LookAtCut<'_>,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
+    }
+    /// Keeps room for bytes that come later, in something [kept](Self::ask). If there isn't enough for all of it, nothing has changed, and no time has moved.
+    fn keeps_room(
+        &self,
+        _at: &mut At<'_, PositionL>,
+        _by: &Asker<'_, S>,
+        _of: &Which,
+        (_room, _times): (KeptRoom, &SaysTimes<'_>),
+        _until: Until,
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }

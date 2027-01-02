@@ -85,6 +85,16 @@ carrick_wire::mistakes! {
     ACutIsOneHold => ["carrick-ladder rows::a_long_cut_in_a_block_takes_all" says "pages that a long cut leaves"];
     /// A cut gives the room of its pages back first, and only then are their frames on their way.
     RoomGoesBeforeItsPages => ["carrick-ladder rows::a_cut_gives_room_back_last" says "room while the pages go"];
+    /// There isn't room for all that a program asks for. It hears so, and a part of it is taken.
+    ARefusalKeepsSomeRoom => ["carrick-ladder rows::there_is_room_for_all_or_none" says "what is there after a no"];
+    /// Room that nobody has written to is no hole. So `cp` copies zeros that take no place.
+    KeptRoomIsBytes => ["carrick-ladder rows::a_file_does_what_bytes_do" says "where the next bytes are"];
+    /// Bytes are in, and whoever looks for them finds a hole there, and leaves them out of a copy.
+    WrittenRoomStaysAHole => ["carrick-ladder rows::a_file_does_what_bytes_do" says "where the next hole is"];
+    /// The last page has bytes as far as its middle. The hole begins at its end, where the file has none any more.
+    AHoleMayBeBehindTheEnd => ["carrick-ladder rows::a_file_does_what_bytes_do" says "where the next hole is"];
+    /// A touch brings an entry for the page beside it too, which is only room. The program writes there, and nobody hears of it.
+    ANeighbourMayBeOnlyRoom => ["carrick-ladder rows::a_program_writes_where_only_room_was" says "the room has bytes"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
     ARefusedPageIsNew => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
     /// A page is there, and it may not be used like that. The program hears that nothing is there.

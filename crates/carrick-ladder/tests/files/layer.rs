@@ -6,10 +6,10 @@ use super::{
     root_of,
 };
 use carrick_files::{
-    Asker, Change, ChangeEnd, FileEnd, FileId, HasNames, IfThere, Keeps, Kind, Layers, Limits,
-    Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer, NewNameless,
-    NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen, SeenNode,
-    Stamps, TakesNotes, Target, TreeId, Whose,
+    Asker, Change, ChangeEnd, FileEnd, FileId, Grows, HasNames, IfThere, Keeps, KeptRoom, Kind,
+    Layers, Limits, Made, Mark, MayGetAName, MayWrite, MemoryTrees, Name, New, NewKind, NewLayer,
+    NewNameless, NewTimes, NewTree, NoLayer, Note, Notes, OwnerBytes, Refused, SameNames, Seen,
+    SeenNode, Sought, Stamps, TakesNotes, Target, TreeId, Whose,
 };
 use carrick_kernel::Secret;
 use carrick_ladder::{
@@ -333,7 +333,14 @@ fn all_other_changes_are_still_to_come() {
             later: MayGetAName::Yes,
         };
         let called = Some(name(b"file"));
+        let room = KeptRoom {
+            from: 0,
+            len: 1,
+            most: u64::MAX,
+            end: Grows::Yes,
+        };
         let all = [
+            file.keeps_room(cx.at, by, (room, &NewTimes::default), until),
             (folder.make_nameless(cx.at, by, nameless, until, &mut may)).map(drop),
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
             file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
@@ -354,6 +361,30 @@ fn all_other_changes_are_still_to_come() {
             )
         }
         assert_eq!(cx.look_at(&file, 0, 99).expect("a file"), b"some bytes")
+    })
+}
+/// A file has its bytes where the image has them, and a new one has none.
+#[test]
+fn bytes_are_where_the_image_has_them() {
+    in_the_kernel("layer::bytes_are_where_the_image_has_them", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let folder = cx.keeps(&root, Some("a")).expect("it's there");
+        let old = cx.keeps(&folder, Some("file")).expect("it's there");
+        let new = cx.file(&folder, "new");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+        // "some bytes"
+        for (file, from, sought, next) in [
+            (&old, 3, Sought::Bytes, Some(3)),
+            (&old, 3, Sought::AHole, Some(10)),
+            (&old, 10, Sought::AHole, None),
+            (&new, 0, Sought::Bytes, None),
+            (&new, 0, Sought::AHole, None),
+        ] {
+            let found = file.finds(cx.at, by, from, sought, until).expect("a file");
+            assert_eq!(found, next, "{sought:?} from {from} on")
+        }
+        let of_a_folder = folder.finds(cx.at, by, 0, Sought::Bytes, until);
+        assert!(matches!(of_a_folder, Err(FileEnd::OtherKind)))
     })
 }
 /// What lies below has to stay as it is for ever.

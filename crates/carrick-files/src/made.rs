@@ -6,8 +6,8 @@
 //! copy beside the previous one so a mid-way failure never leaves a half-built text behind.
 use crate::{
     Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Keeps, Kind, Lasts, Listed,
-    ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, Takes, TakesNotes,
-    Tree, TreeSize, Which, Whose,
+    ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, Sought, Takes,
+    TakesNotes, Tree, TreeSize, Which, Whose,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
@@ -675,6 +675,17 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         _: Until,
     ) -> Result<usize, ReadEnd> {
         Err(FileEnd::OtherKind.into())
+    }
+    fn finds(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: u64,
+        _: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        Err(FileEnd::OtherKind)
     }
     fn object(
         &self,
