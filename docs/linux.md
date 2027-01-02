@@ -80,6 +80,7 @@ is missing.
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
 | Entries in all `epoll` sets of a container together (`max_user_watches` in epoll(7)) | As many as fit into 4 % of the machine's memory |
+| All files in memory together, with their names and records: behind that it's ENOSPC | 7/8 of the machine's memory |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
@@ -123,6 +124,12 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`link`, only on x86-64:** The same as `linkat` without a flag.
 
 - **`linkat`:** All of it, in a tree in memory. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
+
+- **`rename`, only on x86-64:** The same as `renameat`, from the current folder.
+
+- **`renameat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `moves_names`)*.
+
+- **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL. Linux's tmpfs can do both, and a tree in memory can't yet (#5826).
 
 - **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
 
@@ -929,7 +936,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
-  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
+  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. Two of one file are alike only if both come from one open file, here as on Linux. But if the file is one of the image, Linux joins them only once their rights have changed *(record: `opened_twice`)*. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
 
 - **`MAP_HUGETLB` with a second mistake.**
@@ -1224,6 +1231,7 @@ Nobody has chosen these for good. Don't rely on them.
   - The source of a tree in memory is `tmpfs`. Docker writes `shm` for `/dev/shm`.
   - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
   - `/proc` is `rw` and nothing else, as `statfs` has it. No program runs from there all the same. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
+  - A mount inside a tree in memory keeps the path that it had at the container's start, also if a folder on the way has another name now.
   - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
 
   `poll` says nothing of a change, because none can happen yet: there is no `mount`.
