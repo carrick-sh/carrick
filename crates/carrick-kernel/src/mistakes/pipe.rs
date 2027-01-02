@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
     /// A write into a new page fails, and the page is in the pipe all the same.
     AFailedWriteLeavesAPage => ["carrick-ladder a_write_that_fails_leaves_an_empty_pipe" says "how a program with a failed write ended"];
+    /// A program only looks at what has come, and the next read doesn't find it.
+    ALookTakesThem => ["carrick-ladder a_look_leaves_the_bytes" says "the bytes have gone"];
     /// What a reader couldn't take is gone.
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// A writer sleeps on in the middle of its bytes although it mustn't wait by now.

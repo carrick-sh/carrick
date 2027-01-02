@@ -263,7 +263,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`signalfd4`:** All of it, for `read`, `readv`, `poll`, `ppoll`, `select`, `dup`, `fcntl` and `close`. Whoever reads or polls there gets the signals of its own thread and process, whoever has made the descriptor. What waits is read lowest number first, as `rt_sigtimedwait` takes it. A signal that is read into a place without memory is gone. A `write` is EINVAL. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`. A child's signal says 0 for its times, as in a handler.
 
-- **`socket`:** Streams of IPv4, with both flags. They go from one program of a container to another one, by any address of 127.0.0.0/8. ESOCKTNOSUPPORT for the other types of IPv4, such as datagrams, and EAFNOSUPPORT for every other family, also for IPv6 and Unix sockets. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know. Without the feature `internet` there is no IPv4 either. **No byte goes through a connection yet:** each call that reads from a socket or writes into it is ENOSYS, and counted, and so are `shutdown`, `send`, `recv` and `fstat`. `poll`, `ppoll`, `select` and `pselect6` wait for a socket, and `epoll_ctl` is ENOSYS.
+- **`socket`:** Streams of IPv4, with both flags. They go from one program of a container to another one, by any address of 127.0.0.0/8. ESOCKTNOSUPPORT for the other types of IPv4, such as datagrams, and EAFNOSUPPORT for every other family, also for IPv6 and Unix sockets. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know. Without the feature `internet` there is no IPv4 either. `read`, `readv`, `write` and `writev` move its bytes, and `ioctl` has `FIONBIO` and `FIONREAD`. `poll`, `ppoll`, `select` and `pselect6` wait for a socket. `epoll_ctl`, `fstat`, `sendmsg` and `recvmsg` are ENOSYS, and counted.
 
 - **`bind`:** An address of 127.0.0.0/8, or 0.0.0.0 for all of them, and a port or 0 for a free one. Who may have a port beside whom is as on Linux, also with `SO_REUSEADDR` *(record: `tcp_binds`)*. `connect` looks at the length of the address once it knows that the descriptor is open (EBADF), and before it asks whether that is a socket (ENOTSOCK). `bind` does so after both.
 
@@ -277,11 +277,17 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getsockname`:** All of it.
 
-- **`getpeername`:** All of it, but that it still names the other end when the connection is over. Linux 7.0 says ENOTCONN then.
+- **`getpeername`:** All of it.
 
-- **`setsockopt`:** `SO_REUSEADDR` and `SO_LINGER`. What a linger does comes with the bytes. Any other option is ENOPROTOOPT, as if Linux didn't know it, and nothing is counted.
+- **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
 
-- **`getsockopt`:** The same two, and `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` is ENOSYS, and counted. Any other option is ENOPROTOOPT, as with `setsockopt`.
+- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. Any other option is ENOPROTOOPT, as with `setsockopt`.
+
+- **`sendto`:** For a stream, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Any other flag is forgotten, as on Linux *(record: `tcp_messages`)*, but for `MSG_OOB`: see "Different on purpose". An address has to be there, and nobody looks at what it says.
+
+- **`recvfrom`:** For a stream, with `MSG_DONTWAIT`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_WAITALL` and `MSG_ERRQUEUE`. Any other flag is forgotten, as with `sendto`, but for `MSG_OOB`.
+
+- **`shutdown`:** All of it. On a socket that still connects it ends the connect, whichever direction it names *(record: `tcp_sleepers`)*.
 
 - **`brk`:** All of it.
 
@@ -1110,6 +1116,15 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **When the port of a refused client is free.**
   A client that doesn't wait stands at a full queue, and the listener closes. The client hears that as on Linux. But its port is free only once a call has told the program, or once the socket is closed. If nobody has listened from the beginning, the port is free at once *(record: `tcp_refused`)*.
+
+- **No urgent data.**
+  `sendto` with `MSG_OOB` is EOPNOTSUPP, and `recvfrom` with it is EINVAL, as if none had come.
+
+- **A look doesn't wait for all of it.**
+  `recvfrom` with `MSG_PEEK` and `MSG_WAITALL` shows what is there, and waits only if that is nothing. recv(2) says that Linux waits until as much is there as the program has asked for.
+
+- **A `shutdown` that is refused changes nothing.**
+  On Linux one that is refused on a socket whose connect an earlier `shutdown` has ended changes what `poll` says there, from 28 to 8221 *(seen on Linux 6.12 and 7.0)*.
 
 - **No Unix sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.

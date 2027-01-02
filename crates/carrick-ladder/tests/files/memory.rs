@@ -273,7 +273,7 @@ fn a_rename_takes_all_along() {
         let mut saw = None;
         let looks = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
             saw = match seen.there {
-                Some(SeenThere::ItIsTheSame(entry)) => Some(seen.node.entry == Some(entry)),
+                Some(SeenThere::ItIsTheSame(its)) => Some(seen.node.entry == Some(its.nr)),
                 Some(SeenThere::Another(_)) | None => None,
             };
             Ok(())
@@ -1232,6 +1232,98 @@ fn a_look_knows_what_is_made() {
         );
         assert_ne!(refused.0, made.0, "the file's number is lost after a no");
         assert_eq!(refused.1, made.1, "the entry's number isn't");
+    })
+}
+
+/// A look sees what an entry is called, as it's written in its folder: what is removed, what moves, and what had the name before. It asks for the entry, and
+/// not for the file, which may have other names.
+#[test]
+fn a_look_shows_the_name_of_its_entry() {
+    in_the_kernel("memory::a_look_shows_the_name_of_its_entry", |cx| {
+        let owned = |name: Option<Name<'_>>| name.map(|it| it.bytes().escape_ascii().to_string());
+        let is = |name: &str| Some(name.to_owned());
+        let by = Tally::new(cx.at).expect("there is memory");
+        let same = (NO_LIMIT, SameNames::Letters(large));
+        let root = grows_with(cx, by, same).expect("there is memory");
+        let file = cx.file(&root, "one");
+        cx.links(&file, (&root, "two")).expect("the name is free");
+        let two = cx.go(&root, "two");
+        let other = cx.file(&root, "other");
+        let (by, until) = (&Asker::nobody(cx.me), Until::default());
+
+        // By an open file, or by a name that somebody writes in other letters.
+        let asks = |cx: &mut Cx<'_, '_, '_>, of: &Node, called: Option<&str>| {
+            let mut saw = None;
+            let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                saw = seen.node.and_then(|node| owned(node.name));
+                Ok(())
+            };
+            let called = called.map(|called| name(called.as_bytes()));
+            of.ask(cx.at, by, called, Keeps::File, until, looks)
+                .expect("it's open, or there");
+            saw
+        };
+        assert_eq!(asks(cx, &two, None), is("two"), "the name of this entry");
+        assert_eq!(asks(cx, &file, None), is("one"), "the name of this entry");
+        assert_eq!(
+            asks(cx, &root, Some("TWO")),
+            is("two"),
+            "as it's written in the folder"
+        );
+        assert_eq!(asks(cx, &root, None), None, "a root has no name");
+
+        // What moves, and what had the name before. Nobody has moved it yet.
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
+            let there = match seen.there {
+                Some(SeenThere::ItIsTheSame(there)) => owned(there.name),
+                Some(SeenThere::Another(_)) | None => None,
+            };
+            saw = Some((owned(seen.node.name), there));
+            Err(Refused)
+        };
+        let target = to(&root, b"ONE", IfThere::Replace);
+        let end = two.rename(cx.at, by, None, target, until, looks);
+        assert!(matches!(end, Err(ChangeEnd::Refused(Refused))), "{end:?}");
+        assert_eq!(
+            saw,
+            Some((is("two"), is("one"))),
+            "a file moves onto its own other name"
+        );
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: SeenMove<'_>| {
+            let there = match seen.there {
+                Some(SeenThere::Another(there)) => owned(there.name),
+                Some(SeenThere::ItIsTheSame(_)) | None => None,
+            };
+            saw = Some((owned(seen.node.name), there));
+            Ok(())
+        };
+        let target = to(&root, b"OTHER", IfThere::Replace);
+        two.rename(cx.at, by, None, target, until, looks)
+            .expect("a file for a file");
+        assert_eq!(
+            saw,
+            Some((is("two"), is("other"))),
+            "what moves, and what was there"
+        );
+        assert_eq!(
+            asks(cx, &two, None),
+            is("OTHER"),
+            "as whoever moved it has written it"
+        );
+        assert_eq!(asks(cx, &other, None), None, "its name has gone");
+
+        // What is removed by an open file, wherever that is by now.
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen.node.and_then(|node| owned(node.name));
+            Ok(())
+        };
+        two.remove(cx.at, by, (None, Stamps::default()), until, looks)
+            .expect("it's there");
+        assert_eq!(saw, is("OTHER"), "what goes");
+        assert_eq!(asks(cx, &file, None), is("one"), "its other name stays")
     })
 }
 
