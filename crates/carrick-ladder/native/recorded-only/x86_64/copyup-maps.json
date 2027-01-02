@@ -1,0 +1,34 @@
+{
+  "program": "copyup",
+  "arch": "x86_64",
+  "program_sha256": "ae7913e10136bca6a7a2fcecc30a74727510e201fce7a61e30ba1c42744aa5f1",
+  "args": [
+    "maps"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 320,
+  "stdout_sha256": "7efe96fb715465f24989f543680d4cafb35d9255e143c2653def79441c85f574",
+  "stdout": "who sees what is written in memory. Whoever writes has mapped it before:\n  it has 78\n  for this program alone, and nobody had touched it 78\nsomebody else opens it for reading, while it's open for writing:\n  they have 78\nit was open for writing, and was closed. Somebody maps it, and then it's written to:\n  they have 78\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f485f1f2296fcdd09e0e6d06d637c2840311f98694f534e5126eece1a0bbd53c",
+    "noticed": [
+      1,
+      3,
+      9,
+      18,
+      257
+    ],
+    "unnoticed": []
+  }
+}

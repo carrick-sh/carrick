@@ -20,6 +20,9 @@ use carrick_mem::{Pool, Pooled, Ref, Tally, as_dyn};
 use carrick_sync::{At, Drain, TreeL, Until};
 use carrick_wire::Count;
 
+#[path = "first_open.rs"]
+mod first_open;
+
 static LAYERS: Layers<Fake> = Layers::new();
 /// No image has it, and no other tree here.
 const ITS_NUMBER: TreeId = TreeId::new(9400);
@@ -338,14 +341,6 @@ fn all_other_changes_are_still_to_come() {
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
             file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
             file.change(cx.at, by, until, &mut |_, _| Ok(Change::default())),
-            file.cut(
-                cx.at,
-                by,
-                (0, &NewTimes::default),
-                until,
-                &mut |_, _| Ok(()),
-            ),
-            (file.object(cx.at, by, MayWrite::Yes, until)).map(drop),
         ];
         for (which, end) in all.into_iter().enumerate() {
             assert!(
