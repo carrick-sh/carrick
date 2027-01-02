@@ -25,7 +25,7 @@ use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, NoMemory, Pool, Pooled, Ref, Sys, Transfer,
     UserRange,
 };
-use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, SizeL, Top, TreeL, Until};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, StreamL, Top, TreeL, Until};
 use carrick_wire::{Racy, StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -569,7 +569,7 @@ impl<S: Sys, F: Gives<S>> Gives<S> for Notes<F> {
     }
     fn gives(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {

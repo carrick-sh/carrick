@@ -18,7 +18,7 @@ use carrick_ladder::{
     toy::{EXIT, PASS, ToyRegs, map_pages},
 };
 use carrick_mem::{Goes, Space, Transfer, UserRange};
-use carrick_sync::{FamilyL, Killed, SizeL};
+use carrick_sync::{FamilyL, Killed, StreamL};
 use carrick_wire::Racy;
 
 /// Runs the row, if it's one of these.
@@ -405,7 +405,7 @@ impl Works {
     }
     fn keeps_the_pipe(&self, cx: &mut Cx<'_, Machine>, scene: &Scene) {
         let to = &mut Transfer::new(&cx.space, bytes_at(PAGE, 1));
-        let keeps = |at: &mut At<'_, SizeL>| {
+        let keeps = |at: &mut At<'_, StreamL>| {
             IS_KEPT.store(true, Release);
             turn().wait_prompt(at, &cx.me, KEEPER);
             None
@@ -417,7 +417,7 @@ impl Works {
     /// It fills the pipe before it keeps the turn, and nobody sees that until it lets go.
     fn keeps_the_pipe_full(&self, cx: &mut Cx<'_, Machine>, scene: &Scene) {
         let from = &mut Transfer::new(&cx.space, bytes_at(0, 2 * PAGE));
-        let keeps = |at: &mut At<'_, SizeL>| {
+        let keeps = |at: &mut At<'_, StreamL>| {
             IS_KEPT.store(true, Release);
             turn().wait_prompt(at, &cx.me, KEEPER);
             None
@@ -850,7 +850,7 @@ fn takes(cx: &mut Cx<'_, Machine>, scene: &Scene, most: usize) -> usize {
 /// The same, to that place. It waits until something is there.
 fn takes_to(cx: &mut Cx<'_, Machine>, scene: &Scene, to: UserRange) -> usize {
     let to = &mut Transfer::new(&cx.space, to);
-    let forever = |_: &mut At<'_, SizeL>| Some(Until::default());
+    let forever = |_: &mut At<'_, StreamL>| Some(Until::default());
     let reader = &scene.reader;
     let Moved { bytes, end } = reader.read(&mut cx.at, &cx.me, to, Begins::New, forever);
     assert!(matches!(end, pipe::End::Done), "{end:?}");

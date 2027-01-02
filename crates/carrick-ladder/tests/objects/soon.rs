@@ -1,6 +1,6 @@
 //! The host hears which stretches of an image will be wanted soon: each once, whoever comes first.
 use super::*;
-use carrick_files::{Asker, Layers, NewLayer, TreeId};
+use carrick_files::{Asker, Layers, NewLayer, NewTimes, Part, TreeId, WriteAt, WriteTo};
 use carrick_kernel::Secret;
 use carrick_mem::{Tally, Transfer};
 use carrick_wire::image::Soon;
@@ -101,6 +101,37 @@ fn a_read_wants_no_more_than_the_file() {
         assert_eq!(wishes(), [0], "only the file's own");
         file.wanted_soon(&mut cx.at, PAGE as u64, STRETCH);
         assert_eq!(wishes(), NONE, "nothing is behind its end")
+    })
+}
+
+/// Somebody copies a file. The host hears of all that will be read before the write begins, because others may wait for the written file's turn. So
+/// it's enough here that the other one is an image's too, to which nobody can write.
+#[test]
+#[cfg_attr(miri, ignore = "Miri can't map a file")]
+fn a_copy_says_what_it_will_read() {
+    alone_with_files("objects::soon::a_copy_says_what_it_will_read", |cx| {
+        FakeCpu::hears_wishes();
+        let files = Files::new(&[('a', text('a', LONG)), ('b', text('b', PAGE))]);
+        let (file, to) = (files.node(cx, 'a'), files.node(cx, 'b'));
+        let mut copies = |at: u64| {
+            let to_write = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let from = Part {
+                file: &file,
+                at,
+                len: LONG,
+            };
+            let by = &Asker::nobody(&cx.me);
+            let end = to.copies(&mut cx.at, by, to_write, from, Until::default());
+            assert!(end.is_err(), "nobody writes to an image")
+        };
+        copies(LONG as u64);
+        assert_eq!(wishes(), NONE, "nothing is behind its end");
+        copies(0);
+        assert_eq!(wishes(), [0, 1, 2, 3], "the stretches of a copy");
     })
 }
 
