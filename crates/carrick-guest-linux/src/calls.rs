@@ -991,13 +991,11 @@ const HERE: [u8; 16] = [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
 /// A child sleeps in this call. Once it's that far, its parent does this, and waits for its end. These are the answers after the `fork`.
 ///
 /// There is one CPU, and the child has it from its byte in the pipe until it sleeps.
-fn sleeps_in(data: &[u8], before: &[Step], child: Step, then: Step) -> Vec<i64> {
+fn sleeps_in(data: &[u8], before: &[Step], child: Step, then: &[Step]) -> Vec<i64> {
     let child = [call(SYS_WRITE, [4, DATA, 1]), child];
-    let parent = [
-        call(SYS_READ, [3, SOME_ROOM, 1]),
-        then,
-        call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
-    ];
+    let it_sleeps = [call(SYS_READ, [3, SOME_ROOM, 1])];
+    let it_has_gone = [call(SYS_WAIT4, [u32::MAX, 0, 0, 0])];
+    let parent = [&it_sleeps, then, &it_has_gone].concat();
     let pipe = [call(SYS_PIPE, [SOME_ROOM])];
     let steps = [&pipe, before, &forks(&child, &parent)].concat();
     let mut host = boot_on(1);
@@ -1012,7 +1010,7 @@ fn sleeps_in_poll(before: &[Step], (socket, events): (u8, u8), then: Step) -> Ve
     let data = [&HERE[..], &[socket, 0, 0, 0, events, 0, 0, 0]].concat();
     let polled = DATA + HERE.len() as u32;
     let polls = call(SYS_POLL, [polled, 1, FOR_EVER]);
-    sleeps_in(&data, before, polls, then)
+    sleeps_in(&data, before, polls, &[then])
 }
 /// The child's 0 and the parent's number from the `fork`, the byte from both, what the parent has done, and only then the child's call. It's process 2.
 fn comes_to(answer: i64) -> [i64; 7] {
@@ -1037,10 +1035,65 @@ fn a_read_that_wants_all_waits_for_the_rest() {
             sends(3),
         ];
         let reads = call(SYS_RECVFROM, [SERVER, SOME_ROOM, 8, WAITS_FOR_ALL]);
-        let answers = sleeps_in(&HERE, &before, reads, sends(5));
+        let answers = sleeps_in(&HERE, &before, reads, &[sends(5)]);
         // Its parent has sent them before it goes on.
         let want = [0, 2, 1, 1, 5, 8, 2];
         assert_eq!(answers, want, "three are there, and five come later")
+    })
+}
+/// A child reads at a socket, and its connection breaks. Before the child runs again, its parent has heard that and connected the socket anew: that is
+/// what comes back from here, with the child's answer before the last. What is there by then is for the next connection.
+fn reads_beside_the_next_connect(then: &[Step]) -> Vec<i64> {
+    const F_SETFL: u32 = 4;
+    const NEVER_WAITS: u32 = 0x800;
+    const CLIENT: u32 = SOCKET + 1;
+    const SERVER: u32 = SOCKET + 2;
+    let may_wait = |flags| call(SYS_FCNTL, [CLIENT, F_SETFL, flags]);
+    let connects = || call(SYS_CONNECT, [CLIENT, DATA, 16]);
+    let before = [
+        call(SYS_SOCKET, [INET, STREAM, 0]),
+        call(SYS_BIND, [SOCKET, DATA, 16]),
+        call(SYS_LISTEN, [SOCKET, 2]),
+        call(SYS_SOCKET, [INET, STREAM | NEVER_WAITS, 0]),
+        connects(),
+        may_wait(0),
+    ];
+    let breaks = [
+        call(SYS_ACCEPT, [SOCKET, 0, 0]),
+        call(SYS_SENDTO, [CLIENT, DATA, 1, 0]),
+        call(SYS_CLOSE, [SERVER]),
+    ];
+    let again = [may_wait(NEVER_WAITS), connects(), connects()];
+    let all = [&breaks, &again, &breaks[..1], then].concat();
+    let reads = call(SYS_RECVFROM, [CLIENT, SOME_ROOM, 8, 0]);
+    let mut answers = sleeps_in(&HERE, &before, reads, &all);
+    let later = answers.split_off(4);
+    assert_eq!(answers, [0, 2, 1, 1], "the fork, and a byte when it reads");
+    let (first, rest) = later.split_at(all.len() - then.len());
+    let (broke, begins) = (no(Errno::ECONNRESET), no(Errno::EINPROGRESS));
+    let want = [SERVER.into(), 1, 0, 0, broke, begins, SERVER.into()];
+    assert_eq!(first, want, "it breaks, and is connected again");
+    rest.to_vec()
+}
+/// A byte is there for the next one.
+#[test]
+fn a_read_from_before_ends_beside_the_next_connection() {
+    alone(
+        "calls::a_read_from_before_ends_beside_the_next_connection",
+        || {
+            let sends = call(SYS_SENDTO, [SOCKET + 2, DATA, 1, 0]);
+            let answers = reads_beside_the_next_connect(&[sends]);
+            assert_eq!(answers, [1, 0, 2], "its own connection is over");
+        },
+    )
+}
+/// The next one breaks too, and nobody has heard of that yet.
+#[test]
+fn a_read_from_before_hears_no_later_error() {
+    alone("calls::a_read_from_before_hears_no_later_error", || {
+        let sends = call(SYS_SENDTO, [SOCKET + 1, DATA, 1, 0]);
+        let answers = reads_beside_the_next_connect(&[sends, call(SYS_CLOSE, [SOCKET + 2])]);
+        assert_eq!(answers, [1, 0, 0, 2], "that error is for others");
     })
 }
 /// `SO_RCVBUF`, `TCP_KEEPIDLE` and `IP_TOS` are some that Linux knows: socket(7), tcp(7), ip(7). Nobody here does, and that is counted.

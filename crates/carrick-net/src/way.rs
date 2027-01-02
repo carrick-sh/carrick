@@ -20,7 +20,7 @@
 //! because each has the face for one connect only ([`OneLife`]).
 //!
 //! The model in `tests/model` runs this file, and `way_sketch.rs` there tries far more orders and programs.
-use super::{Direction, Face, Faces, OneLife, Phase, Shows, Waits, wrong};
+use super::{Direction, Face, Faces, OneLife, Phase, Shows, Unheard, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
@@ -253,12 +253,9 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
         of: Of,
         until: Until,
     ) -> Result<(), Ended> {
-        let waits = match of {
-            Of::Readers => Waits::ToRead,
-            Of::Writers => Waits::ToWrite,
-        };
-        let face = self.face(of).face();
-        face.sleeps(at, me, waits, until).map(|_| ())
+        let its = self.face(of);
+        let slept = its.face().sleeps(at, me, its.waits(of), until);
+        slept.map(|_| ())
     }
 }
 
@@ -358,7 +355,7 @@ impl<S: Sys> Connected<S> {
     pub fn face(&self) -> &Face<S> {
         self.own().face()
     }
-    fn own(&self) -> &OneLife<S> {
+    pub(crate) fn own(&self) -> &OneLife<S> {
         self.way.faces.of(self.nth)
     }
     fn sends(&self, also: Also) -> Sends<'_, S> {
@@ -368,9 +365,13 @@ impl<S: Sys> Connected<S> {
             also,
         }
     }
-    /// What the socket shows that has this end.
+    /// What can be seen of this connection at this end. If its socket is something else by now, it's broken.
     pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
-        self.face().looks(at)
+        self.own().looks(at)
+    }
+    /// What has gone wrong with this connection, if nobody has heard it yet: [`Face::hears_what_went_wrong`].
+    pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
+        self.own().hears_what_went_wrong(at)
     }
     /// That of the client, which may not know yet that it's connected.
     pub(crate) fn client(&self) -> &OneLife<S> {
