@@ -18,7 +18,7 @@ use core::num::NonZeroUsize;
 const PORTION: NonZeroUsize = NonZeroUsize::new(16 * PAGE).unwrap();
 
 /// Why not all pages have come. Those before the first that couldn't are there.
-enum Ends {
+pub(super) enum Ends {
     Killed(Killed),
     /// This page can't come.
     At(UserVa, TouchError),
@@ -32,7 +32,11 @@ impl From<Killed> for Ends {
     clippy::disallowed_methods,
     reason = "the pages have been checked, and `in_portions` wants bytes"
 )]
-fn bring<S: Sys>(cx: &mut Cx<'_, S>, range: VaRange, access: Access) -> Result<(), Ends> {
+pub(super) fn bring<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    range: VaRange,
+    access: Access,
+) -> Result<(), Ends> {
     let len = must(
         usize::try_from(range.pages.bytes()).ok(),
         "it's a part of the user half",
@@ -65,14 +69,10 @@ pub(super) fn of_a_mapping<S: Sys>(
         Ok(()) | Err(Ends::At(..)) => Ok(()),
     }
 }
-/// The same for memory that is there already: madvise(2). The program hears why it ended. A hole is ENOMEM, as no memory is, a page
+/// What the program hears of it if the memory has been there already: madvise(2). A hole is ENOMEM, as no memory is, a page
 /// that the program may not use like that is EINVAL, and one that a file doesn't have is EFAULT.
-pub(super) fn as_advised<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    range: VaRange,
-    access: Access,
-) -> Result<(), Early> {
-    let (page, why) = match bring(cx, range, access) {
+pub(super) fn as_advised<S: Sys>(cx: &mut Cx<'_, S>, done: Result<(), Ends>) -> Result<(), Early> {
+    let (page, why) = match done {
         Ok(()) => return Ok(()),
         Err(Ends::Killed(why)) => return Err(why.into()),
         Err(Ends::At(page, why)) => (page, why),

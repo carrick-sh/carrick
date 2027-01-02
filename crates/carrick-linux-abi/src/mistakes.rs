@@ -247,6 +247,8 @@ carrick_wire::mistakes! {
     NonblockIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x18022 brings its pages"];
     /// `MAP_LOCKED` wants all pages in memory, and each comes only at its first touch.
     LockedPagesComeLater => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x2022 brings its pages"];
+    /// Where a length begins inside of its first page doesn't count. So ten bytes over the end of a page are in one page.
+    OnlyTheFirstPageHasBytes => ["carrick-linux-abi a_length_in_bytes_has_all_its_pages" says "ten bytes over the end of a page"];
     /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
     APlaceIsLeaveToMove => ["carrick-linux-abi what_the_flags_of_mremap_say" says "0x2"];
     /// `madvise` looks at all of its advice. Linux looks at the low half.

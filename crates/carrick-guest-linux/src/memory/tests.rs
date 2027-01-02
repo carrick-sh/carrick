@@ -1120,7 +1120,7 @@ fn way_back_moves_inside_space_change() {
                     let got = mremap_in(&cx.space, &mut cx.at, &cx.me, &self.about, args)
                         .ok()
                         .expect("mremap A -> B succeeded");
-                    assert_eq!(got.get(), two);
+                    assert_eq!(got.0.get(), two);
                     self.host.done_ab.with(&mut cx.at, |flag, _| flag.0 = true);
                 }
                 CALL_REMAP_BC => {
@@ -1130,7 +1130,7 @@ fn way_back_moves_inside_space_change() {
                     let got = mremap_in(&cx.space, &mut cx.at, &cx.me, &self.about, args)
                         .ok()
                         .expect("mremap B -> C succeeded");
-                    assert_eq!(got.get(), two);
+                    assert_eq!(got.0.get(), two);
                     let seen = self.about.way_back(&mut cx.at).map_or(0, |va| va.get());
                     SEEN_AFTER_BC.store(seen, SeqCst);
                     self.host.done_bc.with(&mut cx.at, |flag, _| flag.0 = true);

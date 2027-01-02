@@ -694,6 +694,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Fstatfs
         | Call::Getgroups
         | Call::Mincore
+        | Call::Mlock
+        | Call::Munlock
         | Call::Sigaltstack
         | Call::Getrusage
         | Call::Getsockname

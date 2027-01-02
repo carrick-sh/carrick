@@ -178,6 +178,32 @@ impl<C: Cpu> MarkedVa<C> {
         Stretch::CutOff(VaRange { start, pages })
     }
 }
+impl<C: Cpu> MarkedVa<C> {
+    /// From the beginning of the page that has the first of these bytes to the end of the one with the last: mlock(2). Nothing is left
+    /// if the last page is more than an address can say *(record of `filetofile`)*.
+    pub fn around(self, LengthInBytes(len): LengthInBytes) -> (MarkedVa<C>, Length) {
+        const PAGE_LEN: u64 = PAGE as u64;
+        let before = if wrong!(OnlyTheFirstPageHasBytes) {
+            0
+        } else {
+            self.0 % PAGE_LEN
+        };
+        let start = MarkedVa(self.0.saturating_sub(self.0 % PAGE_LEN), PhantomData);
+        let pages = len.wrapping_add(before).div_ceil(PAGE_LEN);
+        (start, Length(Pages(index(pages))).or_none())
+    }
+}
+/// A length of which each byte counts, because what it belongs to can begin inside a page.
+///
+/// Bare: a count of bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LengthInBytes(u64);
+impl OnlyHere for LengthInBytes {}
+impl FromAnyArg for LengthInBytes {
+    fn from_any_arg(raw: u64) -> LengthInBytes {
+        LengthInBytes(raw)
+    }
+}
 impl<C: Cpu> OnlyHere for MarkedVa<C> {}
 impl<C: Cpu> FromAnyArg for MarkedVa<C> {
     fn from_any_arg(raw: u64) -> Self {
@@ -366,8 +392,10 @@ pub enum Advice {
     /// How a program is going to use its memory, or what somebody outside may see of it. No program can tell whether Linux has done
     /// anything, so nothing is a right answer.
     Hint,
-    /// `MADV_DONTNEED`: the pages go at once. And `MADV_DONTNEED_LOCKED`, which takes those too that `mlock` keeps. We have none.
+    /// `MADV_DONTNEED`: the pages go at once, unless `mlock` keeps them.
     DontNeed,
+    /// `MADV_DONTNEED_LOCKED`: those go too.
+    DontNeedLocked,
     /// `MADV_FREE`: private pages without a file may go, now or later.
     Free,
     /// `MADV_DONTFORK`: a child doesn't get it.
@@ -395,7 +423,8 @@ impl FromArg for Advice {
         match half {
             // `NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`.
             0..=3 => Some(Advice::Hint),
-            4 | 24 => Some(Advice::DontNeed),
+            4 => Some(Advice::DontNeed),
+            24 => Some(Advice::DontNeedLocked),
             8 => Some(Advice::Free),
             10 => Some(Advice::DontFork),
             11 => Some(Advice::DoFork),

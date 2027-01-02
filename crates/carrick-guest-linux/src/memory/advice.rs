@@ -56,7 +56,8 @@ where
             true => Access::Write,
             false => Access::Read,
         };
-        populate::as_advised(cx, range, access)?;
+        let done = populate::bring(cx, range, access);
+        populate::as_advised(cx, done)?;
         return match goes_past_the_end {
             true => Err(Errno::ENOMEM.into()),
             false => Ok(()),
@@ -66,9 +67,8 @@ where
     cx.space.change(&mut cx.at, me, |all, at| {
         let came = goes_over(all, at, me, range, advice)?;
         let goes = match advice {
-            Advice::DontNeed => Some(range),
-            // Up to the first that isn't private zeros.
-            Advice::Free => came.upto,
+            // Up to the first that can't go.
+            Advice::DontNeed | Advice::DontNeedLocked | Advice::Free => came.upto,
             Advice::Hint
             | Advice::DontFork
             | Advice::DoFork
@@ -143,14 +143,19 @@ fn before(range: VaRange, part: &Part) -> Option<VaRange> {
     let end = part.range.start.get();
     (end > range.start.get()).then(|| VaRange::up_to(range.start, end))
 }
-/// Private pages of a file can't be let go for later, not even those that the program has written to *(asked on Linux 6.12)*. And only
+/// What [is locked](super::locks) doesn't go *(record of `locks_memory`)*. Private pages of a file can't be let go for later, not even those that the program has written to *(asked on Linux 6.12)*. And only
 /// where there are zeros below can a child begin with them: madvise(2).
 fn takes(part: &Part, advice: Advice) -> bool {
+    let lets_go = matches!(advice, Advice::DontNeed | Advice::Free);
+    if lets_go && Kept::of(part).is_locked && !wrong!(LockedPagesMayGo) {
+        return false;
+    }
     let takes_all = match advice {
         Advice::Free => wrong!(AnythingMayBeFreed),
         Advice::WipeOnFork => wrong!(AnythingMayBeWiped),
         Advice::Hint
         | Advice::DontNeed
+        | Advice::DontNeedLocked
         | Advice::DontFork
         | Advice::DoFork
         | Advice::KeepOnFork
@@ -177,6 +182,7 @@ fn says_for_a_child<S: Sys>(
         Advice::KeepOnFork => new.is_wiped = wrong!(AWipeIsForEver) && kept.is_wiped,
         Advice::Hint
         | Advice::DontNeed
+        | Advice::DontNeedLocked
         | Advice::Free
         | Advice::PopulateRead
         | Advice::PopulateWrite

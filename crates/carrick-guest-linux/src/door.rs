@@ -182,7 +182,9 @@ where
         | Call::Mprotect
         | Call::Mremap
         | Call::Madvise
-        | Call::Mincore => to_memory(cx, me, call, passed),
+        | Call::Mincore
+        | Call::Mlock
+        | Call::Munlock => to_memory(cx, me, call, passed),
 
         Call::Kill => passed.to(|args| signal::kill(cx, me, args)),
         Call::Tkill => passed.to(|args| signal::tkill(&mut cx.at, &me.process.family.member, args)),
@@ -504,6 +506,8 @@ where
         Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
         Call::Madvise => passed.to(|args| memory::advice::madvise(cx, me, args)),
         Call::Mincore => passed.to(|args| memory::mincore::mincore(cx, me, args)),
+        Call::Mlock => passed.to(|args| memory::locks::mlock(cx, me, args)),
+        Call::Munlock => passed.to(|args| memory::locks::munlock(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

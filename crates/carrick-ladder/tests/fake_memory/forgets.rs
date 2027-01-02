@@ -303,7 +303,7 @@ fn a_copy_has_no_pages_of_some() {
                 (512, 512, true),
             ];
             let goes: fn(&carrick_mem::Part) -> Goes = |part| match part.mark {
-                EMPTY => Goes::WithoutPages,
+                EMPTY => Goes::As(EMPTY, carrick_mem::ItsPages::StayHere),
                 _ => Goes::Too,
             };
             Active::with(cx, &parent, |cx, space| {

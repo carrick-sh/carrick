@@ -21,8 +21,8 @@ use carrick_linux_abi::{
     MoveFlags, NewCode, NewRights, PageSize, Programs, Rlimit, Stretch,
 };
 use carrick_mem::{
-    Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
-    Ref, Shows, Source, Space, Sys,
+    Allowed, Goes, ItsPages, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping,
+    PageNr, Part, Ref, Shows, Source, Space, Sys,
 };
 use carrick_sync::{At, ChangeL, Current, Killed, Level, Top};
 use carrick_wire::{must, wrong};
@@ -46,6 +46,8 @@ pub(crate) struct Kept {
     pub stays_here: bool,
     /// `MADV_WIPEONFORK`: a child gets zeros in its place.
     pub is_wiped: bool,
+    /// `MAP_LOCKED` and mlock(2). A child has the mapping without it.
+    pub is_locked: bool,
 }
 /// Whether there has to be memory for all of a mapping at once: `overcommit_memory` 0 in proc_sys_vm(5). Linux looks at each
 /// mapping by itself, so together they may want more than there is, and then a program can find none at a touch.
@@ -64,6 +66,7 @@ impl Kept {
     const IS_SHARED: u8 = 16;
     const STAYS_HERE: u8 = 32;
     const IS_WIPED: u8 = 64;
+    const IS_LOCKED: u8 = 128;
     /// The bits that say what was promised.
     const PROMISES: u8 = 3;
     pub(crate) const fn mark(self) -> Mark {
@@ -81,7 +84,8 @@ impl Kept {
         let shared = if self.is_shared { Kept::IS_SHARED } else { 0 };
         let stays = if self.stays_here { Kept::STAYS_HERE } else { 0 };
         let wiped = if self.is_wiped { Kept::IS_WIPED } else { 0 };
-        Mark(promise | grows | over | shared | stays | wiped)
+        let locked = if self.is_locked { Kept::IS_LOCKED } else { 0 };
+        Mark(promise | grows | over | shared | stays | wiped | locked)
     }
     fn of(part: &Part) -> Kept {
         part.mark.into()
@@ -101,6 +105,7 @@ impl From<Mark> for Kept {
             is_shared: bits & Kept::IS_SHARED != 0,
             stays_here: bits & Kept::STAYS_HERE != 0,
             is_wiped: bits & Kept::IS_WIPED != 0,
+            is_locked: bits & Kept::IS_LOCKED != 0,
         }
     }
 }
@@ -113,6 +118,7 @@ impl From<Promise> for Kept {
             is_shared: false,
             stays_here: false,
             is_wiped: false,
+            is_locked: false,
         }
     }
 }
@@ -163,10 +169,17 @@ pub(crate) fn goes_to_a_child<S: Sys>(part: &Part) -> Goes {
     } else if kept.stays_here && !wrong!(AChildGetsWhatStays) {
         Goes::StaysHere
     } else if kept.is_wiped && !wrong!(AChildGetsWhatIsWiped) {
-        Goes::WithoutPages
+        Goes::As(for_a_child(kept), ItsPages::StayHere)
+    } else if for_a_child(kept) != part.mark {
+        Goes::As(for_a_child(kept), ItsPages::Go)
     } else {
         Goes::Too
     }
+}
+/// A child has nothing that is locked: mlock(2).
+fn for_a_child(mut kept: Kept) -> Mark {
+    kept.is_locked &= wrong!(AChildKeepsLocks);
+    kept.mark()
 }
 fn refused(why: MapError) -> Early {
     match why {
@@ -189,12 +202,15 @@ pub struct Most {
     data: Limit,
     /// Only for how long the heap is.
     heap: Limit,
+    /// `RLIMIT_MEMLOCK`, if anybody is going to ask.
+    locked: Limit,
 }
 impl Most {
     pub const ANYTHING: Most = Most {
         addresses: Limit::INFINITY,
         data: Limit::INFINITY,
         heap: Limit::INFINITY,
+        locked: Limit::INFINITY,
     };
     /// Whether there is no limit but for the heap. Then nobody has to count.
     fn is_anything(self) -> bool {
@@ -217,6 +233,7 @@ impl Most {
             addresses: addresses.soft,
             data: if none { data.hard } else { data.soft },
             heap: data.soft,
+            locked: Limit::INFINITY,
         }
     }
 }
@@ -929,7 +946,8 @@ where
     let done = cx.space.change(&mut cx.at, who, |all, at| {
         let range = goes_to(all, at, who, wanted, (place, pages))?;
         if flags.is_locked() {
-            may_lock(pages, early.locked(about, at))?
+            let most = early.locked(about, at);
+            may_lock(all, at, who, pages, most)?
         }
         let most = early.most(about, at);
         let is_too_early = match its_pages {
@@ -956,12 +974,16 @@ where
         } else {
             Promise::NotYet
         };
+        let kept = Kept {
+            is_locked: flags.is_locked(),
+            ..promise.into()
+        };
         mmap_put(
             all,
             at,
             who,
             (most, range, rights),
-            (promise, kind, offset, its_pages),
+            (kept, kind, offset, its_pages),
             source,
         )
     });
@@ -979,7 +1001,7 @@ where
         Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
     })?;
     if flags.brings_pages()
-        && let Some(access) = comes_as(rights, flags.kind()?)
+        && let Some(access) = comes_as_in(rights, flags.kind()?)
         && !wrong!(PopulateDoesNothing)
     {
         populate::of_a_mapping(cx, VaRange { start, pages }, access)?
@@ -987,27 +1009,36 @@ where
     Ok(start)
 }
 /// How the program would touch a page of its new mapping to have it. `None` if it can't.
-fn comes_as(rights: Option<Rights>, kind: MapKind) -> Option<Access> {
+fn comes_as_in(rights: Option<Rights>, kind: MapKind) -> Option<Access> {
     let is_own = kind == MapKind::Private && !wrong!(APopulatedPageIsOnlyRead);
     rights.map(|rights| match rights.write && is_own {
         true => Access::Write,
         false => Access::Read,
     })
 }
+/// The same for a mapping that is there.
+fn comes_as(part: &Part) -> Option<Access> {
+    let kind = match Kept::of(part).is_shared {
+        true => MapKind::Shared,
+        false => MapKind::Private,
+    };
+    comes_as_in(part.rights, kind)
+}
 fn mmap_put<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
     who: &Current<'_, S>,
     (most, range, rights): (Most, VaRange, Option<Rights>),
-    (promise, kind, offset, its_pages): (Promise, MapKind, MapOffset, Pages),
+    (kept, kind, offset, its_pages): (Kept, MapKind, MapOffset, Pages),
     source: Option<Source<S>>,
 ) -> Result<UserVa, Denied> {
     let is_private = kind == MapKind::Private;
     let kept = Kept {
         over_a_file: is_private && source.is_some(),
         is_shared: !is_private && !wrong!(NobodyKeepsThatItIsShared),
-        ..promise.into()
+        ..kept
     };
+    let promise = kept.promise;
     let is_too_late = its_pages != Pages(1) && wrong!(LargePagesComeBeforeTheLimits);
     if !is_too_late && !may_map(all, at, who, most, range, rights, kept)? {
         if wrong!(ALimitMakesRoomFirst) {
@@ -1087,13 +1118,35 @@ fn not_yet_promised<S: Sys>(
     })?;
     Ok(more)
 }
-/// setrlimit(2), `RLIMIT_MEMLOCK`: how much a program without privileges may lock. Here each call is looked at by itself.
-fn may_lock(pages: Pages, most: Limit) -> Result<(), Errno> {
+/// setrlimit(2), `RLIMIT_MEMLOCK`: how much a program without privileges may lock. What the new pages take the place of counts too
+/// *(record of `locks_memory`)*.
+fn may_lock<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    pages: Pages,
+    most: Limit,
+) -> Result<(), Early> {
     if most == Limit(0) {
-        return Err(Errno::EPERM);
+        return Err(Errno::EPERM.into());
     }
-    if pages.bytes() > most.0 && !wrong!(LocksWithoutALimit) {
-        return Err(Errno::EAGAIN);
+    if !locks::has_room(all, at, me, (pages, None), most)? && !wrong!(LocksWithoutALimit) {
+        return Err(Errno::EAGAIN.into());
+    }
+    Ok(())
+}
+/// Whether a locked mapping may get so many pages more. It's asked before all other limits *(record of `locks_memory`)*.
+fn may_lock_more<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    most: Most,
+    part: &Part,
+    more: Pages,
+) -> Result<(), Early> {
+    let counts = Kept::of(part).is_locked && more != Pages(0) && !wrong!(ALongerLockIsFree);
+    if counts && !locks::has_room(all, at, me, (more, None), most.locked)? {
+        return Err(Errno::EAGAIN.into());
     }
     Ok(())
 }
@@ -1309,7 +1362,27 @@ pub(crate) fn mremap<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    mremap_in(&cx.space, &mut cx.at, &cx.me, me.about(), args)
+    let (goes, longer) = mremap_in(&cx.space, &mut cx.at, &cx.me, me.about(), args)?;
+    if let Some((new, access)) = longer {
+        populate::of_a_mapping(cx, new, access)?
+    }
+    Ok(goes)
+}
+/// The new pages of a mapping that has got longer, if it's locked. Then they come at once: mremap(2).
+fn locked_and_longer<S: Sys>(
+    all: &Mappings<'_, S>,
+    at: &mut At<'_, ChangeL>,
+    me: &Current<'_, S>,
+    goes: UserVa,
+    (old, new): (Length, Length),
+) -> Option<(VaRange, Access)> {
+    let pages = |len: Length| len.pages().filter(|_| new > old);
+    let (old, new) = (pages(old)?, pages(new)?);
+    let behind = |pages: Pages| goes.get().checked_add(pages.bytes());
+    let range = VaRange::up_to(UserVa::new(behind(old)?)?, behind(new)?);
+    let part = all.first_in(at, me, range)?;
+    let is_locked = Kept::of(&part).is_locked && !wrong!(LockedPagesAreAwaited);
+    Some((range, comes_as(&part)?)).filter(|_| is_locked)
 }
 fn mremap_in<S: Sys>(
     space: &Space<S>,
@@ -1317,7 +1390,7 @@ fn mremap_in<S: Sys>(
     me: &Current<'_, S>,
     about: &About<S>,
     args: MremapArgs<CpuOf<S>>,
-) -> Result<UserVa, Early>
+) -> Result<(UserVa, Option<(VaRange, Access)>), Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
@@ -1333,8 +1406,11 @@ where
         locked: None,
         no_new_code: None,
     };
-    let (goes, moved) = space.change(at, me, |all, at| {
-        let most = early.most(about, at);
+    let (goes, moved, longer) = space.change(at, me, |all, at| {
+        let most = Most {
+            locked: about.locked_memory(at),
+            ..early.most(about, at)
+        };
         let page = VaRange {
             start,
             pages: Pages(1),
@@ -1352,12 +1428,13 @@ where
         };
         if old.is_none() {
             let second = again(all, at, me, most, first, (place, new), flags)?;
-            return Ok((second, None));
+            let longer = locked_and_longer(all, at, me, second, (old, new));
+            return Ok::<_, Early>((second, None, longer));
         }
         if new == old && place.is_none() {
-            return Ok((start, None));
+            return Ok((start, None, None));
         }
-        mremap_move(
+        let (goes, moved) = mremap_move(
             all,
             at,
             me,
@@ -1365,12 +1442,14 @@ where
             most,
             (start, stretch, old, new),
             (place, flags),
-        )
+        )?;
+        let longer = locked_and_longer(all, at, me, goes, (old, new));
+        Ok((goes, moved, longer))
     })?;
     if let Some(pages) = moved.filter(|_| wrong!(WayBackMovesOutsideChange)) {
         about.its_way_back_moves(at, pages, goes)
     }
-    Ok(goes)
+    Ok((goes, longer))
 }
 fn mremap_move<S: Sys>(
     all: &mut Mappings<'_, S>,
@@ -1438,6 +1517,7 @@ where
     }
     let pages = new.pages().ok_or(Errno::ENOMEM)?;
     let goes = place.unwrap_or(NOWHERE);
+    may_lock_more(all, at, me, most, &first, pages)?;
     if !may_have_more(all, at, me, most, &first, pages, goes)? && !wrong!(ASecondPlaceHasNoLimit) {
         return Err(Errno::ENOMEM.into());
     }
@@ -1487,6 +1567,7 @@ fn longer<S: Sys>(
     let part = in_one(all, at, me, its)?;
     let new = new?;
     let more = Pages(new.0.saturating_sub(its.pages.0));
+    may_lock_more(all, at, me, most, &part, more)?;
     if !may_have_more(all, at, me, most, &part, more, NOWHERE)? {
         return Err(Errno::ENOMEM.into());
     }
@@ -1533,6 +1614,9 @@ where
     };
     let is_hint = flags == MoveFlags::LeavesZeros { is_fixed: false };
     let more = Pages(to.pages.0.saturating_sub(had.0));
+    // That it's at both places for a moment doesn't count.
+    let longer = Pages(to.pages.0.saturating_sub(its.pages.0));
+    may_lock_more(all, at, me, most, &part, longer)?;
     let goes = if is_hint { NOWHERE } else { to };
     if !may_have_more(all, at, me, most, &part, more, goes)? {
         return Err(Errno::ENOMEM.into());
@@ -1553,10 +1637,14 @@ where
         .grows::<S>(more)
         .ok_or(Errno::ENOMEM)?;
     all.relocate(at, me, its, to, leaves).map_err(refused)?;
+    if leaves == Leaves::Zeros && Kept::of(&part).is_locked && !wrong!(BothPlacesAreLocked) {
+        locks::has_moved(all, at, me, its)?
+    }
     Ok(to.start)
 }
 
 pub(crate) mod advice;
+pub(crate) mod locks;
 pub(crate) mod mincore;
 mod populate;
 #[cfg(test)]
@@ -1590,9 +1678,12 @@ mod what_is_data {
                     is_shared,
                     stays_here: true,
                     is_wiped: false,
+                    is_locked: false,
                 };
                 assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
                 (kept.stays_here, kept.is_wiped) = (false, true);
+                assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
+                (kept.is_wiped, kept.is_locked) = (false, true);
                 assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
                 let counts = !grows_down && !is_shared;
                 assert_eq!(is_data(may(true), kept), counts, "whether this is data");

@@ -97,6 +97,26 @@ fn a_length_in_large_pages() {
 }
 /// A program may name an end that no address space has. How much of that is inside, and whether it has an end at all, are two
 /// questions.
+/// mlock(2): "All pages that contain a part of the specified address range". The program `filetofile` asks real Linux.
+#[test]
+fn a_length_in_bytes_has_all_its_pages() {
+    const P: u64 = PAGE as u64;
+    for (at, len, start, pages, what) in [
+        (P, P, P, 1, "one page"),
+        (P, P + 1, P, 2, "a byte more"),
+        (2 * P - 5, 10, P, 2, "ten bytes over the end of a page"),
+        (P + 1, 10, P, 1, "ten bytes inside of one"),
+        (P + 1, 0, P, 1, "nothing, and not from a page's beginning"),
+        (P, 0, P, 0, "nothing"),
+        (P, u64::MAX, P, 0, "a length that wraps to 0"),
+    ] {
+        let (first, its) =
+            MarkedVa::<X86_64>::from_any_arg(at).around(LengthInBytes::from_any_arg(len));
+        assert_eq!(first.start(), UserVa::new(start), "where it begins: {what}");
+        assert_eq!(its.pages(), Some(Pages(pages)), "its pages: {what}")
+    }
+}
+
 #[test]
 fn where_a_stretch_ends() {
     let page = PAGE as u64;
@@ -231,8 +251,8 @@ fn what_the_flags_of_mremap_say() {
 /// Linux, and `libc_has_the_same_advice` compares them there. The record of `advice` says which are EINVAL.
 const ADVICE: [(&str, u64, Advice); 23] = {
     use Advice::{
-        DoFork, DontFork, DontNeed, Free, Hint, KeepOnFork, PopulateRead, PopulateWrite, Unwritten,
-        WipeOnFork,
+        DoFork, DontFork, DontNeed, DontNeedLocked, Free, Hint, KeepOnFork, PopulateRead,
+        PopulateWrite, Unwritten, WipeOnFork,
     };
     [
         ("NORMAL", 0, Hint),
@@ -256,7 +276,7 @@ const ADVICE: [(&str, u64, Advice); 23] = {
         ("PAGEOUT", 21, Hint),
         ("POPULATE_READ", 22, PopulateRead),
         ("POPULATE_WRITE", 23, PopulateWrite),
-        ("DONTNEED_LOCKED", 24, DontNeed),
+        ("DONTNEED_LOCKED", 24, DontNeedLocked),
         ("COLLAPSE", 25, Unwritten),
     ]
 };

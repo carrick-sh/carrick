@@ -218,6 +218,22 @@ carrick_wire::mistakes! {
     /// `mprotect` reads `PR_SET_MDWE` before taking `Space::change`, letting a sibling enable MDWE while `mprotect` is queued.
     MprotectNewCodeReadBeforeChange => ["carrick-ladder shared::mdwe_is_checked_inside_space_change"
         says "mprotect RW->RX after PR_SET_MDWE: queued call used stale policy"];
+    /// Each call may lock as much as the process may have locked in all.
+    EachLockCountsByItself => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// Whoever locks a page again needs room for one more.
+    WhatIsLockedAgainIsMore => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// mlock(2) leaves the pages to the first touch, and so does a locked mapping that gets longer.
+    LockedPagesAreAwaited => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// munlock(2) does nothing.
+    ALockStays => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// `MADV_DONTNEED` and `MADV_FREE` take pages that are locked.
+    LockedPagesMayGo => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// A child has what its parent has locked.
+    AChildKeepsLocks => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// A locked mapping gets longer, whatever the limit is.
+    ALongerLockIsFree => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
+    /// The old place of a locked mapping that has moved stays locked.
+    BothPlacesAreLocked => ["carrick-ladder cases_that_run_already_a_m" says "locks_memory: not as on Linux"];
     /// `mmap(MAP_LOCKED)` reads `RLIMIT_MEMLOCK` before taking `Space::change`.
     LockedLimitReadBeforeChange => ["carrick-ladder shared::memory_limits_are_checked_inside_space_change"
         says "mmap MAP_LOCKED after RLIMIT_MEMLOCK=0: queued call used stale policy"];

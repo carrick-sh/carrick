@@ -153,6 +153,8 @@ calls! {
     Mremap,
     Madvise,
     Mincore,
+    Mlock,
+    Munlock,
     // What a file is, and what a folder has in it.
     /// Only x86-64 has it.
     Stat,
@@ -390,6 +392,8 @@ pub mod x86_64 {
         SYS_MKNOD = 133 => Mknod,
         SYS_STATFS = 137 => Statfs,
         SYS_FSTATFS = 138 => Fstatfs,
+        SYS_MLOCK = 149 => Mlock,
+        SYS_MUNLOCK = 150 => Munlock,
         SYS_PRCTL = 157 => Prctl,
         SYS_ARCH_PRCTL = 158 => ArchPrctl,
         SYS_SYNC = 162 => Sync,
@@ -617,6 +621,8 @@ pub mod aarch64 {
         SYS_MMAP = 222 => Mmap,
         SYS_FADVISE64 = 223 => Fadvise64,
         SYS_MPROTECT = 226 => Mprotect,
+        SYS_MLOCK = 228 => Mlock,
+        SYS_MUNLOCK = 229 => Munlock,
         SYS_MINCORE = 232 => Mincore,
         SYS_MADVISE = 233 => Madvise,
         SYS_RT_TGSIGQUEUEINFO = 240 => RtTgsigqueueinfo,

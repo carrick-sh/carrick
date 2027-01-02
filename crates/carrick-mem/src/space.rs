@@ -561,8 +561,8 @@ fn gives_way<S: Sys>(at: &mut At<'_, ChangeL>, me: &Current<'_, S>) {
 const IN_ONE_LOOK: usize = 256;
 /// What a new space gets from the one that it's a copy of. It has page tables of its own already, and they are empty.
 struct Theirs<S: Sys> {
-    /// From the first mapping that goes [without its pages](Goes::WithoutPages) to the end of the last.
-    without_pages: Option<VaRange>,
+    /// From the first mapping that goes [otherwise](Goes::As) to the end of the last.
+    otherwise: Option<VaRange>,
     mappings: AllMapped<S>,
     front: Front<S>,
     /// A mapping of the parent [does](Mapped::has_copies).
@@ -2973,8 +2973,8 @@ impl<S: Sys> Space<S> {
     /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
     /// waits until the fork is over. So it never sees a write without those that came before.
     ///
-    /// `goes` hears of each mapping once. If one goes [without its pages](Goes::WithoutPages), it's asked about mappings of the copy too, and
-    /// has to say the same of them.
+    /// `goes` hears of each mapping once. If one goes [otherwise](Goes::As), it's asked about mappings of the copy too, and has to say the
+    /// same of them.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,
@@ -3000,22 +3000,23 @@ impl<S: Sys> Space<S> {
             beside(&mut at.lend());
             return Ok(space);
         }
-        let (space, without_pages) = self.change(at, me, |ours, at| {
+        let (space, otherwise) = self.change(at, me, |ours, at| {
             let done = self.copy(at, me, *ours.notes, &mut goes)?;
             S::after_copy();
             beside(&mut at.lend());
             Ok::<_, NoFork>(done)
         })?;
-        if let Some(range) = without_pages {
-            space.lets_pages_go(at, me, range, goes)?
+        if let Some(range) = otherwise {
+            space.becomes_otherwise(at, me, range, goes)?
         }
         Ok(space)
     }
-    /// A copy that nobody else has yet lets go of all pages that it has [too much](Goes::WithoutPages). Its parent goes on meanwhile.
+    /// A copy that nobody else has yet lets go of all pages that it has [too much](Goes::As), and its mappings get their marks. Its parent
+    /// goes on meanwhile.
     ///
     /// The copy has had them for a moment, because pages are shared by the block, and others of the same block may stay.
     #[inline(never)]
-    fn lets_pages_go(
+    fn becomes_otherwise(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
@@ -3024,8 +3025,15 @@ impl<S: Sys> Space<S> {
     ) -> Result<(), NoFork> {
         let done = self.change(at, me, |all, at| {
             all.each_in(at, me, range, |all, at, part| {
-                if goes(part) == Goes::WithoutPages && !wrong!(ACopyKeepsAllPages) {
-                    all.forget(at, me, part.range)?
+                if let Goes::As(mark, pages) = goes(part) {
+                    if pages == ItsPages::StayHere && !wrong!(ACopyKeepsAllPages) {
+                        all.forget(at, me, part.range)?
+                    }
+                    let rights = part.rights;
+                    let says = |_: &Part| Some(Allowed { rights, mark });
+                    if mark != part.mark {
+                        all.protect(at, me, part.range, says)?
+                    }
                 }
                 Ok(ControlFlow::Continue(()))
             })
@@ -3051,7 +3059,7 @@ impl<S: Sys> Space<S> {
         }
         let theirs = self.share_all(at, me, goes)?;
         let Theirs {
-            without_pages,
+            otherwise,
             mappings,
             front,
             has_copies,
@@ -3065,7 +3073,7 @@ impl<S: Sys> Space<S> {
         if has_copies && !wrong!(AChildAsksNoFile) {
             new.asks_its_files(at, me)
         }
-        Ok((new, without_pages))
+        Ok((new, otherwise))
     }
     /// The mappings for a new space, which has all our pages too.
     fn share_all(
@@ -3077,7 +3085,7 @@ impl<S: Sys> Space<S> {
         let mut old = Shootdown::new(self);
         let mut half = Half {
             theirs: Theirs {
-                without_pages: None,
+                otherwise: None,
                 mappings: Map::new(),
                 front: Front::new(),
                 has_copies: false,
@@ -3217,10 +3225,10 @@ impl<S: Sys> Space<S> {
                                 Goes::NoMemory => return Err(Stops::Ends(NoFork::NoMemory)),
                                 Goes::Too => true,
                                 Goes::StaysHere => wrong!(ACopyHasEveryMapping),
-                                Goes::WithoutPages => {
+                                Goes::As(..) => {
                                     let end = end_of(start, mapping.pages);
-                                    let first = theirs.without_pages.map_or(start, |all| all.start);
-                                    theirs.without_pages = Some(VaRange::up_to(first, end));
+                                    let first = theirs.otherwise.map_or(start, |all| all.start);
+                                    theirs.otherwise = Some(VaRange::up_to(first, end));
                                     true
                                 }
                             };
@@ -4939,10 +4947,17 @@ pub enum Goes {
     Too,
     /// Nothing is there in the copy.
     StaysHere,
-    /// Yes, but each of its pages is what the mapping begins with.
-    WithoutPages,
+    /// Yes, but with this mark, and with its pages or without.
+    As(Mark, ItsPages),
     /// It should, but there may not be memory for all of it once more. So there is no copy.
     NoMemory,
+}
+/// Whether a copy of a mapping has its pages too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItsPages {
+    Go,
+    /// Each page of the copy is what the mapping begins with.
+    StayHere,
 }
 /// What a mapping allows from now on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
