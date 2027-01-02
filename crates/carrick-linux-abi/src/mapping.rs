@@ -1,4 +1,4 @@
-//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2), madvise(2), mincore(2). The programs
+//! What a program says about its memory: mmap(2), munmap(2), mprotect(2), mremap(2), madvise(2), mincore(2), msync(2). The programs
 //! `mappings`, `moves`, `remaps`, `advice` and `mincore` ask real Linux.
 use crate::{Cpu, Errno, FromAnyArg, FromArg, Position, X86_64, call::only_here::OnlyHere};
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
@@ -308,6 +308,29 @@ impl<C: Cpu> OnlyHere for MapFlags<C> {}
 impl<C: Cpu> FromAnyArg for MapFlags<C> {
     fn from_any_arg(raw: u64) -> Self {
         MapFlags(low_half(raw), PhantomData)
+    }
+}
+
+/// The flags of msync(2). Each combination that it refuses is EINVAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncFlags {
+    /// `MS_SYNC`: it's over once all is written.
+    Waits,
+    /// `MS_ASYNC`, or neither of the two.
+    Begins,
+}
+impl OnlyHere for SyncFlags {}
+impl FromArg for SyncFlags {
+    fn from_arg(raw: u64) -> Option<SyncFlags> {
+        const ASYNC: u32 = 1;
+        // Other mappings of the file see every write at once as it is.
+        const INVALIDATE: u32 = 2;
+        const SYNC: u32 = 4;
+        match low_half(raw) & !INVALIDATE {
+            0 | ASYNC => Some(SyncFlags::Begins),
+            SYNC => Some(SyncFlags::Waits),
+            _ => None,
+        }
     }
 }
 
