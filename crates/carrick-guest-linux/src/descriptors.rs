@@ -6,6 +6,7 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    at_file::Writes,
     bell::Bell,
     counter::{Counter, Seen},
     devices::MemDevice,
@@ -15,7 +16,9 @@ use super::{
     node::{Place, Shown},
     pidfd::Somebody,
     pipe::{PipeId, Reading, Writing},
-    signal, tests_beside, wrong,
+    signal,
+    streams::Socket,
+    tests_beside, wrong,
 };
 use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
@@ -36,6 +39,8 @@ use super::Attr;
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
 pub(crate) struct OpenFile<S: Sys> {
+    /// Nobody can run the file that it may write to. It's the first part, so it goes before the file does.
+    _writes: Option<Writes<S>>,
     what: What<S>,
     /// What it was opened for. That never changes.
     access: Access,
@@ -69,6 +74,8 @@ pub(crate) enum What<S: Sys> {
     Somebody(Somebody<S>),
     /// signalfd(2). It has only a set: the signals are those of whoever reads.
     Signals(Watches<S>),
+    /// socket(2). What poll(2) says of it is in its face, and this has the rest.
+    Socket(Ref<Socket<S>>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -79,7 +86,7 @@ pub(crate) enum What<S: Sys> {
 }
 /// Per-open read state for [`What::File`]: in-place (image) or generated text (made-up).
 pub(crate) enum Reads<S: Sys> {
-    InPlace(Locked<Next, ObjectL, S>),
+    InPlace(Mutex<Next, PositionL, S>),
     Text(Mutex<TextState<S>, PositionL, S>),
 }
 /// Buffered generated text and current read position for one open made-up file.
@@ -161,7 +168,8 @@ impl<S: Sys> Pooled for OpenFile<S> {
         self.watchers.close(at);
         match &self.what {
             What::Device(..) | What::Input(_) | What::Output(_) => {}
-            What::Counter(_) | What::Somebody(_) | What::Signals(_) => {}
+            // A socket closes with the last of those who have it.
+            What::Counter(_) | What::Somebody(_) | What::Signals(_) | What::Socket(_) => {}
             What::Timer(bell) => bell.close(at),
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
@@ -183,6 +191,7 @@ impl<S: Sys> OpenFile<S> {
     ) -> OpenFile<S> {
         let flags = Locked::new(flags);
         OpenFile {
+            _writes: None,
             what,
             access,
             flags,
@@ -191,6 +200,10 @@ impl<S: Sys> OpenFile<S> {
             #[cfg(carrick_planted)]
             kept_attr: None,
         }
+    }
+    /// Until its last user has gone.
+    pub(crate) fn writes_to(&mut self, writes: Option<Writes<S>>) {
+        self._writes = writes
     }
     #[cfg(carrick_planted)]
     pub(crate) fn with_kept_attr(mut self, attr: Attr) -> Self {
@@ -253,7 +266,8 @@ impl<S: Sys> OpenFile<S> {
             | What::Timer(_)
             | What::Set(_)
             | What::Somebody(_)
-            | What::Signals(_) => {
+            | What::Signals(_)
+            | What::Socket(_) => {
                 return Err(NoInfo::NobodyKnows);
             }
         })
@@ -279,6 +293,7 @@ impl<S: Sys> OpenFile<S> {
             What::Counter(counter) => found_of(counter.look(at)),
             What::Set(set) => set.look(at),
             What::Somebody(one) => one.look(at),
+            What::Socket(one) => one.look(at),
             What::Signals(_) | What::Timer(_) => PollEvents::NONE,
         }
     }

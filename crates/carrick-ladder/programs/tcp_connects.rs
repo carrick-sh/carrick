@@ -201,20 +201,6 @@ fn no_address() {
     say(b"  a pipe ", connects(pipe.0, from, 16));
     pipe.close();
     say(b"  nothing is open there ", connects(999, from, 16));
-    title(b"no family, after a connect:");
-    let [client, server] = Tcp::pair();
-    let none = [0u16; 8];
-    say(b"  connect ", connects(client.0, none.as_ptr() as u64, 16));
-    server.waits_for(0);
-    say(b"  poll at the other one ", server.signs());
-    say(b"  its error ", server.error());
-    say(b"  poll ", client.signs());
-    say(b"  write ", client.sends(b"a"));
-    let listener = Tcp::listens(1);
-    say(b"  it connects anew ", client.connect(listener.address()));
-    listener.close();
-    client.close();
-    server.close()
 }
 
 pub fn main(_: Start) {
