@@ -394,6 +394,8 @@ fn ask_cargo(command: Command, what: &str, limit: Duration) -> Result<String, St
     Ok(raw.said)
 }
 
+/// The kernel's tests are optimised everywhere but here. `scripts/mistakes.sh` says why, and says the same to cargo.
+const UNOPTIMISED: &str = "--config=profile.dev.package.carrick-kernel.opt-level=0";
 /// Builds all test binaries for `packages` in one Cargo invocation, signs each once if `sign` is given,
 /// and lists the tests in each binary. Neither may take longer than its limit: `build_limit` is for all packages
 /// together, `list_limit` for each binary.
@@ -423,6 +425,7 @@ pub fn build_tests(
         "--no-run",
         "--message-format=json",
     ])
+    .arg(UNOPTIMISED)
     .current_dir(root);
     for pkg in packages {
         cmd.args(["-p", pkg]);
