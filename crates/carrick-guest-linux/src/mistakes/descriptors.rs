@@ -183,5 +183,5 @@ carrick_wire::mistakes! {
     BrokenCopyKeepsCopySlot => ["carrick-guest-linux descriptors::tests::failed_copy_releases_its_slot"
         says "slot leaked after breaks_off"];
     /// Nobody writes down what an open file has locked. So its lock goes with the call.
-    ALockGoesWithItsCall => ["carrick-ladder cases_that_run_already_a_m" says "file_locks"];
+    ALockGoesWithItsCall => ["carrick-ladder cases_that_run_already_f_m" says "file_locks"];
 }
