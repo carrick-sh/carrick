@@ -3,7 +3,11 @@
 //! **The end's face is the only one that says something has happened.** So nobody hears of anything before it can be seen.
 //!
 //! **One short lock has all that it knows:** who wants to hear, what has been seen, and whether it waits at the face. Whoever changes one of these looks in the
-//! same hold whether it has to wait there. It tells with no lock held, so two words may pass each other.
+//! same hold whether it has to wait there. It tells with no lock of its own held, so two words may pass each other.
+//!
+//! **Nobody hears anything once the call is back that has said so** *(record: `unix_pair_off`)*. Whoever is told looks here once more, in the very hold in
+//! which it takes the word: is it still the same time, or has somebody switched it off since? And whoever switches it off, gives it to somebody else or closes
+//! the end goes through that hold once before its call is over. So a word that is on its way has either come by then, or finds that it's over.
 //!
 //! **Only the socket's end takes it away from the face.** Whoever wants to hear no more leaves it there, and the next news finds nobody. Otherwise a grant could
 //! still be on its way while it waits there again, and would pass for the newer one. The face has it as long as it waits, and it has the face. So without that
@@ -14,12 +18,19 @@ use super::wrong;
 use carrick_kernel::lookout::Times;
 use carrick_mem::{Pooled, Ref, Sys};
 use carrick_net::{Face, Shows, Waits};
-use carrick_sync::{At, Drain, Law, Level, Locked, Node, ObjectL, Observer, WatchL};
+use carrick_sync::{At, Drain, FamilyL, Law, Level, Locked, Node, ObjectL, Observer, WatchL};
+use core::ptr;
 
 /// Somebody who wants to hear of it.
 pub(crate) trait Hears: Send + Sync + Sized + 'static {
-    /// There is news. Two of these may overlap.
-    fn hears(this: &Ref<Self>, at: &mut At<'_, Drain>);
+    /// There is news. Two of these may overlap. In the hold in which it takes the word it asks `still`, and if that says no, it takes nothing.
+    fn hears(
+        this: &Ref<Self>,
+        at: &mut At<'_, Drain>,
+        still: impl FnOnce(&mut At<'_, FamilyL>) -> bool,
+    );
+    /// Goes through that hold once. Whoever was in it before has taken its word, and whoever comes after it finds what has changed.
+    fn lets_others_finish<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>);
 }
 pub(crate) struct Tells<O: Hears, S: Sys> {
     face: Face<S>,
@@ -30,6 +41,8 @@ pub(crate) struct Its<O: Hears> {
     pub(crate) who: Option<Ref<O>>,
     /// Whether `who` wants to hear now.
     pub(crate) is_on: bool,
+    /// How often somebody has heard the last of it. A word from an earlier time is for nobody.
+    ended: Times,
     /// At the face.
     waits: bool,
     seen: News,
@@ -87,6 +100,7 @@ impl<O: Hears, S: Sys> Tells<O, S> {
         let its = Its {
             who: None,
             is_on: false,
+            ended: Times::NEVER,
             waits: false,
             seen: News::NONE,
         };
@@ -109,11 +123,18 @@ impl<O: Hears, S: Sys> Tells<O, S> {
         at: &mut At<'_, H>,
         change: impl FnOnce(&mut Its<O>),
     ) {
-        this.its.with(at, |its, at| {
-            let was_wanted = its.wanted().is_some();
+        let before = this.its.with(at, |its, at| {
+            let before = its.wanted().cloned();
             change(its);
-            if its.wanted().is_none() || was_wanted {
-                return;
+            let is_the_same = match (&before, its.wanted()) {
+                (Some(before), Some(now)) => ptr::eq(&raw const **before, &raw const **now),
+                (None, _) | (_, None) => false,
+            };
+            if before.is_some() && !is_the_same {
+                its.ended.once_more()
+            }
+            if its.wanted().is_none() || before.is_some() {
+                return before.filter(|_| !is_the_same);
             }
             if !its.waits || !wrong!(OldNewsIsNews) {
                 its.seen = its.seen.and(&this.face.looks(at))
@@ -121,19 +142,31 @@ impl<O: Hears, S: Sys> Tells<O, S> {
             if !its.waits {
                 its.waits(this, at)
             }
-        })
+            None
+        });
+        Self::is_over_for(before, at)
+    }
+    fn is_over_for<H: Level>(who: Option<Ref<O>>, at: &mut At<'_, H>) {
+        if let Some(who) = who.filter(|_| !wrong!(NobodyWaitsForALateWord)) {
+            O::lets_others_finish(&who, at)
+        }
     }
     /// The socket goes, and nobody changes this any more. A grant that is still on its way finds nobody who wants to hear.
     pub(crate) fn ends(&self, at: &mut At<'_, Drain>) {
         if wrong!(AnEndStaysWithItsOwner) {
             return;
         }
-        self.its.with(at, |its, at| {
-            its.who = None;
+        let before = self.its.with(at, |its, at| {
             if its.waits {
                 self.face.withdraw(at, &self.place)
             }
-        })
+            its.ended.once_more();
+            if wrong!(AGrantFindsAnOwnerThatHasGone) {
+                return None;
+            }
+            its.who.take()
+        });
+        Self::is_over_for(before, at)
     }
 }
 impl<O: Hears, S: Sys> Observer<Shows> for Tells<O, S> {
@@ -147,10 +180,14 @@ impl<O: Hears, S: Sys> Observer<Shows> for Tells<O, S> {
             if !wrong!(AnOwnerHearsOnlyOnce) {
                 its.waits(this, at)
             }
-            is_told.then_some(who)
+            is_told.then_some((who, its.ended))
         });
-        if let Some(who) = who {
-            O::hears(&who, at)
+        if let Some((who, ended)) = who {
+            O::hears(&who, at, |at| {
+                let (is_wanted, now) = this.looks(at, |its| (its.wanted().is_some(), its.ended));
+                let is_late = now != ended && !(is_wanted && wrong!(AnOldWordIsForTheNextTime));
+                !is_late || wrong!(ALateWordIsTaken)
+            })
         }
     }
 }

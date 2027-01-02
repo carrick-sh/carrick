@@ -1531,16 +1531,28 @@ impl<S: Sys> Timed for Member<S> {
 type SoFar<S> = (Option<signal::Rest<S>>, Option<OfAHalt>);
 /// Signals that come from no call, at a drain point.
 impl<S: Sys> Member<S> {
-    /// SIGIO, because there is news at a file that this process owns. Nobody has sent it, as far as a handler hears *(record: `unix_pair_owner`)*.
-    pub(crate) fn hears_of_a_file(this: &Ref<Self>, at: &mut At<'_, Drain>) {
+    /// SIGIO, because there is news at a file that this process owns. Nobody has sent it, as far as a handler hears *(record: `unix_pair_owner`)*. `still`
+    /// is asked in the hold of the family's lock in which the signal comes. If it says no, nothing comes.
+    pub(crate) fn hears_of_a_file(
+        this: &Ref<Self>,
+        at: &mut At<'_, Drain>,
+        still: impl FnOnce(&mut At<'_, FamilyL>) -> bool,
+    ) {
         let message = Message {
             signal: Signal::SIGIO,
             to: signal::To::Process,
             from: Sender::TheKernel.into(),
         };
         Self::hears_if_it_lives(this, at, |member, at, process, budget| {
+            if !still(at) {
+                return (None, None);
+            }
             member.is_told(at, process, message, signal::Needs::NoRoom, budget)
         })
+    }
+    /// Once this is back, every signal from before has come: each comes in a hold of the family's lock.
+    pub(crate) fn lets_others_finish<H: Level>(&self, at: &mut At<'_, H>) {
+        self.family.known.with(at, |_, _| {})
     }
     /// `tells` runs in the hold of the family's lock that has found it alive.
     fn hears_if_it_lives(

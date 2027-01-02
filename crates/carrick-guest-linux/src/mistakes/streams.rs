@@ -105,8 +105,8 @@ carrick_wire::mistakes! {
     AnOwnerHearsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_signs: not as on Linux"];
     /// A socket goes, and whatever tells its owner stays at its face. Each keeps the other one for ever.
     AnEndStaysWithItsOwner => [
-        "carrick-guest-linux tells::many::news_beside_the_end" says "what is out",
-        "carrick-guest-linux tells::ships::news_beside_the_end" says "what is out"];
+        "carrick-guest-linux tells::many::two_kinds_of_news" says "what is out",
+        "carrick-guest-linux tells::ships::two_kinds_of_news" says "what is out"];
     /// A program switches its signals off and on again. It hears of what had come before that.
     OldNewsIsNews => [
         "carrick-guest-linux tells::many::news_beside_an_off_and_on" says "it had seen that",
@@ -115,4 +115,19 @@ carrick_wire::mistakes! {
     WhatComesMeanwhileIsSeen => [
         "carrick-guest-linux tells::many::two_kinds_of_news" says "how often it was told",
         "carrick-guest-linux tells::ships::two_kinds_of_news" says "how often it was told"];
+    /// Somebody has switched their signals off, and the word that was on its way comes all the same. Nobody looks once more. If they have no handler any more,
+    /// it ends them.
+    ALateWordIsTaken => [
+        "carrick-guest-linux tells::many::news_beside_an_off" says "what comes after the switch",
+        "carrick-guest-linux tells::ships::news_beside_an_off" says "what comes after the switch"];
+    /// The same, because the switch is back while somebody is still about to take the word. With one lock for the whole kernel nobody can be in between.
+    NobodyWaitsForALateWord => ["carrick-guest-linux tells::many::news_beside_an_off" says "what comes after the switch"];
+    /// Off and on again, and then the word comes that was on its way before.
+    AnOldWordIsForTheNextTime => [
+        "carrick-guest-linux tells::many::news_before_an_off_and_on" says "a word from before it was off",
+        "carrick-guest-linux tells::ships::news_before_an_off_and_on" says "a word from before it was off"];
+    /// A socket goes while a grant from its face is on its way. That finds an owner, and waits there again. Nobody takes it away any more.
+    AGrantFindsAnOwnerThatHasGone => [
+        "carrick-guest-linux tells::many::news_beside_the_end" says "what comes after the end",
+        "carrick-guest-linux tells::ships::news_beside_the_end" says "what comes after the end"];
 }

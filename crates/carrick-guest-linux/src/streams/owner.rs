@@ -13,12 +13,19 @@ use crate::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, Pid, Whom};
 use carrick_mem::{Ref, Sys};
-use carrick_sync::{At, Drain, Level, Top};
+use carrick_sync::{At, Drain, FamilyL, Level, Top};
 
 impl<S: Sys> Hears for Member<S> {
     /// Signals of one number that wait are one. So it doesn't matter which of two comes first.
-    fn hears(this: &Ref<Self>, at: &mut At<'_, Drain>) {
-        Member::hears_of_a_file(this, at)
+    fn hears(
+        this: &Ref<Self>,
+        at: &mut At<'_, Drain>,
+        still: impl FnOnce(&mut At<'_, FamilyL>) -> bool,
+    ) {
+        Member::hears_of_a_file(this, at, still)
+    }
+    fn lets_others_finish<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
+        Member::lets_others_finish(this, at)
     }
 }
 /// Whether an owner wants to hear now.
