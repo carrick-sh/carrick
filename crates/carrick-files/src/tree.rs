@@ -18,7 +18,7 @@ use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, StreamL, Top, TreeL,
     Until,
 };
-use carrick_wire::{Racy, stop};
+use carrick_wire::{Racy, stop, wrong};
 use core::{any::Any, ops::ControlFlow};
 
 /// What a tree has of one file for as long as somebody uses it, also when its last name has gone. A tree in memory has its record of the file
@@ -659,7 +659,10 @@ fn sees_what_stays<S: Sys>(
     until: Until,
     look: &mut Look<'_>,
 ) -> Result<(), ChangeEnd> {
-    let attr = tree.attr(at, by, which, until)?;
+    let attr = match folder {
+        Some(folder) if wrong!(ALookSeesItsFolder) => *folder,
+        Some(_) | None => tree.attr(at, by, which, until)?,
+    };
     let node = Some(SeenNode::that_stays(&attr, None));
     // A look runs in a hold, so that it takes no lock there that it couldn't take elsewhere. Nobody else has this one.
     let hold = Locked::<Alone, TreeL, S>::new(Alone);

@@ -1626,24 +1626,54 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         }
         Ok(needs)
     }
+    /// Each comes straight to where it stays. Whoever asks for memory may wait, and on the stack there is little room below that (#6012).
     #[inline(never)]
     fn rooms<H: MayAllocate>(
         this: &Names<N, B, S>,
         at: &mut At<'_, H>,
-        name: N,
+        rooms: &mut Rooms<N, B, S>,
         (its, below): (&Attr, &Before),
-    ) -> Result<Rooms<N, B, S>, TakeError> {
-        Ok(Rooms {
-            name,
-            names: Some(Vacant::new(at)?),
-            gone: Some(Vacant::new(at)?),
-            own: Some(Vacant::new(at)?),
-            rest: match below.attr.kind {
-                Kind::Folder => Some(Self::rest(this, at)?),
-                Kind::File | Kind::Link | Kind::Special => None,
+    ) -> Result<(), TakeError> {
+        rooms.names = Some(Vacant::new(at)?);
+        rooms.gone = Some(Vacant::new(at)?);
+        rooms.own = Some(Vacant::new(at)?);
+        if below.attr.kind == Kind::Folder {
+            rooms.rest = Some(Self::rest(this, at)?)
+        }
+        rooms.its_room = this.folder_room(at, Some(its))?;
+        Ok(())
+    }
+    /// It has no room yet. Its own stack frame has gone before anybody asks for some.
+    #[inline(never)]
+    fn without_rooms(
+        &self,
+        needs: &mut Removals<N, B, S>,
+        folder: FileNr,
+        (its, below): (&Attr, &Before),
+        name: N,
+    ) {
+        let removal = Removal {
+            folder,
+            its: *its,
+            below: *below,
+            rooms: Rooms {
+                name,
+                names: None,
+                gone: None,
+                own: None,
+                rest: None,
+                its_room: FolderRoom {
+                    folder: None,
+                    own: None,
+                },
             },
-            its_room: this.folder_room(at, Some(its))?,
-        })
+            _share: self.share(if wrong!(ALaterRemovalCountsForNobody) {
+                0
+            } else {
+                size_of::<Removal<N, B, S>>()
+            }),
+        };
+        must(needs.push(removal).ok(), ROOM)
     }
     /// All that the removal of a name needs, also if that comes [later](Keeper::removes_later). Nothing for one of the layer's own.
     #[inline(never)]
@@ -1656,18 +1686,9 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         let mut needs = Array::new();
         if let (Some(its), Some(below)) = (place.its, place.below) {
             needs.reserve(at, 1)?;
-            let removal = Removal {
-                folder: place.folder,
-                its: *its,
-                below: *below,
-                rooms: Self::rooms(this, at, name, (its, below))?,
-                _share: this.share(if wrong!(ALaterRemovalCountsForNobody) {
-                    0
-                } else {
-                    size_of::<Removal<N, B, S>>()
-                }),
-            };
-            must(needs.push(removal).ok(), ROOM)
+            this.without_rooms(&mut needs, place.folder, (its, below), name);
+            let removal = must(needs.first_mut(), "it's there now");
+            Self::rooms(this, at, &mut removal.rooms, (its, below))?
         }
         Ok(needs)
     }

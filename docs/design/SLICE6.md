@@ -274,6 +274,11 @@ Pipes with a name use the pipe that is there. An `open` that waits for the other
 
 A script and its output from Docker are in the tree, as the sessions of the earlier slices are. **It is run on real Linux and traced first,** so that a call that nobody has thought of is known before 6.6 is done.
 
+The two scripts are `debian-writes` and `alpine-writes` in `src/images/theirs.rs`. They were traced in Docker on Linux 6.12, with everything that their programs ask for:
+
+- **Four calls had no place in the kernel yet:** `copy_file_range` (`cat`, `cp`, `mv` and `install` of Debian), `sendfile` (`cat`, `cp`, `tar` and `zcat` of Alpine), and `fsetxattr` and `fgetxattr` (Debian's `sed -i`, and `install` for the first). All four are in 6.8 or 6.7.
+- **Three files under `/proc` aren't there yet:** `/proc/filesystems` (nine of Debian's programs, 42 times, to learn whether there is SELinux), `/proc/self/maps` (`grep`, `cmp` and `diff`), and `/proc/self/fd` (`xargs`). Alpine opens nothing under `/proc`. The first is this slice's. The others stay in slice 7 if the output is the same without them, which the first run in carrick shows.
+
 **Done when** the output is the same as Docker's on KVM and on a Mac, on both kinds of CPU, with no `UnknownCall`.
 
 ### 6.10 Under load
@@ -294,7 +299,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | 4 | How large may a node be? | 6.1 measures the stack |
 | 5 | Is one lock for all names of a tree too narrow for a build on many CPUs? | 6.10, by a trace. Nothing is done before that |
 | 6 | `pathflagmatrix` also asks for `openat2`, which has left the slice. Is that part cut out, or is a small `openat2` built? | 6.0, with the change that the program needs anyway |
-| 7 | Which files under `/proc` does the session read that aren't there, such as `/proc/<pid>/fd`? | 6.9's trace. Only what the session or the list opens is built |
+| 7 | Which files under `/proc` does the session read that aren't there, such as `/proc/<pid>/fd`? | 6.9's trace, done: `/proc/filesystems`, `/proc/self/maps` and `/proc/self/fd`. Only the first is built here, if the output doesn't need the others |
 
 ## 5. Where two CPUs meet
 

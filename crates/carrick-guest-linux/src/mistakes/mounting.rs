@@ -10,10 +10,14 @@ carrick_wire::mistakes! {
     ARootCountsForNobody => ["carrick-ladder uses::a_root_counts_for_its_container" says "what is in a file of the root"];
     /// The folder where a program begins isn't in the image, and nobody makes it.
     NobodyMakesTheFirstFolder => ["carrick-guest-linux mounting::tests::root::a_launch_makes_its_folders" says "left: NotStarted(NotFound)"];
+    /// The folder where a program begins is made with the rights of one for a mount.
+    EverybodyWritesInTheFirstFolder => ["carrick-guest-linux mounting::tests::root::a_launch_makes_its_folders" says "where it begins"];
     /// Nobody may write in a mount, whatever its rights say.
     AMountIsOnlyRead => ["carrick-guest-linux mounting::tests::a_mount_covers_a_folder" says "who may write there"];
     /// Only root gets through a folder that was made for a mount.
     AFolderForAMountIsPrivate => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the folder on the way"];
+    /// A mount goes where no folder is, and only root may write there.
+    OnlyRootWritesInAMadeMount => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the folder that was made for a mount"];
     /// A mount without a place ends the launch as if there were no program.
     AMountThatIsNowhereIsNoProgram => ["carrick-guest-linux mounting::tests::a_mount_needs_a_folder" says "a mount on \"/nowhere\""];
     /// A program can fill `/dev` with files until the machine has no memory left.

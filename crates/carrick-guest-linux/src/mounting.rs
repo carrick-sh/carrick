@@ -219,6 +219,8 @@ fn called<S: Sys>(
     // A link may lead to the root.
     called.ok_or(StartError::BadMount)
 }
+/// Everybody may write in a folder that is made for a mount, as in Docker.
+///
 /// Bare: a path as the launch has it.
 #[inline(never)]
 fn there_by_now<S: Sys>(
@@ -229,7 +231,12 @@ fn there_by_now<S: Sys>(
     if let Some(there) = folder(by, mounts, path)? {
         return Ok(there);
     }
-    make_all(by, mounts, path)?;
+    let everybodys = if wrong!(OnlyRootWritesInAMadeMount) {
+        ROOTS
+    } else {
+        Mode(0o1777)
+    };
+    make_all(by, mounts, path, everybodys)?;
     folder(by, mounts, path)?.ok_or(StartError::BadMount)
 }
 /// The folder that this path leads to, if anything is there.
@@ -262,8 +269,12 @@ fn leads<S: Sys>(
     let found = walk(by, mounts, Location { root, folder }, path, Last::Follow);
     found.and_then(|found| Ok(found.there()?))
 }
+/// What a launch makes is for everybody to read, and only root may write there.
+const ROOTS: Mode = Mode(0o755);
 /// Makes each folder on this path that isn't there. That works in a root where programs may write, and in a tree in memory that this launch has mounted
 /// before. An image can't be changed.
+///
+/// The last one gets these rights, and only root may write in those on the way *(Docker 26, Linux 6.12)*.
 ///
 /// Bare: a path as the launch has it.
 #[inline(never)]
@@ -271,6 +282,7 @@ fn make_all<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     mounts: &Mounts<S>,
     path: &[u8],
+    last: Mode,
 ) -> Result<(), StartError> {
     let mut before = &b"/"[..];
     let ends = path
@@ -281,13 +293,16 @@ fn make_all<S: Sys>(
     for end in ends.map(|(at, _)| at).chain([path.len()]) {
         let all = must(path.get(..end), "an end is in the path");
         if !is_there(by, mounts, all)? {
-            make_one(by, mounts, before, all)?
+            let is_last = all.len() == path.len();
+            let mode = if is_last { last } else { ROOTS };
+            make_one(by, mounts, (before, all), mode)?
         }
         before = all
     }
     Ok(())
 }
-/// Makes the folder where the program begins, and says whether it may be there now. In a root that can only be read nobody makes one.
+/// Makes the folder where the program begins, and says whether it may be there now. In a root that can only be read nobody makes one. Only root may write
+/// there, as with `docker run --workdir`.
 #[inline(never)]
 pub(crate) fn makes_way<S: Sys>(
     by: &mut Steps<'_, '_, S>,
@@ -298,7 +313,12 @@ pub(crate) fn makes_way<S: Sys>(
     if mounts.writable(&mounts.root()) == Writable::No || wrong!(NobodyMakesTheFirstFolder) {
         return Ok(false);
     }
-    match make_all(by, &mounts, folder.to_bytes()) {
+    let rights = if wrong!(EverybodyWritesInTheFirstFolder) {
+        Mode(0o1777)
+    } else {
+        ROOTS
+    };
+    match make_all(by, &mounts, folder.to_bytes(), rights) {
         Ok(()) => Ok(true),
         // A file is in the way, and that is no mount.
         Err(StartError::BadMount) => Ok(false),
@@ -321,8 +341,8 @@ fn is_there<S: Sys>(
 fn make_one<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     mounts: &Mounts<S>,
-    before: &[u8],
-    all: &[u8],
+    (before, all): (&[u8], &[u8]),
+    mode: Mode,
 ) -> Result<(), StartError> {
     let above = folder(by, mounts, before)?.ok_or(StartError::BadMount)?;
     let name = all.rsplit(|byte| *byte == b'/').next();
@@ -330,7 +350,7 @@ fn make_one<S: Sys>(
     let mode = if wrong!(AFolderForAMountIsPrivate) {
         Mode(0o700)
     } else {
-        Mode(0o755)
+        mode
     };
     let name = name.ok_or(StartError::BadMount)?;
     let new = (NewKind::Folder, roots(mode));
