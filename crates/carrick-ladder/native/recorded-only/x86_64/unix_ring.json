@@ -1,0 +1,33 @@
+{
+  "program": "unix_ring",
+  "arch": "x86_64",
+  "program_sha256": "34885ea37a08651e5c253263e1fc9d92d31e7d7b6c58524ea02c80153cd4087d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 392,
+  "stdout_sha256": "0da96590b48ee9b22f1020edc5eb4ee76bee1a63f27a828b846a9cba581641a3",
+  "stdout": "an end goes through its own pair, and both close:\n  sendmsg 1\n  the pipe says 16\ntwo ends go through the pairs of each other, and all close:\n  sendmsg 1\n  sendmsg 1\n  the pipe says 16\n  the pipe says 16\nan end with another one on its way to it is sent:\n  sendmsg 1\n  sendmsg 1\n  one came 1\n  one came 1\nan end goes to one that is on its way:\n  sendmsg 1\n  sendmsg 1\n  one came 1\n  one came 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ad85c10c430fac9d52892bbc8a28bf3db6f1f5cf118f818c3818f3a89a206ce7",
+    "noticed": [
+      1,
+      3,
+      46,
+      47,
+      53,
+      271,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -53,7 +53,7 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
-use core::{ffi::CStr, ops::Range};
+use core::{ffi::CStr, mem, ops::Range};
 
 arguments! {
     pub(crate) struct ExecveArgs {
@@ -213,6 +213,8 @@ where
     }
     new_program(by, me, &from, file, path.text(), given, lists)
 }
+/// On a stack frame of its own, as its caller's is there for the whole way to the program.
+#[inline(never)]
 fn file_at<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
@@ -252,17 +254,18 @@ where
         location: from,
         at_files: &me.process.linux.at_files,
     };
-    // It's large, and each `?` would have another copy of it on the kernel's stack.
-    let chain = match Chain::of(by, &start_from, file, path, &mut given) {
-        Ok(chain) => chain,
+    // It's large. So it stays where it is: whoever takes it out of its `Result` has another copy of it on the kernel's stack.
+    let mut chain = Chain::of(by, &start_from, file, path, &mut given);
+    let chain = match chain {
+        Ok(ref mut chain) => chain,
         Err(why) => return Err(not_run(by.cx, me, why)),
     };
     if wrong!(ANameComesTooEarly) {
         me.signals().set_name(&mut by.cx.at, chain.name)
     }
-    let (space, start) = begin(by, me, &chain, given.told, path, lists, own)?;
+    let (space, start) = begin(by, me, chain, given.told, path, lists, own)?;
     let name = chain.name;
-    let its = chain.loaded.its;
+    let its = mem::take(&mut chain.loaded.its);
     Ok(New {
         space,
         start,
@@ -600,16 +603,17 @@ impl<'a> Again<'a> {
         self.begun = args.min(self.told.args)
     }
     /// `None` if there are no more.
+    /// Never a part of its caller: the copy of the bytes goes deeper than this.
+    #[inline(never)]
     fn begin<S: Sys>(&mut self, cx: &mut Cx<'_, S>) -> Result<Option<Text>, AccessError> {
         let (list, nth) = match self.begun.checked_sub(self.told.args) {
             None => (&self.lists.args, self.begun),
             Some(nth) if nth < self.told.env => (&self.lists.env, nth),
             Some(_) => return Ok(None),
         };
-        let which = nth..nth.saturating_add(1);
-        let one = list.some(&cx.space, &mut cx.at, &cx.me, which)?;
+        let one = list.one(&cx.space, &mut cx.at, &cx.me, nth)?;
         self.begun = self.begun.saturating_add(1);
-        Ok(one.each().next())
+        Ok(Some(one))
     }
 }
 impl<S: Sys> Strings<Steps<'_, '_, S>> for Again<'_> {
