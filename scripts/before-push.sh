@@ -1,28 +1,29 @@
 #!/bin/sh
-# Runs the fast checks that catch format, clippy, list, and planted-mistake defects before pushing:
-#   scripts/before-push.sh [BASE]
+# Runs fast source/list checks before pushing, with an opt-in `deep` mode for local clippy and
+# planted mistakes:
+#   scripts/before-push.sh [BASE]        # default (what the pre-push hook asks for): format + all source/list tests
+#   scripts/before-push.sh deep [BASE]   # also runs mistakes witness check, clippy, and --near planted mistakes
 # BASE defaults to `origin/main`.
 #
+# Default (fast) steps:
 # 1. Format (`cargo fmt --all --check`, and `rustfmt --edition 2024 --check` on
 #    `crates/carrick-ladder/programs/*.rs` and `crates/carrick-ladder/programs/std/src/**/*.rs`).
-# 2. The tests of our lists (`facts`, `layers`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
-#    when `scripts/tier.sh` says the change touches `crates/carrick-ladder/`).
-# 3. Mistakes list & witness check (`scripts/mistakes.sh check --since BASE --near`): reads the
-#    tree once, lists touched mistakes, and verifies every touched witness test exists in the
-#    compiled test list before clippy or slow tests run (even when above the local cap).
-# 4. Clippy on the crates touched since BASE via `scripts/lint.sh --crates ...` (plain and
-#    planted, batched `-p` per role, including both bare-metal kernel targets when a touched
-#    crate has a kernel/guest role).
-#    Disk note: clippy keeps its own build files under `target/<host-target>/`,
-#    `target/x86_64-unknown-none/`, `target/aarch64-unknown-none-softfloat/`, and `target/planted/`
-#    (shared with `scripts/mistakes.sh`) — about 5.7 GB total on a clean tree (2.2 GB host +
-#    0.4 GB bare-metal + 3.1 GB planted).
-# 5. The planted mistakes that the change against BASE adds or touches (`scripts/mistakes.sh --since BASE --near`).
-#    When at most CARRICK_BEFORE_PUSH_CAP (default 20) are selected, runs them locally; above the cap,
-#    skips the run so GitHub's parallel runners try them and records `N-not-tried` in the receipt.
+# 2. All tests that only read source, docs, workflows, or lists (`carrick-linux-abi` `every_number`
+#    and `features`, `carrick-guest-linux` `door` and `order`, `carrick-ladder` `--bin sort_probes`,
+#    `bare`, `facts`, `layers`, `limits`, `plant`, `soft_arm64`, `tiers`, `workflows`, `any_calls`
+#    source checks, `native` early list checks, plus `take_records --records` when `scripts/tier.sh`
+#    says the change touches `crates/carrick-ladder/`).
+#
+# Opt-in `deep` steps (stay as they are on GitHub regardless):
+# 3. Mistakes list & witness check (`scripts/mistakes.sh check --since BASE --near`).
+# 4. Clippy on the crates touched since BASE via `scripts/lint.sh --crates ...` (including
+#    `carrick-guest-linux` whenever `carrick-mem`, `carrick-files`, `carrick-net`, or
+#    `carrick-kernel` is touched).
+# 5. The planted mistakes that the change against BASE adds or touches (`scripts/mistakes.sh --since BASE --near`)
+#    up to CARRICK_BEFORE_PUSH_CAP (default 20).
 #
 # Takes HEAD and `git status --porcelain` at the start and again at the end; writes a receipt
-# (`<SHA> <all|N-not-tried> <BASE>`) to `$(git rev-parse --git-common-dir)/carrick-before-push`
+# (`<SHA> <fast|all|N-not-tried> <BASE>`) to `$(git rev-parse --git-common-dir)/carrick-before-push`
 # (shared across worktrees, never in the tree) only if the tree was clean and HEAD did not move.
 # Turn on the matching pre-push hook once per clone:
 #   git config core.hooksPath scripts/hooks
@@ -34,9 +35,14 @@ set -eu
 
 cd "$(dirname "$0")/.."
 
+mode="fast"
+if [ "${1:-}" = "deep" ] || [ "${1:-}" = "--deep" ]; then
+    mode="deep"
+    shift
+fi
 base="${1:-origin/main}"
 if [ "$#" -gt 1 ]; then
-    echo "usage: $0 [BASE]" >&2
+    echo "usage: $0 [deep] [BASE]" >&2
     exit 2
 fi
 
@@ -49,6 +55,22 @@ wrong() {
 
 current_step="init"
 trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "before-push.sh: FAILED at step [$current_step] (exit $rc)" >&2; fi' EXIT
+
+# Warn (without failing) when fewer than 40 GB are free where `target` lives.
+disk_dir="."
+if [ -d target ]; then
+    disk_dir="target"
+fi
+avail_kb=$(df -Pk "$disk_dir" 2>/dev/null | awk 'NR == 2 { print $4 }')
+case "$avail_kb" in
+"" | *[!0-9]*) ;;
+*)
+    if [ "$avail_kb" -lt 41943040 ]; then
+        avail_gb=$((avail_kb / 1048576))
+        echo "before-push.sh: warning: only ${avail_gb} GB free on disk (under 40 GB); consider running 'cargo clean'" >&2
+    fi
+    ;;
+esac
 
 git rev-parse --verify "$base" >/dev/null 2>&1 || wrong "unknown base commit or ref: $base"
 merge_base=$(git merge-base "$base" HEAD 2>/dev/null) || wrong "no common ancestor with $base"
@@ -108,60 +130,52 @@ EOF
 if [ "$code" = "false" ]; then
     echo "before-push.sh: text-only change against $base (per scripts/tier.sh); skipping Rust checks."
     write_receipt "all"
-    echo "before-push.sh: did not try: format, list tests, planted mistakes, scripts/lint.sh, full test suites, soft-arm64, miri, or real Linux records."
+    echo "before-push.sh: did not try: format, source/list tests, clippy, planted mistakes, full test suites, soft-arm64, miri, or real Linux records."
     exit 0
 fi
 
-current_step="1/5 format"
-echo "before-push.sh: [1/5] format"
+total_steps=2
+if [ "$mode" = "deep" ]; then
+    total_steps=5
+fi
+
+current_step="1/$total_steps format"
+echo "before-push.sh: [1/$total_steps] format"
 cargo fmt --all --check
 rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
 find crates/carrick-ladder/programs/std/src -name '*.rs' -exec rustfmt --edition 2024 --check {} +
 
-current_step="2/5 list tests"
-echo "before-push.sh: [2/5] list tests"
-cargo test --locked -p carrick-ladder --test facts --test layers --test soft_arm64 --test plant --test workflows
-touches_guest_src=$(
-    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
-        /^crates\/carrick-guest-linux\/src\// { print; exit }
-    '
-)
-if [ -n "$touches_guest_src" ]; then
-    current_step="2/5 any_calls source check"
-    echo "before-push.sh: [2/5] any_calls source check (carrick-guest-linux/src changed)"
-    cargo test --locked -p carrick-ladder --test any_calls -- --exact \
-        the_source_says_what_each_call_takes \
-        a_seed_is_a_list_and_no_call_is_left_out
-fi
-touches_calls_or_facts=$(
-    printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
-        /^crates\/carrick-guest-linux\/src\// ||
-        /^crates\/carrick-linux-abi\/src\// ||
-        /^crates\/carrick-ladder\/programs\/facts\// ||
-        /^crates\/carrick-ladder\/calls\// ||
-        $0 == "crates/carrick-ladder/src/facts.rs" ||
-        $0 == "crates/carrick-ladder/src/programs.rs" { print; exit }
-    '
-)
-if [ -n "$touches_calls_or_facts" ]; then
-    current_step="2/5 native early list checks"
-    echo "before-push.sh: [2/5] native early list checks (calls or facts changed)"
-    cargo test --locked -p carrick-ladder --test native -- --exact \
-        early::the_lists_are_the_page \
-        early::every_early_case_has_its_program \
-        early::what_must_pass_isnt_only_recorded \
-        early::every_program_of_ours_has_a_case \
-        early::a_record_of_another_runner_is_refused \
-        early::a_lost_call_is_seen \
-        early::a_slice_whose_calls_are_here_isnt_early \
-        early::whoever_has_all_its_calls_has_to_pass \
-        early::a_case_for_later_keeps_no_slice_early \
-        early::every_source_is_on_a_list
-fi
+current_step="2/$total_steps source and list tests"
+echo "before-push.sh: [2/$total_steps] source and list tests"
+cargo test --locked -p carrick-linux-abi --test every_number --test features
+cargo test --locked -p carrick-guest-linux --test door --test order
+cargo test --locked -p carrick-ladder --bin sort_probes \
+    --test bare --test facts --test layers --test limits --test plant --test soft_arm64 --test tiers --test workflows
+cargo test --locked -p carrick-ladder --test any_calls -- --exact \
+    the_source_says_what_each_call_takes \
+    a_seed_is_a_list_and_no_call_is_left_out
+cargo test --locked -p carrick-ladder --test native -- --exact \
+    early::the_lists_are_the_page \
+    early::every_early_case_has_its_program \
+    early::what_must_pass_isnt_only_recorded \
+    early::every_program_of_ours_has_a_case \
+    early::a_record_of_another_runner_is_refused \
+    early::a_lost_call_is_seen \
+    early::a_slice_whose_calls_are_here_isnt_early \
+    early::whoever_has_all_its_calls_has_to_pass \
+    early::a_case_for_later_keeps_no_slice_early \
+    early::every_source_is_on_a_list
 if [ "$records" = "true" ]; then
-    current_step="2/5 records check"
-    echo "before-push.sh: [2/5] records check (tier.sh: records=true)"
+    current_step="2/$total_steps records check"
+    echo "before-push.sh: [2/$total_steps] records check (tier.sh: records=true)"
     cargo run --locked -p carrick-ladder --bin take_records -- --records "$branch"
+fi
+
+if [ "$mode" = "fast" ]; then
+    write_receipt "fast"
+    echo "before-push.sh: ok (mode: fast, base: $base, tier: code=$code later=$later records=$records)"
+    echo "before-push.sh: did not try: clippy / planted mistakes (run 'sh scripts/before-push.sh deep' locally, or let GitHub run them), cross-host targets / rustdoc / large-frames / object-sizes (scripts/lint.sh), full test suites, soft-arm64, miri, or real Linux records."
+    exit 0
 fi
 
 current_step="3/5 mistakes check"
@@ -184,6 +198,16 @@ for crate in $touched_crates; do
         clippy_crates="$clippy_crates $crate"
     fi
 done
+# A type growing in a core kernel crate can push a frame in carrick-guest-linux over clippy's
+# frame-size lints even when carrick-guest-linux itself wasn't touched.
+case " $clippy_crates " in
+*" carrick-mem "* | *" carrick-files "* | *" carrick-net "* | *" carrick-kernel "*)
+    case " $clippy_crates " in
+    *" carrick-guest-linux "*) ;;
+    *) clippy_crates="$clippy_crates carrick-guest-linux" ;;
+    esac
+    ;;
+esac
 
 workspace_lint_files=$(
     printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
@@ -226,5 +250,5 @@ else
 fi
 
 write_receipt "$receipt_kind"
-echo "before-push.sh: ok (base: $base, tier: code=$code later=$later records=$records)"
+echo "before-push.sh: ok (mode: deep, base: $base, tier: code=$code later=$later records=$records)"
 echo "before-push.sh: did not try: ${skipped_note}untouched crates / cross-host targets / rustdoc / large-frames / object-sizes (scripts/lint.sh), full test suites, soft-arm64, miri, mistakes left out by --near (full set / batch / night), or real Linux records."

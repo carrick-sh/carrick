@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in for `df -Pk` in tests/before_push.rs.
+avail="${FAKE_DF_AVAIL_KB:-104857600}"
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/fake 209715200 104857600 %s 50%% /\n' "$avail"
