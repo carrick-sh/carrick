@@ -203,7 +203,10 @@ impl<const SHIPS: bool> Tree<SHIPS> {
             whose: WE,
         };
         let until = Default::default();
-        let done = (self.names).rename(&mut top(), &me, &what, until, &mut |_, _| Ok(()));
+        let done =
+            (self.names).rename(&mut top(), &me, (&what, &|_| Ok(())), until, &mut |_, _| {
+                Ok(())
+            });
         drains::<SHIPS>();
         Ok(done?)
     }
@@ -349,7 +352,6 @@ fn the_name_is_another_folder_by_then<const SHIPS: bool>() {
             assert_eq!(tree.renames(1, (top, 'z'), (top, 'x')), Ok(()))
         });
         match tree.renames(0, (top, 'x'), (inside, 'x')) {
-            Ok(()) if wrong!(ARenameInsideTakesNoTurn) => 0,
             Ok(()) => 3,
             Err(No::IntoItself) => 2,
             other => panic!("what the first one hears: {other:?}"),

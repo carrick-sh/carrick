@@ -36,18 +36,20 @@ carrick_wire::mistakes! {
         "carrick-kernel model::operations::ships::a_second_one_beside_the_first_try" says "a thread sleeps for ever"];
     /// The last handle goes, and the side stays open for as long as an operation is there.
     AnOperationKeepsTheEndOpen => [
-        "carrick-kernel model::operations::many::the_last_handle_beside_the_try" says "a thread sleeps for ever",
-        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try" says "a thread sleeps for ever"];
+        "carrick-kernel model::operations::many::the_last_handle_beside_the_try_once" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try_once" says "a thread sleeps for ever"];
     /// The last handle goes beside a try, and closes the side at once. The bytes of the try come after that.
     TheEndComesBeforeTheLastBytes => [
-        "carrick-kernel model::operations::many::the_last_handle_beside_the_try" says "bytes come after the end",
-        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try" says "bytes come after the end",
+        "carrick-kernel model::operations::many::the_last_handle_beside_the_try_once" says "bytes come after the end",
+        "carrick-kernel model::operations::ships::the_last_handle_beside_the_try_once" says "bytes come after the end",
         "carrick-ladder the_last_handle_beside_the_try" says "the end comes before the last bytes",
         "carrick-ladder the_last_handle_beside_a_first_try" says "the end comes before the last bytes"];
     /// The last handle goes, and the program keeps its row there. With it stays the pipe, for each one that the program has ever had.
     ARowOutlivesItsSide => [
         "carrick-kernel model::operations::many::two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
         "carrick-kernel model::operations::ships::two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
+        "carrick-kernel model::operations::many::a_call_behind_the_last_handle_once" says "a row stays, and its side has gone",
+        "carrick-kernel model::operations::ships::a_call_behind_the_last_handle_once" says "a row stays, and its side has gone",
         "carrick-ladder two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
         "carrick-ladder operations_come_and_go_2000_times" says "frames, pieces and stacks that are out"];
     /// Two operations are over at once. The hidden thread tells the first, and nobody asks for the second.
@@ -69,8 +71,8 @@ carrick_wire::mistakes! {
         "carrick-ladder the_program_ends_beside_the_copy" says "a program that has ended hears of an operation"];
     /// An operation waits, and has no count on the place where its end is told.
     ThePlaceIsLetGoTooSoon => [
-        "carrick-kernel model::operations::many::the_place_goes_first" says "so many ends has the place heard",
-        "carrick-kernel model::operations::ships::the_place_goes_first" says "so many ends has the place heard",
+        "carrick-kernel model::operations::many::the_place_goes_first_once" says "so many ends has the place heard",
+        "carrick-kernel model::operations::ships::the_place_goes_first_once" says "so many ends has the place heard",
         "carrick-ladder an_operation_goes_on_after_its_call" says "every thread sleeps, and the row isn't over"];
     /// A write goes on after its first page, and gets in the line of the pipe for that. Whoever is first there sleeps for long.
     TheThreadGetsInLine => [

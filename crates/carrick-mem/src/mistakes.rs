@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     APageKeepsItsRoom => ["carrick-ladder rows::a_full_tree_says_how_much_is_in" says "room again after"];
     /// Each tree of files may have seven eighths of the machine's memory, and not all of them together.
     EachTreeHasAllForItself => ["carrick-ladder rows::all_files_leave_some_memory" says "two trees without a limit take"];
+    /// The names and records of trees in memory take memory, and no limit for all files knows of them.
+    NamesTakeNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "200 files take room"];
     /// A file in memory takes frames, and its container doesn't hear of them.
     AFilesPageIsntCounted => ["carrick-ladder rows::a_file_does_what_bytes_do" says "what its container holds"];
     /// A file gets shorter and then longer, and the old bytes are there again.
@@ -1186,6 +1188,16 @@ carrick_wire::mistakes! {
         "carrick-ladder objects::whose_a_place_in_a_file_is" says "a file of another image"];
     /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
     LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
+    /// Two CPUs touch a file's pages, and the counter of the second one is a little behind. The file's time goes back.
+    AnOlderTouchComesBack => ["carrick-mem file::tests::the_latest_touch_stays" says "the later one of the two"];
+    /// A program writes into a file through a mapping, and the file keeps its old time.
+    AWriteThroughAMappingHasNoTime => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the first write to a page"];
+    /// A program writes to its own copy of a file's page, and the file gets a new time.
+    ACopyIsAWriteToTheFile => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "only its program sees that"];
+    /// Two mappings go on in one file, and keep different things, such as two open files of Linux. They become one, and that keeps only the first.
+    WhatTheyKeepIsntCompared => ["carrick-ladder objects::what_two_keep_stays_apart" says "two mappings, and each keeps its own"];
+    /// What is left of a mapping after a cut, and a child's copy, don't keep what the whole one kept.
+    APartKeepsNothing => ["carrick-ladder objects::the_last_part_lets_go" says "a part is still mapped"];
     /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
     TheNextOnesLengthCounts => ["carrick-ladder objects::a_long_one_goes_on_behind_a_short_one" says "one mapping, from page 1"];
     /// A program may write to a shared mapping of an image. It gets a copy, and nobody else sees what it writes.

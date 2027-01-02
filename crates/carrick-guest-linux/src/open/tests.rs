@@ -3,24 +3,42 @@ extern crate std;
 
 use super::*;
 use crate::{
-    calls::{DATA, F_SETFL, Texts, boot_on, call, file, forks, no, program, runs_in},
+    Linux,
+    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, file, forks, no, program, runs_in},
+    fifo::Fifos,
+    mounting::tests::{STAT, at, image, mounted, says},
+    names::tests::{Row, each_says, times_of},
     node::Mounts,
     paths::{
         Location,
         tests::{By, Is, Tree, in_the_kernel, root_of},
         walk,
     },
+    pipe::Pipes,
     read::tests::numbers,
+};
+use carrick_kernel::{
+    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::Fake,
-    hosted::{File, linux_files, stop},
+    fake_cpu::{Fake, FakeCpu, Host, Refuse},
+    hoard::{Free, Hoard, SIZES},
+    hosted::{File, boot_with, linux_files, stop},
 };
-use carrick_linux_abi::{Aarch64, Features, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
-use carrick_mem::Bytes;
-use carrick_wire::bytes_of;
-use std::{string::ToString, vec::Vec};
+use carrick_linux::{About, Contents, TreePath};
+use carrick_linux_abi::{
+    Aarch64, Features, FromAnyArg, Gid, LINUX, Limit, Mode, Rlimit, Uid, X86_64, x86_64::*,
+};
+use carrick_mem::{Bytes, Pool, Ref, Tally};
+use carrick_sync::{Alerts, At, Drain, Top};
+use carrick_wire::{PersonalityName, StartError, WallTime, bytes_of};
+use std::{
+    iter,
+    string::{String, ToString},
+    sync::LazyLock,
+    vec::Vec,
+};
 
 /// What Linux 7.0.14 (x86-64) said to each of the 1,024 ways to open each of these, on a root that can only be read.
 ///
@@ -143,7 +161,10 @@ fn open_says_what_linux_said() {
         };
         let path = by.path(path);
         letter(&match walk(by, mounts, from.clone(), &path, last(how)) {
-            Ok(found) => opened(found, how, flags),
+            Ok(found) => opened(found, how, flags).map(|end| match end {
+                AtTheEnd::Open(file) => file,
+                AtTheEnd::Pipe(..) => panic!("no name here is a pipe"),
+            }),
             Err(why) => Err(by.early(why)),
         })
     }
@@ -571,91 +592,82 @@ fn an_open_file_knows_its_flags() {
         stop(host)
     })
 }
+
+const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
+
+/// The next open finds no frame, and of pieces of the heap of this size only so many. Of all others there are enough.
+static SHORT: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+/// A personality whose opens run short of memory.
+struct ShortOpen {
+    linux: Linux<Real<FakeCpu>>,
+    threads: Pool<ShortThread>,
+}
+struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
+impl carrick_mem::Pooled for ShortThread {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl carrick_kernel::Named for ShortOpen {
+    const NAME: PersonalityName = LINUX;
+}
+impl Personality<Real<FakeCpu>> for ShortOpen {
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<Real<FakeCpu>>,
+    ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+        let Roles { process, thread } = self.linux.admit(at, what)?;
+        let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
+        let thread = carrick_mem::as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
+        Ok(Roles { process, thread })
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+        self.linux.audit(idle)
+    }
+}
+impl ThreadRole<Real<FakeCpu>> for ShortThread {
+    fn load(
+        &self,
+        cx: &mut Cx<'_, Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
+    ) -> Result<(), StartError> {
+        self.0.load(cx, payload)
+    }
+    fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let is_open = cx.regs().number() == SYS_OPEN;
+        let short = is_open.then(|| SHORT.lock().unwrap().take()).flatten();
+        let Some(pieces) = short else {
+            return self.0.syscall(cx, imm);
+        };
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        all.stocks_up(&mut cx.at);
+        all.leave(&mut cx.at, Free::Apart(0), None, Some(pieces));
+        self.0.syscall(cx, imm);
+        all.give_back(&mut cx.at);
+    }
+    fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
+        self.0.trouble(cx, trouble)
+    }
+    fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
+        self.0.attention(cx, alerts)
+    }
+    fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
+        self.0.ending(cx)
+    }
+}
+fn boots_short() -> Host {
+    boot_with(1, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Real<FakeCpu>>());
+            kinds.add(at, ShortOpen { linux, threads })
+        })
+    })
+}
 /// A failed `open` — whether for a path/flag error or for want of memory after reserving its
 /// descriptor number — always returns the number to the table.
 #[test]
 fn a_failed_open_leaves_no_number_behind() {
-    use crate::Linux;
-    use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
-        Trouble, run,
-    };
-    use carrick_ladder::{
-        fake_cpu::FakeCpu,
-        hoard::{Free, Hoard},
-        hosted::boot_with,
-    };
-    use carrick_linux::{About, Contents, TreePath};
-    use carrick_linux_abi::{Gid, LINUX, Mode, Uid};
-    use carrick_mem::Pool;
-    use carrick_sync::{Alerts, At, Drain, Top};
-    use carrick_wire::{PersonalityName, StartError, WallTime};
-    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
     const O_WRONLY: u32 = 1;
     const O_NOFOLLOW: u32 = 0o400_000;
-    const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
-
-    static DRAIN_NEXT_OPEN: AtomicBool = AtomicBool::new(false);
-    struct ShortOpen {
-        linux: Linux<Real<FakeCpu>>,
-        threads: Pool<ShortThread>,
-    }
-    struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-    impl carrick_mem::Pooled for ShortThread {
-        fn last(&mut self, _: &mut At<'_, Drain>) {}
-    }
-    impl Named for ShortOpen {
-        const NAME: PersonalityName = LINUX;
-    }
-    impl Personality<Real<FakeCpu>> for ShortOpen {
-        fn admit(
-            &'static self,
-            at: &mut At<'_, Top>,
-            what: &Launch<Real<FakeCpu>>,
-        ) -> Result<Roles<Real<FakeCpu>>, StartError> {
-            let Roles { process, thread } = self.linux.admit(at, what)?;
-            let thread = Ref::new(at, &self.threads, ShortThread(thread))?;
-            let thread = carrick_mem::as_dyn!(thread, dyn ThreadRole<Real<FakeCpu>>);
-            Ok(Roles { process, thread })
-        }
-        fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
-            self.linux.audit(idle)
-        }
-    }
-    impl ThreadRole<Real<FakeCpu>> for ShortThread {
-        fn load(
-            &self,
-            cx: &mut Cx<'_, Real<FakeCpu>>,
-            payload: &Bytes<Real<FakeCpu>>,
-        ) -> Result<(), StartError> {
-            self.0.load(cx, payload)
-        }
-        fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
-            let is_open = cx.regs().number() == SYS_OPEN;
-            let hoard = if is_open && DRAIN_NEXT_OPEN.swap(false, Relaxed) {
-                let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
-                all.leave(&mut cx.at, Free::Apart(0), None, Some((6, 0)));
-                Some(all)
-            } else {
-                None
-            };
-            self.0.syscall(cx, imm);
-            if let Some(all) = hoard {
-                all.give_back(&mut cx.at);
-            }
-        }
-        fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
-            self.0.trouble(cx, trouble)
-        }
-        fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
-            self.0.attention(cx, alerts)
-        }
-        fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
-            self.0.ending(cx)
-        }
-    }
-
     // Part 1: path and open-flag errors with only Fd(3) free under RLIMIT_NOFILE = 4.
     alone("open::tests::a_failed_open_leaves_no_number_behind", || {
         let mut texts = Texts::default();
@@ -699,12 +711,7 @@ fn a_failed_open_leaves_no_number_behind() {
             ("close it", call(SYS_CLOSE, [FILE]), Ok(0)),
         ];
         let steps = rows.map(|(_, step, _)| step);
-        let mut host = boot_with(1, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Real<FakeCpu>>());
-                kinds.add(at, ShortOpen { linux, threads })
-            })
-        });
+        let mut host = boots_short();
         let (_, answers) = runs_in(&mut host, numbers(64), 1, &program(&steps, &texts.0));
         assert_eq!(answers.len(), rows.len());
         for ((what, _, want), answer) in rows.into_iter().zip(answers) {
@@ -754,7 +761,8 @@ fn a_failed_open_leaves_no_number_behind() {
             ),
         ];
         let steps2 = rows2.map(|(_, step, _)| step);
-        DRAIN_NEXT_OPEN.store(true, Relaxed);
+        // The record of an open file has this size: 512 bytes.
+        *SHORT.lock().unwrap() = Some((3, 0));
         let (_, answers2) = runs_in(&mut host, packer, 2, &program(&steps2, &texts.0));
         assert_eq!(answers2.len(), rows2.len());
         for ((what, _, want), answer) in rows2.into_iter().zip(answers2) {
@@ -799,5 +807,183 @@ fn a_descriptor_knows_whether_it_closes() {
             assert_eq!(answer, i64::from(want), "{what}")
         }
         stop(host)
+    })
+}
+/// `O_TRUNC` without memory for one thing or another that the open needs. Whoever hears ENOMEM finds the file as it was.
+#[test]
+fn a_refused_open_empties_nothing() {
+    const O_TRUNC: u32 = 0o1000;
+    const FOLDER: u32 = (-100i32).cast_unsigned();
+    alone("open::tests::a_refused_open_empties_nothing", || {
+        let mut host = boots_short();
+        host.let_the_clock_run();
+        let mut texts = Texts::default();
+        let file = texts.at("file");
+        texts.0.resize(texts.0.len().next_multiple_of(8), 0);
+        let old = DATA + texts.0.len() as u32;
+        texts.0.extend(bytes_of(&[11_i64, 12, 13, 14]));
+        let [stat, tells] = says(SYS_STAT, file, STAT);
+        let steps = [
+            call(SYS_CREAT, [file, 0o644]),
+            call(SYS_UTIMENSAT, [FOLDER, file, old, 0]),
+            call(SYS_OPEN, [file, O_TRUNC, 0]),
+            stat,
+            tells,
+        ];
+        let what = mounted(&[at(c"/folder")], c"/folder", &steps, &texts);
+        let (mut refused, mut opened) = (0, 0);
+        for (job, pieces) in
+            (1..).zip((0..SIZES).flat_map(|size| (0..4).map(move |left| (size, left))))
+        {
+            *SHORT.lock().unwrap() = Some(pieces);
+            let (said, answers) = runs_in(&mut host, image(), job, &what);
+            assert_eq!(answers[..2], [i64::from(FILE), 0], "the file is there");
+            let [_, written, _] = times_of(&said);
+            let was = written == [13, 14];
+            if answers[2] == no(Errno::ENOMEM) {
+                refused += 1;
+                assert!(was, "a refused open changes nothing: {pieces:?}")
+            } else {
+                opened += 1;
+                assert_eq!(answers[2], i64::from(FILE) + 1);
+                assert!(!was, "it's emptied: {pieces:?}")
+            }
+        }
+        assert!(refused > 0, "there was memory each time");
+        assert!(opened > 0, "there was never enough");
+        stop(host)
+    })
+}
+
+/// A pipe with a name, in a tree in memory. Linux says the same: `fifonode`, `fifoepolleof` and `named_pipes` in the ladder have its answers, but not those
+/// of a pipe that is full.
+#[test]
+fn a_pipe_with_a_name_has_the_ends_that_it_was_opened_for() {
+    alone(
+        "open::tests::a_pipe_with_a_name_has_the_ends_that_it_was_opened_for",
+        || {
+            let mut host = boot_on(1);
+            let mut texts = Texts::default();
+            let path = texts.at("pipe");
+            const TO: u32 = DATA + PAGE as u32;
+            let some = texts.at("five!");
+            // `struct pollfd`: a descriptor, what counts there, and room for what there is.
+            let mut polls = |fd: u32, counts: u16| {
+                let at = texts.at("");
+                texts.0.extend(bytes_of(&[fd]));
+                texts.0.extend(bytes_of(&[counts, 0]));
+                call(SYS_POLL, [at + 1, 1, 0])
+            };
+            let [may_read, may_write] = [1, 4].map(|counts| polls(3, counts));
+            // `struct epoll_event`.
+            let mut event = |counts: u32| {
+                let at = texts.at("");
+                texts.0.extend(bytes_of(&[counts, 0, 0]));
+                at + 1
+            };
+            let [to_read, to_write] = [1, 4].map(&mut event);
+            let heard = event(0);
+            const WRITES: u32 = 1;
+            const BOTH: u32 = 2;
+            const AT_ONCE: u32 = 0o4000;
+            const GETPIPE_SZ: u32 = 1032;
+            let open = |flags| call(SYS_OPEN, [path, flags, 0]);
+            let read = |file, len| call(SYS_READ, [file, TO, len]);
+            let write = |file, len| call(SYS_WRITE, [file, TO, len]);
+            let close = |file| call(SYS_CLOSE, [file]);
+            let (again, closed) = (no(Errno::EAGAIN), no(Errno::EBADF));
+            let (nobody, page) = (no(Errno::ENXIO), PAGE as u32);
+            let mut rows: Vec<Row> = std::vec![
+                ("a pipe is made", call(SYS_MKNOD, [path, 0o010_644, 0]), 0),
+                ("to write, and nobody reads", open(WRITES | AT_ONCE), nobody),
+                ("access 3", open(3 | AT_ONCE), no(Errno::EINVAL)),
+                ("O_DIRECT", open(BOTH | 0o40000), no(Errno::EINVAL)),
+                ("both ends", open(BOTH), 3),
+                ("an empty one: to read", may_read, 0),
+                ("an empty one: to write", may_write, 1),
+                ("five bytes", call(SYS_WRITE, [3, some, 5]), 5),
+                ("with bytes: to read", may_read, 1),
+                ("with bytes: to write", may_write, 1),
+                (
+                    "it has places?",
+                    call(SYS_LSEEK, [3, 0, 0]),
+                    no(Errno::ESPIPE)
+                ),
+                ("its size", call(SYS_FCNTL, [3, GETPIPE_SZ]), 65536),
+                ("a reader finds a writer", open(0), 4),
+                ("a reader writes", write(4, 1), closed),
+                ("a reader reads", read(4, 9), 5),
+                ("both ends go", close(3), 0),
+                ("then it's the end", read(4, 9), 0),
+                ("a writer finds a reader", open(WRITES), 3),
+                ("a writer reads", read(3, 9), closed),
+                ("and writes", write(3, 9), 9),
+                ("the reader goes", close(4), 0),
+                ("the writer goes", close(3), 0),
+                ("nobody reads again", open(WRITES | AT_ONCE), nobody),
+                ("a new reader", open(AT_ONCE), 3),
+                ("nothing is left", read(3, 9), 0),
+                ("it goes", close(3), 0),
+                ("a set", call(SYS_EPOLL_CREATE, [1]), 3),
+                ("both ends again", open(BOTH | AT_ONCE), 4),
+            ];
+            let waits = || call(SYS_EPOLL_WAIT, [3, heard, 1, 0]);
+            let adds = |event| call(SYS_EPOLL_CTL, [3, 1, 4, event]);
+            let goes = call(SYS_EPOLL_CTL, [3, 2, 4, 0]);
+            rows.extend([
+                ("the set hears of bytes", adds(to_read), 0),
+                ("there are none", waits(), 0),
+                ("now there are", write(4, 1), 1),
+                ("and it hears", waits(), 1),
+                ("they go", read(4, 1), 1),
+                ("and it doesn't any more", waits(), 0),
+                ("nothing is there", read(4, 1), again),
+                ("no more of bytes", goes, 0),
+                ("the set hears of room", adds(to_write), 0),
+                ("there is some", waits(), 1),
+            ]);
+            rows.extend((0..16).map(|_| ("it gets full", write(4, page), PAGE as i64)));
+            rows.extend([
+                ("full", write(4, 1), again),
+                ("no room", waits(), 0),
+                ("a page goes", read(4, page), PAGE as i64),
+                ("room again", waits(), 1),
+            ]);
+            each_says(&mut host, (image(), 1), &rows, &texts);
+            stop(host)
+        },
+    )
+}
+/// Whoever waits for the other end of a pipe already knows of an `open` that finds no memory for its file. So that has to close what it has.
+#[test]
+fn an_open_without_memory_leaves_no_end() {
+    static FIFOS: LazyLock<Fifos<Fake>> = LazyLock::new(Fifos::default);
+    static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
+    static FILES: Pool<OpenFile<Fake>> = Pool::new::<Fake>();
+    let tree = Tree::from([(String::new(), Is::Folder)]);
+    in_the_kernel("open::tests::an_open_without_memory_leaves_no_end", |by| {
+        let place = root_of(&tree, |_| 0o700).root();
+        let tally = Tally::new(by.at).expect("there is memory");
+        let fifo = Fifo::new(by.at, &FIFOS).expect("there is memory");
+        let new = PIPES.with_a_name(&tally);
+        let opened = Fifo::opens(&fifo, by.at, by.me, OpensTo::ReadAndWrite, &new, None);
+        let named = Named::new(place.clone(), opened.expect("it never waits"), place.node());
+        let file = OpenFile::new(What::Named(named), Access::Both);
+        let (refused, _) = Refuse::From(0).during(|| {
+            // What the heap still has goes to others first.
+            let others = iter::from_fn(|| {
+                let other = OpenFile::new(What::Place(place.clone()), Access::Neither);
+                other.has_a_place(by.at, &FILES).ok()
+            });
+            let others: Vec<_> = others.collect();
+            (file.has_a_place(by.at, &FILES), others).0
+        });
+        assert!(refused.is_err(), "there is no memory");
+        assert!(
+            fifo.is_unused(by.at),
+            "nobody has it open, and its pipe is still there"
+        );
+        let writer = Fifo::opens(&fifo, by.at, by.me, OpensTo::Write, &new, None);
+        assert!(matches!(writer, Err(OpenEnd::NobodyReads)), "nobody reads")
     })
 }

@@ -18,7 +18,7 @@ use carrick_mem::{
     AccessError, Cut, Goes, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Source,
     TouchError, Transfer, TreeRoom, WriteAt,
 };
-use carrick_sync::{Until, finishes};
+use carrick_sync::{PositionL, Until, finishes};
 use carrick_wire::Count;
 
 /// False if `test` isn't in this file.
@@ -71,7 +71,7 @@ fn frames_out() -> u64 {
 fn cut_and_ask(cx: &mut Cx, file: &File, to: usize) -> Maps {
     let mut maps = None;
     let cut = file.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         to as u64,
         Until::default(),
@@ -101,6 +101,7 @@ pub fn private(cx: &mut Cx, space: &Space, at: UserVa, file: &File, pages: usize
         object: file.clone(),
         first: PageNr(0),
         most: ALL,
+        keeps: None,
     };
     let what = Mapped::Private(Some(source));
     let (rights, mark) = (Some(WRITE), Mark::default());
@@ -459,6 +460,7 @@ fn a_cut_takes_pages_from_programs(cx: &mut Cx) {
         object: file.clone(),
         first: PageNr(1),
         most: ALL,
+        keeps: None,
     };
     let again = NewMapping {
         rights: Some(READ),

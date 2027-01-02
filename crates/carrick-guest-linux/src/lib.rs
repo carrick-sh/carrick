@@ -52,7 +52,6 @@ mod eventfd;
 mod exec;
 mod family;
 mod farewell;
-#[expect(dead_code, reason = "its calls come next (#5819, 6.7)")]
 mod fifo;
 #[expect(dead_code, reason = "its calls come with 6.7 (#5819)")]
 mod file_locks;
@@ -71,6 +70,7 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounting;
+mod moves;
 mod names;
 mod news;
 mod node;
@@ -96,6 +96,7 @@ mod turns;
 mod usage;
 mod users;
 mod write;
+mod write_file;
 
 pub use about::first_limit;
 pub use args::{

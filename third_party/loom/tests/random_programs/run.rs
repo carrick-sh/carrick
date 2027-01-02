@@ -136,6 +136,7 @@ fn body(
             Op::TryWriteLock => saw.push(shared.rw.try_write().is_ok().into()),
             Op::RwUnlock => (reading, writing) = (None, None),
             Op::Yield => thread::yield_now(),
+            Op::GiveWay => thread::give_way(),
             Op::Park => thread::park(),
             Op::Unpark(who) => {
                 let who = shared.threads.lock().unwrap()[who].clone();

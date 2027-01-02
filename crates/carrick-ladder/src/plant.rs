@@ -394,6 +394,8 @@ fn ask_cargo(command: Command, what: &str, limit: Duration) -> Result<String, St
     Ok(raw.said)
 }
 
+/// The kernel's tests are optimised everywhere but here. `scripts/mistakes.sh` says why, and says the same to cargo.
+const UNOPTIMISED: &str = "--config=profile.dev.package.carrick-kernel.opt-level=0";
 /// Builds all test binaries for `packages` in one Cargo invocation, signs each once if `sign` is given,
 /// and lists the tests in each binary. Neither may take longer than its limit: `build_limit` is for all packages
 /// together, `list_limit` for each binary.
@@ -423,6 +425,7 @@ pub fn build_tests(
         "--no-run",
         "--message-format=json",
     ])
+    .arg(UNOPTIMISED)
     .current_dir(root);
     for pkg in packages {
         cmd.args(["-p", pkg]);
@@ -2057,6 +2060,80 @@ pub fn missing_from_compiled(
         }
     }
     missing
+}
+
+/// Which `carrick-ladder` kernel binaries (`kernel-test`, `rows`, `memory`) the chosen tests will
+/// ask `build_kernel` to produce. Building them up front keeps kernel compile time out of the
+/// first test's 300 s timeout.
+pub fn needed_ladder_kernels<'a>(
+    binaries: &[TestBinary],
+    tests: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<&'static str> {
+    let mut kernels = BTreeSet::new();
+    for test in tests {
+        let Some((package, path)) = test.split_once(' ') else {
+            continue;
+        };
+        if package != "carrick-ladder" {
+            continue;
+        }
+        for bin in binaries
+            .iter()
+            .filter(|bin| bin.package == "carrick-ladder" && bin.tests.contains(path))
+        {
+            match bin.target.as_str() {
+                "kernel_family" | "kernel_members" => {
+                    kernels.insert("rows");
+                }
+                "load" | "space" => {
+                    kernels.insert("memory");
+                }
+                "frames" | "soft_x86" => {
+                    kernels.insert("kernel-test");
+                }
+                _ if bin.uses_vm => {
+                    kernels.insert("kernel-test");
+                }
+                _ => {}
+            }
+        }
+    }
+    kernels
+}
+
+/// Pre-builds the requested `carrick-ladder` kernel binaries for `host_target` with the `checked`
+/// profile, matching `carrick_bare::build_kernel`'s invocation so tests reuse the artifact without
+/// rebuilding inside their timeout.
+pub fn build_ladder_kernels(
+    root: &Path,
+    cargo: &str,
+    host_target: &str,
+    kernels: &BTreeSet<&str>,
+    limit: Duration,
+) -> Result<Duration, String> {
+    if kernels.is_empty() {
+        return Ok(Duration::ZERO);
+    }
+    let started = Instant::now();
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "build",
+        "--locked",
+        "--profile",
+        "checked",
+        "--target",
+        host_target,
+        "-p",
+        "carrick-ladder",
+    ])
+    // Match `carrick_bare::host::builds` so Cargo computes the same fingerprint.
+    .env("RUSTC_WORKSPACE_WRAPPER", "")
+    .current_dir(root);
+    for kernel in kernels {
+        cmd.args(["--bin", kernel]);
+    }
+    ask_cargo(cmd, "cargo build (kernels)", limit)?;
+    Ok(started.elapsed())
 }
 
 /// Relative paths under `root` of all extras (host tools and kernels) that a prebuilt pack writes and verifies.

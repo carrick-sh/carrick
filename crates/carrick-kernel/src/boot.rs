@@ -4,7 +4,7 @@
     reason = "it says that the kernel is there, before there is a lock"
 )]
 use crate::{
-    AllIdle, Begin, Channel, Checker, Container, Copied, Ground, Kinds, Owners, Process, Program,
+    AllIdle, Begin, Channel, Container, Copied, Ground, Kinds, OneForAll, Owners, Process, Program,
     Requests, Seat, ThisCpu, Thread, ThreadId,
     control::{ROOM, control},
     job::Job,
@@ -477,8 +477,7 @@ struct Home<A: Arch> {
     queue: Locked<RunQueue, CpuL, Real<A>>,
     /// Never written: zeros will do (`Queue::new()` is two `None`s and `0`).
     each: OfEachCpu,
-    /// Zeros will do.
-    checker: Checker,
+    one: OneForAll,
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
@@ -541,6 +540,8 @@ impl<A: Arch> Home<A> {
             );
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
+            let wall = seen::<A>(record.wall).cast().as_ref();
+            (&raw mut (*home).one.times).write(Times::new(record, wall));
             let each = &mut (*home).each;
             (&raw mut (*home).queue).write(Locked::new(RunQueue::new_in(record.cpus, each)));
         }
@@ -580,7 +581,7 @@ impl<A: Arch> Home<A> {
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);
-            let (queue, checker) = (&(*home).queue, &(*home).checker);
+            let (queue, one) = (&(*home).queue, &(*home).one);
             let hz = must(
                 NonZeroU64::new(record.counter_hz),
                 "the host says that the counter stands still",
@@ -590,7 +591,7 @@ impl<A: Arch> Home<A> {
             if wrong!(ASliceIsNothing) {
                 lengths.slice = Ticks(1)
             }
-            Desk::install(desk, ground, queue, checker, crash.as_ref(), lengths)
+            Desk::install(desk, ground, queue, one, crash.as_ref(), lengths)
         }
     }
 }

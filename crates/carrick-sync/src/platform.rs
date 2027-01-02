@@ -94,6 +94,7 @@ pub unsafe trait Platform: Sized + 'static {
     fn try_again(tries: u32) -> bool;
     /// A thread goes through a long list of what it waits for, or [finishes](crate::finishes) what it has let go. It may be told meanwhile
     /// that its wait is over. Others may have the CPU for once. It may have the change of a space, as whoever waits for memory has.
+    /// **Nobody has to go on meanwhile:** another CPU may stand still in the middle of its work for as many pauses as there are. A model tries that too.
     ///
     /// Nothing in here waits for anything: a thread has one word, and that one says already what this thread waits for. `Word::arm` checks it.
     fn pauses_in_a_wait(at: &mut At<'_, ChangeL>);

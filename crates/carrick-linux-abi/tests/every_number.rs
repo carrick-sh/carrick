@@ -84,7 +84,8 @@ mod libcs {
             SYS_MMAP SYS_mmap, SYS_MPROTECT SYS_mprotect, SYS_MUNMAP SYS_munmap, SYS_BRK SYS_brk,
             SYS_RT_SIGACTION SYS_rt_sigaction, SYS_RT_SIGPROCMASK SYS_rt_sigprocmask,
             SYS_RT_SIGRETURN SYS_rt_sigreturn,
-            SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_CHDIR SYS_chdir, SYS_FCHDIR SYS_fchdir,
+            SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_PWRITE64 SYS_pwrite64, SYS_TRUNCATE SYS_truncate,
+            SYS_FTRUNCATE SYS_ftruncate, SYS_FSYNC SYS_fsync, SYS_FDATASYNC SYS_fdatasync, SYS_CHDIR SYS_chdir, SYS_FCHDIR SYS_fchdir,
             SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
             SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_CLONE3 SYS_clone3, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,
@@ -122,7 +123,7 @@ mod libcs {
             SYS_PIDFD_SEND_SIGNAL SYS_pidfd_send_signal, SYS_SETITIMER SYS_setitimer, SYS_GETITIMER SYS_getitimer,
             SYS_TIMERFD_CREATE SYS_timerfd_create, SYS_TIMERFD_SETTIME SYS_timerfd_settime,
             SYS_TIMERFD_GETTIME SYS_timerfd_gettime, SYS_TIMES SYS_times,
-            SYS_MKDIRAT SYS_mkdirat, SYS_MKNODAT SYS_mknodat, SYS_UNLINKAT SYS_unlinkat, SYS_SYMLINKAT SYS_symlinkat, SYS_LINKAT SYS_linkat, SYS_FCHMOD SYS_fchmod, SYS_FCHMODAT SYS_fchmodat, SYS_FCHMODAT2 SYS_fchmodat2,
+            SYS_MKDIRAT SYS_mkdirat, SYS_MKNODAT SYS_mknodat, SYS_UNLINKAT SYS_unlinkat, SYS_SYMLINKAT SYS_symlinkat, SYS_LINKAT SYS_linkat, SYS_RENAMEAT SYS_renameat, SYS_RENAMEAT2 SYS_renameat2, SYS_FCHMOD SYS_fchmod, SYS_FCHMODAT SYS_fchmodat, SYS_FCHMODAT2 SYS_fchmodat2,
             SYS_FCHOWN SYS_fchown, SYS_FCHOWNAT SYS_fchownat, SYS_UTIMENSAT SYS_utimensat, SYS_SYNC SYS_sync, SYS_LISTXATTR SYS_listxattr,
             SYS_LLISTXATTR SYS_llistxattr, SYS_FLISTXATTR SYS_flistxattr,
         };
@@ -136,7 +137,7 @@ mod libcs {
             SYS_READLINK SYS_readlink, SYS_STAT SYS_stat, SYS_LSTAT SYS_lstat, SYS_ACCESS SYS_access, SYS_TIME SYS_time,
             SYS_SELECT SYS_select, SYS_ALARM SYS_alarm, SYS_EPOLL_CREATE SYS_epoll_create, SYS_EPOLL_WAIT SYS_epoll_wait,
             SYS_SIGNALFD SYS_signalfd, SYS_EVENTFD SYS_eventfd,
-            SYS_CREAT SYS_creat, SYS_MKDIR SYS_mkdir, SYS_MKNOD SYS_mknod, SYS_RMDIR SYS_rmdir, SYS_UNLINK SYS_unlink, SYS_SYMLINK SYS_symlink, SYS_LINK SYS_link, SYS_CHMOD SYS_chmod, SYS_CHOWN SYS_chown,
+            SYS_CREAT SYS_creat, SYS_MKDIR SYS_mkdir, SYS_MKNOD SYS_mknod, SYS_RMDIR SYS_rmdir, SYS_UNLINK SYS_unlink, SYS_SYMLINK SYS_symlink, SYS_LINK SYS_link, SYS_RENAME SYS_rename, SYS_CHMOD SYS_chmod, SYS_CHOWN SYS_chown,
             SYS_LCHOWN SYS_lchown, SYS_UTIME SYS_utime, SYS_UTIMES SYS_utimes, SYS_FUTIMESAT SYS_futimesat,
         };
         let all = [&both[..], &more[..]].concat();
