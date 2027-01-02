@@ -50,6 +50,7 @@ carrick_kernel::scenarios! {
     another_programs_receive_goes_on = another_programs_receive_goes_on::<SHIPS>, Some(1);
     a_client_beside_an_accept = a_client_beside_an_accept::<SHIPS>, Some(2);
     two_accepts_and_one_client = two_accepts_and_one_client::<SHIPS>, Some(1);
+    the_last_handle_beside_a_try_to_accept = the_last_handle_beside_a_try_to_accept::<SHIPS>, Some(1);
     a_client_a_cancel_and_the_end = a_client_a_cancel_and_the_end::<SHIPS>, Some(1);
     an_accept_goes_with_its_program = an_accept_goes_with_its_program::<SHIPS>, Some(2);
     a_cancel_beside_whoever_lets_it_in = a_cancel_beside_whoever_lets_it_in::<SHIPS>, Some(1);
@@ -848,6 +849,34 @@ fn two_accepts_and_one_client<const SHIPS: bool>() {
         closes_all(here, &place);
         assert_eq!(fate(&way), Fate::Accepted, "what the client hears");
         goes_back::<SHIPS>((all, first, place, server.face))
+    })
+}
+/// An accept is being tried as the last handle goes: it has looked at nothing yet. The listener is over then, and the program hears that the last handle has
+/// gone. It has never said that it listens no more.
+fn the_last_handle_beside_a_try_to_accept<const SHIPS: bool>() {
+    Stage::<SHIPS>::with(|stage| {
+        let (here, first) = (stage.here, stage.program(1));
+        let server = here.listens(most(1));
+        let page = waits_here::<SHIPS>();
+        let waits = Arc::new(Mutex::new(Some(page.clone())));
+        let (side, _) = stage.side_with(NetEnd::accepts(&server.face), Arc::default(), waits);
+        let (its, place) = (stage.operations(&first), stage.place());
+        let op = stage.op(&its, 1, stage.accepts(&server), &place);
+        let (all, its_side) = (its.clone(), side.clone());
+        here.beside(move |_| {
+            first.begins(&all, &its_side, op).expect(GOES_ON);
+            goes_back::<SHIPS>((first, all, its_side))
+        });
+        wait_for::<SHIPS>(1);
+        ends::a_listener_closes(&mut top().lend(), Some(side), server.listening);
+        comes(&page);
+        join_all::<SHIPS>();
+        // Its hidden thread does this, if the call hasn't told it.
+        let first = stage.program(0);
+        let want = [ended(1, 0, Why::TheLastHandleHasGone)];
+        assert_eq!(first.serves(&its, &place, 1), want, "how it ended");
+        its.lets_go(&mut top());
+        goes_back::<SHIPS>((its, first, place, page, server.face))
     })
 }
 /// A client comes, the program cancels its accept, and then the last handle goes. The client is told to the program, or it hears that nobody took it.
