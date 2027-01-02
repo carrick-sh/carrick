@@ -40,8 +40,10 @@ use core::{
 };
 
 pub(crate) mod bytes;
+mod owner;
 pub(crate) mod rights;
 mod time;
+use owner::Tells;
 use rights::{Files, Incoming, OnTheirWay, Rights};
 pub(crate) use time::LimitOf;
 
@@ -57,6 +59,7 @@ pub(crate) struct Streams<S: Sys> {
     incoming: Pool<Portions<Incoming<S>, S>>,
     files: Pool<Files<S>>,
     on_their_way: Pool<OnTheirWay<S>>,
+    tells: Pool<Tells<S>>,
 }
 impl<S: Sys> Default for Streams<S> {
     fn default() -> Self {
@@ -71,6 +74,7 @@ impl<S: Sys> Default for Streams<S> {
             incoming: Pool::new::<S>(),
             files: Pool::new::<S>(),
             on_their_way: Pool::new::<S>(),
+            tells: Pool::new::<S>(),
         }
     }
 }
@@ -332,6 +336,9 @@ impl<S: Sys> Pooled for Socket<S> {
         let breaks_off =
             self.options_now(at).linger.breaks_off() && !wrong!(ALingerOfNoTimeIsForgotten);
         if let Some(rights) = &self.rights {
+            if !wrong!(AnEndStaysWithItsOwner) {
+                rights.tells.ends(at)
+            }
             Portions::ends(rights.comes.clone(), at)
         }
         let claim = match was {
@@ -423,11 +430,13 @@ impl<S: Sys> Socket<S> {
         let (to_one, to_other) = (comes()?, comes()?);
         let mut socket = |end: Ref<Connected<S>>, [comes, goes]: [rights::Its<S>; 2]| {
             let (belongs, face) = (belongs.clone(), end.face().clone());
-            let len = size_of::<Portions<Incoming<S>, S>>();
+            let len = size_of::<Portions<Incoming<S>, S>>() + size_of::<Tells<S>>();
             let _share = Purse::also(&belongs.itself, len);
+            let tells = Ref::new(&mut cx.at, &from.tells, Tells::new(face.clone()))?;
             let rights = Rights {
                 comes,
                 goes,
+                tells,
                 _share,
             };
             let is = (Is::Pair(end), Some(rights));

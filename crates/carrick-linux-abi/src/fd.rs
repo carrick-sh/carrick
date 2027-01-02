@@ -309,10 +309,14 @@ pub enum FileCommand {
     PipeSize,
     /// `F_SETPIPE_SZ`
     SetPipeSize,
+    /// `F_GETOWN`
+    Owner,
+    /// `F_SETOWN`
+    SetOwner,
     /// `F_GETLK`, `F_SETLK`, `F_SETLKW`, and the same three with `F_OFD_`. They belong to
     /// [`FileLocks`](crate::Feature::FileLocks). We don't have them yet.
     Lock,
-    /// Linux knows it, and we don't yet: leases, whom to signal, and more.
+    /// Linux knows it, and we don't yet: leases, another signal than SIGIO, and more.
     Another,
 }
 impl OnlyHere for FileCommand {}
@@ -328,7 +332,9 @@ impl FromArg for FileCommand {
             5..=7 | 36..=38 => FileCommand::Lock,
             1031 => FileCommand::SetPipeSize,
             1032 => FileCommand::PipeSize,
-            8..=11 | 15..=17 | 1024..=1030 | 1033..=1040 => FileCommand::Another,
+            8 => FileCommand::SetOwner,
+            9 => FileCommand::Owner,
+            10 | 11 | 15..=17 | 1024..=1030 | 1033..=1040 => FileCommand::Another,
             _ => return None,
         })
     }

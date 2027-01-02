@@ -235,7 +235,7 @@ impl Shows {
             self.is_news_of_room()
         }
     }
-    fn is_news(&mut self) {
+    pub(crate) fn is_news(&mut self) {
         self.came.once_more()
     }
     fn is_news_of_room(&mut self) {

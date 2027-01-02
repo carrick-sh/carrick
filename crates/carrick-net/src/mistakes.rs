@@ -306,4 +306,6 @@ carrick_wire::mistakes! {
     APairSendsToNobody => [
         "carrick-net ways::many::an_ended_reading_beside_a_full_write" says "a thread sleeps for ever",
         "carrick-net ways::ships::an_ended_reading_beside_a_full_write" says "a thread sleeps for ever"];
+    /// An end of a pair has sent all that it will, and then it closes. Whoever waits for news at the other one never hears that it has gone.
+    ACloseAfterAnEndIsNoNews => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_owner: not as on Linux"];
 }

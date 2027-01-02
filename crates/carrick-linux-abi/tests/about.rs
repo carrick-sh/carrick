@@ -116,7 +116,7 @@ fn what_ioctl_is_asked() {
         (0x5451, Some(Control::CloseOnExec(CloseOnExec(true)))),
         (HIGH | 0x5421, Some(Control::Nonblocking)),
         (0x541b, Some(Control::Ready)),
-        (0x5452, Some(Control::Another)),
+        (0x5452, Some(Control::Signals)),
         // FS_IOC_GETFSUUID, and five that keep blocks for a file or clear some.
         (0x8011_1500, Some(Control::Another)),
         (0x4030_5828, Some(Control::Another)),

@@ -382,6 +382,10 @@ impl<S: Sys> Pooled for Connected<S> {
                         face.hears_of_what_goes(Direction::Ended)
                     }
                 }
+                // It may have heard of both ends before. That the other one has gone is news all the same.
+                if self.way.ends_both() && !wrong!(ACloseAfterAnEndIsNoNews) {
+                    face.is_news()
+                }
             })
     }
 }

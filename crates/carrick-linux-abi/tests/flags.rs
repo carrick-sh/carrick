@@ -358,7 +358,9 @@ fn what_fcntl_is_asked() {
         (4, Some(FileCommand::SetFlags)),
         (5, Some(FileCommand::Lock)),
         (7, Some(FileCommand::Lock)),
-        (8, Some(FileCommand::Another)),
+        (8, Some(FileCommand::SetOwner)),
+        (9, Some(FileCommand::Owner)),
+        (10, Some(FileCommand::Another)),
         // Only 32-bit programs have these.
         (12, None),
         (14, None),

@@ -99,4 +99,10 @@ carrick_wire::mistakes! {
     AnyCountIsOnItsWay => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
     /// Files have arrived, and count for ever. At some point nobody in the container can send any.
     FilesAreOnTheirWayForEver => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
+    /// SIGIO comes to whoever has just ended the writing of its own end.
+    AnOwnerHearsOfItsOwnEnd => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_owner: not as on Linux"];
+    /// The first news brings SIGIO, and none after it does.
+    AnOwnerHearsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_signs: not as on Linux"];
+    /// A socket goes, and whatever tells its owner stays at its face. Each keeps the other one for ever.
+    AnEndStaysWithItsOwner => ["carrick-guest-linux calls::pairs_leave_nothing_behind" says "after 1,000 pairs, and after 2,000"];
 }

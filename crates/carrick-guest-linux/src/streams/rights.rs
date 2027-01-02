@@ -11,7 +11,7 @@
 //! than one deep.
 //!
 //! **Files are taken out in a hold, and let go of after it.** Whoever takes them out takes back their marks, and nobody else does.
-use super::Socket;
+use super::{Socket, owner::Tells};
 use crate::{
     descriptors::{OpenFile, What},
     linux::Early,
@@ -342,6 +342,8 @@ impl<S: Sys> Beside<S> for Reading<'_, S> {
 pub(super) struct Rights<S: Sys> {
     pub(super) comes: Its<S>,
     pub(super) goes: Its<S>,
+    /// Who hears by a signal what comes to this end.
+    pub(super) tells: Ref<Tells<S>>,
     pub(super) _share: Share<S>,
 }
 impl<S: Sys> Socket<S> {
