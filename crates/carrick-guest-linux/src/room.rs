@@ -81,7 +81,7 @@ fn keeps<S: Sys>(
     let done = file.node().keeps_room(cx, me, (room, times));
     done.map_err(|why| match why {
         NodeStays::Because(ChangeEnd::TooLarge) => too_long(cx, me, most),
-        why => why.into_early(None),
+        why @ (NodeStays::Early(_) | NodeStays::Because(_)) => why.into_early(None),
     })
 }
 
