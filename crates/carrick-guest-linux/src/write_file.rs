@@ -126,9 +126,7 @@ pub(crate) fn bytes<S: Sys>(
         Err(Unwritten::Stays(why)) => Err(why.into_early(None)),
     }
 }
-/// How long a file may get, and what time it is then.
-///
-/// Bare: a file's length in bytes.
+/// How many bytes a file may get, and what time it is then.
 type How<'a> = (u64, &'a dyn Fn() -> WallTime);
 type Done = Result<(Written, Option<NoMemory>), Unwritten>;
 /// It has the position for as long as it writes, and then sets it behind what it has written.
