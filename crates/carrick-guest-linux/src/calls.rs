@@ -964,25 +964,32 @@ fn a_socket_keeps_its_flag() {
 }
 /// No mistake: it guards against one that nobody has thought of. Each part of a pair gives back what it has by a rule with a mistake of its own.
 ///
-/// Each program has a pair with bytes on their way in both directions. It closes one end with some of them unread, and its own end closes the other one.
+/// Each program has a pair with bytes on their way in both directions. It owns the end that its own end closes, and hears there what
+/// comes. It closes the other one with some bytes unread.
 #[test]
 fn pairs_leave_nothing_behind() {
     const ROUNDS: u32 = 1_000;
+    const FIOASYNC: u32 = 0x5452;
+    const F_SETOWN: u32 = 8;
+    // It's process 1, so a signal without a handler does nothing to it.
+    const ITSELF: u32 = 1;
     alone("calls::pairs_leave_nothing_behind", || {
         let mut host = boot();
         let steps = [
             call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, SOME_ROOM]),
+            call(SYS_FCNTL, [3, F_SETOWN, ITSELF]),
+            call(SYS_IOCTL, [3, FIOASYNC, DATA]),
             call(SYS_WRITE, [3, DATA, 100]),
             call(SYS_WRITE, [4, DATA, 100]),
             call(SYS_READ, [4, SOME_ROOM, 1]),
             call(SYS_CLOSE, [4]),
         ];
-        let program = program_with(Features::default(), &steps, &[]);
+        let program = program_with(Features::default(), &steps, &[1]);
         let mut next = 1..;
         let has = [(); 2].map(|()| {
             for id in next.by_ref().take(ROUNDS as usize) {
                 let (_, answers) = runs(&mut host, id, &program);
-                assert_eq!(answers, [0, 100, 100, 1, 0], "a pair of its own")
+                assert_eq!(answers, [0, 0, 0, 100, 100, 1, 0], "a pair of its own")
             }
             host.out()
         });

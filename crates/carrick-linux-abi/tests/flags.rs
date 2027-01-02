@@ -449,6 +449,8 @@ fn linux_knows_no_other_commands() {
                 ours,
                 Some(
                     FileCommand::Another
+                        | FileCommand::Owner
+                        | FileCommand::SetOwner
                         | FileCommand::Lock
                         | FileCommand::PipeSize
                         | FileCommand::SetPipeSize
