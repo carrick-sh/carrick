@@ -145,6 +145,15 @@ fn takes_with(it: &Tcp, most: u64, flags: u64) -> i64 {
         [it.0, bytes.as_mut_ptr() as u64, most, flags | MSG_DONTWAIT],
     )
 }
+/// The first byte that a call with these flags has put there, and 0 if it has put none.
+fn first_with(it: &Tcp, flags: u64) -> i64 {
+    let mut bytes = [0u8; 4];
+    call(
+        RECVFROM,
+        [it.0, bytes.as_mut_ptr() as u64, 2, flags | MSG_DONTWAIT],
+    );
+    bytes[0].into()
+}
 fn messages() {
     title(b"messages:");
     let [here, there] = pair();
@@ -176,7 +185,14 @@ fn messages() {
     say(b"    it is ", ready.into());
     say(b"  0 bytes taken ", takes_with(&there, 0, 0));
     say(b"  MSG_PEEK ", takes_with(&there, 4, 2));
-    say(b"  MSG_TRUNC ", takes_with(&there, 2, 0x20));
+    say(b"    the first is ", first_with(&there, 2));
+    say(
+        b"  MSG_TRUNC, and only a look ",
+        takes_with(&there, 4, 0x22),
+    );
+    say(b"    the first is ", first_with(&there, 0x22));
+    say(b"  MSG_TRUNC ", takes_with(&there, 1, 0x20));
+    say(b"    the first is ", first_with(&there, 0x20));
     say(
         b"  MSG_WAITALL, and not all there ",
         takes_with(&there, 64, 0x100),
