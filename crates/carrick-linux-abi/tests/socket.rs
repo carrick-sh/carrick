@@ -1,8 +1,8 @@
 //! What a program asks for with socket(2) and the calls that take a socket.
 use carrick_linux_abi::{
-    AcceptFlags, AddressLen, AddressOption, AnOption, AnotherFamily, Backlog, CloseOnExec, EndIpv4,
-    FromAnyArg, FromArg, Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer,
-    Protocol, RoomFor, Shutdown, SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption,
+    AcceptFlags, AddressLen, AnotherFamily, Backlog, CloseOnExec, EndIpv4, FromAnyArg, FromArg,
+    Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption,
 };
 use carrick_wire::{Cursor, Record, Writer, bytes_of};
 use core::{net::Ipv4Addr, num::NonZeroU16};
@@ -347,6 +347,7 @@ fn arg(raw: i32) -> u64 {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_numbers_are_those_of_the_headers() {
+    use carrick_linux_abi::{AddressOption, AnOption, StreamOption};
     use core::mem::{offset_of, size_of};
     use libc::{sockaddr_in, sockaddr_storage};
     assert_eq!(size_of::<SockaddrIn>(), size_of::<sockaddr_in>());
