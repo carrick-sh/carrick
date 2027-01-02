@@ -378,9 +378,9 @@ impl<S: Sys> Mapping<S> {
             }
             Below::Files(file, nr) => {
                 let touches = match access {
-                    Access::Read | Access::Execute => Touches::ToRead,
-                    Access::Write if self.what.has_copies() => Touches::ToCopy,
-                    Access::Write => Touches::ToWrite,
+                    Access::Read | Access::Execute => Touches::Reads,
+                    Access::Write if self.what.has_copies() => Touches::Copies,
+                    Access::Write => Touches::Writes,
                 };
                 let page = file.touch(at, nr, touches, has.for_everybody());
                 let (frame, came) = page.map_err(|why| match why {
