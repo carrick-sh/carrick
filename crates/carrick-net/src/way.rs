@@ -24,12 +24,12 @@ use super::{Direction, Face, Faces, OneLife, Phase, Shows, Waits, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, Left, Of, Pieces, Ring, Stops, Turn, WouldWait},
+    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Turn, WouldWait},
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, SizeL, Until,
+    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PositionL, Round, StreamL, Until,
 };
 
 /// Which of the two ends. The first one is the client's.
@@ -100,23 +100,70 @@ impl<S: Sys> Ways<S> {
         room: Pages,
         by: [By<'_, S>; 2],
     ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
-        let [first, second] = by;
-        let half =
-            |at: &mut At<'_, H>, by: &By<'_, S>| Half::new(at, room, Pieces::Any, by.bytes.clone());
-        let way = Way {
-            halves: Each(half(at, &first)?, half(at, &second)?),
-            faces: Each(client.clone(), self.faces.connected(at)?),
-            _shares: [&first, &second].map(|by| Purse::also(by.itself, Way::<S>::HALF)),
-        };
-        let way = Ref::new(at, &self.ways, way)?;
+        let way = self.a_way(at, client, room, by)?;
         let end = |at: &mut At<'_, H>, nth| {
             let way = way.clone();
             Ref::new(at, &self.ends, Connected { way, nth })
         };
         Ok([end(at, Nth::First)?, end(at, Nth::Second)?])
     }
+    /// It's large, so it's made where it stays. And a function of its own, so that whoever connects has the room on the stack back (STACK).
+    #[inline(never)]
+    fn a_way<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        client: &OneLife<S>,
+        room: Pages,
+        by: [By<'_, S>; 2],
+    ) -> Result<Ref<Way<S>>, TakeError> {
+        let parts = self.parts(at, client, room, by)?;
+        Ref::made(at, &self.ways, move || parts.way(), |_| {})
+    }
+    #[inline(never)]
+    fn parts<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        client: &OneLife<S>,
+        room: Pages,
+        by: [By<'_, S>; 2],
+    ) -> Result<Parts<S>, TakeError> {
+        let faces = Each(client.clone(), self.faces.connected(at)?);
+        let shares = by
+            .each_ref()
+            .map(|by| Purse::also(by.itself, Way::<S>::HALF));
+        lists(at, room, &by).map(|lists| Parts {
+            lists,
+            faces,
+            shares,
+        })
+    }
+}
+fn lists<S: Sys, H: MayAllocate>(
+    at: &mut At<'_, H>,
+    room: Pages,
+    [first, second]: &[By<'_, S>; 2],
+) -> Result<[ItsList<S>; 2], TakeError> {
+    let first = ItsList::new(at, room, Pieces::Any, first.bytes.clone())?;
+    let second = ItsList::new(at, room, Pieces::Any, second.bytes.clone())?;
+    Ok([first, second])
 }
 
+/// All of a new [`Way`] that memory may be missing for. It's small.
+struct Parts<S: Sys> {
+    lists: [ItsList<S>; 2],
+    faces: Each<OneLife<S>>,
+    shares: [Share<S>; 2],
+}
+impl<S: Sys> Parts<S> {
+    fn way(self) -> Way<S> {
+        let [first, second] = self.lists;
+        Way {
+            halves: Each(first.half(), second.half()),
+            faces: self.faces,
+            _shares: self.shares,
+        }
+    }
+}
 /// It's there as long as one of its ends is.
 struct Way<S: Sys> {
     /// What each end sends.
@@ -157,8 +204,8 @@ impl<S: Sys> Sends<'_, S> {
     }
 }
 impl<S: Sys> half::Shows<S> for Sends<'_, S> {
-    fn shows(&self, at: &mut At<'_, SizeL>, left: Left) -> [Round; 2] {
-        let readers = |at: &mut At<'_, SizeL>, is_lost: &mut bool| {
+    fn shows(&self, at: &mut At<'_, StreamL>, left: Left) -> [Round; 2] {
+        let readers = |at: &mut At<'_, StreamL>, is_lost: &mut bool| {
             self.face(Of::Readers).says_now(at, |face| {
                 face.has_bytes(left);
                 if self.also == Also::TheEnd {
@@ -167,7 +214,7 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
                 *is_lost = face.has_gone && left.bytes == There::Something
             })
         };
-        let writers = |at: &mut At<'_, SizeL>, is_lost: bool| {
+        let writers = |at: &mut At<'_, StreamL>, is_lost: bool| {
             self.face(Of::Writers).says_now(at, |face| {
                 face.has_room(left);
                 if self.also == Also::TheEnd {
@@ -348,7 +395,7 @@ impl<S: Sys> Connected<S> {
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         (begins, before): (Begins, BeforeABreak),
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         if to.left() == 0 {
@@ -393,7 +440,7 @@ impl<S: Sys> Connected<S> {
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         begins: Begins,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         let sends = self.sends(Also::Nothing);
@@ -459,7 +506,7 @@ impl<S: Sys> Connected<S> {
             self.way.faces.of(self.nth.other()).says(at, comes);
             return Ok(());
         }
-        let nothing = |_: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(());
+        let nothing = |_: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::TheEnd), nothing)
     }
@@ -484,7 +531,7 @@ impl<S: Sys> Connected<S> {
         at: &mut At<'_, carrick_sync::Top>,
         me: &Current<'_, S>,
     ) -> Result<Pages, Ended> {
-        let count = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(ring.pages());
+        let count = |ring: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(ring.pages());
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::Nothing), count)
     }

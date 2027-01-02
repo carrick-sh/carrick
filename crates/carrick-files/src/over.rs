@@ -380,9 +380,11 @@ impl<N: Called, B: Below, S: Sys> Keeper<N, B, S> {
 type Room<K, V, S> = Option<Vacant<K, V, S>>;
 /// Room to write down that a file of the tree below has no name any more.
 type RoomToGo<S> = Room<FileNr, Share<S>, S>;
-/// Who keeps a file, and room for its record.
-#[cfg(carrick_planted)]
-type KeepsIn<N, B, S> = (Keeps<N, B, S>, Room<FileNr, Known<N, B, S>, S>);
+/// What a look-up needs: who keeps the file then, and room for its record.
+pub struct ToFind<N: Called, B: Below, S: Sys> {
+    keeper: Keeps<N, B, S>,
+    room: Room<FileNr, Known<N, B, S>, S>,
+}
 /// A record that was taken out, and its room.
 type Taken<K, V, S> = Option<(Vacant<K, V, S>, V)>;
 /// What the record of a folder needs that has none yet.
@@ -679,8 +681,10 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
         let rest = known.and_then(|known| known.rest.as_ref());
         let rest = rest.ok_or(FileEnd::Gone)?;
         let above = rest.0.with(at, |rest, _| rest.above.clone());
-        let above = above.filter(|keeper| keeper.counted().is_some());
-        above.ok_or(FileEnd::Gone)
+        let above = above.ok_or(FileEnd::Gone)?;
+        // The hold that removed the folder has counted it.
+        must(above.counted(), "whoever has gone keeps the folder above");
+        Ok(above)
     }
     fn attr(&self, tree: TreeId, file: FileNr, below: Option<&Attr>, whose: Whose) -> Attr {
         match self.own.get(&file) {
@@ -1186,32 +1190,52 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         name: N::Asked<'_>,
         below: Option<Found>,
     ) -> Result<Option<Kept<N, B, S>>, FileEnd> {
+        let mut rooms = Self::rooms_to_find(this, at, folder)?;
+        let found = this.looks_up(at, (folder, name, below), &mut rooms)?;
+        Ok(found.map(|found| (found.entry, rooms.keeper)))
+    }
+    /// What [`looks_up`](Self::looks_up) needs. What it doesn't use goes after the hold.
+    pub fn rooms_to_find<H: MayAllocate>(
+        this: &Names<N, B, S>,
+        at: &mut At<'_, H>,
+        folder: FileNr,
+    ) -> Result<ToFind<N, B, S>, TakeError> {
         let keeper = Self::keeper(this, at, Some(folder))?;
-        // What isn't used goes back after the hold.
-        let mut room = Some(Vacant::new(at)?);
+        let room = Some(Vacant::new(at)?);
+        Ok(ToFind { keeper, room })
+    }
+    /// One hold: whoever finds something keeps it from there on.
+    pub fn looks_up<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (folder, name, below): (FileNr, N::Asked<'_>, Option<Found>),
+        rooms: &mut ToFind<N, B, S>,
+    ) -> Result<Option<Found>, FileEnd> {
         #[cfg(carrick_planted)]
         if wrong!(AFoundFileIsKeptInALaterHold) {
-            return this.finds_in_two_holds(at, (folder, name, below), (keeper, room));
+            return self.finds_in_two_holds(at, (folder, name, below), rooms);
         }
-        let entry = this.all.with(at, |all, _| {
+        self.all.with(at, |all, _| {
             let here = all.found(folder, name, below)?;
-            Ok::<_, FileEnd>(here.map(|here| {
-                all.counts(here.file, &keeper, &mut room);
+            Ok(here.map(|here| {
+                all.counts(here.file, &rooms.keeper, &mut rooms.room);
                 if wrong!(ALookUpLeavesARecord) {
                     all.one_more(here.file)
                 }
-                here.entry
+                Found {
+                    entry: here.entry,
+                    file: here.file,
+                }
             }))
-        })?;
-        Ok(entry.map(|entry| (entry, keeper)))
+        })
     }
     #[cfg(carrick_planted)]
     fn finds_in_two_holds<H: Level>(
         &self,
         at: &mut At<'_, H>,
         (folder, name, below): (FileNr, N::Asked<'_>, Option<Found>),
-        (keeper, mut room): KeepsIn<N, B, S>,
-    ) -> Result<Option<Kept<N, B, S>>, FileEnd> {
+        rooms: &mut ToFind<N, B, S>,
+    ) -> Result<Option<Found>, FileEnd> {
         let here = (self.all).with(at, |all, _| all.found(folder, name, below))?;
         let Some(here) = here else {
             return Ok(None);
@@ -1220,10 +1244,13 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             if !all.is_there(here.file) {
                 return Err(FileEnd::Gone);
             }
-            all.counts(here.file, &keeper, &mut room);
+            all.counts(here.file, &rooms.keeper, &mut rooms.room);
             Ok(())
         })?;
-        Ok(Some((here.entry, keeper)))
+        Ok(Some(Found {
+            entry: here.entry,
+            file: here.file,
+        }))
     }
     /// What is known of a file. `below` is what the tree below says.
     pub fn attr<H: Level>(
@@ -1365,7 +1392,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         let mut room = Some(Vacant::new(at)?);
         #[cfg(carrick_planted)]
         if wrong!(TheUserCountsInALaterHold) || wrong!(TheNoteComesInALaterHold) {
-            return this.asks_in_two_holds(at, what, whose, (keeper, room), look);
+            return this.asks_in_two_holds(at, what, whose, ToFind { keeper, room }, look);
         }
         let entry = this.all.with(at, |all, at| {
             let sees = this.finds(all, what, whose)?;
@@ -1381,7 +1408,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         at: &mut At<'_, H>,
         what: &Wants<'_, N>,
         whose: Whose,
-        (keeper, mut room): KeepsIn<N, B, S>,
+        ToFind { keeper, mut room }: ToFind<N, B, S>,
         look: &mut Look<'_>,
     ) -> Result<(EntryNr, Keeps<N, B, S>), ChangeEnd> {
         let mut notes = Notes::new();
@@ -1471,7 +1498,9 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         whose: Whose,
         look: &mut LookAtChange<'_>,
     ) -> Result<Change, ChangeEnd> {
-        let entry = all.aimed(aim).ok().map(|here| here.entry);
+        let here = all.aimed(aim).ok();
+        let here = here.filter(|_| !wrong!(AChangeHearsOfNoEntry));
+        let entry = here.map(|here| here.entry);
         let sees = self.sees(all, (file, entry), below, None, whose)?;
         let seen = Seen {
             folder: None,

@@ -67,7 +67,7 @@ pub(crate) fn with_a_root(
         root,
         mounts: MountList::write(mounts, &mut bytes).expect("there is room"),
     };
-    let program = file_with(steps, &texts.0, 2 * PAGE);
+    let program = file_with(steps, &texts.0, texts.0.len().max(2 * PAGE));
     linux_first(&first, &[c"it"], &[], &[File::unnamed(&program)])
 }
 /// [`tree`], and links to folders and a folder with names in it.
@@ -372,6 +372,17 @@ fn a_mount_says_whether_programs_run() {
                 ("close it", call(SYS_CLOSE, [FILE]), 0),
                 ("open to read", call(SYS_OPEN, [*file, 0]), FILE.into()),
                 ("execve", call(SYS_EXECVE, [*file, 0, 0]), no(*runs)),
+                (
+                    "open to write",
+                    call(SYS_OPEN, [*file, 2]),
+                    i64::from(FILE) + 1,
+                ),
+                (
+                    "execve of a file that is open to write",
+                    call(SYS_EXECVE, [*file, 0, 0]),
+                    no(if may { Errno::ETXTBSY } else { Errno::EACCES }),
+                ),
+                ("nobody writes", call(SYS_CLOSE, [FILE + 1]), 0),
                 (
                     "access to a file",
                     call(SYS_ACCESS, [*file, TO_RUN]),

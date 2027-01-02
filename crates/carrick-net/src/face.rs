@@ -138,7 +138,24 @@ impl Shows {
                 is_another || has_an_answer && self.as_of > change
             }
             Waits::News { came, room_came } => self.came > came || self.room_came > room_came,
+            Waits::For(question) => {
+                let has_an_opinion = self.phase == Phase::New && wrong!(ANewOneKeepsItsWatcher);
+                question.is_answered(self) && !has_an_opinion && !wrong!(AWatcherNeverFindsAnything)
+            }
         }
+    }
+    /// No more bytes come, or this end wants none.
+    pub fn reads_to_an_end(&self) -> bool {
+        self.comes != Direction::Open || self.reads_no_more
+    }
+    /// Nothing more can be sent.
+    pub fn sends_no_more(&self) -> bool {
+        self.goes != Direction::Open
+    }
+    /// What there is without anybody asking for it: one direction is broken, both are over, or nobody has listened.
+    pub fn is_over(&self) -> bool {
+        let is_broken = self.comes == Direction::Broken || self.goes == Direction::Broken;
+        is_broken || self.reads_to_an_end() && self.sends_no_more() || self.phase.is_over()
     }
     pub(crate) fn hears_of_what_comes(&mut self, what: Direction) {
         if self.comes == Direction::Open || wrong!(ABreakTakesThePlaceOfAnEnd) {
@@ -218,7 +235,7 @@ impl Shows {
     }
 }
 /// What somebody waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum Waits {
     /// Bytes, or that none can come any more.
     ToRead,
@@ -230,6 +247,25 @@ pub enum Waits {
     SomebodySince(Change),
     /// One of the two kinds of news came more often than so.
     News { came: Times, room_came: Times },
+    /// A look finds something of what was asked.
+    For(Question),
+}
+/// What somebody looks for who waits for several things at once. **Whoever looks and whoever waits ask the very same,** so nobody sleeps beside something
+/// that a look finds, or wakes for something that it doesn't.
+#[derive(Clone, Copy, Debug)]
+pub struct Question {
+    /// Bare: it means something only to whoever asks.
+    asked: u32,
+    finds: fn(&Shows, u32) -> bool,
+}
+impl Question {
+    /// Bare: what was asked goes to `finds` as it is, and it's nobody else's business.
+    pub const fn new(asked: u32, finds: fn(&Shows, u32) -> bool) -> Question {
+        Question { asked, finds }
+    }
+    fn is_answered(self, shows: &Shows) -> bool {
+        (self.finds)(shows, self.asked)
+    }
 }
 impl State for Shows {
     type Shared = Rounds;
@@ -383,6 +419,14 @@ impl<S: Sys> Face<S> {
             began = Ok(counts)
         });
         began
+    }
+    /// Somebody has heard that nobody listened. So it's as good as new. Whoever has the socket says this, before it connects anew.
+    pub fn is_new_again<H: MayAllocate>(&self, at: &mut At<'_, H>) {
+        self.0.changes(at, |face| {
+            if face.phase == Phase::Refused {
+                face.phase = Phase::New
+            }
+        })
     }
     /// Its `listen` has come to nothing, and it may try again.
     pub(crate) fn listens_nowhere<H: MayAllocate>(&self, at: &mut At<'_, H>) {

@@ -1,7 +1,8 @@
 //! What is mounted, as a program reads it in `/proc/self/mounts` and `/proc/self/mountinfo`: proc_pid_mounts(5) and proc_pid_mountinfo(5). `df` and `mount`
 //! go by it.
 //!
-//! A container's mounts never change after its launch, and no name on the way to one does. So its first thread writes both texts once. They are only text:
+//! A container's mounts never change after its launch, so its first thread writes both texts once. A folder on the way to a mount may get another name
+//! later, and the texts don't say so: docs/linux.md, "Different for now". They are only text:
 //! `/proc` is itself mounted, and if it kept the table, each would keep the other for ever.
 use crate::{
     attributes::device_of,

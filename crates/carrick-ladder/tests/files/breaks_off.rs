@@ -8,17 +8,17 @@ use carrick_files::{
 };
 use carrick_ladder::fake_cpu::Fake;
 use carrick_mem::{Bytes, MemObject, Pool, Pooled, Ref, as_dyn};
-use carrick_sync::{At, Current, Drain, PositionL, SizeL, Top, Until};
+use carrick_sync::{At, Current, Drain, PositionL, StreamL, Top, Until};
 
 /// What comes behind the first page.
 #[derive(Clone, Copy)]
 pub enum Breaks {
-    /// Nothing, though the file says that it's longer.
-    Ends,
+    /// So many bytes and no more, though the file says that it's longer.
+    Ends(usize),
     /// A refusal, as no other tree here says it for a read.
     Denies,
     /// The bytes that belong there. Something else happens as well.
-    Meets(fn(&mut At<'_, SizeL>)),
+    Meets(fn(&mut At<'_, StreamL>)),
 }
 struct BreaksOff {
     /// How long its file says that it is.
@@ -160,21 +160,22 @@ impl Tree<Fake> for BreaksOff {
     /// A page at most, as it may be asked for more.
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, Fake>,
         _: &Which,
         from: u64,
         to: &mut dyn Takes<Fake>,
         _: Until,
     ) -> Result<usize, ReadEnd> {
+        let mut end = self.len;
         if from >= PAGE as u64 {
             match self.breaks {
-                Breaks::Ends => return Ok(0),
+                Breaks::Ends(more) => end = (PAGE + more) as u64,
                 Breaks::Denies => return Err(FileEnd::Denied.into()),
                 Breaks::Meets(what) => what(at),
             }
         }
-        let some = to.left().min((self.len - from) as usize).min(PAGE);
+        let some = to.left().min((end - from) as usize).min(PAGE);
         to.takes(at, me, &[b'b'; PAGE][..some])
             .map_err(ReadEnd::Memory)?;
         Ok(some)

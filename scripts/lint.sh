@@ -5,10 +5,25 @@
 #   linted = ["host", "guest"]
 # `carrick-ladder/tests/habits.rs` has the words. It checks that each set of flags finds what it should, and
 # that every crate is linted as it says. A new word, target or set of flags goes into its tables too.
+#
+# Usage:
+#   scripts/lint.sh [all|normal|planted-x86-mac|planted-arm-bare|kernels]
+#   scripts/lint.sh --crates CRATE...
 set -eu
 cd "$(dirname "$0")/.."
-# `cargo fmt` doesn't know the ladder's programs, because no crate has them as modules.
-rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
+only_crates=""
+if [ "${1:-}" = "--crates" ]; then
+    shift
+    if [ "$#" -eq 0 ]; then
+        echo "usage: $0 --crates CRATE..." >&2
+        exit 2
+    fi
+    only_crates="$*"
+    part="all"
+else
+    # `cargo fmt` doesn't know the ladder's programs, because no crate has them as modules.
+    rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
+fi
 all="-D warnings -A clippy::todo"
 # Tests may stop, cast, index and throw away as they like. The other rules hold for them too, BYTES above all.
 tests="$all -A clippy::unwrap_used -A clippy::let_underscore_must_use -A clippy::mem_forget
@@ -28,14 +43,16 @@ library="$door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy
 # `RUSTFLAGS` replaces what `.cargo/config.toml` says for the kernels, so that is here too.
 # CI runs each part in a job of its own, because all of them together would take too long there. Without an argument all run.
 parts="normal planted-x86-mac planted-arm-bare kernels"
-part="${1:-all}"
-case " all $parts " in
-*" $part "*) ;;
-*)
-    echo "usage: $0 [all|$(echo "$parts" | tr ' ' '|')]" >&2
-    exit 2
-    ;;
-esac
+if [ -z "$only_crates" ]; then
+    part="${1:-all}"
+    case " all $parts " in
+    *" $part "*) ;;
+    *)
+        echo "usage: $0 [all|$(echo "$parts" | tr ' ' '|')]" >&2
+        exit 2
+        ;;
+    esac
+fi
 # Is this part asked for?
 runs() { [ "$part" = all ] || [ "$part" = "$1" ]; }
 
@@ -61,6 +78,65 @@ lint() {
 as() {
     grep -l "^linted = .*\"$1\"" */*/Cargo.toml | sed 's,.*/\(.*\)/Cargo.toml$,-p \1,'
 }
+
+# Filtered to $only_crates, for `--crates` mode (batched `-p` per role).
+as_only() {
+    found=$(grep -l "^linted = .*\"$1\"" */*/Cargo.toml | sed 's,.*/\(.*\)/Cargo.toml$,\1,')
+    for pkg in $found; do
+        case " $only_crates " in
+        *" $pkg "*) printf -- '-p %s ' "$pkg" ;;
+        esac
+    done
+}
+
+in_only() {
+    case " $only_crates " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+    esac
+}
+
+if [ -n "$only_crates" ]; then
+    os=$(uname -s)
+    arch=$(uname -m)
+    case "$os:$arch" in
+    Linux:x86_64) ht="x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64 | Linux:arm64) ht="aarch64-unknown-linux-gnu" ;;
+    Darwin:arm64 | Darwin:aarch64) ht="aarch64-apple-darwin" ;;
+    *) ht="x86_64-unknown-linux-gnu" ;;
+    esac
+    host_pkgs=""
+    for pkg in $only_crates; do
+        host_pkgs="$host_pkgs -p $pkg"
+    done
+    lint --no-deps $host_pkgs --all-targets --target "$ht" -- $tests
+    pkgs=$(as_only host)
+    [ -z "$pkgs" ] || lint --no-deps --lib --bins --target "$ht" $pkgs -- $all
+    pkgs=$(as_only embedder)
+    [ -z "$pkgs" ] || lint --no-deps --target "$ht" $pkgs -- $all $door
+    pkgs=$(as_only library)
+    [ -z "$pkgs" ] || lint --no-deps --target "$ht" $pkgs -- $all $library
+    for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
+        if in_only carrick-bare; then
+            lint --target "$target" -p carrick-bare -- $tests
+        fi
+        if in_only carrick-toy; then
+            lint --target "$target" -p carrick-toy -- $tests
+        fi
+        if in_only carrick-ladder; then
+            lint --target "$target" -p carrick-ladder --lib --bin kernel-test --bin memory --bin rows -- $tests
+        fi
+        pkgs=$(as_only guest)
+        [ -z "$pkgs" ] || lint --no-deps --target "$target" $pkgs -- $guest
+        pkgs=$(as_only leaf)
+        [ -z "$pkgs" ] || lint --no-deps --target "$target" $pkgs -- $guest -A clippy::indexing_slicing
+        pkgs=$(as_only personality)
+        [ -z "$pkgs" ] || lint --no-deps --target "$target" $pkgs -- $guest $door -W clippy::disallowed_types
+        pkgs=$(as_only kernel)
+        [ -z "$pkgs" ] || lint --no-deps --target "$target" $pkgs -- $guest -W clippy::disallowed_types
+    done
+    exit 0
+fi
 
 # Every line names its target, or `carrick-kvm` would go unseen on a Mac, where it is empty.
 # Not here: `carrick-ladder/programs`, because none of them belongs to this workspace.

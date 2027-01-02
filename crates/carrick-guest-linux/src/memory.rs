@@ -651,11 +651,13 @@ impl<S: Sys> Wanted<S> {
             | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
+            | What::Named(_)
             | What::Counter(_)
             | What::Timer(_)
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
+            | What::Socket(_)
             | What::Folder(..)
             | What::Place(_) => None,
         };
@@ -663,6 +665,7 @@ impl<S: Sys> Wanted<S> {
             What::File(place, _) | What::Folder(place, ..) => {
                 me.process.paths.mounts(&mut cx.at).programs(place)
             }
+            What::Named(named) => me.process.paths.mounts(&mut cx.at).programs(named.place()),
             What::Device(..)
             | What::Input(_)
             | What::Output(_)
@@ -673,6 +676,7 @@ impl<S: Sys> Wanted<S> {
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
+            | What::Socket(_)
             | What::Place(_) => Programs::MayRun,
         };
         Ok(Wanted {
@@ -722,12 +726,17 @@ impl<S: Sys> Wanted<S> {
             return Err(Errno::EPERM.into());
         }
         let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
+        // mmap(2): "closing the file descriptor does not unmap the region", and close(2) lets go of a lock only with the last one that has the
+        // open file. A mapping is one of them.
+        let file = (!wrong!(AMappingKeepsNoFile)).then_some(self.file);
+        let keeps = file.map(Ref::kept);
         // `mprotect` goes by this later.
         let execute = may_run || wrong!(CodeComesLater);
         Ok(Source {
             object,
             first,
             most: Rights { execute, ..most },
+            keeps,
         })
     }
 }
@@ -804,6 +813,7 @@ fn shared<S: Sys>(
                 object,
                 first: PageNr(0),
                 most: ALL,
+                keeps: None,
             });
         }
         Some(Err(_)) if wrong!(NoObjectTakesNothingAway) => {}

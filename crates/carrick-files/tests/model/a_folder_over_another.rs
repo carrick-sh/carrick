@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 carrick_kernel::scenarios! {
     a_folder_goes_beside_a_make = a_folder_goes_beside_a_make::<SHIPS>, Some(2), Some(2);
-    a_folder_is_made_again = a_folder_is_made_again::<SHIPS>, Some(2), Some(2);
+    a_folder_is_made_again = a_folder_is_made_again::<SHIPS>, None, None;
+    a_folder_is_made_again_beside_a_walk = a_folder_is_made_again_beside_a_walk::<SHIPS>, Some(2), Some(2);
     a_list_beside_a_name_that_was_gone = a_list_beside_a_name_that_was_gone::<SHIPS>, None, None;
     a_list_beside_a_name_that_is_taken = a_list_beside_a_name_that_is_taken::<SHIPS>, None, None;
     two_folders_of_the_image_move_into_each_other = two_folders_move::<SHIPS>, Some(2), Some(2);
@@ -54,32 +55,50 @@ fn a_folder_goes_beside_a_make<const SHIPS: bool>() {
         }
     })
 }
-/// `d` goes and is made again. Somebody else goes to `d/a` meanwhile, in two steps. Once `d` is there again, nobody finds `a` in it.
+/// What somebody has who goes to `d/a`, in two steps.
+type Way = (Result<FileNr, No>, Result<FileNr, No>);
+/// `d` goes and is made again, and `goes` is on its way meanwhile. Once `d` is there again, nobody finds `a` in it.
+fn made_again_beside<const SHIPS: bool, T: 'static>(
+    layer: &Real<SHIPS>,
+    goes: impl FnOnce(&Real<SHIPS>) -> (Way, T) + 'static,
+) {
+    let over = Arc::new(AtomicBool::new(false));
+    let was = over.clone();
+    let other = on_another_cpu(layer, move |layer| (was.load(SeqCst), goes(layer)));
+    for place in [(D, 'a'), (ROOT, 'd')] {
+        assert_eq!(layer.removes(place), Ok(()))
+    }
+    let made = layer.makes((ROOT, 'd'), Kind::Folder);
+    let Ok(Made::New(new)) = made else {
+        panic!("the name is free: {made:?}")
+    };
+    let all = layer.lists(new);
+    assert_eq!(all, [], "what the image had is there again");
+    over.store(true, SeqCst);
+    let (was_over, ((_, a), _rest)) = other.hears();
+    assert!(
+        !(was_over && a.is_ok()),
+        "what the image had is there again"
+    )
+}
+/// Each look-up is one hold here. Their memory was there before, and what they have found they keep until all is over.
 fn a_folder_is_made_again<const SHIPS: bool>() {
     Real::<SHIPS>::with(A_FOLDER, |layer| {
-        let over = Arc::new(AtomicBool::new(false));
-        let was = over.clone();
-        let other = on_another_cpu(layer, move |layer| {
-            let was_over = was.load(SeqCst);
+        let [mut one, mut two] = [ROOT, D].map(|folder| layer.rooms_to_find(folder));
+        made_again_beside(layer, move |layer| {
+            let d = layer.finds_in_a_hold((ROOT, 'd'), &mut one);
+            let a = d.and_then(|d| layer.finds_in_a_hold((d, 'a'), &mut two));
+            ((d, a), (one, two))
+        })
+    })
+}
+/// The same as a walk does it: it asks for the memory in between, and lets go of each folder behind it.
+fn a_folder_is_made_again_beside_a_walk<const SHIPS: bool>() {
+    Real::<SHIPS>::with(A_FOLDER, |layer| {
+        made_again_beside(layer, |layer| {
             let d = layer.finds((ROOT, 'd'));
-            let a = d.and_then(|d| layer.finds((d, 'a')));
-            (was_over, a)
-        });
-        for place in [(D, 'a'), (ROOT, 'd')] {
-            assert_eq!(layer.removes(place), Ok(()))
-        }
-        let made = layer.makes((ROOT, 'd'), Kind::Folder);
-        let Ok(Made::New(new)) = made else {
-            panic!("the name is free: {made:?}")
-        };
-        let all = layer.lists(new);
-        assert_eq!(all, [], "what the image had is there again");
-        over.store(true, SeqCst);
-        let (was_over, a) = other.hears();
-        assert!(
-            !(was_over && a.is_ok()),
-            "what the image had is there again"
-        )
+            ((d, d.and_then(|d| layer.finds((d, 'a')))), ())
+        })
     })
 }
 const A: FileNr = FileNr(2);

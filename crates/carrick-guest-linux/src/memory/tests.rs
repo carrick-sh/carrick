@@ -390,6 +390,60 @@ fn a_call_uses_a_files_pages() {
     })
 }
 
+/// Two pages of one file lie side by side. They are one mapping if both come from one open file, also through two descriptors, and two if the file
+/// was opened twice. `mremap` makes only one mapping longer *(record: `opened_twice`)*.
+#[test]
+fn a_mapping_keeps_its_open_file() {
+    const COPY: u32 = FILE + 1;
+    const TWICE: u32 = FILE + 2;
+    alone("memory::tests::a_mapping_keeps_its_open_file", || {
+        let mut texts = Texts::default();
+        let path = texts.at("/numbers");
+        let page = |at: u32, nr: i16, kind: u32, fd: u32| {
+            let at = at + u32::from(nr.cast_unsigned()) * P;
+            (maps(at, P, READ, kind | FIXED, fd, nr), at.into())
+        };
+        let longer = |at: u32| call(SYS_MREMAP, [at, 2 * P, 3 * P, 0]);
+        let fault = no(Errno::EFAULT);
+        let mut steps = vec![
+            (call(SYS_OPEN, [path, 0]), FILE.into()),
+            (call(SYS_DUP, [FILE]), COPY.into()),
+            (call(SYS_OPEN, [path, 0]), TWICE.into()),
+        ];
+        let three = FREE + 32 * P;
+        for (kind, one) in [(PRIVATE, FREE), (SHARED, FREE + 16 * P)] {
+            let two = one + 8 * P;
+            steps.extend([
+                page(one, 0, kind, FILE),
+                page(one, 1, kind, COPY),
+                (longer(one), one.into()),
+                page(two, 0, kind, FILE),
+                page(two, 1, kind, TWICE),
+                (longer(two), fault),
+                // It comes in between, and then it goes on with the same open file.
+                page(two, 1, kind, FILE),
+                (longer(two), two.into()),
+                page(three, 0, kind, TWICE),
+            ])
+        }
+        // Its number is given again, and that is another open file.
+        steps.extend([
+            (call(SYS_CLOSE, [TWICE]), 0),
+            (call(SYS_OPEN, [path, 0]), TWICE.into()),
+            page(three, 1, SHARED, TWICE),
+            (longer(three), fault),
+        ]);
+        let mut host = boot_on(1);
+        let calls: Vec<_> = steps.iter().map(|(step, _)| *step).collect();
+        let payload = program(&calls, &texts.0);
+        let (_, answers) = runs_in(&mut host, numbers(1280), 1, &payload);
+        for (n, ((step, want), was)) in steps.iter().zip(&answers).enumerate() {
+            assert_eq!(was, want, "step {n}: {step:?}")
+        }
+        stop(host)
+    })
+}
+
 /// How a program ends that uses a page of a file. `rights` are what it asks `mprotect` for after it has mapped it.
 #[test]
 fn behind_the_end_is_sigbus() {
@@ -853,7 +907,7 @@ fn way_back_moves_inside_space_change() {
     use super::{MremapArgs, mremap_in};
     use crate::{
         Arg, Arguments,
-        about::{About, OfTheMemory},
+        about::{About, ItsProgram, OfTheMemory},
     };
     use carrick_arch::{Pages, Rights, UserVa, VaRange};
     use carrick_kernel::{
@@ -947,7 +1001,12 @@ fn way_back_moves_inside_space_change() {
             what: &Launch<Fakes>,
         ) -> Result<Roles<Fakes>, StartError> {
             let process = self.toy.admit(at, what)?.process;
-            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A), None)?;
+            let mem = OfTheMemory::new(
+                at,
+                &self.of_memory,
+                UserVa::new(PAGE_A),
+                ItsProgram::default(),
+            )?;
             let about = Ref::new(at, &self.abouts, About::first(mem))?;
             let thread = Ref::new(at, &self.threads, WayBackThread { host: self, about })?;
             Ok(Roles {

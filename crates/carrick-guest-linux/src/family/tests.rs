@@ -254,7 +254,7 @@ fn a_row_keeps_its_order() {
     })
 }
 /// As after a fork.
-fn has_a_child(at: &mut At<'_, Top>, parent: &Member<Fake>) -> Ref<Member<Fake>> {
+pub(crate) fn has_a_child(at: &mut At<'_, Top>, parent: &Member<Fake>) -> Ref<Member<Fake>> {
     has_a_child_that_sends(at, parent, CHLD)
 }
 /// This one of its threads has made it.
@@ -5912,7 +5912,7 @@ fn proc_task_list_with_full_table_of_other_processes() {
     )
 }
 
-fn with_proc_machine(
+pub(crate) fn with_proc_machine(
     test: impl Fn(&mut At<'_, Top>, &carrick_sync::Current<'_, Fake>, &Ref<Member<Fake>>) + Sync,
 ) {
     static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
@@ -7026,7 +7026,7 @@ fn an_end_with_a_long_queue_is_short() {
 
 #[test]
 fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
-    use crate::about::ExePath;
+    use crate::about::{ExePath, ItsProgram};
     use crate::proc::Proc;
     use carrick_files::{Asker, Key, MadeUp, Name, RowNr};
     use carrick_linux_abi::Dumpable;
@@ -7047,7 +7047,8 @@ fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
                 let p = has_a_child(at, first);
                 let p_pid = p.pid;
                 let exe_bytes = Bytes::new(at, b"/bin/demo").unwrap().share(at).unwrap();
-                p.about.set_exe(at, Some(ExePath::Path(exe_bytes)));
+                let exe = Some(ExePath::Path(exe_bytes));
+                p.about.runs(at, ItsProgram { exe, runs: None });
                 let t = has_a_thread(at, &p);
                 let ct = enter_named_thread(at, &p, t, b"sib");
 

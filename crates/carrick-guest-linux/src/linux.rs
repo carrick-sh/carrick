@@ -2,6 +2,7 @@
 use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
+    at_file::AtFiles,
     bell::Bell,
     counter::Counters,
     descriptors::{Closing, OpenFile},
@@ -9,6 +10,7 @@ use crate::{
     epoll::{self, Sets},
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
+    fifo::Fifos,
     files,
     futex::Futexes,
     launch, memory,
@@ -21,6 +23,7 @@ use crate::{
     process,
     regs::Heard,
     rseq, signal,
+    streams::{self, Streams},
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{AsTree, Layers};
@@ -41,15 +44,26 @@ pub struct Linux<S: Sys> {
     pub(crate) mounts: Pool<Mounts<S>>,
     /// What is mounted over an image.
     pub(crate) trees: &'static Trees<S>,
+    /// What is kept at files.
+    pub(crate) at_files: AtFiles<S>,
     stands: Pool<paths::Stand<S>>,
     pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) fifos: Fifos<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
     pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
     pub(crate) counters: Counters<S>,
+    /// For the same reason as the families.
+    pub(crate) streams: &'static Streams<S>,
+}
+/// What has a place of its own.
+struct Kept<S: Sys> {
+    families: &'static Families<S>,
+    trees: &'static Trees<S>,
+    streams: &'static Streams<S>,
 }
 impl<S: Sys> Linux<S> {
     /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
@@ -72,12 +86,12 @@ impl<S: Sys> Linux<S> {
         S::memory().keep(at, Families::new(kinds.rests()))
     }
     #[inline(never)]
-    fn keeps(
-        kinds: &Kinds<S>,
-        at: &mut At<'_, Top>,
-    ) -> Result<(&'static Families<S>, &'static Trees<S>), TakeError> {
-        let families = Self::keeps_families(kinds, at)?;
-        Ok((families, Self::keeps_trees(kinds, at)?))
+    fn keeps(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Kept<S>, TakeError> {
+        Ok(Kept {
+            families: Self::keeps_families(kinds, at)?,
+            trees: Self::keeps_trees(kinds, at)?,
+            streams: S::memory().keep(at, Streams::default())?,
+        })
     }
     #[inline(never)]
     fn keeps_trees(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<&'static Trees<S>, TakeError> {
@@ -96,7 +110,11 @@ impl<S: Sys> Linux<S> {
         bells: Pool<Bell<S>>,
         sets: Lookouts<Sets, S>,
         counters: Counters<S>,
-        (families, trees): (&'static Families<S>, &'static Trees<S>),
+        Kept {
+            families,
+            trees,
+            streams,
+        }: Kept<S>,
     ) -> Self {
         Linux {
             bells,
@@ -105,13 +123,16 @@ impl<S: Sys> Linux<S> {
             counters,
             families,
             trees,
+            streams,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            at_files: AtFiles::new(),
             stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            fifos: Fifos::default(),
             news: Pool::new::<S>(),
         }
     }
@@ -183,6 +204,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe,
             paths,
             memory,
+            streams,
         } = &*self.process;
         let features = if wrong!(AChildGetsEverything) {
             Features::EVERYTHING
@@ -208,6 +230,7 @@ impl<S: Sys> LinuxThread<S> {
             pipe: pipe.clone(),
             paths: paths.copy(at, &linux.stands, as_a.stands)?,
             memory: memory.clone(),
+            streams: streams.clone(),
         };
         // Two that run beside each other can't have one other stack: sigaltstack(2).
         let signal = if as_a.runs_beside_in_one_memory() && !wrong!(AStackWithTwoOwners) {
@@ -300,6 +323,8 @@ impl<S: Sys> LinuxThread<S> {
             // Nor does the folder that it's in: execve(2).
             paths: _,
             memory: _,
+            // It stays in its network, and the sockets go with their files.
+            streams: _,
         } = &**process;
         // That place was in the old memory.
         family.will_clear(at, None);
@@ -343,6 +368,7 @@ where
             pipe: Default::default(),
             paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
+            streams: streams::OfProcess::new(at, self.streams)?,
         };
         let process = Ref::new(at, &self.processes, process)?;
         process.paths.comes(at);
@@ -405,6 +431,7 @@ where
             pipe: Default::default(),
             paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
+            streams: streams::OfProcess::new(at, self.streams)?,
         };
         process.paths.sees(at, mounts);
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -598,6 +625,7 @@ pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
+    pub(crate) streams: streams::OfProcess<S>,
 }
 impl<S: Sys> Pooled for LinuxProcess<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {

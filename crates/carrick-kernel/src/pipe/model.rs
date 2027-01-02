@@ -38,6 +38,16 @@ enum Shape {
     HandedOver,
     /// Ours, but whoever polls sleeps in the line, like a reader or a writer.
     PollsInLine,
+    /// Ours, but whoever empties the pipe into a file keeps the file's turn while it sleeps.
+    SleepsWithTheFile,
+    /// Ours, but whoever empties the pipe into a file asks for the file's turn before it has seen that there is something.
+    AsksTheFileFirst,
+    /// Ours, but it keeps its place in the line of readers while it waits for the file's turn.
+    WaitsForTheFileInLine,
+    /// Ours, but what goes into a file has left the pipe before the file has room for it.
+    LeavesTooEarly,
+    /// Ours, but whoever has filled pages and finds no room for them forgets them, and goes on behind them in its file.
+    ForgetsItsPages,
 }
 /// One call. `waits` is false with `O_NONBLOCK`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -57,8 +67,22 @@ enum Does {
         side: usize,
         asks: bool,
     },
+    /// From a file with `n` bytes into the pipe, in pages of its own. It fills them before it takes a turn.
+    FromAFile {
+        n: usize,
+        waits: bool,
+    },
+    /// From the pipe into the one file that all share here, in the file's turn and the pipe's.
+    IntoTheFile {
+        most: usize,
+        waits: bool,
+    },
+    /// Something else writes to that file, and it takes a while.
+    WriteTheFile {
+        n: usize,
+    },
 }
-use Does::{Poll, Read, Write};
+use Does::{FromAFile, IntoTheFile, Poll, Read, Write, WriteTheFile};
 fn write(n: usize) -> Does {
     let (good, waits) = (n, true);
     Write { n, good, waits }
@@ -78,27 +102,35 @@ fn poll_for_the_end(side: usize) -> Does {
 impl Does {
     fn now(mut self) -> Does {
         match &mut self {
-            Write { waits, .. } | Read { waits, .. } => *waits = false,
-            Poll { .. } => panic!("such a poll only looks, and the model has none"),
+            Write { waits, .. }
+            | Read { waits, .. }
+            | FromAFile { waits, .. }
+            | IntoTheFile { waits, .. } => *waits = false,
+            Poll { .. } | WriteTheFile { .. } => panic!("the model has none of these"),
         }
         self
     }
     fn side(self) -> usize {
         match self {
-            Write { .. } => WRITERS,
-            Read { .. } => READERS,
+            Write { .. } | FromAFile { .. } => WRITERS,
+            Read { .. } | IntoTheFile { .. } => READERS,
             Poll { side, .. } => side,
+            WriteTheFile { .. } => NEITHER,
         }
     }
 }
 const WRITERS: usize = 0;
 const READERS: usize = 1;
+/// Whoever has nothing to do with the pipe.
+const NEITHER: usize = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum No {
     Again,
     Fault,
     NobodyReads,
+    /// The file can't get longer.
+    TheTreeIsFull,
 }
 /// How many bytes, and why no more. Both, because some may have gone when nobody reads any more, and the caller has to hear of that.
 type Said = (usize, Result<(), No>);
@@ -118,6 +150,8 @@ enum Step {
     Sleeps,
     /// Only in the old shape: it has been given a page.
     Given,
+    /// It has no turn, and fills as many pages from its file as there was room for.
+    Fills { room: usize },
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Program {
@@ -128,6 +162,8 @@ struct Program {
     /// Of this call: bytes, and pages that it has emptied.
     done: usize,
     emptied: usize,
+    /// It has copied something in this turn. A writer asks only at the beginning of a turn whether anybody reads.
+    copied: bool,
     /// It has the front of its line.
     front: bool,
     /// It has left its line in the middle of its write, to let others have its CPU. The model does so once at most.
@@ -135,6 +171,9 @@ struct Program {
     said: Vec<Said>,
     /// Whose bytes it has read, in their order.
     got: String,
+    /// Pages that it has filled and not handed over, and where in its file it goes on.
+    filled: usize,
+    place: usize,
     dead: bool,
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -159,9 +198,18 @@ struct Pipe {
     asleep: Vec<usize>,
     /// Somebody kills this one at any time, or never.
     may_kill: Option<usize>,
+    file: TheFile,
 }
-/// What programs can tell of an end: what each has heard and read, who sleeps for ever, and what is left.
-type End = (Vec<(Vec<Said>, String, &'static str)>, String);
+/// The file into which the pipe is emptied.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct TheFile {
+    turn: Option<usize>,
+    bytes: String,
+    /// So many more may come.
+    room: usize,
+}
+/// What programs can tell of an end: what each has heard and read, who sleeps for ever, and what is left in the pipe and in the file.
+type End = (Vec<(Vec<Said>, String, &'static str)>, [String; 2]);
 
 impl Pipe {
     fn new(before: usize, programs: &[&[Does]]) -> Pipe {
@@ -180,10 +228,13 @@ impl Pipe {
             step: Step::Begins,
             done: 0,
             emptied: 0,
+            copied: false,
             front: false,
             breathed: false,
             said: vec![],
             got: String::new(),
+            filled: 0,
+            place: 0,
             dead: false,
         });
         Pipe {
@@ -195,7 +246,16 @@ impl Pipe {
             closes: false,
             asleep: vec![],
             may_kill: None,
+            file: TheFile {
+                turn: None,
+                bytes: String::new(),
+                room: usize::MAX,
+            },
         }
+    }
+    fn file_has_room(mut self, room: usize) -> Pipe {
+        self.file.room = room;
+        self
     }
     fn closes(mut self) -> Pipe {
         self.closes = true;
@@ -218,7 +278,10 @@ impl Pipe {
             .first()
             .is_some_and(|page| !page.bytes.is_empty())
     }
+    /// The pipe's, and the file's with it.
     fn gives_back_the_turn(&mut self, who: usize) {
+        self.file.turn = self.file.turn.filter(|&other| other != who);
+        self.programs[who].copied = false;
         if self.turn.contains(&Some(who)) {
             self.turn = self.turn.map(|turn| turn.filter(|&other| other != who));
             self.there = [self.free > 0, self.readable()]
@@ -232,7 +295,8 @@ impl Pipe {
         let done = program.done;
         program.said.push((done, what));
         program.todo.remove(0);
-        (program.step, program.done, program.emptied, program.front) = (Step::Begins, 0, 0, false)
+        (program.step, program.done, program.emptied, program.front) = (Step::Begins, 0, 0, false);
+        (program.filled, program.place) = (0, 0)
     }
     fn found_nothing(&mut self, who: usize, waits: bool) {
         if !waits {
@@ -263,7 +327,12 @@ impl Pipe {
             Shape::OneTurn
             | Shape::FailsInSilence
             | Shape::LooksAfterABreath
-            | Shape::PollsInLine => self.there,
+            | Shape::PollsInLine
+            | Shape::SleepsWithTheFile
+            | Shape::AsksTheFileFirst
+            | Shape::WaitsForTheFileInLine
+            | Shape::LeavesTooEarly
+            | Shape::ForgetsItsPages => self.there,
         }
     }
     fn has_a_first(&self, side: usize) -> bool {
@@ -294,6 +363,30 @@ impl Pipe {
         if let Poll { asks, .. } = does {
             return self.polls(who, side, asks, shape);
         }
+        if let WriteTheFile { n } = does {
+            return self.writes_the_file(who, n);
+        }
+        // It looks at the pipe without a turn. Then the file's turn comes first, and the pipe's in it.
+        if let IntoTheFile { waits, .. } = does
+            && program.step == Step::Begins
+            && self.file.turn != Some(who)
+        {
+            let mut next = self.clone();
+            let nothing = !self.sees(shape)[READERS] && !self.gone(WRITERS);
+            if nothing && shape != Shape::AsksTheFileFirst {
+                next.found_nothing(who, waits);
+                return Some(next);
+            }
+            // Others in the line don't wait for the file.
+            let keeps_its_place = shape == Shape::WaitsForTheFileInLine && program.front;
+            (next.file.turn, next.programs[who].front) = (Some(who), keeps_its_place);
+            if self.file.turn.is_some() {
+                let leaves = program.front && !keeps_its_place;
+                next.file.turn = self.file.turn;
+                return leaves.then_some(next);
+            }
+            return Some(next);
+        }
         let two = matches!(shape, Shape::TwoTurns | Shape::HandedOver);
         let turn = if two { side } else { 0 };
         let mut next = self.clone();
@@ -323,10 +416,13 @@ impl Pipe {
                 }
                 next.programs[who].step = Step::Begins
             }
+            Step::Fills { room } => next.fills(who, room),
             Step::Looks | Step::Given | Step::Copies { .. } => match does {
                 Read { most, waits } => next.reads(who, most, waits),
+                IntoTheFile { most, waits } => next.empties(who, most, waits, shape),
                 Write { n, good, waits } => next.writes(who, n, good, waits, shape),
-                Poll { .. } => unreachable!("it has no turn"),
+                FromAFile { n, waits } => next.hands_in(who, n, waits, shape),
+                Poll { .. } | WriteTheFile { .. } => unreachable!("it has no turn"),
             },
         }
         next.hand_over(shape);
@@ -344,6 +440,117 @@ impl Pipe {
         let its = &mut next.programs[who];
         (its.step, its.front, its.breathed) = (then, false, true);
         (may && program.step == Step::Sleeps).then_some(next)
+    }
+    /// Whether its next step is the look before the file's turn.
+    fn only_looks(&self, who: usize) -> bool {
+        let Program { step, todo, .. } = &self.programs[who];
+        let empties = matches!(todo.first(), Some(IntoTheFile { .. }));
+        empties && *step == Step::Begins && self.file.turn != Some(who)
+    }
+    /// It takes a step for each byte.
+    fn writes_the_file(&self, who: usize, n: usize) -> Option<Pipe> {
+        let mut next = self.clone();
+        if self.file.turn != Some(who) {
+            next.file.turn = Some(who);
+            return self.file.turn.is_none().then_some(next);
+        }
+        next.file.bytes += &Self::letters(who, 1);
+        next.programs[who].done += 1;
+        if next.programs[who].done == n {
+            next.ends(who, Ok(()))
+        }
+        Some(next)
+    }
+    /// A page of a file, which no write goes into. Each of its bytes has a letter of its own.
+    fn hands_in(&mut self, who: usize, n: usize, waits: bool, shape: Shape) {
+        if self.gone(READERS) {
+            return self.ends(who, Err(No::NobodyReads));
+        }
+        let program = &self.programs[who];
+        let filled = program.filled;
+        if self.free == 0 {
+            if program.done > 0 {
+                return self.ends(who, Ok(()));
+            }
+            if shape == Shape::ForgetsItsPages {
+                let program = &mut self.programs[who];
+                program.place = n.min(program.place + PAGE * std::mem::take(&mut program.filled))
+            }
+            return self.found_nothing(who, waits);
+        }
+        if filled == 0 {
+            let room = self.free;
+            self.gives_back_the_turn(who);
+            let program = &mut self.programs[who];
+            (program.step, program.front) = (Step::Fills { room }, false);
+            return;
+        }
+        // Linux looks at the pipe before it reads the file too. It promises nothing about more than a page, so somebody may come between two.
+        let pages = if shape == Shape::Whole { 1 } else { filled };
+        for _ in 0..pages.min(self.free) {
+            let program = &mut self.programs[who];
+            let end = n.min(program.place + PAGE);
+            let bytes = (program.place..end).map(|at| char::from(b'a' + at as u8));
+            self.pages.push(Page {
+                bytes: bytes.collect(),
+                end: PAGE,
+                grows: false,
+            });
+            self.free -= 1;
+            program.done += end - program.place;
+            program.place = end;
+            if shape != Shape::Whole {
+                program.filled -= 1
+            }
+        }
+        if self.programs[who].place == n {
+            return self.ends(who, Ok(()));
+        }
+        self.gives_back_the_turn(who);
+        let program = &mut self.programs[who];
+        (program.step, program.front) = (Step::Begins, false)
+    }
+    fn fills(&mut self, who: usize, room: usize) {
+        let program = &mut self.programs[who];
+        let Some(FromAFile { n, .. }) = program.todo.first() else {
+            unreachable!("nobody else fills pages")
+        };
+        program.filled = (n - program.place).div_ceil(PAGE).min(room);
+        program.step = Step::Begins;
+        if program.filled == 0 {
+            self.ends(who, Ok(()))
+        }
+    }
+    /// As a reader, but the bytes go into the file, as far as it has room.
+    fn empties(&mut self, who: usize, most: usize, waits: bool, shape: Shape) {
+        let (before, room) = (self.programs[who].got.len(), self.file.room);
+        if self.programs[who].step == Step::Looks && self.readable() && room == 0 {
+            if shape == Shape::LeavesTooEarly {
+                self.pages.remove(0);
+                self.free += 1
+            }
+            let nothing = self.programs[who].done == 0;
+            return self.ends(
+                who,
+                if nothing {
+                    Err(No::TheTreeIsFull)
+                } else {
+                    Ok(())
+                },
+            );
+        }
+        self.reads(
+            who,
+            most.min(self.programs[who].done.saturating_add(room)),
+            waits,
+        );
+        let bytes = self.programs[who].got.split_off(before);
+        self.file.room -= bytes.len();
+        self.file.bytes += &bytes;
+        let sleeps = matches!(self.programs[who].step, Step::Lines | Step::Sleeps);
+        if shape == Shape::SleepsWithTheFile && sleeps {
+            self.file.turn = Some(who)
+        }
     }
     fn reads(&mut self, who: usize, most: usize, waits: bool) {
         let left = most - self.programs[who].done;
@@ -394,6 +601,7 @@ impl Pipe {
                     self.free = if old { self.free + 1 } else { self.free - 1 }
                 }
                 self.programs[who].step = Step::Looks;
+                self.programs[who].copied = true;
                 if !copied {
                     if shape == Shape::FailsInSilence {
                         self.turn = [None; 2]
@@ -412,8 +620,10 @@ impl Pipe {
                 let (n, new) = (left.min(PAGE), true);
                 self.programs[who].step = Step::Copies { n, new }
             }
-            _ if self.gone(READERS) => self.ends(who, Err(No::NobodyReads)),
-            Step::Begins | Step::Looks | Step::Lines | Step::Sleeps => {
+            _ if self.gone(READERS) && !self.programs[who].copied => {
+                self.ends(who, Err(No::NobodyReads))
+            }
+            Step::Begins | Step::Looks | Step::Lines | Step::Sleeps | Step::Fills { .. } => {
                 let first = if done == 0 { left % PAGE } else { 0 };
                 let has_turn = self.turn[WRITERS] == Some(who);
                 if first > 0 && has_turn && self.fits(first) {
@@ -502,6 +712,7 @@ impl Pipe {
         } else {
             left.collect()
         };
+        let left = [left, self.file.bytes.clone()];
         (self.programs.iter().map(one).collect(), left)
     }
 }
@@ -513,13 +724,21 @@ fn ends(shape: Shape, start: &Pipe) -> BTreeSet<End> {
     while let Some(pipe) = open.pop() {
         let alone = pipe.turn.iter().flatten().next();
         let alone = alone.copied().filter(|_| shape == Shape::Whole);
-        let who = (0..pipe.programs.len()).filter(|who| alone.is_none_or(|other| other == *who));
+        // A look without a turn may come in the middle of somebody else's. No program can tell whether that one had begun by then.
+        let who = (0..pipe.programs.len())
+            .filter(|&who| alone.is_none_or(|other| other == who) || pipe.only_looks(who));
         let mut all: Vec<Pipe> = who.filter_map(|who| pipe.step(who, shape)).collect();
         if all.is_empty() {
             ends.insert(pipe.end());
         }
         let then = match shape {
-            Shape::OneTurn | Shape::PollsInLine => Some(Step::Lines),
+            Shape::OneTurn
+            | Shape::PollsInLine
+            | Shape::SleepsWithTheFile
+            | Shape::AsksTheFileFirst
+            | Shape::WaitsForTheFileInLine
+            | Shape::LeavesTooEarly
+            | Shape::ForgetsItsPages => Some(Step::Lines),
             Shape::LooksAfterABreath => Some(Step::Begins),
             Shape::Whole | Shape::TwoTurns | Shape::FailsInSilence | Shape::HandedOver => None,
         };
@@ -635,6 +854,124 @@ fn starts() -> Vec<(String, Pipe)> {
         }
     }
     all
+}
+
+/// The same for what goes between the pipe and a file.
+///
+/// Both shapes take the same steps, and only who may come in between differs. So this finds what an order can break, and no step that is wrong in itself, such as
+/// a wrong answer at a full pipe. The records have those: `filetopipe`.
+fn starts_with_files() -> Vec<(String, Pipe)> {
+    let mut all = vec![];
+    let mut add = |name: &str, pipe: Pipe| {
+        for who in 0..pipe.programs.len() {
+            all.push((
+                std::format!("{name} and one is killed: {who}"),
+                pipe.clone().kills(who),
+            ))
+        }
+        all.push((name.to_string(), pipe.clone()));
+        all.push((std::format!("{name}, and they close"), pipe.closes()));
+    };
+    let into = |most| IntoTheFile { most, waits: true };
+    // Nothing, a part of a page, a whole one, and a full pipe.
+    for before in [0, 3, PAGE, PAGES * PAGE] {
+        // From a file, beside short and long writers.
+        for n in [0, 1, PAGE + 1, 3 * PAGE + 1] {
+            for fills in [from(n), from(n).now()] {
+                for writes in [write(1), write(PAGE + 1)] {
+                    let name = std::format!("{fills:?} beside {writes:?}, behind {before}");
+                    let reads = [read(3), read(6), read(8).now()];
+                    add(&name, Pipe::new(before, &[&[fills], &[writes], &reads]))
+                }
+                let name = std::format!("{fills:?} beside another one, behind {before}");
+                let two = &[&[fills][..], &[from(PAGE)], &[read(5), read(PAGE)]];
+                add(&name, Pipe::new(before, two))
+            }
+        }
+        // Into the file, beside a reader and somebody who writes to the file.
+        for room in [0, 2, PAGE, usize::MAX] {
+            for empties in [into(3), into(3).now(), into(2 * PAGE)] {
+                for reads in [read(3), read(3).now()] {
+                    let name = std::format!(
+                        "{empties:?} beside {reads:?}, behind {before}, room for {room}"
+                    );
+                    let others = [&[empties][..], &[reads], &[write(PAGE + 1)]];
+                    let all = [&others[..], &[&[WriteTheFile { n: 2 }]]].concat();
+                    add(&name, Pipe::new(before, &all).file_has_room(room))
+                }
+            }
+            // From one file into another one.
+            let both = [&[from(2 * PAGE + 1)][..], &[into(5), into(8)], &[write(1)]];
+            let name = std::format!("from file to file, behind {before}, room for {room}");
+            add(&name, Pipe::new(before, &both).file_has_room(room))
+        }
+    }
+    all
+}
+fn from(n: usize) -> Does {
+    FromAFile { n, waits: true }
+}
+/// No mistake: as below.
+#[test]
+fn a_file_at_a_pipe_is_as_good_as_linux() {
+    let all = starts_with_files();
+    assert!(all.len() > 500, "only {} starts", all.len());
+    for (name, start) in all {
+        let wrong = wrong(Shape::OneTurn, &start);
+        assert!(
+            wrong.is_empty(),
+            "{name}: nobody can come to this on Linux:\n{wrong:#?}"
+        )
+    }
+}
+/// A sleep with the file's turn, bytes that leave the pipe and come nowhere, and pages that somebody has filled and lost.
+///
+/// No mistake: these shapes are the mistakes, and it notices each of them.
+#[test]
+fn other_shapes_with_a_file_are_found_out() {
+    let into = IntoTheFile {
+        most: 1,
+        waits: true,
+    };
+    // Nobody ever writes to the pipe, and somebody else only wants to write to the file.
+    let two: [&[Does]; 3] = [&[into], &[read(1)], &[WriteTheFile { n: 1 }]];
+    // There is a byte as it looks, and then a reader is faster.
+    let hangs = wrong(Shape::SleepsWithTheFile, &Pipe::new(1, &two));
+    let sleeps = |end: &End| end.0[2].2 == "sleeps for ever";
+    assert!(hangs.iter().any(sleeps), "{hangs:#?}");
+    // The pipe is empty, and somebody writes to the file for long. Whoever mustn't wait says so at once.
+    let mut start = Pipe::new(0, &[&[into.now()], &[WriteTheFile { n: 2 }]]);
+    start.file.turn = Some(1);
+    assert!(start.step(0, Shape::AsksTheFileFirst).is_none());
+    let next = start.step(0, Shape::OneTurn).expect("it has an answer");
+    assert_eq!(next.programs[0].said, [(0, Err(No::Again))]);
+    // Two sleep at the pipe, and the first one wants the bytes for the file. They come, and somebody writes to the file for long.
+    let mut start = Pipe::new(1, &[&[into], &[read(1)], &[WriteTheFile { n: 2 }]]);
+    (start.file.turn, start.programs[0].front) = (Some(2), true);
+    (start.programs[0].step, start.programs[1].step) = (Step::Sleeps, Step::Lines);
+    let next = |pipe: &Pipe, who: usize, shape: Shape| pipe.step(who, shape);
+    for (shape, goes_on) in [
+        (Shape::WaitsForTheFileInLine, false),
+        (Shape::OneTurn, true),
+    ] {
+        let mut pipe = next(&start, 0, shape).expect("there is a byte");
+        while let Some(more) = next(&pipe, 0, shape) {
+            pipe = more
+        }
+        assert_eq!(next(&pipe, 1, shape).is_some(), goes_on, "the next in line")
+    }
+    // The file is full.
+    let start = Pipe::new(1, &[&[into]]).file_has_room(0);
+    let loses = wrong(Shape::LeavesTooEarly, &start);
+    assert!(loses.iter().any(|end| end.1[0].is_empty()), "{loses:#?}");
+    // There was room for a page, and a writer was faster.
+    let start = Pipe::new(
+        PAGE,
+        &[&[from(PAGE + 1)], &[write(PAGE)], &[read(8), read(8)]],
+    );
+    let loses = wrong(Shape::ForgetsItsPages, &start);
+    let lacks = |end: &End| end.0[2].1.contains('e') && !end.0[2].1.contains('a');
+    assert!(loses.iter().any(lacks), "{loses:#?}");
 }
 
 /// No mistake: it tries the sketch in this file, which has none planted. The test below has the wrong shapes.

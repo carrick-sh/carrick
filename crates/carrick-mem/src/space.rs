@@ -276,6 +276,8 @@ pub type Notes = Option<[UserVa; 3]>;
 pub struct Mark(pub u8);
 type Room<S> = Vacant<UserVa, Mapping<S>, S, Gaps>;
 /// Which pages of its own it has is in the [`Front`], by their addresses. So any part of a mapping is one like it.
+///
+/// With its place in the tree it takes all of a piece of 128 bytes. One more word, and each mapping of each program would take 256.
 pub(crate) struct Mapping<S: Sys> {
     pages: Pages,
     /// `None` if nothing may be done there. So it is if there are no pages.
