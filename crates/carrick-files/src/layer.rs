@@ -726,6 +726,23 @@ impl<S: Sys> Layer<S> {
         let its = (file, below.as_ref());
         (self.names).link(at, &asked.place(), its, what, look)
     }
+    /// What the tree below says of the name that moves. `None` if it has nothing to say.
+    #[inline(never)]
+    fn asks_what_moves<'a>(
+        &'a self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        from: What<'a>,
+        until: Until,
+    ) -> Result<Option<Asked<'a>>, ChangeEnd> {
+        match from {
+            What::Name(folder, name) => {
+                let asked = self.asks_to_change(at, by, (nr::<S>(folder), name), until);
+                asked.map(Some)
+            }
+            What::Opened(of) => self.asks_entry(at, by, of, until).map_err(ChangeEnd::from),
+        }
+    }
     /// `old` is what the tree below says of the old name, if that has to say anything, and `new` of the new one.
     #[inline(never)]
     fn renames(
@@ -1101,15 +1118,18 @@ impl<S: Sys> Tree<S> for Layer<S> {
         until: Until,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
-        let old = match what.from {
-            What::Name(folder, name) => {
-                Some(self.asks_to_change(at, by, (nr::<S>(folder), name), until)?)
-            }
-            What::Opened(of) => self.asks_entry(at, by, of, until)?,
+        let old = self.asks_what_moves(at, by, what.from, until);
+        let old = match old {
+            Ok(ref old) => old.as_ref(),
+            Err(why) => return Err(why),
         };
         let place = (nr::<S>(what.folder), what.name);
-        let new = self.asks_to_change(at, by, place, until)?;
-        self.renames(at, by, what, (old.as_ref(), &new), until, look)
+        let new = self.asks_to_change(at, by, place, until);
+        let new = match new {
+            Ok(ref new) => new,
+            Err(why) => return Err(why),
+        };
+        self.renames(at, by, what, (old, new), until, look)
     }
     fn for_writing(
         &self,

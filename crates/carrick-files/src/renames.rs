@@ -212,7 +212,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     ) -> Result<Goes<N>, ChangeEnd> {
         let here = match &what.from {
             Aim::Name(place) if wrong!(ARenameDoesntAskTheSource) => all.at(place)?,
-            aim => all.aimed(aim)?,
+            aim @ (Aim::Name(_) | Aim::Entry(..)) => all.aimed(aim)?,
         };
         let is_theirs = turn == WhoseTurn::Theirs || wrong!(ImageFoldersMoveWithoutATurn);
         if all.kind(here.file, of_this(&here, place_of(&what.from))) == Kind::Folder && !is_theirs {
