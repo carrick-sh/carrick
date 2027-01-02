@@ -23,6 +23,7 @@ pub enum Op {
     /// Either of them.
     RwUnlock,
     Yield,
+    GiveWay,
     Park,
     Unpark(usize),
     /// How many there are of a counted pointer.
@@ -47,6 +48,7 @@ pub enum Kind {
     Tokens,
     Counts,
     Messages,
+    Pauses,
 }
 
 /// The atomics that a program uses.
@@ -137,6 +139,8 @@ fn own(random: &mut Random, kind: Kind, threads: usize, me: usize, value: u32) -
         Kind::TryLocks => (2, &[Lock, TryLock]),
         Kind::RwLocks => (2, &[ReadLock, WriteLock, TryReadLock, TryWriteLock]),
         Kind::Yields => (3, &[Yield]),
+        // Whoever waits for a token can't take the turn, until it comes.
+        Kind::Pauses => (2, &[GiveWay, GiveWay, GiveWay, Park, Unpark(next)]),
         Kind::Tokens => (2, &[Park, Unpark(next), Unpark(next)]),
         Kind::Counts => (2, &[Count, CloneAndDrop]),
         Kind::Messages if receives => (1, &[Receive, TryReceive, TryReceive]),
