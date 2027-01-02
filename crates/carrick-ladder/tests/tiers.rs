@@ -54,14 +54,15 @@ fn says(folder: &Path, branch_and_draft: [&str; 2], files: &str) -> Option<Strin
     out.status.success().then_some(said)
 }
 
-const TEXT: &str = "code=false\nfull=false\nlater=false\nrecords=false\n";
-const QUICK: &str = "code=true\nfull=false\nlater=false\nrecords=false\n";
-const QUICK_RECORDS: &str = "code=true\nfull=false\nlater=false\nrecords=true\n";
+const TEXT: &str = "code=false\nfull=false\nlater=false\nrecords=false\nbatch=false\n";
+const QUICK: &str = "code=true\nfull=false\nlater=false\nrecords=false\nbatch=false\n";
+const QUICK_RECORDS: &str = "code=true\nfull=false\nlater=false\nrecords=true\nbatch=false\n";
 /// Quick for now. The full set has to follow.
-const LATER: &str = "code=true\nfull=false\nlater=true\nrecords=false\n";
-const LATER_RECORDS: &str = "code=true\nfull=false\nlater=true\nrecords=true\n";
-const FULL: &str = "code=true\nfull=true\nlater=false\nrecords=false\n";
-const FULL_RECORDS: &str = "code=true\nfull=true\nlater=false\nrecords=true\n";
+const LATER: &str = "code=true\nfull=false\nlater=true\nrecords=false\nbatch=false\n";
+const LATER_RECORDS: &str = "code=true\nfull=false\nlater=true\nrecords=true\nbatch=false\n";
+const FULL: &str = "code=true\nfull=true\nlater=false\nrecords=false\nbatch=false\n";
+const FULL_RECORDS: &str = "code=true\nfull=true\nlater=false\nrecords=true\nbatch=false\n";
+const BATCH_FULL: &str = "code=true\nfull=true\nlater=false\nrecords=false\nbatch=true\n";
 const DRAFT: [&str; 2] = ["work/one", "true"];
 const READY: [&str; 2] = ["work/one", "false"];
 const BATCH: [&str; 2] = ["batch/one", "true"];
@@ -73,45 +74,45 @@ fn each_change_has_its_tier() {
     let sensitive = "crates/a/src/lock.rs\n";
     for (files, draft, ready, batch) in [
         ("docs/a.md\nAGENTS.md\n", TEXT, TEXT, TEXT),
-        (quick, QUICK, QUICK, FULL),
+        (quick, QUICK, QUICK, BATCH_FULL),
         (
             "docs/a.png\ncrates/a/src/quick/part.rs\n",
             QUICK,
             QUICK,
-            FULL,
+            BATCH_FULL,
         ),
-        (sensitive, LATER, FULL, FULL),
+        (sensitive, LATER, FULL, BATCH_FULL),
         // One file is enough, wherever it stands, and also with what it was called before.
         (
             "crates/a/src/quick.rs\ncrates/a/src/lock.rs\ndocs/a.md\n",
             LATER,
             FULL,
-            FULL,
+            BATCH_FULL,
         ),
         (
             "crates/a/src/quick.rs\tcrates/a/src/lock.rs\n",
             LATER,
             FULL,
-            FULL,
+            BATCH_FULL,
         ),
         // Nobody has thought about these. The last two only begin like one that is there.
-        ("crates/new/src/lib.rs\n", LATER, FULL, FULL),
-        ("a new file.md\n", LATER, FULL, FULL),
-        ("crates/a/src/quick.rs.new\n", LATER, FULL, FULL),
-        ("crates/a/src/quicker.rs\n", LATER, FULL, FULL),
+        ("crates/new/src/lib.rs\n", LATER, FULL, BATCH_FULL),
+        ("a new file.md\n", LATER, FULL, BATCH_FULL),
+        ("crates/a/src/quick.rs.new\n", LATER, FULL, BATCH_FULL),
+        ("crates/a/src/quicker.rs\n", LATER, FULL, BATCH_FULL),
         // Text is never sensitive, whether anybody knows it or not.
         ("NEW.md\n", TEXT, TEXT, TEXT),
         (
             "NEW.md\ndocs/new.md\ncrates/a/src/quick.rs\n",
             QUICK,
             QUICK,
-            FULL,
+            BATCH_FULL,
         ),
-        ("crates/a/tests/new.rs\n", QUICK, QUICK, FULL),
-        ("crates/a/tests/check.rs\n", LATER, FULL, FULL),
-        ("crates/a/tests/check/more.rs\n", LATER, FULL, FULL),
+        ("crates/a/tests/new.rs\n", QUICK, QUICK, BATCH_FULL),
+        ("crates/a/tests/check.rs\n", LATER, FULL, BATCH_FULL),
+        ("crates/a/tests/check/more.rs\n", LATER, FULL, BATCH_FULL),
         // A commit that changes nothing: cannot tell what changed, so check records too (except in a batch).
-        ("", LATER_RECORDS, FULL_RECORDS, FULL),
+        ("", LATER_RECORDS, FULL_RECORDS, BATCH_FULL),
     ] {
         for (of, want) in [(DRAFT, draft), (READY, ready), (BATCH, batch)] {
             assert_eq!(
@@ -435,6 +436,7 @@ fn the_workflow_does_what_the_script_says() {
         "code: ${{ steps.tier.outputs.code }}",
         "full: ${{ steps.tier.outputs.full }}",
         "later: ${{ steps.tier.outputs.later }}",
+        "batch: ${{ steps.tier.outputs.batch }}",
     ] {
         let has = workflow.lines().any(|its| its.trim() == line);
         assert!(has, "checks.yml lacks `{line}`")
@@ -462,6 +464,7 @@ fn the_workflow_does_what_the_script_says() {
         "needs.what.outputs.code == 'true' && !cancelled() && (needs.what.outputs.full != 'true' || needs.mistakes-build.result == 'success')",
     );
     let full = with("needs.what.outputs.full == 'true'");
+    let batch = with("needs.what.outputs.batch == 'true'");
     let last = with("always() && needs.what.outputs.code != 'false'");
     assert_eq!(text, ["documents"]);
     assert_eq!(
@@ -482,9 +485,23 @@ fn the_workflow_does_what_the_script_says() {
             "ships"
         ]
     );
+    assert_eq!(batch, ["official-images"]);
     assert_eq!(last, ["limits"]);
-    let known = text.len() + quick.len() + mistakes_with_pack.len() + full.len() + last.len();
+    let known =
+        text.len() + quick.len() + mistakes_with_pack.len() + full.len() + batch.len() + last.len();
     assert_eq!(known, kinds.len(), "an `if` that nobody knows: {kinds:?}");
+    let (_, official) = jobs
+        .split_once("\n  official-images:\n")
+        .expect("official-images job in checks.yml");
+    let official = official.split("\n  limits:\n").next().unwrap_or(official);
+    assert!(
+        official.contains("    timeout-minutes: 30\n"),
+        "official-images in checks.yml must have timeout-minutes: 30"
+    );
+    assert!(
+        official.contains("      - run: scripts/official-images.sh\n"),
+        "official-images in checks.yml must run scripts/official-images.sh"
+    );
     let steps = workflow
         .lines()
         .filter(|line| line.starts_with("      - if: needs."));
@@ -542,7 +559,7 @@ fn a_pull_request_without_a_ladder_file_does_not_check_records() {
     // Without a ladder file, records=false so `what` does not install rustup or build anything.
     assert_eq!(says(&ours, DRAFT, non_ladder).as_deref(), Some(QUICK));
     assert_eq!(says(&ours, READY, non_ladder).as_deref(), Some(QUICK));
-    assert_eq!(says(&ours, BATCH, non_ladder).as_deref(), Some(FULL));
+    assert_eq!(says(&ours, BATCH, non_ladder).as_deref(), Some(BATCH_FULL));
 
     // With a ladder file (or rename touching crates/carrick-ladder/), records=true except on a batch.
     for files in [ladder, renamed_from_ladder, renamed_to_ladder] {
@@ -558,7 +575,7 @@ fn a_pull_request_without_a_ladder_file_does_not_check_records() {
         );
         assert_eq!(
             says(&ours, BATCH, files).as_deref(),
-            Some(FULL),
+            Some(BATCH_FULL),
             "batch: {files:?}"
         );
     }
@@ -566,7 +583,7 @@ fn a_pull_request_without_a_ladder_file_does_not_check_records() {
     // An empty (unreadable) file list checks records on non-batch PRs, never guesses.
     assert_eq!(says(&ours, DRAFT, "").as_deref(), Some(LATER_RECORDS));
     assert_eq!(says(&ours, READY, "").as_deref(), Some(FULL_RECORDS));
-    assert_eq!(says(&ours, BATCH, "").as_deref(), Some(FULL));
+    assert_eq!(says(&ours, BATCH, "").as_deref(), Some(BATCH_FULL));
 }
 
 #[test]
