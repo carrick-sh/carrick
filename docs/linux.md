@@ -175,7 +175,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`copy_file_range`:** All of it, in a tree in memory *(records: `moving_arguments`, `filetofile`)*. Between two trees it's EXDEV, as on Linux.
 
-- **`sendfile`:** From a file or a device into a file, a pipe or a device *(records: `moving_arguments`, `filetofile`, `devices_between`)*. What goes into a device is counted and never read: a part of the image that can't be read is no mistake there. Into the program's own input or output that the host has, a socket, an eventfd or a file of `/proc`, it's ENOSYS, and that is counted.
+- **`sendfile`:** From a file or a device into a file, a pipe or a device *(records: `moving_arguments`, `filetofile`, `devices_between`)*. What goes into a device is counted and never read: a part of the image that can't be read is no mistake there. Into the program's own input or output that the host has, a socket, an eventfd or a file of `/proc`, it's ENOSYS, and that is counted. From a file of `/proc` it's EINVAL, for `splice` too, as Linux says of the one that the records ask about. Linux may well send others of them, and nobody has asked that.
 
 - **`tee`:** All of it *(records: `pipetopipe`, `packets_between`)*.
 

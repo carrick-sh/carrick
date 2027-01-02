@@ -665,9 +665,12 @@ fn throws_away<S: Sys>(
     if appends(cx, target) {
         return Err(Errno::EINVAL.into());
     }
-    // Here the length doesn't count, because nothing gets any longer.
+    // The length counts as for a file, although nothing gets any longer here *(record: `devices_between`)*.
     let begins = Begins::of(cx, me, (&Is::of(target), place), |at| {
-        at.as_a_place().ok_or(Errno::EINVAL)
+        if wrong!(NoLengthIsTooMuchForADevice) {
+            return at.as_a_place().ok_or(Errno::EINVAL);
+        }
+        len.begins_at(at)
     })?;
     let most = len.in_one_call().get();
     let bytes = waits(cx, me, Cut::Restarts, |cx| {
