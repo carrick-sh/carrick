@@ -504,14 +504,15 @@ fn a_long_walk_breathes() {
             root,
         };
         let links = format!("{}.", "link/".repeat(40));
+        // Each name counts twice, and a link as much as eight names. The numbers stand here by themselves, so that this hears of another price.
         for (path, names) in [("usr/../usr/..", 4), (long, 2048), (&links, 40 * 2048)] {
             by.steps = 0;
             let found = by.walk(&mounts, &place, path, Last::Follow);
             found.expect("a long way to the root");
             let steps = by.steps;
-            assert!(steps >= names, "{names} names in {steps} steps");
+            assert!(steps >= names * 2, "{names} names in {steps} steps");
             assert!(
-                steps <= names + 40 * A_LINK_COSTS + 1,
+                steps <= names * 2 + 40 * 16 + 2,
                 "{names} names in {steps} steps"
             );
         }

@@ -18,9 +18,7 @@ use crate::{
     signal::{self, AtWait},
     write::split,
 };
-use carrick_files::{
-    ChangeEnd, FileEnd, Kind, Refused, SeenCut, SyncLevel, Writable, WriteAt, Written,
-};
+use carrick_files::{ChangeEnd, Kind, Refused, SeenCut, SyncLevel, Writable, WriteAt, Written};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, Errno, Fd, Offset, Position, RelativeTo, Resource, Signal};
 use carrick_mem::{AccessError, NoMemory, Space, Sys, Transfer, UserRange};
@@ -316,7 +314,7 @@ pub(crate) fn truncate<S: Sys>(
     may(Who::Root, &there.attr, wants)?;
     is_cut_by_a_writer(cx, me, &there.place, len)
 }
-/// First it's kept, so that all the rest is about one file. Then it's written for as long as the cut takes. Linux says that somebody runs it before it looks
+/// The walk has kept it, so all of this is about one file. It's written for as long as the cut takes. Linux says that somebody runs it before it looks
 /// at the limit *(asked once, 6.12)*.
 #[inline(never)]
 fn is_cut_by_a_writer<S: Sys>(
@@ -325,29 +323,16 @@ fn is_cut_by_a_writer<S: Sys>(
     place: &Place<S>,
     len: Position,
 ) -> Result<(), Early> {
-    let kept = kept(cx, me, place)?;
+    let file = place.node();
     let notes = &me.process.linux.at_files.notes;
-    let writes = kept.is_written(&mut Steps::new(cx, me), notes);
+    let writes = file.is_written(&mut Steps::new(cx, me), notes);
     let writes = match writes.map_err(|why| walk_end(cx, me, why)) {
         Err(_) if wrong!(ATruncateAsksNobody) => None,
         writes => writes?,
     };
-    cut(cx, me, &kept, len)?;
+    cut(cx, me, &file, len)?;
     drop(writes);
     Ok(())
-}
-/// A file that a walk has just found. If it can't be had any more, it's as if its name had gone a moment before: ENOENT.
-fn kept<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    place: &Place<S>,
-) -> Result<Node<S>, Early> {
-    place.keeps(cx, me).map_err(|why| {
-        if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
-            return Errno::ENOENT.into();
-        }
-        why.into_early(None)
-    })
 }
 /// `O_TRUNC`. Whoever asks for it keeps the file already, and counts as one who writes.
 pub(crate) fn is_cut<S: Sys>(

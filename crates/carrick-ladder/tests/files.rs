@@ -896,12 +896,15 @@ fn another_kind_is_an_answer() {
             let of_a_folder = [
                 cx.lookup(&node, b"c").err(),
                 cx.parent(&node).err(),
-                cx.called(&node).err(),
                 cx.list(&node, Mark::default(), 9).err(),
             ];
             for end in of_a_folder.map(is_other) {
                 assert_eq!(end, kind != Kind::Folder, "only a folder has names: {path}");
             }
+            // An image knows a file only by its number. In a layer whoever has found one has its entry.
+            let knows = cx.called(&node).is_ok();
+            let should = kind == Kind::Folder || cx.through != Through::Nothing;
+            assert_eq!(knows, should, "who knows the name of {path}");
         }
     })
 }

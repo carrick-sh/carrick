@@ -420,27 +420,23 @@ impl<S: Sys> About<S> {
         let limits = Limits::new(first_limit);
         About::new(limits, memory, Orphans::GoOn)
     }
-    /// For a child with such a memory: getrlimit(2). PR_SET_DUMPABLE(2const) says nothing of a child, and on
+    /// What is said about the memory of a child, and who waits for that one's orphans. PR_SET_DUMPABLE(2const) says nothing of a child, and on
     /// real Linux that has its parent's too. `PR_SET_CHILD_SUBREAPER` is reset unless planted.
-    pub(crate) fn for_a_child(
+    ///
+    /// Whoever makes a child asks for this first, and in a function of its own. So while it waits for memory, nothing else that the child gets is on
+    /// the stack (#6012).
+    #[inline(never)]
+    pub(crate) fn memory_of_a_child(
         &self,
         at: &mut At<'_, Top>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
-    ) -> Result<Self, TakeError> {
+    ) -> Result<(Ref<OfTheMemory<S>>, Orphans), TakeError> {
         let (its, for_child, parent_orphans) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
             let for_child = its.for_a_child(at);
             (its, for_child, all.orphans)
         });
-        // All of them as they are at one moment.
-        let mut limits = self.limits.with(at, |held, _| held.0);
-        if wrong!(AChildHasTheFirstLimits) {
-            limits = Limits::new(first_limit)
-        }
-        if wrong!(AChildHasOneFirstLimit) {
-            limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
-        }
         let is_shared = memory == Memory::Shared && !wrong!(ALentMemoryHasItsOwnWord);
         let its = if is_shared || wrong!(ACopyHasItsParentsWord) {
             its
@@ -452,7 +448,23 @@ impl<S: Sys> About<S> {
         } else {
             Orphans::GoOn
         };
-        Ok(About::new(limits, its, orphans))
+        Ok((its, orphans))
+    }
+    /// For a child whose [memory](About::memory_of_a_child) is there: getrlimit(2).
+    pub(crate) fn for_a_child(
+        &self,
+        at: &mut At<'_, Top>,
+        (its, orphans): (Ref<OfTheMemory<S>>, Orphans),
+    ) -> Self {
+        // All of them as they are at one moment.
+        let mut limits = self.limits.with(at, |held, _| held.0);
+        if wrong!(AChildHasTheFirstLimits) {
+            limits = Limits::new(first_limit)
+        }
+        if wrong!(AChildHasOneFirstLimit) {
+            limits.set(Resource::LockedMemory, first_limit(Resource::LockedMemory))
+        }
+        About::new(limits, its, orphans)
     }
     /// Copies the memory-tied state (`OfTheMemory`: `PR_SET_MDWE`, `way_back`, `dumpable`,
     /// `huge_pages`) for a child into `child`'s already-allocated `OfTheMemory`. Runs inside

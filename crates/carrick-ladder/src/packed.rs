@@ -67,7 +67,7 @@ impl ForCarrick {
             },
             most_threads: its_limit(case).and_then(Tasks::most),
             ..crate::run::with_trees(
-                its_mounts(case),
+                (its_mounts(case), crate::run::root_of(case)),
                 carrick_linux::Features::default(),
                 self.image.clone(),
                 &args,

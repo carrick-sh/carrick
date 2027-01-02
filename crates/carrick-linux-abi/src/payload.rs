@@ -8,13 +8,15 @@ record! {
     /// Then come the [mounts](MountHead), and then the program's path, its folder, the arguments and the environment, each with its zero. Nothing
     /// follows those.
     ///
-    /// Bare: `args`, `env` and `mounts` are counts, and `mounts_len` is one of bytes, as the host has written them.
+    /// Bare: `args`, `env` and `mounts` are counts, and `mounts_len` is one of bytes, as the host has written them. `root_stays` is 1 if nobody may
+    /// change the root, and 0 if programs may.
     struct Head {
         args: u32,
         env: u32,
         features: FeatureWord,
         mounts: u32,
         mounts_len: u32,
+        root_stays: u64,
     }
 }
 record! {
@@ -127,6 +129,15 @@ pub struct Told {
     pub bytes: usize,
 }
 
+/// What programs may do with a container's root. It never changes the image, whatever they may.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RootIs {
+    /// They make, write and remove files there, and only this container sees that.
+    #[default]
+    Writable,
+    /// It stays as the image is. Whoever wants to change it hears EROFS. Docker calls it `--read-only`.
+    ReadOnly,
+}
 /// Which program a launch starts, and what that finds around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct First<'a> {
@@ -136,6 +147,7 @@ pub struct First<'a> {
     pub folder: &'a CStr,
     /// What the program and its children have of Linux.
     pub features: Features,
+    pub root: RootIs,
     /// What lies over the image.
     pub mounts: MountList<'a>,
 }
@@ -149,6 +161,7 @@ pub struct Payload<'a> {
     args: u32,
     env: u32,
     features: Features,
+    root: RootIs,
     mounts: MountList<'a>,
 }
 impl<'a> Payload<'a> {
@@ -160,6 +173,11 @@ impl<'a> Payload<'a> {
         let mut at = Cursor::new(from);
         let head: Head = at.take()?;
         let features = head.features.features()?;
+        let root = match head.root_stays {
+            0 => RootIs::Writable,
+            1 => RootIs::ReadOnly,
+            _ => return None,
+        };
         let mounts = MountList::take(&mut at, &head)?;
         let mut texts = at;
         path_and_folder(&mut at)?;
@@ -175,6 +193,7 @@ impl<'a> Payload<'a> {
             args: head.args,
             env: head.env,
             features,
+            root,
             mounts,
         })
     }
@@ -189,6 +208,11 @@ impl<'a> Payload<'a> {
                 folder
             },
             features: self.features,
+            root: if wrong!(EveryRootIsWritable) {
+                RootIs::Writable
+            } else {
+                self.root
+            },
             mounts: self.mounts,
         }
     }
@@ -249,6 +273,7 @@ impl<'a> Payload<'a> {
             mounts: first.mounts.count,
             mounts_len: first.mounts.its.len().try_into().ok()?,
             features: first.features.into(),
+            root_stays: (first.root == RootIs::ReadOnly).into(),
         })?;
         to.bytes(first.mounts.its)?;
         to.text(first.path)?;
