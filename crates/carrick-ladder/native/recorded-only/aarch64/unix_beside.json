@@ -1,0 +1,32 @@
+{
+  "program": "unix_beside",
+  "arch": "aarch64",
+  "program_sha256": "6acbe92f7add2165596e8ac30a3512d3f4bb868430504dad54808adc6ede3156",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 302,
+  "stdout_sha256": "79587e9a524b9ea9bfcd78e8e584a7e3fa868c57b268544a8980fd0f08dec542",
+  "stdout": "headers without a file:\n  so many bytes of them go 131071\n  one more -105\n  a multiple of 16 -105\ntoo many, and something else is wrong:\n  they are nowhere -105\n  longer than an int -105\n  a name -14\n  1025 pieces -90\nas much room for whoever reads:\n  it reads 1\nnobody reads any more:\n  too many -105\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3845d399504640a1e2f11d8819e37cf374b1cb254414bee32f4d2ec1d18a29aa",
+    "noticed": [
+      57,
+      64,
+      199,
+      211,
+      212,
+      222
+    ],
+    "unnoticed": []
+  }
+}
