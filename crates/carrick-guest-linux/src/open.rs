@@ -164,6 +164,7 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     (flags, rights): (OpenFlags<C>, Rights),
 ) -> Result<OpenFile<S>, Early> {
     let (mut file, is_new) = found_or_new(cx, me, (folder, path), how, (flags, rights))?;
+    // From here on nothing may fail for a pipe, or its end has to be closed first: one that is only let go of stays open.
     let writes = is_written(cx, me, &file, how)?;
     if is_new == IsNew::No {
         empties(cx, me, &file, how)?
