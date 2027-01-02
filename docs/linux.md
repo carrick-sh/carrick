@@ -97,7 +97,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** All of it. With `O_DIRECT` it's a pipe of packets, and only the writing end says so. A packet that goes in behind plain bytes, into their page, is part of them *(record: `pipe_packets`)*.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. `O_CREAT` and `O_TRUNC` work in the container's root and in a tree in memory, and `O_TMPFILE` is ENOSYS there. In a root that can only be read (`Container::read_only`, as with Docker's `--read-only`) a file can't be opened for writing, nor made: EROFS. A file that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in a root that can only be read. Everywhere else a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. `O_CREAT` and `O_TRUNC` work in the container's root and in a tree in memory. `O_TMPFILE` works in a tree in memory, and such a file gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. In the container's root `O_TMPFILE` is EOPNOTSUPP, as open(2) has it for a file system without such files: Docker's has them *(record: `second_names-root`)*. In a root that can only be read (`Container::read_only`, as with Docker's `--read-only`) a file can't be opened for writing, nor made: EROFS. A file that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in a root that can only be read. Everywhere else a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -172,6 +172,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`truncate`:** All of it, in the container's root and in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In a root that can only be read it's EROFS *(record: `writes_files`)*.
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`memfd_create`:** A file in memory, to read and to write. It's in no folder, and `linkat` gives it no name (EXDEV). What it takes counts as the container's memory. Nobody can seal it, also not with `MFD_ALLOW_SEALING`: `F_ADD_SEALS` and `F_GET_SEALS` are ENOSYS, and are counted (#5825). `MFD_NOEXEC_SEAL` and `MFD_HUGETLB` are ENOSYS, and are counted. Nobody keeps its name, which Linux shows only in `/proc`.
 
 - **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
 
@@ -1284,7 +1286,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **More of files.** A program can make files and folders in its root, write them, cut them, remove them, and change their rights,
   owners and times. Of `/proc` it can only write `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` of its own process.
-  In a container's root nothing gets another name (`rename`) yet, and there is no `O_TMPFILE`.
+  In a container's root nothing gets another name by `rename` yet, and `O_TMPFILE` is EOPNOTSUPP there.
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
@@ -1292,8 +1294,8 @@ Nobody has chosen these for good. Don't rely on them.
   exist
   under `/proc`.
 
-- **Shared memory with a name.** A program shares memory only with its children. There is no
-  `memfd_create` and no System V shared memory. `/dev/shm` is there, and `shm_open` makes a file in it, but `ftruncate` is ENOSYS, so the file stays empty.
+- **System V shared memory** (`shmget` and its kin). Memory with a name of the other kind works: `shm_open` makes a file in `/dev/shm`, `memfd_create` makes
+  one without a name, `ftruncate` gives either its length, and programs share what they write in a mapping of it *(record: `memfdsharedcoherence`)*.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

@@ -22,6 +22,7 @@ use crate::links;
 use crate::linux::Early;
 use crate::linux::LinuxThread;
 use crate::machine;
+use crate::memfd;
 use crate::memory;
 use crate::moves;
 use crate::names;
@@ -286,6 +287,7 @@ door_dispatch! {
         Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
         Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
         Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),
+        Call::MemfdCreate => passed.to(|args| memfd::memfd_create(cx, me, args)),
         Call::Mkdir => passed.to(|args| names::mkdir(cx, me, args)),
         Call::Mkdirat => passed.to(|args| names::mkdirat(cx, me, args)),
         Call::Mknod => passed.to(|args| names::mknod(cx, me, args)),

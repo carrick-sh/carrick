@@ -105,6 +105,7 @@ fn mount_all<S: Sys>(
         }
         mount_memory(by, me, mounts, one)?
     }
+    keep_memory_apart(by, me, mounts)?;
     Ok(())
 }
 /// A table with nothing but the root. If programs may write there, that's a layer of this container's own over its image. It counts for the container, and has
@@ -163,6 +164,17 @@ where
     let (top, how) = (mounts.root(), (Writable::Yes, kind));
     let done = mounts.mount(&mut by.cx.at, top, name, None, tree, how);
     done.map(|_| proc).map_err(not_mounted)
+}
+/// Where memfd_create(2) makes its files. No path leads there, and only the container's memory limits it.
+#[inline(never)]
+fn keep_memory_apart<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    mounts: &mut Mounts<S>,
+) -> Result<(), StartError> {
+    let root = grow(by, me, None, OwnerBytes::of(&roots(Mode(0o1777))))?;
+    let kept = mounts.keeps_apart(&mut by.cx.at, root, FileSystemKind::Memory);
+    kept.map_err(not_mounted)
 }
 /// How much fits into `/dev`, and how much into `/dev/shm` *(Docker 26)*.
 const ROOM: Option<TreeLimit> = Some(TreeLimit(
