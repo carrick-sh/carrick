@@ -77,6 +77,9 @@ pub type PositionL = Rank<8>;
 pub type NameL = Rank<10>;
 /// A file's size.
 pub type SizeL = Rank<12>;
+/// The turn of a pipe, or of one direction of a connection. It comes after [`SizeL`]: whoever empties a pipe into a file has both, and nobody reads a
+/// file with this one.
+pub type StreamL = Rank<13>;
 /// Who may change what is mapped in a space. That may be a lot.
 pub type ChangeL = Rank<15>;
 /// A space's mappings, its pages and its page tables. Its holder is prompt.
@@ -116,17 +119,20 @@ impl MaySleep for Top {}
 impl MaySleep for PositionL {}
 impl MaySleep for NameL {}
 impl MaySleep for SizeL {}
+impl MaySleep for StreamL {}
 impl MaySleep for ChangeL {}
 impl MaySleep for LayoutL {}
 impl MayAllocate for Top {}
 impl MayAllocate for PositionL {}
 impl MayAllocate for NameL {}
 impl MayAllocate for SizeL {}
+impl MayAllocate for StreamL {}
 impl MayAllocate for ChangeL {}
 impl MayWaitForever for Top {}
 impl MayWaitForever for PositionL {}
 impl MayWaitForever for NameL {}
 impl MayWaitForever for SizeL {}
+impl MayWaitForever for StreamL {}
 
 macro_rules! spin {
     ($keeps:ty, $is_apart:literal: $($level:ty)*) => {$(

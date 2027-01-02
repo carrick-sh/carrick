@@ -16,7 +16,7 @@ use carrick_ladder::{
 use carrick_linux::{Device, Gid, Mode, Uid};
 use carrick_linux_abi::Owner;
 use carrick_mem::{AccessError, Pool, Pooled, Ref, Tally, TreeRoom, as_dyn};
-use carrick_sync::{At, Current, Drain, SizeL, TreeL, Until};
+use carrick_sync::{At, Current, Drain, StreamL, TreeL, Until};
 use carrick_wire::{Count, Racy, image::LONGEST_TARGET};
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
@@ -50,7 +50,7 @@ fn may(_: &mut At<'_, TreeL>, _: Seen<'_>) -> Result<(), Refused> {
 fn may_move(_: &mut At<'_, TreeL>, _: SeenMove<'_>) -> Result<(), Refused> {
     Ok(())
 }
-fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
+pub fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
     grows_for(cx, by, limits)
 }
@@ -964,7 +964,7 @@ impl Gives<Fake> for Zeros {
     }
     fn gives(
         &mut self,
-        _: &mut At<'_, SizeL>,
+        _: &mut At<'_, StreamL>,
         _: &Current<'_, Fake>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
