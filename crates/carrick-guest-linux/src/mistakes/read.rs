@@ -52,4 +52,13 @@ carrick_wire::mistakes! {
     /// A backup opens all files with `O_NOATIME`, and each says that it was read.
     AQuietReadIsSeen => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
         says "a read with O_NOATIME"];
+    /// A program is started, and its file says that nobody has read it.
+    AStartIsNoRead => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a start"];
+    /// Bytes come out of a pipe with a name, and it says that it was never read.
+    ANamedPipeIsNeverRead => ["carrick-guest-linux read::tests::what_moves_a_named_pipes_times"
+        says "a read"];
+    /// Bytes go into a pipe with a name, and it says that it was never written to.
+    ANamedPipeIsNeverWritten => ["carrick-guest-linux read::tests::what_moves_a_named_pipes_times"
+        says "a write"];
 }

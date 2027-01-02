@@ -240,7 +240,12 @@ fn take<S: Sys>(
         }
         What::Named(named) => {
             let end = named.takes().ok_or(Errno::EBADF)?;
-            take_from_a_pipe(cx, me, file, end, len, buffers)
+            let got = take_from_a_pipe(cx, me, file, end, len, buffers)?;
+            // Unlike in a file, only bytes count.
+            if got != ByteCount::capped(0) && !wrong!(ANamedPipeIsNeverRead) {
+                read::was_read(cx, file, named.place())
+            }
+            Ok(got)
         }
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),

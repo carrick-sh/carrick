@@ -7,8 +7,8 @@ use crate::{
         program, runs_in, with_handler,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
-    mounting::tests::image,
-    names::tests::each_says,
+    mounting::tests::{at, image},
+    names::tests::{each_says, each_says_where},
 };
 use carrick_ladder::{
     alone::alone,
@@ -19,7 +19,9 @@ use carrick_ladder::{
     },
 };
 use carrick_linux::{About, Contents, Image, Packer, TreePath};
-use carrick_linux_abi::{Errno, Features, Gid, Iovec, LINUX, Mode, Uid, Word, x86_64::*};
+use carrick_linux_abi::{
+    Errno, Features, Gid, Iovec, LINUX, Mode, MountAt, Programs, Uid, Word, x86_64::*,
+};
 use carrick_wire::{Count, Cursor, News, Request, WallTime, bytes_of};
 use core::{iter, mem};
 use std::vec::Vec;
@@ -980,7 +982,8 @@ fn what_moves_the_time_of_reading() {
     const HOLE: u32 = 8;
     alone("read::tests::what_moves_the_time_of_reading", || {
         let mut texts = Texts::default();
-        let [file, link, folder] = ["file", "link", "a_folder"].map(|path| texts.at(path));
+        let [file, link, folder, start] =
+            ["file", "link", "a_folder", "no_program"].map(|path| texts.at(path));
         texts.0.resize(texts.0.len().next_multiple_of(8), 0);
         let old = DATA + texts.0.len() as u32;
         texts.0.extend(bytes_of(&[OLD, 0, 2 * OLD, 0]));
@@ -991,6 +994,13 @@ fn what_moves_the_time_of_reading() {
             ("a folder", call(SYS_MKDIR, [folder, 0o755]), 0),
             ("opened", call(SYS_OPEN, [folder, 0]), 4),
             ("quietly", call(SYS_OPEN, [file, O_NOATIME]), 5),
+            (
+                "something to start",
+                call(SYS_OPEN, [start, O_CREAT | 1, 0o755]),
+                6,
+            ),
+            ("no program", call(SYS_WRITE, [6, file, 4]), 4),
+            ("closed", call(SYS_CLOSE, [6]), 0),
         ]);
         let fault = no(Errno::EFAULT);
         let free = DATA + 64 * PAGE as u32;
@@ -1061,6 +1071,13 @@ fn what_moves_the_time_of_reading() {
                 7,
                 true,
             ),
+            (
+                "a start",
+                start,
+                call(SYS_EXECVE, [start, 0, 0]),
+                no(Errno::ENOEXEC),
+                true,
+            ),
         ];
         for (what, path, step, answer, _) in calls {
             rows.extend([
@@ -1079,10 +1096,72 @@ fn what_moves_the_time_of_reading() {
             ])
         }
         let mut host = boot_on(1);
-        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        let may_run = MountAt {
+            programs: Programs::MayRun,
+            ..at(c"/folder")
+        };
+        let said = each_says_where(&mut host, (image(), 1), may_run, &rows, &texts);
         let old = OLD.cast_unsigned();
         for ((what, .., moves), read) in calls.iter().zip(words(&said)) {
             assert_eq!(read != old, *moves, "whether it was read: {what}")
+        }
+        stop(host)
+    })
+}
+/// Only bytes count here, in and out. A read moves the time of reading, and a write the other two *(record: `read_otherwise`)*.
+#[test]
+fn what_moves_a_named_pipes_times() {
+    const BOTH_AND_AT_ONCE: u32 = 0o4_002;
+    /// Where the last read and the last write are in `struct stat`: stat(3type) and the header files.
+    const TIMES: [u32; 2] = [72, 88];
+    const OLD: i64 = 1000;
+    const TO: u32 = DATA + PAGE as u32;
+    alone("read::tests::what_moves_a_named_pipes_times", || {
+        let mut texts = Texts::default();
+        let pipe = texts.at("pipe");
+        texts.0.resize(texts.0.len().next_multiple_of(8), 0);
+        let old = DATA + texts.0.len() as u32;
+        texts.0.extend(bytes_of(&[OLD, 0, OLD, 0]));
+        let mut rows = Vec::from([
+            ("made", call(SYS_MKNOD, [pipe, 0o010_644, 0]), 0),
+            ("opened", call(SYS_OPEN, [pipe, BOTH_AND_AT_ONCE]), 3),
+        ]);
+        let calls = [
+            (
+                "an empty one",
+                call(SYS_READ, [3, TO, 1]),
+                no(Errno::EAGAIN),
+                [false, false],
+            ),
+            (
+                "no bytes go in",
+                call(SYS_WRITE, [3, pipe, 0]),
+                0,
+                [false, false],
+            ),
+            ("a write", call(SYS_WRITE, [3, pipe, 2]), 2, [false, true]),
+            (
+                "no bytes come out",
+                call(SYS_READ, [3, TO, 0]),
+                0,
+                [false, false],
+            ),
+            ("a read", call(SYS_READ, [3, TO, 1]), 1, [true, false]),
+        ];
+        for (what, step, answer, _) in calls {
+            rows.extend([
+                ("long ago", call(SYS_UTIMENSAT, [3, 0, old, 0]), 0),
+                (what, step, answer),
+                ("its times", call(SYS_FSTAT, [3, TO]), 0),
+            ]);
+            rows.extend(TIMES.map(|at| ("one", call(SYS_WRITE, [1, TO + at, 8]), 8)))
+        }
+        let mut host = boot_on(1);
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        let old = OLD.cast_unsigned();
+        for ((what, .., moves), times) in calls.iter().zip(words(&said).chunks(TIMES.len())) {
+            let moved: Vec<_> = times.iter().map(|at| *at != old).collect();
+            assert_eq!(moved, moves, "which times have moved: {what}")
         }
         stop(host)
     })

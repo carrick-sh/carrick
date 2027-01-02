@@ -92,6 +92,25 @@ fn change<S: Sys>(
     };
     done.map_err(|stays| stays.into_early(why))
 }
+/// A program has written to a pipe with a name. Its bytes are in no file, and still the file says when that was *(record: `read_otherwise`)*.
+#[inline(never)]
+pub(crate) fn was_written<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, place: &Place<S>) {
+    let to = |_: &Attr, now| {
+        Ok(Change {
+            times: NewTimes {
+                written: Some(now),
+                changed: Some(now),
+                ..NewTimes::default()
+            },
+            ..Change::default()
+        })
+    };
+    match change(cx, me, place, to) {
+        Ok(()) => {}
+        // The bytes are in the pipe, and that is what the program hears. Where nobody may write, no time moves either.
+        Err(_) => {}
+    }
+}
 /// It's changed, and its other times stay.
 fn with_owner(owner: &Owner, now: WallTime) -> Change {
     Change {

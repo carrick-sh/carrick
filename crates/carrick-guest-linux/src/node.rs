@@ -405,15 +405,11 @@ impl<S: Sys> Place<S> {
     /// write and the last change, or is a day old. Those are the trees in memory. An image is mounted with `noatime`, and has no such times.
     pub(crate) fn was_read(&self, cx: &mut Cx<'_, S>) {
         let kernel = cx.kernel();
-        self.read_now(&mut cx.at, &|| kernel.now().wall)
+        self.node().read_now(&mut cx.at, &|| kernel.now().wall)
     }
     /// The same for a link that a walk goes through.
     pub(crate) fn was_read_by(&self, by: &mut impl Loader<S>) {
-        by.with_a_clock(|at, now| self.read_now(at, now))
-    }
-    fn read_now(&self, at: &mut At<'_, Top>, now: &dyn Fn() -> WallTime) {
-        let holds = A_DAY;
-        self.node().0.was_read(at, &WasRead { now, holds })
+        self.node().was_read_by(by)
     }
 }
 
@@ -723,6 +719,14 @@ impl<S: Sys> Node<S> {
     }
     pub(crate) fn id(&self) -> FileId {
         self.0.id()
+    }
+    /// [`Place::was_read`], for a program that is being loaded.
+    pub(crate) fn was_read_by(&self, by: &mut impl Loader<S>) {
+        by.with_a_clock(|at, now| self.read_now(at, now))
+    }
+    fn read_now(&self, at: &mut At<'_, Top>, now: &dyn Fn() -> WallTime) {
+        let holds = A_DAY;
+        self.0.was_read(at, &WasRead { now, holds })
     }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {

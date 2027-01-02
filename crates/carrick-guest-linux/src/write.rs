@@ -5,7 +5,7 @@
 use crate::{
     NotCopied, PieceList, ReadOrWriteBuffer,
     args::{Pieces, list_of_pieces},
-    arguments,
+    arguments, change,
     descriptors::{OpenFile, Reads, What},
     devices, eventfd,
     linux::{Early, LinuxThread},
@@ -232,7 +232,11 @@ fn send_all<S: Sys>(
         What::Writing(end) => return put_into_a_pipe(cx, me, file, end.puts(), len, buffers),
         What::Named(named) => {
             let end = named.puts().ok_or(Errno::EBADF)?;
-            return put_into_a_pipe(cx, me, file, end, len, buffers);
+            let put = put_into_a_pipe(cx, me, file, end, len, buffers)?;
+            if put != ByteCount::capped(0) && !wrong!(ANamedPipeIsNeverWritten) {
+                change::was_written(cx, me, named.place())
+            }
+            return Ok(put);
         }
         What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
             return Err(Errno::EINVAL.into());

@@ -34,12 +34,22 @@ pub(crate) type Row = (&'static str, Step, i64);
 /// Runs a program that makes these calls in `/folder`, a tree in memory. It gives back what the program has written.
 pub(crate) fn each_says(
     host: &mut Host,
+    image: (Packer<'_>, u32),
+    rows: &[Row],
+    texts: &Texts,
+) -> Vec<u8> {
+    each_says_where(host, image, at(c"/folder"), rows, texts)
+}
+/// The same with another kind of mount at `/folder`.
+pub(crate) fn each_says_where(
+    host: &mut Host,
     (image, job): (Packer<'_>, u32),
+    mount: MountAt<'_>,
     rows: &[Row],
     texts: &Texts,
 ) -> Vec<u8> {
     let steps: Vec<_> = rows.iter().map(|(_, step, _)| *step).collect();
-    let what = mounted(&[at(c"/folder")], c"/folder", &steps, texts);
+    let what = mounted(&[mount], c"/folder", &steps, texts);
     let (said, answers) = runs_in(host, image, job, &what);
     assert!(answers.len() >= rows.len(), "{answers:?}");
     for ((what, _, wants), is) in rows.iter().zip(answers) {

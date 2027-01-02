@@ -317,6 +317,10 @@ where
         let first = FileRange::new(FileOffset(0), head, size);
         let mut read = Array::new();
         piece(by, file, must(first, "a file's own bytes"), &mut read)?;
+        // A program, a script and the shell of one, and also what turns out to be none of them.
+        if !wrong!(AStartIsNoRead) {
+            file.was_read_by(by)
+        }
         let parsed = Program::parse(&read, size, <S::A as Arch>::Regs::MACHINE);
         let headers = match parsed {
             Ok(Parsed::More(more)) => Some(more.range()),
