@@ -607,6 +607,11 @@ fn agrees(
     let time = NewRecords::begin();
     // Refuses it each of its calls too, and prints what the record has to be.
     let new_record = |case: &Case, run: &RunDigest, observed: NativeRecord, why: RecordError| {
+        if native::says_cant_go_on(&observed) {
+            return Err(RecordError::CantGoOn {
+                case: case.name.to_owned(),
+            });
+        }
         linux.is_where_it_belongs(case, run, true)?;
         let path = record_path_for_linux(case, arch, &observed.kernel);
         let mut is_here = true;

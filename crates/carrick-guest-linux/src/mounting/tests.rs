@@ -3,7 +3,7 @@ extern crate std;
 
 use crate::{
     attributes::tests::tree,
-    calls::{DATA, PAGE, Texts, boot_on, call, file_with, forks, runs_in},
+    calls::{DATA, PAGE, Texts, boot_on, call, file_with, forks, maps, no, runs_in},
     load::tests::refused,
 };
 use carrick_ladder::{
@@ -13,8 +13,8 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Packer, TreePath};
 use carrick_linux_abi::{
-    Features, First, Gid, Mode, MountAt, MountList, Programs, RootIs, StatX86, Statfs, TreeLimit,
-    Uid, x86_64::*,
+    Errno, Features, First, Gid, Mode, MountAt, MountList, Programs, RootIs, StatX86, Statfs,
+    TreeLimit, Uid, x86_64::*,
 };
 use carrick_wire::{Cursor, StartError, WallTime};
 use core::{ffi::CStr, num::NonZeroU64};
@@ -334,6 +334,74 @@ fn a_child_has_the_same_mounts() {
             its(child).device
         });
         assert_ne!(first, second, "each container has a tree of its own");
+        stop(host)
+    })
+}
+
+/// `/folder` is a mount from which no program may run, and from `/other` they may. An empty file that may run is no program (ENOEXEC) *(record:
+/// `never_runs`)*.
+#[test]
+fn a_mount_says_whether_programs_run() {
+    /// open(2): `O_CREAT` with `O_RDWR`, and the first descriptor that it gives.
+    const MAKES: u32 = TO_MAKE;
+    const FILE: u32 = 3;
+    /// Nothing else of the program is here.
+    const THERE: u32 = 0x70_0000;
+    const READS: u32 = 1;
+    const RUNS: u32 = 4;
+    const SHARED: u32 = 0x11;
+    const PRIVATE: u32 = 0x12;
+    const TO_RUN: u32 = 1;
+    alone("mounting::tests::a_mount_says_whether_programs_run", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let places = [
+            (["/folder", "/folder/new"], [Errno::EACCES, Errno::EPERM]),
+            (["/other", "/other/new"], [Errno::ENOEXEC; 2]),
+        ];
+        let places = places.map(|(paths, wants)| (paths.map(|path| texts.at(path)), wants));
+        let rows = places.iter().flat_map(|([folder, file], [runs, refuses])| {
+            let may = *runs == Errno::ENOEXEC;
+            let or = |yes: i64, why: &Errno| if may { yes } else { no(*why) };
+            let maps_as = |rights, kind| maps(THERE, PAGE as u32, rights, kind, FILE, 0);
+            let there = i64::from(THERE);
+            let gets = call(SYS_MPROTECT, [THERE, PAGE as u32, READS | RUNS]);
+            [
+                ("make", call(SYS_OPEN, [*file, MAKES, 0o755]), FILE.into()),
+                // A file that is open to write can't be mapped as shared yet.
+                ("close it", call(SYS_CLOSE, [FILE]), 0),
+                ("open to read", call(SYS_OPEN, [*file, 0]), FILE.into()),
+                ("execve", call(SYS_EXECVE, [*file, 0, 0]), no(*runs)),
+                (
+                    "access to a file",
+                    call(SYS_ACCESS, [*file, TO_RUN]),
+                    or(0, &Errno::EACCES),
+                ),
+                ("access to a folder", call(SYS_ACCESS, [*folder, TO_RUN]), 0),
+                (
+                    "mmap to run",
+                    maps_as(READS | RUNS, PRIVATE),
+                    or(there, refuses),
+                ),
+                ("mmap to read", maps_as(READS, PRIVATE), there),
+                ("mprotect to run", gets, or(0, &Errno::EACCES)),
+                ("mmap to read, shared", maps_as(READS, SHARED), there),
+                ("mprotect to run, shared", gets, or(0, &Errno::EACCES)),
+                ("close", call(SYS_CLOSE, [FILE]), 0),
+            ]
+            .map(|row| (may, row))
+        });
+        let rows: Vec<_> = rows.collect();
+        let steps: Vec<_> = rows.iter().map(|(_, (_, step, _))| *step).collect();
+        let may_run = MountAt {
+            programs: Programs::MayRun,
+            ..at(c"/other")
+        };
+        let what = mounted(&[at(c"/folder"), may_run], c"/", &steps, &texts);
+        let (_, answers) = runs_in(&mut host, image(), 1, &what);
+        for ((may, (what, _, wants)), is) in rows.iter().zip(answers) {
+            assert_eq!(is, *wants, "{what}, and programs may run there: {may}")
+        }
         stop(host)
     })
 }

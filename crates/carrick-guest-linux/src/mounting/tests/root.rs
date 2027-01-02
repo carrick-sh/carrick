@@ -21,6 +21,7 @@ const O_CREAT: u32 = 0o100;
 const O_TMPFILE: u32 = 0o20_200_000;
 const PIPE: u32 = 0o010_000;
 const EROFS: i64 = -30;
+const EPERM: i64 = -1;
 const ENOENT: i64 = -2;
 const ENOSYS: i64 = -38;
 /// statfs(2): nobody can write there. The other two are that the flags are there, and that no reading changes a time.
@@ -34,7 +35,17 @@ fn programs_change_their_root() {
     alone("mounting::tests::root::programs_change_their_root", || {
         let mut host = boot_on(1);
         let mut texts = Texts::default();
-        let [root, file, new, new_file, other, covered, pipe] = [
+        let [
+            root,
+            file,
+            new,
+            new_file,
+            other,
+            covered,
+            pipe,
+            to_file,
+            second,
+        ] = [
             "/",
             "/file",
             "/new",
@@ -42,6 +53,8 @@ fn programs_change_their_root() {
             "/other",
             "/other/covered",
             "/pipe",
+            "/to_file",
+            "/second",
         ]
         .map(|path| texts.at(path));
         let steps = [
@@ -56,6 +69,9 @@ fn programs_change_their_root() {
             call(SYS_STAT, [other, TO]),
             // Nobody has written yet how a program makes a file without a name.
             call(SYS_OPEN, [root, O_TMPFILE | O_RDWR, 0o600]),
+            call(SYS_SYMLINK, [file, to_file]),
+            // A layer has no second names yet. Linux says the same of a file system without them.
+            call(SYS_LINK, [file, second]),
             // A list opens its folder as the first number.
             call(SYS_CLOSE, [3]),
             call(SYS_CLOSE, [4]),
@@ -108,13 +124,13 @@ fn programs_change_their_root() {
                 assert_eq!(now, all);
                 continue;
             }
-            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, ENOSYS];
-            assert_eq!(answers[..10], want, "what programs may do in their root");
+            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, ENOSYS, 0, EPERM];
+            assert_eq!(answers[..12], want, "what programs may do in their root");
             assert_eq!(its(stat).mode, 0o100_600, "the container's file");
             assert_eq!(size[10], USUAL, "the flags of a root");
             assert!(size[3] > 0, "there is room in it");
             let mut all: Vec<_> = of_image.into();
-            all.extend(["new", "pipe"]);
+            all.extend(["new", "pipe", "to_file"]);
             all.sort();
             assert_eq!(now, all, "what is in the root now")
         }

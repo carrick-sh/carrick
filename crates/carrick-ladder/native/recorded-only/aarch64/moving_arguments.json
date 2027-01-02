@@ -1,0 +1,41 @@
+{
+  "program": "moving_arguments",
+  "arch": "aarch64",
+  "program_sha256": "2bbe8920b06d281d05e3bd52f5c242f219b7761470cdca51a49b9ad86c8aacf1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4602,
+  "stdout_sha256": "3c60cc93d5cf2c96abdc9b1eac11750ac3eecc537b72df2fa74ead9c63ddc22f",
+  "stdout": "copy_file_range, how wide its numbers are:\n  a flag in the upper half 1\n  a descriptor with something above 1\n  a length with nothing in its lower half 998\na place and a length, for the first file and then for the second:\n  at 0, as many as a number can say\n    the first 1000\n    the second 1000\n  at 1, as many as a number can say\n    the first -75\n    the second -75\n  at 0, 2^63\n    the first 1000\n    the second 1000\n  at 0, 2^63 - 1\n    the first 1000\n    the second 1000\n  at 1, 2^63 - 1\n    the first 999\n    the second 1000\n  at -5, none\n    the first -22\n    the second -22\n  at -5, 1\n    the first -22\n    the second -22\n  at -5, 4\n    the first -22\n    the second -22\n  at -5, 5\n    the first -75\n    the second -75\n  at -5, 6\n    the first -75\n    the second -75\n  at -2^63, 10\n    the first -22\n    the second -22\n  at 2^63 - 1, 1\n    the first 0\n    the second -27\nwhich mistake comes first:\n  a flag, and the first isn't open -9\n  a flag, and a place from nowhere -14\n  a flag, and a place below 0 -22\n  a flag, and nobody may write -22\n  a flag, and no bytes -22\n  the first isn't open, and a place from nowhere -9\n  the second isn't open, and a place from nowhere -9\n  the first place below 0, the second from nowhere -14\n  a place below 0, and nobody may write -9\n  a place below 0, and it's a pipe -22\n  a pipe, and nobody may write -22\n  both are one range, and nobody may write -9\nno bytes:\n  the first isn't open -9\n  nobody may write -9\n  a pipe -22\n  a place from nowhere -14\n  a place below 0 -22\na place that nobody can write:\n  no bytes 0\n    so many have come 0\n    the other position 0\n  ten bytes -14\n    so many have come 10\n    the other position 10\n  ten bytes, and it's the second one -14\n    the other position 10\nsendfile, how wide its numbers are:\n  a descriptor with something above 1\n  a length with nothing in its lower half 999\na place and a length:\n  at 0, as many as a number can say\n    it is -22\n  at 1, as many as a number can say\n    it is -22\n  at 0, 2^63\n    it is -22\n  at 0, 2^63 - 1\n    it is 1000\n  at 1, 2^63 - 1\n    it is -22\n  at -5, none\n    it is -22\n  at -5, 1\n    it is -22\n  at -5, 4\n    it is -22\n  at -5, 5\n    it is -22\n  at -5, 6\n    it is -22\n  at -2^63, 10\n    it is -22\n  at 2^63 - 1, 1\n    it is -22\nwhich mistake comes first:\n  none is open, and a place from nowhere -14\n  none is open, and a place below 0 -9\n  none is open, and a length below 0 -9\n  a pipe to read from, and the other isn't open -9\n  a pipe to read from, with a place of its own -29\n  a place below 0, and the other isn't open -22\n  a place below 0, and nobody may write -22\n  a length below 0, and nobody may write -22\nno bytes:\n  the first isn't open -9\n  the other isn't open -9\n  nobody may write -9\n  from a pipe -22\n  a place from nowhere -14\n  a place below 0 -22\na place that nobody can write:\n  no bytes -14\n    so many have come 0\n    the other position 0\n  ten bytes -14\n    so many have come 10\n    the other position 10\nsplice, how wide its numbers are:\n  a flag in the upper half 1\n  the highest one of the lower half -22\n  all four, and one in the upper half 1\n  a descriptor with something above 1\n  a length with nothing in its lower half 33\na place and a length, for a file before a pipe and then behind one:\n  at 0, as many as a number can say\n    before -22\n    behind -22\n  at 1, as many as a number can say\n    before -22\n    behind -22\n  at 0, 2^63\n    before -22\n    behind -22\n  at 0, 2^63 - 1\n    before 1000\n    behind 100\n  at 1, 2^63 - 1\n    before -22\n    behind -22\n  at -5, none\n    before 0\n    behind 0\n  at -5, 1\n    before -22\n    behind -22\n  at -5, 4\n    before -22\n    behind -22\n  at -5, 5\n    before -22\n    behind -22\n  at -5, 6\n    before -22\n    behind -22\n  at -2^63, 10\n    before -22\n    behind -22\n  at 2^63 - 1, 1\n    before -22\n    behind -22\nwhich mistake comes first:\n  a flag, and none is open -22\n  a flag, and no bytes 0\n  a flag, and a place from nowhere -22\n  a place for the pipe, and the other isn't open -9\n  a place for the pipe, and that is from nowhere -29\n  a place for the pipe, and nobody may write -29\n  a place from nowhere, and nobody may write -14\n  a place below 0, and nobody may write -9\n  a place from nowhere, and no pipe at all -14\n  no pipe at all, and nobody may write -9\n  the same pipe, and the wrong ends -9\nno bytes:\n  none is open 0\n  a place for the pipe 0\n  nobody may write 0\n  a place from nowhere 0\na place that nobody can write:\n  ten bytes into a file -14\n    so many have come 10\n    its position 7\n  ten bytes from a file -14\n    so many have come 10\n    its position 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "254b375ad5d09a465367cb604b112fd6300637279221c1b0a4b05c3e480c1f36",
+    "noticed": [
+      29,
+      35,
+      46,
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      71,
+      76,
+      80,
+      215,
+      222,
+      285
+    ],
+    "unnoticed": []
+  }
+}

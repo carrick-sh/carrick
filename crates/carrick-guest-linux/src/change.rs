@@ -19,7 +19,7 @@ use carrick_sync::{At, TreeL};
 use carrick_wire::{WallTime, wrong};
 
 /// At the end of a path, or the descriptor itself if the path is empty and may be.
-fn at<S: Sys>(
+pub(crate) fn at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     to: RelativeTo,

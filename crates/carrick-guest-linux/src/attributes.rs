@@ -14,8 +14,8 @@ use carrick_files::{Attr, FileId, Kind, OwnerBytes, TreeId, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AccessFlags, Blocks, ByteCount, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind,
-    Inode, Links, Mode, Owner, PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask,
-    Wanted,
+    Inode, Links, Mode, Owner, PathFlags, Programs, RelativeTo, StatFlags, Statx, StatxFlags,
+    StatxMask, Wanted,
 };
 use carrick_mem::Sys;
 use carrick_wire::wrong;
@@ -319,22 +319,36 @@ pub(crate) fn faccessat2<S: Sys>(
     let (want, AccessFlags(flags)) = (args.want.read()?, args.flags.read()?);
     may_they(cx, me, args.folder.read(), args.path.read(), want, flags)
 }
+/// What `access` has to know of a thing.
+struct MayBe {
+    mode: Mode,
+    writable: Writable,
+    programs: Programs,
+}
 #[inline(never)]
-fn itself_mode_and_writable<S: Sys>(
+fn itself_may_be<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: RelativeTo,
-) -> Result<(Mode, Writable), Early> {
+) -> Result<MayBe, Early> {
     match folder {
         RelativeTo::Descriptor(fd) => {
             let file = me.process.files.open.get(&mut cx.at, fd)?;
             match file.info() {
-                Ok(info) => Ok((info.mode, Writable::No)),
+                Ok(info) => Ok(MayBe {
+                    mode: info.mode,
+                    writable: Writable::No,
+                    programs: Programs::MayRun,
+                }),
                 Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
                 Err(NoInfo::Of(node)) => {
                     let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-                    let writable = me.process.paths.mounts(&mut cx.at).writable(node);
-                    Ok((mode_of(&attr)?, writable))
+                    let mounts = me.process.paths.mounts(&mut cx.at);
+                    Ok(MayBe {
+                        mode: mode_of(&attr)?,
+                        writable: mounts.writable(node),
+                        programs: mounts.programs(node),
+                    })
                 }
             }
         }
@@ -342,20 +356,24 @@ fn itself_mode_and_writable<S: Sys>(
         RelativeTo::WorkingFolder => {
             let place = me.process.paths.now(&mut cx.at);
             let mode = now(cx, me, &place.folder)?.mode;
-            let writable = me.process.paths.mounts(&mut cx.at).writable(&place.folder);
-            Ok((mode, writable))
+            let mounts = me.process.paths.mounts(&mut cx.at);
+            Ok(MayBe {
+                mode,
+                writable: mounts.writable(&place.folder),
+                programs: mounts.programs(&place.folder),
+            })
         }
     }
 }
 
 #[inline(never)]
-fn find_mode_and_writable<S: Sys>(
+fn what_is_there<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: RelativeTo,
     path: &crate::paths::Path<S>,
     flags: PathFlags,
-) -> Result<(Mode, Writable), Early> {
+) -> Result<MayBe, Early> {
     let last = if flags.follow {
         Last::Follow
     } else {
@@ -364,7 +382,12 @@ fn find_mode_and_writable<S: Sys>(
     let found = find(cx, me, folder, path, last)?;
     let writable = found.writable;
     let there = found.there()?;
-    Ok((mode_of(&there.attr)?, writable))
+    let mounts = me.process.paths.mounts(&mut cx.at);
+    Ok(MayBe {
+        mode: mode_of(&there.attr)?,
+        writable,
+        programs: mounts.programs(&there.place),
+    })
 }
 
 /// EACCES for a file that nobody may run comes before EROFS.
@@ -376,12 +399,24 @@ fn may_they<S: Sys>(
     want: Wanted,
     flags: PathFlags,
 ) -> Result<(), Early> {
-    let (mode, writable) = match path_of(cx, path)? {
-        Some(path) => find_mode_and_writable(cx, me, folder, &path, flags)?,
-        None if flags.may_be_empty => itself_mode_and_writable(cx, me, folder)?,
+    let MayBe {
+        mode,
+        writable,
+        programs,
+    } = match path_of(cx, path)? {
+        Some(path) => what_is_there(cx, me, folder, &path, flags)?,
+        None if flags.may_be_empty => itself_may_be(cx, me, folder)?,
         None => return Err(Errno::ENOENT.into()),
     };
     may_with(Who::Root, mode, want)?;
+    // Whoever goes into a folder runs nothing.
+    if want.run
+        && mode.is_a(FileKind::File)
+        && programs == Programs::NeverRun
+        && !wrong!(AccessIgnoresItsMount)
+    {
+        return Err(Errno::EACCES.into());
+    }
     // What is behind a device or a pipe isn't on a read-only mount.
     let is_on_the_mount = [FileKind::File, FileKind::Folder, FileKind::Link]
         .into_iter()

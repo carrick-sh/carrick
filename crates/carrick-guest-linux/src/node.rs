@@ -12,9 +12,9 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Layers, Listed, ListedEnd, Look,
-    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, NewLayer, NewTimes, NoLayer,
-    PlaceCalled, ReadEnd, SeenCut, Stamps, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, IfThere, Layers, Listed,
+    ListedEnd, Look, LookAtChange, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord, Name, New,
+    NewLayer, NewTimes, NoLayer, PlaceCalled, ReadEnd, SeenCut, Stamps, Target, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -131,6 +131,31 @@ impl<S: Sys> Place<S> {
         let what = (Some(name), stamps);
         wait_to_change(at, me, |tok, asker, until| {
             self.0.node().remove(tok, asker, what, until, look)
+        })
+    }
+    /// Whether both were found in the same mount. A file never gets a name in another one, also if that has the same tree: link(2).
+    pub(crate) fn in_one_mount(&self, other: &Place<S>) -> bool {
+        self.0.mount() == other.0.mount()
+    }
+    /// One more name for this file, in `folder`.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn link<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (folder, name, stamps): (&Place<S>, Name<'_>, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        let kept = self.keeps(at, me)?;
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there: IfThere::Refuse,
+                stamps,
+            };
+            (kept.0.node()).link(tok, asker, to, until, look)
         })
     }
     /// Changes what is known of this file, whatever names it has by now.
@@ -401,6 +426,10 @@ impl<S: Sys> Mounts<S> {
         self.0
             .all()
             .map(|carrick_files::Mounted { root, on }| (Place(root), on))
+    }
+    /// Whether anybody may run a file of this mount. Nobody else decides that: `execve`, `access` and `mmap` ask here.
+    pub(crate) fn programs(&self, place: &Place<S>) -> Programs {
+        self.kind_of(place).programs
     }
     /// Whoever has mounted it has said so.
     pub(crate) fn kind_of(&self, place: &Place<S>) -> MountKind {

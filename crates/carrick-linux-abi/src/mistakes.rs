@@ -107,6 +107,14 @@ carrick_wire::mistakes! {
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
+    /// `splice` moves bytes although it doesn't know what it was asked for.
+    SpliceTakesAnyFlag => ["carrick-linux-abi a_splice_takes_four_flags" says "flags 0x10"];
+    /// `copy_file_range` the same, and it has no flag at all.
+    ACopyTakesAnyFlag => ["carrick-linux-abi a_copy_takes_no_flag" says "flags 0x1"];
+    /// `sendfile` is asked for more bytes than any file has, and sends what there is.
+    AnyLengthIsSent => ["carrick-linux-abi a_place_and_a_length" says "sendfile and splice, 0 and 0xffffffffffffffff"];
+    /// `copy_file_range` is asked for so many bytes that the place behind them is a small number again, and nobody notices.
+    ACopyIsNeverTooLong => ["carrick-linux-abi a_place_and_a_length" says "copy_file_range, 1 and 0xffffffffffffffff"];
     /// A long name has 16 letters, and no zero behind them.
     ANameWithoutItsZero => ["carrick-linux-abi a_name_has_15_letters_at_most" says "sixteen letters!"];
     /// `arch_prctl` takes the thread pointer for the other one.
@@ -268,6 +276,8 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "sigaltstack: not as on Linux"];
     /// A thread is on its other stack although not a byte is free there.
     AFullStackIsInUse => ["carrick-linux-abi a_full_stack_isnt_in_use" says "sp 0 from its base"];
+    /// `linkat` gives the name to what a link leads to, and nobody has asked for that.
+    ASecondNameFollowsALink => ["carrick-linux-abi linkat_follows_only_if_asked" says "linkat with 0x0"];
     /// `newfstatat` with `AT_SYMLINK_NOFOLLOW` says what a link leads to.
     ALinkIsItsTarget => ["carrick-linux-abi each_call_knows_its_own_flags_of_a_path" says "newfstatat with 0x100"];
     /// A program asks `fstatat` of a descriptor with a flag that nobody knows, and doesn't hear that. Linux 7.0 is like this, and 6.12

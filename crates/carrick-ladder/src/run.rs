@@ -513,7 +513,7 @@ mod tests {
             "no list can name both"
         );
         let its = case_of(&Witness {
-            test: "carrick-ladder cases_that_run_already_s_z",
+            test: "carrick-ladder cases_that_run_already_t_z",
             says: line,
             only_on: None,
         });
