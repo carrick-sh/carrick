@@ -289,7 +289,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`brk`:** All of it.
 
-- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
+- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), both also by way of `/dev/zero` *(record: `device_zeros`)*, and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
 
 - **`munmap`:** All of it.
 
