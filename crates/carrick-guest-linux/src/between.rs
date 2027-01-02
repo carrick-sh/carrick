@@ -405,9 +405,9 @@ pub(crate) fn splice<S: Sys>(
     let flags = args.flags.read()?;
     let source = opened(cx, me, args.from.read()?)?;
     let target = opened(cx, me, args.to.read()?)?;
-    let (from, to) = (Is::of(&source), Is::of(&target));
     let (from_place, to_place) = (args.from_place.read(), args.to_place.read());
-    if from.is_a_pipe() && from_place.is_some() || to.is_a_pipe() && to_place.is_some() {
+    let has_none = |open| Is::of(open).is_a_pipe();
+    if from_place.is_some() && has_none(&source) || to_place.is_some() && has_none(&target) {
         return Err(Errno::ESPIPE.into());
     }
     let from_place = given(cx, from_place)?;
@@ -415,18 +415,34 @@ pub(crate) fn splice<S: Sys>(
     if !source.access().reads() || !target.access().writes() {
         return Err(Errno::EBADF.into());
     }
-    let how = (len, flags);
-    match (&from, &to) {
+    through_a_pipe(
+        cx,
+        me,
+        (&source, from_place),
+        (&target, to_place),
+        (len, flags),
+    )
+}
+/// What the two are decides who moves the bytes. It's a function of its own, so that the door above it keeps little on the stack while somebody waits.
+#[inline(never)]
+fn through_a_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (source, from_place): (&OpenFile<S>, Given),
+    (target, to_place): (&OpenFile<S>, Given),
+    how: (ToMove, SpliceFlags),
+) -> Result<ByteCount, Early> {
+    match (&Is::of(source), &Is::of(target)) {
         (Is::Pipe(one), Is::Pipe(other)) if one.is_of_the_same(other) => Err(Errno::EINVAL.into()),
         // Nobody has built that yet.
         (Is::Pipe(_), Is::Pipe(_)) => Err(Early::Unwritten),
         (Is::File(file, _), Is::Pipe(pipe)) => {
-            let to = (&*target, pipe.to_write()?);
-            fills_a_pipe(cx, me, (&source, file, from_place), to, how)
+            let to = (target, pipe.to_write()?);
+            fills_a_pipe(cx, me, (source, file, from_place), to, how)
         }
         (Is::Pipe(pipe), Is::File(file, _)) => {
-            let from = (&*source, pipe.to_read()?);
-            empties_a_pipe(cx, me, from, (&target, file, to_place), how)
+            let from = (source, pipe.to_read()?);
+            empties_a_pipe(cx, me, from, (target, file, to_place), how)
         }
         (Is::Device(_) | Is::Stream, Is::Pipe(_)) | (Is::Pipe(_), Is::Device(_) | Is::Stream) => {
             Err(Early::Unwritten)
