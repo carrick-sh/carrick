@@ -562,7 +562,7 @@ pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<Str
             .entry(name)
             .or_insert_with(|| why.as_ref().lines().next().unwrap_or("").trim());
     }
-    if by_case.is_empty() {
+    if by_case.is_empty() || (by_case.len() == 1 && wrong!(ASingleFailureIsLost)) {
         return None;
     }
     let total = by_case.len();
@@ -1122,6 +1122,10 @@ mod tests {
     fn wrong_cases_names_all_up_to_ten() {
         let none: [(&str, &str); 0] = [];
         assert_eq!(wrong_cases(&none), None);
+
+        let one = [("last", "last hasn't ended after 60s\nstack")];
+        let single = wrong_cases(&one).expect("a single failing case still fails the test");
+        assert_eq!(single, "1 case failed (last):\nlast hasn't ended after 60s");
 
         let two = [
             ("second", "second on 1 CPUs: first line\nsecond line"),

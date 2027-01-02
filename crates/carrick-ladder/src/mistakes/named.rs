@@ -41,4 +41,6 @@ carrick_wire::mistakes! {
     AProgramIsInNoShare => ["carrick-ladder named::tests::each_program_is_in_one_share" says "a program is in no share, or in two"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
+    /// A single failing case (such as the last one, or one that ends by its time limit) is dropped and the test passes.
+    ASingleFailureIsLost => ["carrick-ladder named::tests::wrong_cases_names_all_up_to_ten" says "a single failing case still fails the test"];
 }
