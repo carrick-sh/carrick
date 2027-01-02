@@ -6298,7 +6298,9 @@ fn proc_root_list_portions() {
                 for e in po.iter() {
                     let s = core::str::from_utf8(e.name.bytes()).unwrap();
                     match s {
-                        "self" | "mounts" => fixed.push(std::string::String::from(s)),
+                        "self" | "mounts" | "filesystems" => {
+                            fixed.push(std::string::String::from(s))
+                        }
                         number => listed.push(number.parse::<u32>().unwrap()),
                     }
                 }
@@ -6308,7 +6310,11 @@ fn proc_root_list_portions() {
                 }
             }
             fixed.sort();
-            assert_eq!(fixed, ["mounts", "self"], "each fixed name once");
+            assert_eq!(
+                fixed,
+                ["filesystems", "mounts", "self"],
+                "each fixed name once"
+            );
             assert_eq!(listed, expected, "all processes listed through Portion");
 
             drop(proc);
