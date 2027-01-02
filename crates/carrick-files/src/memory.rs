@@ -303,7 +303,7 @@ impl<S: Sys> MemoryTrees<S> {
         at: &mut At<'_, H>,
         new: NewTree<S>,
     ) -> Result<Node<S>, TakeError> {
-        let purse = Ref::new(at, &self.purses, Purse::new(new.by.clone()))?;
+        let purse = Ref::new(at, &self.purses, Purse::of_files(new.by.clone()))?;
         let (names, file) = self.names(at, &new)?;
         let tree = MemoryTree {
             names,
@@ -422,17 +422,23 @@ impl<S: Sys> MemoryTree<S> {
     }
     /// For one more file, and its name.
     fn shares(&self, kind: Kind) -> Result<Shares<S>, Full> {
-        let name = Some(self.place()?);
         let file = Some(Purse::also(&self.purse, ItsNames::<S>::each(kind)));
+        // It asks for room, so it comes last.
+        let name = Some(self.place()?);
         Ok(Shares { file, name })
     }
-    /// For one more name. Each has a place among the tree's files.
+    /// For one more name. Each has a place among the tree's files, and room among all files in memory. What has come before this counts there too: the
+    /// name's own bytes, and where a link leads.
     fn place(&self) -> Result<Share<S>, Full> {
         let most = match self.limits.files {
             Some(most) if !wrong!(ATreeHasNoLimit) => usize::try_from(most).unwrap_or(usize::MAX),
             Some(_) | None => usize::MAX,
         };
-        Purse::one_more(&self.purse, ItsNames::<S>::each_name(), most).ok_or(Full)
+        let share = Purse::one_more(&self.purse, ItsNames::<S>::each_name(), most).ok_or(Full)?;
+        if self.purse.is_over() && !wrong!(ANewNameNeedsNoRoom) {
+            return Err(Full);
+        }
+        Ok(share)
     }
     fn removes<H: Level>(
         &self,
@@ -718,7 +724,15 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             stamps: what.stamps,
             whose: by.whose,
         };
-        self.names.rename(at, by.me, &moves, until, look)
+        // A shorter one always goes, so that a full machine can be tidied up.
+        let room = &|old: &LongName<S>| {
+            let longer = moves.name.bytes.bytes.len() > old.bytes.bytes.len();
+            if longer && self.purse.is_over() && !wrong!(ALongerNameNeedsNoRoom) {
+                return Err(Full);
+            }
+            Ok(())
+        };
+        self.names.rename(at, by.me, (&moves, room), until, look)
     }
     fn link(
         &self,

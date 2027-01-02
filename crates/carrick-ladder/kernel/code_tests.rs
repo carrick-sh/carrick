@@ -297,6 +297,7 @@ fn private(
             .expect("it's a file"),
         first,
         most: ALL,
+        keeps: None,
     };
     NewMapping {
         rights: Some(rights),

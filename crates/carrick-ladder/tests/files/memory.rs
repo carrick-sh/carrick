@@ -1,10 +1,11 @@
 //! The tree in memory (`DESIGN.md` 4.11): names come, go and move, and nothing stays behind. What only some orders of two CPUs break is in the model of
 //! `carrick-files`, and how long a hold is in `fake_names.rs`.
 use super::{Cx, Node, in_the_kernel};
+use carrick_arch::PAGE;
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, Finds, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made, Mark,
-    MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, SameNames, Seen,
-    SeenMove, SeenThere, Stamps, Target, TreeId, WallTime, Whose,
+    Asker, ChangeEnd, FileEnd, Finds, Gives, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made,
+    Mark, MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, SameNames,
+    Seen, SeenMove, SeenThere, Stamps, Target, TreeId, WallTime, Whose, WriteAt, WriteEnd, WriteTo,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -13,9 +14,9 @@ use carrick_ladder::{
 };
 use carrick_linux::{Device, Gid, Mode, Uid};
 use carrick_linux_abi::Owner;
-use carrick_mem::{Pool, Pooled, Ref, Tally, as_dyn};
-use carrick_sync::{At, Drain, TreeL, Until};
-use carrick_wire::{Count, image::LONGEST_TARGET};
+use carrick_mem::{AccessError, Pool, Pooled, Ref, Tally, TreeRoom, as_dyn};
+use carrick_sync::{At, Current, Drain, StreamL, TreeL, Until};
+use carrick_wire::{Count, Racy, image::LONGEST_TARGET};
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
 pub const NO_LIMIT: Limits = Limits {
@@ -823,6 +824,100 @@ fn every_byte_is_counted() {
         );
         drop(root);
         assert_eq!(held(cx), 0, "the tree has gone")
+    })
+}
+
+/// So many zeros for a file.
+struct Zeros(usize);
+impl Gives<Fake> for Zeros {
+    fn left(&self) -> usize {
+        self.0
+    }
+    fn gives(
+        &mut self,
+        _: &mut At<'_, StreamL>,
+        _: &Current<'_, Fake>,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        to.copy_from(&std::vec![0; to.len()]);
+        self.0 -= to.len();
+        Ok(())
+    }
+}
+/// Names and records count among what all files in memory may have together. If that is full, nothing new comes and no name gets longer. What is there
+/// still opens, gets a shorter name, and goes.
+#[test]
+fn names_take_room_as_pages_do() {
+    in_the_kernel("memory::names_take_room_as_pages_do", |cx| {
+        const MANY: usize = 200;
+        let taken = || TreeRoom::<Fake>::taken_of_all().0;
+        let all = TreeRoom::<Fake>::of_all().0;
+        let root = cx.tree();
+        let (empty, names) = (taken(), (0..MANY).map(|n| format!("{n:0>200}")));
+        let names: Vec<_> = names.collect();
+        names.iter().for_each(|name| drop(cx.file(&root, name)));
+        // Each name alone has 200 bytes.
+        let least = empty + MANY * 200 / PAGE;
+        assert!(taken() > least, "{MANY} files take room: {}", taken());
+        let large = cx.file(&root, "large");
+        let by = &Asker::nobody(cx.me);
+        // In its own tree only pages count, as a program sees it.
+        let size = root.whole_tree(cx.at, by, Until::default());
+        assert_eq!(size.expect("it's there").bytes, 0, "names are no bytes");
+        loop {
+            let to = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let zeros = &mut Zeros(all * PAGE);
+            match large.write(cx.at, by, to, zeros, Until::default()) {
+                Ok(_) => {}
+                Err(WriteEnd::Change(ChangeEnd::NoRoom)) => break,
+                Err(why) => panic!("{why:?}"),
+            }
+        }
+        assert!(taken() <= all && taken() + 2 > all, "it's full");
+
+        let more = (0..MANY).map(|n| cx.makes(&root, &format!("new {n}"), NewKind::File));
+        let more: Vec<_> = more.map(|made| made.map(drop)).collect();
+        let made = more.iter().take_while(|made| made.is_ok()).count();
+        assert!(made < 30, "there is always room for one more: {made}");
+        assert!(
+            matches!(more[made], Err(ChangeEnd::NoRoom)),
+            "{:?}",
+            more[made]
+        );
+        let there = cx.makes(&root, &names[0], NewKind::File);
+        assert!(matches!(there, Ok(Made::There(_))), "what is there opens");
+        drop(there);
+        let longer = names.iter().map(|name| {
+            let long = format!("{name:x<250}");
+            cx.renames((&root, name), (&root, &long), IfThere::Refuse)
+        });
+        let moved = longer.take_while(|moved| moved.is_ok()).count();
+        assert!(
+            moved < 100,
+            "there is always room for a longer name: {moved}"
+        );
+        cx.settles();
+        assert!(
+            taken() <= all,
+            "never more than there is: {} of {all}",
+            taken()
+        );
+        for name in &names[moved..] {
+            cx.renames((&root, name), (&root, &name[100..]), IfThere::Refuse)
+                .expect("a shorter name needs nothing")
+        }
+        for name in &names[moved..] {
+            cx.removes(&root, Some(&name[100..])).expect("it's there")
+        }
+        cx.settles();
+        drop(cx.file(&root, "one more"));
+        drop((large, root));
+        cx.settles();
+        assert_eq!(taken(), 0, "the tree has gone")
     })
 }
 
