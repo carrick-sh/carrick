@@ -184,6 +184,10 @@ carrick_wire::mistakes! {
     TheWayUpEndsAtTheNextGap => ["carrick-ladder memory::names_come_and_go" says "the way up from one that was in one that has gone too"];
     /// Removed folders that keep each other all end at once, as the last one goes. However many there are, nobody else gets the CPU.
     TheWayUpEndsAtOnce => ["carrick-ladder memory::a_long_way_up_ends_in_parts" says "the way up ends in one go"];
+    /// All files in memory have as much as they may, and somebody still makes one more.
+    ANewNameNeedsNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "there is always room for one more"];
+    /// The same for a longer name. Each rename takes a little more, and nobody ever says no.
+    ALongerNameNeedsNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "there is always room for a longer name"];
     /// A name's own bytes count for nobody. A rename to a long one takes memory that nobody pays for.
     ANameCountsNothing => ["carrick-ladder memory::every_byte_is_counted" says "a longer name after a rename"];
     /// The record of a folder, with its two maps, counts for nobody.
