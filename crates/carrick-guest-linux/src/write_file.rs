@@ -11,9 +11,10 @@ use crate::{
     devices,
     folders::in_turn,
     linux::{Early, LinuxThread},
+    load::Steps,
     names::written_at,
     node::{Node, NodeStays, Place},
-    paths::{Last, Wanted, Who, find_there, may, path_of},
+    paths::{Last, Wanted, Who, find_there, may, path_of, walk_end},
     signal::{self, AtWait},
     write::split,
 };
@@ -309,7 +310,17 @@ pub(crate) fn truncate<S: Sys>(
         run: false,
     };
     may(Who::Root, &there.attr, wants)?;
-    is_cut(cx, me, &there.place, len)
+    // It writes for as long as it cuts. Linux says that somebody runs it before it looks at the limit *(asked once, 6.12)*.
+    let notes = &me.process.linux.at_files.notes;
+    let node = there.place.node();
+    let writes = node.is_written(&mut Steps::new(cx, me), notes);
+    let writes = match writes.map_err(|why| walk_end(cx, me, why)) {
+        Err(_) if wrong!(ATruncateAsksNobody) => None,
+        writes => writes?,
+    };
+    is_cut(cx, me, &there.place, len)?;
+    drop(writes);
+    Ok(())
 }
 /// The same for a file that a walk has just found. Its last name may have gone since: ENOENT.
 pub(crate) fn is_cut<S: Sys>(

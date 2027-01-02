@@ -14,4 +14,6 @@ carrick_wire::mistakes! {
     NobodyHearsOfAFileTooLong => ["carrick-guest-linux write_file::tests::a_limit_holds_for_a_files_length" says "which signals wait"];
     /// A descriptor that only reads can make the file shorter.
     WhoeverReadsMayCut => ["carrick-guest-linux write_file::tests::whoever_only_reads_cuts_nothing" says "ftruncate"];
+    /// `truncate` with a path doesn't ask whether somebody runs the file. So a program loses its bytes while it runs.
+    ATruncateAsksNobody => ["carrick-guest-linux write_file::tests::a_program_that_runs_keeps_its_bytes" says "truncate, and it runs"];
 }

@@ -2,7 +2,7 @@
 extern crate std;
 
 use crate::{
-    calls::{ANSWERS, DATA, PAGE, Texts, boot_on, call, forks, no},
+    calls::{ANSWERS, DATA, PAGE, Texts, boot_on, call, forks, no, runs_in},
     exec::tests::both_are_at,
     mounting::tests::{at, image, mounted},
     names::tests::{Row, each_says},
@@ -12,7 +12,7 @@ use carrick_ladder::{
     fake_cpu::Step,
     hosted::{Slow, launch_linux_in, stop},
 };
-use carrick_linux_abi::{Errno, x86_64::*};
+use carrick_linux_abi::{Errno, MountAt, Programs, x86_64::*};
 use core::mem;
 use std::vec;
 
@@ -335,4 +335,50 @@ fn whoever_only_reads_cuts_nothing() {
         assert_eq!(said, b"a\0\0", "what is in");
         stop(host)
     })
+}
+
+/// A program writes another one and becomes it. That one runs now, so nobody may make its file shorter or longer, by whatever way.
+#[test]
+fn a_program_that_runs_keeps_its_bytes() {
+    alone(
+        "write_file::tests::a_program_that_runs_keeps_its_bytes",
+        || {
+            const TRUNC: u32 = 0o1000;
+            let mut its = Texts::default();
+            let itself = its.at("program");
+            let tries = [
+                // If that went through, the program would still have its bytes, and could say so.
+                ("truncate", call(SYS_TRUNCATE, [itself, 1 << 16])),
+                ("O_TRUNC to read", call(SYS_OPEN, [itself, TRUNC])),
+                ("O_TRUNC to write", call(SYS_OPEN, [itself, TRUNC | WRONLY])),
+            ];
+            let bytes = crate::calls::file(&tries.map(|(_, step)| step), &its.0);
+            let mut texts = Texts::default();
+            let program = texts.at("program");
+            let from = DATA + u32::try_from(texts.0.len()).expect("a few");
+            texts.0.extend(&bytes);
+            let len = u32::try_from(bytes.len()).expect("a few pages");
+            let steps = [
+                call(SYS_OPEN, [program, O_CREAT | WRONLY, 0o755]),
+                call(SYS_WRITE, [FILE, from, len]),
+                call(SYS_TRUNCATE, [program, len]),
+                call(SYS_CLOSE, [FILE]),
+                call(SYS_EXECVE, [program, 0, 0]),
+            ];
+            let may_run = MountAt {
+                programs: Programs::MayRun,
+                ..at(c"/folder")
+            };
+            let what = mounted(&[may_run], c"/folder", &steps, &texts);
+            let mut host = boot_on(1);
+            let (_, answers) = runs_in(&mut host, image(), 1, &what);
+            let before = [i64::from(FILE), len.into(), 0, 0, 0];
+            assert_eq!(answers[..5], before, "nobody runs it yet, and then it does");
+            for ((what, _), is) in tries.iter().zip(&answers[5..]) {
+                assert_eq!(*is, no(Errno::ETXTBSY), "{what}, and it runs")
+            }
+            assert!(answers.len() >= 8, "{answers:?}");
+            stop(host)
+        },
+    )
 }

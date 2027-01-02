@@ -2,6 +2,7 @@
 use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
+    at_file::AtFiles,
     bell::Bell,
     counter::Counters,
     descriptors::{Closing, OpenFile},
@@ -41,6 +42,8 @@ pub struct Linux<S: Sys> {
     pub(crate) mounts: Pool<Mounts<S>>,
     /// What is mounted over an image.
     pub(crate) trees: &'static Trees<S>,
+    /// What is kept at files.
+    pub(crate) at_files: AtFiles<S>,
     stands: Pool<paths::Stand<S>>,
     pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
@@ -103,6 +106,7 @@ impl<S: Sys> Linux<S> {
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            at_files: AtFiles::new(),
             stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),

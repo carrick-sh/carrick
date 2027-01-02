@@ -219,4 +219,8 @@ carrick_wire::mistakes! {
     /// A signal comes while `mmap` is at work, and the program hears of that and not where its new memory is.
     AMappingHearsOfASignal => ["carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap"
         says "a handler begins right after a long mmap"];
+    /// A program can't run a file from a mount that forbids it, but maps it as code.
+    AnyMountsFilesAreCode => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mmap to run, and programs may run there: false"];
+    /// The same with one more step: it maps the file to read, and then asks for the right to run it.
+    CodeComesLater => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mprotect to run, and programs may run there: false"];
 }

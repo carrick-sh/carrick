@@ -118,6 +118,12 @@ impl Offset {
     pub fn as_a_place(self) -> Option<Position> {
         Position::START.moved(self)
     }
+    /// As it stands in a register, where a place below 0 is a large number.
+    ///
+    /// Bare: a register.
+    pub(crate) fn raw(self) -> u64 {
+        self.0.cast_unsigned()
+    }
 }
 impl OnlyHere for Offset {}
 impl FromAnyArg for Offset {
