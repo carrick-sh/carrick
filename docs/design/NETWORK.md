@@ -19,7 +19,7 @@ Nothing here is built. No signature on this page has been compiled.
 
 A server and its clients run in one container. They find each other at `127.0.0.1` or `::1`, send and receive, close or break off, and wait with `poll` or `epoll`. Node's and Go's tests that connect to themselves are the measure, and a web server with a client beside it is the demonstration. A Linux and a Windows program in one network reach each other too.
 
-**Not here:** anything that crosses to the host, names, datagrams, urgent data, and Unix sockets, but for one pair. Datagrams get a page of their own. Unix sockets come with slice 7, and use the streams and the queue of this page without its ports (section 3). The pair that nginx needs comes straight after N5, as N5b (owner, 2027-01-01).
+**Not here:** anything that crosses to the host, names, datagrams, urgent data, and Unix sockets, but for one pair. Datagrams have [a page of their own](DATAGRAMS.md). Unix sockets come with slice 7, and use the streams and the queue of this page without its ports (section 3). The pair that nginx needs comes straight after N5, as N5b (owner, 2027-01-01).
 
 ## 2. Four rules that carry the rest
 
