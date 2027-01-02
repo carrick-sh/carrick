@@ -3,20 +3,27 @@
 //! Each declaration has its call's arguments in the order of its man page. Which mistake comes first is from `tcp_arguments`, where no other record is
 //! named.
 use crate::{
-    args::{NamedAddress, RoomThatIsSaid, ValueOfAnOption},
+    Arg, ReadOrWriteBuffer,
+    args::{AddressForNobody, NamedAddress, RoomThatIsSaid, ValueOfAnOption},
     arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
-    streams::{IfItTakesLong, Socket},
+    streams::{
+        IfItTakesLong, Socket,
+        bytes::{By, Moves},
+    },
+    write::split,
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AcceptFlags, Access, AnotherFamily, Backlog, Errno, Fd, Feature, OptionLevel, OptionNumber,
-    Peer, Protocol, SockaddrIn, SocketFamily, SocketKind, SocketOption,
+    AcceptFlags, Access, AnotherFamily, Backlog, ByteCount, Errno, Fd, Feature, MessageFlags,
+    OptionLevel, OptionNumber, Peer, Protocol, Shutdown, SockaddrIn, SocketFamily, SocketKind,
+    SocketOption, StreamOption,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_wire::wrong;
+use core::iter;
 
 arguments! {
     pub(crate) struct SocketArgs {
@@ -194,6 +201,10 @@ fn accepts<S: Sys>(
             new = fd;
             let (socket, peer) = socket.accepts(cx, me, if_long)?;
             let descriptor = file_of(cx, me, socket, flags)?;
+            if wrong!(AnAcceptedOneHasTheListenersFlags) {
+                let all = file.flags(&mut cx.at);
+                descriptor.file.change_flags(&mut cx.at, |now| *now = all)
+            }
             if from.is_wanted() {
                 from.looks(cx)?.puts_address(cx, SockaddrIn::of(peer))?
             }
@@ -268,13 +279,13 @@ arguments! {
     pub(crate) struct SetsockoptArgs {
         fd: Fd | EBADF,
         level: OptionLevel,
-        option: SocketOption | ENOPROTOOPT,
+        option: Arg,
         from(at, len): ValueOfAnOption,
     }
     pub(crate) struct GetsockoptArgs {
         fd: Fd | EBADF,
         level: OptionLevel,
-        option: SocketOption | ENOPROTOOPT,
+        option: Arg,
         to(at, len): RoomThatIsSaid,
     }
 }
@@ -287,13 +298,19 @@ pub(crate) fn setsockopt<S: Sys>(
 ) -> Result<(), Early> {
     let file = open_at(cx, me, args.fd.read())?;
     let socket = socket_of(&file)?;
-    match args.level.read() {
-        OptionLevel::Socket => {}
-        OptionLevel::Another => return Err(Errno::ENOPROTOOPT.into()),
+    let level = args.level.read();
+    if level == OptionLevel::Another {
+        return Err(Errno::ENOPROTOOPT.into());
     }
     let value = args.from.read()?;
     let number = value.number(cx)?;
-    let option = args.option.read()?;
+    let option = args.option.read();
+    if level == OptionLevel::Stream {
+        let StreamOption::NoDelay = option.read(Errno::ENOPROTOOPT)?;
+        socket.sets_no_delay(&mut cx.at, number);
+        return Ok(());
+    }
+    let option: SocketOption = option.read(Errno::ENOPROTOOPT)?;
     if option == SocketOption::Linger {
         let linger = value.whole(cx)?;
         socket.sets_linger(&mut cx.at, linger);
@@ -310,23 +327,87 @@ pub(crate) fn getsockopt<S: Sys>(
 ) -> Result<(), Early> {
     let file = open_at(cx, me, args.fd.read())?;
     let socket = socket_of(&file)?;
-    match args.level.read() {
-        OptionLevel::Socket => {}
-        OptionLevel::Another => return Err(Errno::EOPNOTSUPP.into()),
+    let level = args.level.read();
+    if level == OptionLevel::Another {
+        return Err(Errno::EOPNOTSUPP.into());
     }
     let to = args.to.read().looks(cx)?;
-    let is_on: OptionNumber = match args.option.read()? {
+    let option = args.option.read();
+    if level == OptionLevel::Stream {
+        let StreamOption::NoDelay = option.read(Errno::ENOPROTOOPT)?;
+        let is_on: OptionNumber = socket.has_no_delay(&mut cx.at).into();
+        return to.puts_option(cx, is_on);
+    }
+    let is_on: OptionNumber = match option.read(Errno::ENOPROTOOPT)? {
         SocketOption::Linger => {
             let linger = socket.linger(&mut cx.at);
             return to.puts_option(cx, linger);
         }
         SocketOption::ReuseAddress => socket.shares(&mut cx.at).into(),
+        SocketOption::KeepAlive => socket.keeps_alive(&mut cx.at).into(),
+        SocketOption::Error => socket.error(&mut cx.at),
         SocketOption::Listens => socket.is_listening(&mut cx.at).into(),
         SocketOption::Kind => OptionNumber::A_STREAM,
         SocketOption::Protocol => OptionNumber::TCP,
         SocketOption::Family => OptionNumber::IPV4,
-        // It comes with the bytes (#5840).
-        SocketOption::Error => return Err(Early::Unwritten),
     };
     to.puts_option(cx, is_on)
+}
+
+arguments! {
+    pub(crate) struct SendtoArgs {
+        fd: Fd | EBADF,
+        data(from, len): ReadOrWriteBuffer,
+        flags: MessageFlags,
+        to(at, length): AddressForNobody,
+    }
+    pub(crate) struct RecvfromArgs {
+        fd: Fd | EBADF,
+        to(at, len): ReadOrWriteBuffer,
+        flags: MessageFlags,
+        from(whose, length): RoomThatIsSaid,
+    }
+    pub(crate) struct ShutdownArgs { fd: Fd | EBADF, which: Shutdown | EINVAL }
+}
+/// sendto(2). An address has to be there, and nobody looks at what it says *(record: `tcp_messages`)*.
+pub(crate) fn sendto<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SendtoArgs,
+) -> Result<ByteCount, Early> {
+    let file = &*open_at(cx, me, args.fd.read())?;
+    let socket = socket_of(file)?;
+    let (all, _) = split(args.data.read()?, ByteCount::MAX);
+    args.to.read().has_to_be_there(cx)?;
+    let by = By::Message(args.flags.read());
+    socket.sends(cx, me, Moves { file, by }, all.len(), iter::once(all))
+}
+/// recvfrom(2). Whoever wants to hear whose bytes they are hears nobody's *(record: `tcp_messages`)*.
+pub(crate) fn recvfrom<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: RecvfromArgs,
+) -> Result<ByteCount, Early> {
+    let file = &*open_at(cx, me, args.fd.read())?;
+    let socket = socket_of(file)?;
+    let (all, _) = split(args.to.read()?, ByteCount::MAX);
+    let from = args.from.read();
+    // Before any byte has gone. If there is no place for the length, they stay.
+    let from = from.is_wanted().then(|| from.looks(cx)).transpose()?;
+    let by = By::Message(args.flags.read());
+    let got = socket.receives(cx, me, Moves { file, by }, all.len(), iter::once(all))?;
+    if let Some(from) = from {
+        from.puts_no_address(cx)?
+    }
+    Ok(got)
+}
+/// shutdown(2)
+pub(crate) fn shutdown<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: ShutdownArgs,
+) -> Result<(), Early> {
+    let file = open_at(cx, me, args.fd.read())?;
+    let socket = socket_of(&file)?;
+    socket.shuts_down(cx, me, args.which.read()?)
 }

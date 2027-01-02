@@ -11,6 +11,7 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of,
     signal::{self, Cut, NotYet, waits},
+    streams,
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
@@ -206,6 +207,11 @@ fn send_all<S: Sys>(
                 }
             });
         }
+        What::Socket(socket) => {
+            let by = streams::bytes::By::ReadOrWrite;
+            let call = streams::bytes::Moves { file, by };
+            return socket.sends(cx, me, call, len, buffers);
+        }
         What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
             return Err(Errno::EINVAL.into());
         }
@@ -215,7 +221,6 @@ fn send_all<S: Sys>(
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
-        | What::Socket(_)
         | What::Counter(_) => {
             return Err(Early::Unwritten);
         }

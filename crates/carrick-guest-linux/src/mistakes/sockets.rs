@@ -8,4 +8,6 @@ carrick_wire::mistakes! {
     ASocketForgetsItsFlag => ["carrick-guest-linux calls::a_socket_keeps_its_flag" says "the flags of two sockets"];
     /// `getpeername` says of a descriptor that is only a place in the tree that it's no socket. Linux says that it isn't open.
     APlaceIsNoSocketEither => ["carrick-ladder programs_from_the_manuals" says "no_sockets: not as on Linux"];
+    /// A server that never waits accepts a client, and the new socket doesn't wait either. Its program never asked for that.
+    AnAcceptedOneHasTheListenersFlags => ["carrick-ladder cases_that_run_already_t_z" says "tcp_echo: not as on Linux"];
 }

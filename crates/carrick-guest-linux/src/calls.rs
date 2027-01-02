@@ -952,6 +952,29 @@ fn a_socket_keeps_its_flag() {
         stop(host)
     })
 }
+/// A connection without a byte. `MSG_DONTWAIT` counts for its one call, and whoever forgets it sleeps for ever.
+#[test]
+fn a_call_that_mustnt_wait_says_so() {
+    alone("calls::a_call_that_mustnt_wait_says_so", || {
+        let mut host = boot();
+        const NEVER_WAITS: u32 = 0x40;
+        const SERVER: u32 = 3;
+        const CLIENT: u32 = 4;
+        let steps = [
+            call(SYS_SOCKET, [INET, STREAM, 0]),
+            call(SYS_BIND, [SERVER, DATA, 16]),
+            call(SYS_LISTEN, [SERVER, 1]),
+            call(SYS_SOCKET, [INET, STREAM, 0]),
+            call(SYS_CONNECT, [CLIENT, DATA, 16]),
+            call(SYS_RECVFROM, [CLIENT, DATA, 1, NEVER_WAITS]),
+        ];
+        let program = program_with(Features::default(), &steps, &HERE);
+        let (_, answers) = runs(&mut host, 1, &program);
+        let want = [3, 0, 0, 4, 0, no(Errno::EAGAIN)];
+        assert_eq!(answers, want, "a connection without a byte");
+        stop(host)
+    })
+}
 /// What the steps of [`sleeps_in_poll`] find: a pipe, and behind it their own sockets. `HERE` is a port above those of the system, at 127.0.0.1: ip(7).
 const SOCKET: u32 = 5;
 const HERE: [u8; 16] = [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
