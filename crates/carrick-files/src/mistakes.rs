@@ -363,8 +363,8 @@ carrick_wire::mistakes! {
     AKeptFolderForgetsItsPlace => [
         "carrick-files a_folder_over_another::many::somebody_has_a_folder_that_goes" says "`..` leads to where the folder was last",
         "carrick-files a_folder_over_another::ships::somebody_has_a_folder_that_goes" says "`..` leads to where the folder was last",
-        "carrick-files a_folder_over_another::many::somebody_works_in_a_folder_that_goes" says "FolderHasGone",
-        "carrick-files a_folder_over_another::ships::somebody_works_in_a_folder_that_goes" says "FolderHasGone"];
+        "carrick-files a_folder_over_another::many::somebody_works_in_a_folder_that_goes" says "whoever has gone keeps the folder above",
+        "carrick-files a_folder_over_another::ships::somebody_works_in_a_folder_that_goes" says "whoever has gone keeps the folder above"];
     /// Somebody lists a folder in which very many names of the image have gone. They are killed, and go on to the end.
     AListOverGoneNamesIsDeaf => ["carrick-ladder layer::a_list_over_gone_names_hears_a_kill" says "a list goes on after a kill"];
     /// A folder had very many names of the image, and all of them have gone. Now it goes too, and nobody else gets the CPU until the last of them is out.
