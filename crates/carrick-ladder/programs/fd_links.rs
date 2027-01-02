@@ -10,13 +10,20 @@
 //! open through it may do more than the descriptor. What a number means that is written in another way. And what somebody hears who wants to change
 //! something in that folder.
 //!
-//! Each part of it is a case: a name, a kind, a way through, and the folder. Numbers that nobody chooses are left out of every line.
+//! Each part of it is a case: a name, a long name, a kind, a way through, the folder, and threads that don't have the same files. Numbers that nobody chooses are left out of every line.
 
 mod shared;
 mod shared_files;
-use core::ffi::CStr;
+mod shared_proc;
+mod shared_signals;
+use core::{
+    ffi::CStr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use shared::*;
 use shared_files::*;
+use shared_proc::*;
+use shared_signals::*;
 
 const SOCKETPAIR: u64 = number(53, 199);
 const FCNTL: u64 = number(72, 25);
@@ -60,10 +67,10 @@ fn new(path: &CStr) -> u64 {
     must(open(path, O_CREAT | O_EXCL | O_RDWR))
 }
 /// A path that ends with a number, and maybe with something behind it.
-struct Path([u8; 48]);
+struct Path([u8; 64]);
 impl Path {
     fn of(folder: &[u8], number: u64, behind: &[u8]) -> Path {
-        let mut path = Path([0; 48]);
+        let mut path = Path([0; 64]);
         let mut digits = [0; 20];
         let (mut number, mut first) = (number, digits.len());
         loop {
@@ -188,6 +195,19 @@ fn names() {
         close(folder)
     }
 
+    title(b"a file whose name has gone first, and then its folder changes:");
+    make_folder(c"/a/folder");
+    let file = new(c"/a/folder/it");
+    unlink(c"/a/folder/it");
+    rename(c"/a/folder", c"/a/later");
+    called(b"  that has another name ", file);
+    make_folder(c"/a/folder");
+    called(b"  and a new one has the old name ", file);
+    must(call(UNLINKAT, [AT_FDCWD, at(c"/a/later"), AT_REMOVEDIR]));
+    called(b"  the first one has gone too ", file);
+    must(call(UNLINKAT, [AT_FDCWD, at(c"/a/folder"), AT_REMOVEDIR]));
+    close(file);
+
     title(b"a file that never had a name is called:");
     let file = must(open(c"/a", O_TMPFILE | O_RDWR));
     called(b"  at first ", file);
@@ -209,6 +229,56 @@ fn names() {
     called(b"  without one again ", file);
     close(by_name);
     close(file);
+}
+
+/// A file so deep that its path doesn't fit in a page. Each folder has a name of 250 letters.
+fn long() {
+    const LETTERS: usize = 250;
+    static NAME: Memory<PAGE> = Memory([b'n'; PAGE]);
+    /// The same letter, so often.
+    fn name(letters: usize) -> Memory<256> {
+        let mut name = Memory([0; 256]);
+        name.0[..letters].copy_from_slice(&NAME.0[..letters]);
+        name
+    }
+    fn text(name: &Memory<256>) -> &CStr {
+        match CStr::from_bytes_until_nul(&name.0) {
+            Ok(text) => text,
+            Err(_) => stop(b"  this name has no end ", 0),
+        }
+    }
+    fn letters(words: &[u8], file: u64) {
+        let mut to = Memory([0u8; 2 * PAGE]);
+        let room = to.0.len() as u64;
+        let args = [
+            AT_FDCWD,
+            at(link(file).text()),
+            to.0.as_mut_ptr() as u64,
+            room,
+        ];
+        say(words, call(READLINKAT, args))
+    }
+    title(b"how long the path may be that a link says:");
+    must(call(CHDIR, [at(c"/a")]));
+    for _ in 0..16 {
+        let folder = name(LETTERS);
+        make_folder(text(&folder));
+        must(call(CHDIR, [at(text(&folder))]));
+    }
+    // `/a`, and sixteen folders with a stroke each.
+    let above = 2 + 16 * (LETTERS + 1);
+    say(b"  the folder's path has so many letters ", above as i64);
+    for whole in [4084, 4085, 4086, 4094, 4095, 4096] {
+        let own = name(whole - above - 1);
+        let file = new(text(&own));
+        say(b"  a file's has ", whole as i64);
+        letters(b"    the link says so many ", file);
+        say(b"    it opens ", opens(open(link(file).text(), O_RDWR)));
+        unlink(text(&own));
+        letters(b"    without a name ", file);
+        say(b"    it opens ", opens(open(link(file).text(), O_RDWR)));
+        close(file);
+    }
 }
 
 fn kinds() {
@@ -332,6 +402,12 @@ fn through() {
     say(b"  once the number is closed ", opens(open(path.text(), 0)));
     says(b"  and what it says ", path.text());
 
+    title(b"through the link of what lies in a tree that is only for reading:");
+    let program = must(open(c"/proc/self/exe", 0));
+    say(b"  to read ", opens(open(link(program).text(), 0)));
+    say(b"  to write ", opens(open(link(program).text(), O_RDWR)));
+    close(program);
+
     title(b"through the link of a folder:");
     make_folder(c"/a/folder");
     close(new(c"/a/folder/file"));
@@ -361,19 +437,17 @@ fn through() {
 /// Its entries, without the numbers that a program has from its beginning: how many, whether they come by their size, and the dots.
 fn list(words: &[u8], path: &CStr) {
     let folder = must(open(path, O_DIRECTORY));
-    let mut bytes = Memory([0u8; PAGE]);
+    // A thread has four pages for its stack.
+    let mut bytes = [0u8; 1024];
     let (mut numbers, mut dots, mut before, mut in_order) = (0, 0, None, true);
     loop {
-        let len = must(call(
-            GETDENTS64,
-            [folder, bytes.0.as_mut_ptr() as u64, PAGE as u64],
-        )) as usize;
+        let len = must(call(GETDENTS64, [folder, bytes.as_mut_ptr() as u64, 1024])) as usize;
         if len == 0 {
             break;
         }
         let mut from = 0;
         while from < len {
-            let entry = &bytes.0[from..len];
+            let entry = &bytes[from..len];
             let long = u16::from_le_bytes([entry[16], entry[17]]) as usize;
             if entry[19] == b'.' {
                 dots += 1
@@ -501,9 +575,108 @@ fn folder() {
     says(b"  when somebody has waited ", its.text());
 }
 
+/// A number that only the first thread has in its table, and one that only the other has.
+const FIRSTS: u64 = 250;
+const OTHERS: u64 = 251;
+/// The process, whose first thread has the same number, and the other thread.
+static THREADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+fn asks(process: u64, other: u64) {
+    let task = |thread: u64, number: u64| {
+        // `/proc/PROCESS/task/THREAD/fd/NUMBER`
+        let before = Path::of(b"/proc/", process, b"/task/");
+        let with = Path::of(before.text().to_bytes(), thread, b"/fd/");
+        Path::of(with.text().to_bytes(), number, b"")
+    };
+    let whole = |number: u64| {
+        let before = Path::of(b"/proc/", process, b"/fd/");
+        Path::of(before.text().to_bytes(), number, b"")
+    };
+    says(b"  the process, the first one's ", whole(FIRSTS).text());
+    says(b"  the process, the other's ", whole(OTHERS).text());
+    says(
+        b"  the first thread, its own ",
+        task(process, FIRSTS).text(),
+    );
+    says(
+        b"  the first thread, the other's ",
+        task(process, OTHERS).text(),
+    );
+    says(
+        b"  the other thread, the first one's ",
+        task(other, FIRSTS).text(),
+    );
+    says(b"  the other thread, its own ", task(other, OTHERS).text());
+    let folder = |words: &[u8], path: Path| {
+        let answer = open(path.text(), O_DIRECTORY);
+        say(words, opens(answer));
+        if answer >= 0 {
+            list(b"    it has ", path.text())
+        }
+    };
+    folder(
+        b"  the process's folder ",
+        Path::of(b"/proc/", process, b"/fd"),
+    );
+    let before = Path::of(b"/proc/", process, b"/task/");
+    let of = |thread| Path::of(before.text().to_bytes(), thread, b"/fd");
+    folder(b"  the first thread's folder ", of(process));
+    folder(b"  the other thread's folder ", of(other));
+}
+/// The thread that isn't the first. It gets its number only once everybody may ask.
+extern "C" fn other(has_its_own: u64) {
+    let own = must(call(GETTID, []));
+    let process = THREADS[0].load(Ordering::SeqCst);
+    if has_its_own == 1 {
+        must(call(CLOSE, [FIRSTS]));
+    }
+    let file = must(open(c"/a/other", O_RDWR));
+    must(call(FCNTL, [file, F_DUPFD, OTHERS]));
+    close(file);
+    title(b"  the other thread asks while the first one is there");
+    asks(process, own);
+    called(b"  /proc/self, the first one's ", FIRSTS);
+    called(b"  /proc/self, its own ", OTHERS);
+    THREADS[1].store(own, Ordering::SeqCst);
+    // It's over with the first one's files before it is called a zombie.
+    until(|| state_of(process, process) == Ok(b'Z'));
+    title(b"  and once the first one has gone");
+    asks(process, own);
+    called(b"  /proc/self, its own ", OTHERS);
+    exit(0)
+}
+fn threads() {
+    close(new(c"/a/first"));
+    close(new(c"/a/other"));
+    for (words, has_its_own) in [
+        (&b"two threads with the same table:"[..], 0),
+        (b"the other thread has a table of its own:", 1),
+    ] {
+        title(words);
+        let child = fork();
+        if child == 0 {
+            THREADS[0].store(must(call(GETPID, [])), Ordering::SeqCst);
+            let file = must(open(c"/a/first", 0));
+            must(call(FCNTL, [file, F_DUPFD, FIRSTS]));
+            close(file);
+            // Without `CLONE_FILES` it gets a copy of the table.
+            let flags = if has_its_own == 1 {
+                A_THREAD & !CLONE_FILES
+            } else {
+                A_THREAD
+            };
+            must(clone_does(flags, [0; 3], other, has_its_own));
+            until(|| THREADS[1].load(Ordering::SeqCst) != 0);
+            leave(0)
+        }
+        ended(child, 0);
+    }
+}
+
 pub fn main(start: Start) {
     match start.part {
         b"" => names(),
+        b"long" => long(),
+        b"threads" => threads(),
         b"kinds" => kinds(),
         b"through" => through(),
         b"folder" => folder(),

@@ -23,6 +23,16 @@ pub const PROGRAM: Program = Program::manual(
             container: MOUNTS,
             after: AFTER,
             ..Facts::of(Case {
+                name: "fd_links-long",
+                args: &["long"],
+                ..Case::plain("fd_links")
+            })
+        },
+        Facts {
+            due: DUE,
+            container: MOUNTS,
+            after: AFTER,
+            ..Facts::of(Case {
                 name: "fd_links-kinds",
                 args: &["kinds"],
                 ..Case::plain("fd_links")
@@ -45,6 +55,16 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "fd_links-folder",
                 args: &["folder"],
+                ..Case::plain("fd_links")
+            })
+        },
+        Facts {
+            due: DUE,
+            container: MOUNTS,
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "fd_links-threads",
+                args: &["threads"],
                 ..Case::plain("fd_links")
             })
         },
