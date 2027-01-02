@@ -374,6 +374,10 @@ impl<S: Sys> Connected<S> {
     pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
         self.own().looks(at)
     }
+    /// Its socket is something else by now, such as connected anew.
+    pub fn has_a_successor<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.own().is_over(at)
+    }
     /// What has gone wrong with this connection, if nobody has heard it yet: [`Face::hears_what_went_wrong`].
     pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
         self.own().hears_what_went_wrong(at)
