@@ -410,6 +410,12 @@ carrick_wire::mistakes! {
     ALingerThatIsOffHasSeconds => ["carrick-linux-abi a_linger_keeps_its_seconds" says "off"];
     /// A program gives its close three seconds, and the close throws everything away.
     AnyLingerBreaksOff => ["carrick-linux-abi only_no_time_breaks_off" says "3 seconds"];
+    /// `SO_RCVTIMEO` with a million microseconds is a second, and no mistake.
+    ALimitHasAnyMicroseconds => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "a million microseconds"];
+    /// A program lets its reads wait for less than no time, and they wait for ever.
+    LessThanNoTimeIsForEver => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "-1 second"];
+    /// `SO_RCVTIMEO` with nothing but zeros takes a limit away. No read waits any more.
+    NoTimeIsALimit => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "no time"];
     /// A program hears that it could write to an image, and finds out otherwise.
     AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
     /// The size of a file system is in bytes, and Linux counts blocks.

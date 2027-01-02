@@ -3,7 +3,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "busy_parts",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         container: Some(Container::WithMounts(
             &[Mounted::new("/a", Mib(1)).may_run()],
             "it starts programs from a tree in memory, and tries to write to them",

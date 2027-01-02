@@ -91,6 +91,34 @@ carrick_wire::mistakes! {
     AReplacedNameIsListedAnew => ["carrick-files trees::many::a_list_beside_a_replaced_name" says "how often a name comes"];
     /// Somebody removes a file by what they have opened, and it has got another name meanwhile. It stays.
     ARenameForgetsWhereItHasPutIt => ["carrick-files trees::many::an_open_file_goes_wherever_it_is" says "it's still there"];
+    /// A file has thousands of attributes, and all of them end at once. Nobody else gets the CPU meanwhile.
+    AttributesEndAtOnce => ["carrick-ladder attributes::many_of_them_end_in_parts" says "all of them end in one go"];
+    /// Whoever wants to be the first to set an attribute looks in one hold, and sets it in the next.
+    WhetherItsThereIsAskedBefore => [
+        "carrick-files trees::many::two_set_the_same_attribute" says "both have set it, or nobody",
+        "carrick-files trees::ships::two_set_the_same_attribute" says "both have set it, or nobody"];
+    /// Two set the first attribute of a file, and the second one's record takes the place of the first one's.
+    TheSecondRecordTakesThePlace => [
+        "carrick-files trees::many::two_set_the_first_attribute" says "both have set one",
+        "carrick-files trees::ships::two_set_the_first_attribute" says "both have set one"];
+    /// One personality sees and changes what the other one has written at a file.
+    BothSeeTheSameAttributes => ["carrick-ladder attributes::they_belong_to_the_file" says "the other one's name is free here"];
+    /// A program fills all memory with attributes, and nobody pays for it.
+    AttributesCountForNobody => ["carrick-ladder attributes::nothing_of_them_stays" says "whose memory"];
+    /// Somebody has limited the files of a tree, and attributes take as much as they like.
+    AttributesTakeNoFiles => ["carrick-ladder attributes::they_count_as_files" says "what they take"];
+    /// A longer value has no room, since the old one still counts.
+    ANewValueNeedsRoomBesideTheOld => ["carrick-ladder attributes::they_count_as_files" says "the old value makes room for the new one"];
+    /// All files in memory have as much as they may, and a file still gets one more attribute.
+    ANewAttributeNeedsNoRoom => ["carrick-ladder attributes::they_take_room_as_pages_do" says "there is always room for a new one"];
+    /// The same for a longer value.
+    ALongerValueNeedsNoRoom => ["carrick-ladder attributes::they_take_room_as_pages_do" says "there is always room for a longer value"];
+    /// A name has gone, and a program hears that its list needs more room than it does.
+    ANameThatGoesIsStillCounted => ["carrick-ladder attributes::attributes_come_and_go" says "how long they are, without one"];
+    /// A list has them from the first to the last, and not as on Linux.
+    AttributesAreListedForwards => ["carrick-ladder attributes::attributes_come_and_go" says "the order"];
+    /// An attribute can't be set since its name is taken, and the file looks changed.
+    ARefusedChangeSetsTheTime => ["carrick-ladder attributes::a_look_decides" says "a refused change sets no time"];
     /// The end of one folder ends the next one, and so on. However many there are, it's one part.
     AFolderEndsInsideAnother => ["carrick-files trees::many::a_tree_ends_in_parts" says "how many folders go in one part"];
     /// No hash comes before the bytes of a name. So a look-up in a large folder compares twenty long names, or more.

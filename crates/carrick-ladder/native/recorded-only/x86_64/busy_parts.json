@@ -1,7 +1,7 @@
 {
   "program": "busy_parts",
   "arch": "x86_64",
-  "program_sha256": "45bea963c66d6812bd69e2d4dbe608b2a4d127ae0dcc4fcf39d2fdb6cf20a8e9",
+  "program_sha256": "955cf5441499cde3fa941532e3cf8acb5c6d5ce19d8f1eda1b8ee0a034cfe086",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "bba42a7c1ebd516a288485a6c04ee123ebfb499d20a8923a83c0851d2c6b2869",
+    "by_sha256": "72dfdbae61b1bf1769d527e1474de60cf4d9624b2f4f1eeb930b5ce7765dd573",
     "noticed": [
       0,
       1,
