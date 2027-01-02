@@ -72,4 +72,7 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
     /// A program makes `/dev/null` anew in a tree where no device opens, and it opens.
     ADeviceOpensAnywhere => ["carrick-guest-linux names::tests::mknod_makes_each_kind" says "a device opens"];
+    /// The same for whoever opens a file by a link to it.
+    AWalkThroughALinkIsntSeen => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a walk through a link"];
 }

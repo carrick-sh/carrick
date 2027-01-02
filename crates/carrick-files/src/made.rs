@@ -7,7 +7,7 @@
 use crate::{
     Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Keeps, Kind, Lasts, Listed,
     ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, Takes, TakesNotes,
-    Tree, TreeSize, Which, Whose,
+    Tree, TreeSize, WasRead, Which, Whose,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
@@ -662,6 +662,7 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         }
         Ok(Bytes::from_array(to))
     }
+    fn was_read(&self, _: &mut At<'_, PositionL>, _: &Which, _: &WasRead<'_>) {}
     /// The host has none of it.
     fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     /// Its texts belong to whoever has them open.

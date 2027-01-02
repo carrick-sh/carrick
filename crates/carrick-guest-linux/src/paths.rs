@@ -784,6 +784,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             | FileEnd::OtherKind
             | FileEnd::Perm) => WalkEnd::File(other),
         })?;
+        if !wrong!(AWalkThroughALinkIsntSeen) {
+            link.was_read_by(by)
+        }
         if let Some(slot) = self.step.as_deref_mut() {
             *slot = None;
         }

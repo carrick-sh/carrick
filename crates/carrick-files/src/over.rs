@@ -21,8 +21,9 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, Mapped, Mark,
-    NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId, WallTime, Whose,
-    names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
+    NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps, Times, TreeId, WallTime, WasRead,
+    Whose,
+    names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind, read_at},
     wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
@@ -985,6 +986,19 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 return Err(FileEnd::Gone);
             }
             Ok(all.attr(self.id, file, below, whose))
+        })
+    }
+    /// Nothing for a file that has no record here.
+    pub fn was_read<H: Level>(&self, at: &mut At<'_, H>, file: FileNr, by: &WasRead<'_>) {
+        self.all.with(at, |all, _| {
+            if let Some(own) = all.own.get_mut(&file)
+                && !wrong!(ALayerNotesNoRead)
+            {
+                let now = (by.now)();
+                if by.moves(own.times.newest_read(), now) {
+                    own.stamp(read_at(now))
+                }
+            }
         })
     }
     pub fn is_there<H: Level>(&self, at: &mut At<'_, H>, file: FileNr) -> Result<(), FileEnd> {

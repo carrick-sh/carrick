@@ -198,6 +198,7 @@ fn read_in_place<S: Sys>(
         Ok::<_, Early>((stretch, mine))
     })??;
     let (done, end) = copy(cx, me, file, stretch, buffers);
+    has_read(cx, open, file, (done, &end));
     if wrong!(AReaderCopiesFirst) {
         in_turn(cx, me, next, |next, _| {
             next.set(stretch.after(done));
@@ -225,6 +226,27 @@ fn read_in_place<S: Sys>(
         })?
     }
     so_far(done, end)
+}
+/// Also if there was nothing to read, or no place for it *(record: `last_read`)*.
+///
+/// Bare: a count of bytes.
+fn has_read<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    open: &OpenFile<S>,
+    file: &Place<S>,
+    (done, end): (usize, &Result<(), Early>),
+) {
+    let has_failed = done == 0 && end.is_err();
+    if wrong!(OnlyBytesAreARead) && done == 0 || wrong!(AFailedReadIsNone) && has_failed {
+        return;
+    }
+    was_read(cx, open, file)
+}
+/// Whoever has it open may have said with `O_NOATIME` that nobody should see that.
+pub(crate) fn was_read<S: Sys>(cx: &mut Cx<'_, S>, open: &OpenFile<S>, file: &Place<S>) {
+    if !open.flags(&mut cx.at).no_atime || wrong!(AQuietReadIsSeen) {
+        file.was_read(cx)
+    }
 }
 /// Why nobody reads a folder. As with a file, the first question is whether a file can be so long.
 ///
@@ -441,6 +463,7 @@ fn pread_in_place<S: Sys>(
     let attr = attr(cx, me, open, file)?;
     let stretch = Stretch::of(&attr, from, asked, all.len())?;
     let (done, end) = copy(cx, me, file, stretch, iter::once(all));
+    has_read(cx, open, file, (done, &end));
     if wrong!(PreadMovesThePosition) {
         in_turn(cx, me, next, |next, _| {
             next.set(stretch.after(done));

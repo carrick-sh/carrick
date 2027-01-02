@@ -5,7 +5,7 @@ use crate::{
     Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
     Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node, OwnerBytes,
     ReadEnd, Removes, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
-    TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    TreeSize, WasRead, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
     names::{
         Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
@@ -649,6 +649,9 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             Piece::Zeros(zeros) => to.takes(at, me, zeros),
         });
         read.map_err(ReadEnd::Memory)
+    }
+    fn was_read(&self, at: &mut At<'_, PositionL>, of: &Which, by: &WasRead<'_>) {
+        file::<S>(of).was_read(at, by)
     }
     fn object(
         &self,

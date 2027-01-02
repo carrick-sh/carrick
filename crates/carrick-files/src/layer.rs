@@ -11,7 +11,7 @@ use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Made, Makes, Mark, MayWrite,
     Name, Named, New, NewKind, Node, ReadEnd, Removes, RowNr, SameNames, Stamps, Takes, TakesNotes,
-    Tree, TreeId, TreeSize, What, Which, Whose,
+    Tree, TreeId, TreeSize, WasRead, What, Which, Whose,
     memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted},
     names::{Begins, NO_ENTRY, Was},
     over::{self, Above, Aim, Before, Below, Has, Names, Over, Parts, Place, Removals, Wants},
@@ -723,6 +723,10 @@ impl<S: Sys> Tree<S> for Layer<S> {
         {
             self.below().wanted_soon(at, &which, from, len)
         }
+    }
+    /// A file of the tree below keeps its time until the layer has a record of it. So a read never makes one.
+    fn was_read(&self, at: &mut At<'_, PositionL>, of: &Which, by: &WasRead<'_>) {
+        self.names.was_read(at, nr::<S>(of), by)
     }
     /// Nothing is in a new file yet.
     fn read(

@@ -13,7 +13,7 @@ use carrick_sync::{
     At, Current, Drain, Ended, MayWaitForever, PositionL, SizeL, StreamL, Top, Until,
 };
 use carrick_wire::{Racy, image::NodeNr, must, stop, wrong};
-use core::ops::ControlFlow;
+use core::{ops::ControlFlow, time::Duration};
 
 /// A tree, and which one of it. An image is a small value and stays for as long as the machine, so nobody counts who uses it. All other trees are
 /// counted.
@@ -100,6 +100,15 @@ impl Times {
             changed: time,
         }
     }
+    /// When it was last read, if it has been neither written nor changed since. At the same moment is not since.
+    pub fn newest_read(&self) -> Option<WallTime> {
+        let newest = if wrong!(ReadAtOnceIsReadSince) {
+            self.read >= self.written && self.read >= self.changed
+        } else {
+            self.read > self.written && self.read > self.changed
+        };
+        newest.then_some(self.read)
+    }
     /// Those that have moved are the new ones.
     pub fn with(self, new: NewTimes) -> Times {
         Times {
@@ -108,6 +117,20 @@ impl Times {
             written: new.written.unwrap_or(self.written),
             changed: new.changed.unwrap_or(self.changed),
         }
+    }
+}
+/// Somebody has read a file, a folder or a link, and its time of reading may move by that. It does if the last one isn't its
+/// [newest](Times::newest_read) time, or is `holds` ago.
+#[derive(Clone, Copy)]
+pub struct WasRead<'a> {
+    pub now: &'a dyn Fn() -> WallTime,
+    pub holds: Duration,
+}
+impl WasRead<'_> {
+    /// Whether its time moves, if it was last read then.
+    pub fn moves(&self, newest: Option<WallTime>, now: WallTime) -> bool {
+        let old = |last| now.since(last) >= self.holds && !wrong!(ATimeOfReadingHoldsForEver);
+        newest.is_none_or(old)
     }
 }
 /// All that is known of a node.
@@ -558,6 +581,10 @@ impl<S: Sys> Node<S> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Object, until)?;
         self.ask_its_tree(|tree, which| tree.object(&mut at.lend(), by, which, writes, until))
+    }
+    /// Somebody has read it: some of its bytes, its names, or where it leads.
+    pub fn was_read<H: MayWaitForever>(&self, at: &mut At<'_, H>, by: &WasRead<'_>) {
+        self.ask_its_tree(|tree, which| tree.was_read(&mut at.lend(), which, by))
     }
     /// Where a link leads. All of it: at least one byte and at most [`LONGEST_TARGET`](carrick_wire::image::LONGEST_TARGET),
     /// without a zero.

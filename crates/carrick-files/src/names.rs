@@ -16,16 +16,16 @@
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
     LookAtMove, Mapped, Mark, MayGetAName, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew,
-    SeenNode, SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
+    SeenNode, SeenThere, Stamps, Times, TreeId, WallTime, WasRead, Whose, wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Bytes, Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL, ObjectL,
-    TreeL, Until,
+    At, AtomU64, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL,
+    ObjectL, TreeL, Until,
 };
 use carrick_wire::{must, stop};
-use core::cmp::Ordering;
+use core::{cmp::Ordering, sync::atomic::Ordering::Relaxed};
 
 /// By which entry a root was opened: none.
 pub const NO_ENTRY: EntryNr = EntryNr(0);
@@ -60,7 +60,16 @@ pub struct File<S: Sys> {
     pub kind: Kind,
     pub has: Inside<S>,
     kept: Locked<Kept<S>, ObjectL, S>,
+    /// When it was last read, if that is its [newest](Times::newest_read) time, and [`NEVER`] if not. So most readers see here that they have
+    /// nothing to do, and take no lock.
+    ///
+    /// Only a hold of `kept` sets it, the one in which a time changes.
+    ///
+    /// Bare: an atom has only numbers. It's a [`WallTime`].
+    newest_read: S::U64,
 }
+/// Every other time is later.
+const NEVER: WallTime = WallTime(i64::MIN);
 /// What is in it.
 pub enum Inside<S: Sys> {
     /// It's a folder, whose names are elsewhere, or a device.
@@ -190,6 +199,7 @@ impl<S: Sys> File<S> {
             nr,
             kind: its.kind,
             has,
+            newest_read: S::U64::new(as_bits(kept.times.newest_read())),
             kept: Locked::new(kept),
         }
     }
@@ -230,8 +240,34 @@ impl<S: Sys> File<S> {
             Inside::Way(_) | Inside::Nothing => Mapped::No,
         }
     }
+    /// Every change goes this way, so none of them forgets those who read.
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
-        self.kept.with(at, |kept, _| f(kept))
+        let newest = self.kept.with(at, |kept, _| {
+            f(kept);
+            let newest = as_bits(kept.times.newest_read());
+            let is_forgotten = newest == as_bits(None) && wrong!(AChangeForgetsTheReaders);
+            if !is_forgotten && !wrong!(ReadersHearOfItAfterTheHold) {
+                self.newest_read.store(newest, Relaxed)
+            }
+            newest
+        });
+        if wrong!(ReadersHearOfItAfterTheHold) {
+            self.newest_read.store(newest, Relaxed)
+        }
+    }
+    /// Somebody has read it. Mostly this is one look at the clock, and one at a number.
+    pub fn was_read<H: Level>(&self, at: &mut At<'_, H>, by: &WasRead<'_>) {
+        let newest = Some(WallTime(self.newest_read.load(Relaxed).cast_signed()));
+        if !by.moves(newest.filter(|time| *time != NEVER), (by.now)()) {
+            return;
+        }
+        self.changes(at, |kept| {
+            // Somebody may have been here meanwhile. And whoever comes later never brings an older time, so the clock is asked once more.
+            let now = (by.now)();
+            if by.moves(kept.times.newest_read(), now) || wrong!(AReaderLooksOnlyOnce) {
+                kept.stamp(read_at(now))
+            }
+        })
     }
     /// One name less or one more, or for a folder one folder in it.
     fn links<H: Level>(&self, at: &mut At<'_, H>, more: Links, stamp: NewTimes) {
@@ -243,6 +279,16 @@ impl<S: Sys> File<S> {
                 Links::OneMore => kept.links.saturating_add(1),
             }
         })
+    }
+}
+/// Bare: an atom has only numbers.
+fn as_bits(newest_read: Option<WallTime>) -> u64 {
+    newest_read.unwrap_or(NEVER).0.cast_unsigned()
+}
+pub fn read_at(now: WallTime) -> NewTimes {
+    NewTimes {
+        read: Some(now),
+        ..NewTimes::default()
     }
 }
 #[derive(Clone, Copy)]

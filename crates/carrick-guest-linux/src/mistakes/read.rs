@@ -43,4 +43,13 @@ carrick_wire::mistakes! {
     ASeekBackShowsTheOldText => ["carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
     /// A made-up text read advances the position by the requested length instead of bytes copied before a hole.
     TextReadMovesByAsked => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "position advances by 10"];
+    /// A program reads at the end of a file, and its time of reading stays.
+    OnlyBytesAreARead => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a read at the end"];
+    /// The same for a read into memory that isn't there.
+    AFailedReadIsNone => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a read to nowhere"];
+    /// A backup opens all files with `O_NOATIME`, and each says that it was read.
+    AQuietReadIsSeen => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a read with O_NOATIME"];
 }

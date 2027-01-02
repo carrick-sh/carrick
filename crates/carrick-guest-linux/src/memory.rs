@@ -12,6 +12,7 @@ use crate::{
     load::STACK,
     node::NodeEnd,
     paths,
+    read::was_read,
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::FileEnd;
@@ -917,6 +918,7 @@ where
         locked: wrong!(LockedLimitReadBeforeChange).then(|| about.locked_memory(&mut cx.at)),
         no_new_code: wrong!(NewCodeReadBeforeChange).then(|| gets_no_new_code(about, &mut cx.at)),
     };
+    let open = file.as_ref().map(|file| file.file.clone());
     let who = &cx.me;
     let done = cx.space.change(&mut cx.at, who, |all, at| {
         let range = goes_to(all, at, who, wanted, (place, pages))?;
@@ -964,6 +966,12 @@ where
         let thread = cx.thread();
         me.signals().repost_if_any(&mut cx.at, thread);
         return Err(Errno::EINTR.into());
+    }
+    if let (Ok(_), Some(open)) = (&done, open)
+        && let What::File(place, _) = open.what()
+        && !wrong!(AMappingIsNoRead)
+    {
+        was_read(cx, &open, place)
     }
     done.map_err(|why| match why {
         Denied::Early(why) => why,

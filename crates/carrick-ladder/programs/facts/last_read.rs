@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
     "last_read",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             after: AFTER,
             ..Facts::of(Case::plain("last_read"))
         },

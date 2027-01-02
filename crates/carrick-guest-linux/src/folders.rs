@@ -10,6 +10,7 @@ use crate::{
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
     node::{NodeEnd, Place},
+    read::was_read,
     signal::{self, AtWait, NotYet},
 };
 use carrick_files::{FileEnd, Listed, ListedEnd, Mark};
@@ -71,6 +72,14 @@ pub(crate) fn getdents64<S: Sys>(
         } else {
             done.saturating_add(bytes)
         };
+        let is_read = match end {
+            End::NoMore | End::NoPlace(_) => true,
+            End::NoRoom => !wrong!(AFailedListIsNone),
+            End::GoesOn | End::File(_) => false,
+        };
+        if is_read && !wrong!(AListIsNoRead) {
+            was_read(cx, &file, folder)
+        }
         let why = match end {
             End::GoesOn if wrong!(AListNeverBreathes) => continue,
             End::GoesOn => {

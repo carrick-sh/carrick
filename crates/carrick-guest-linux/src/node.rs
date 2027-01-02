@@ -18,17 +18,17 @@ use carrick_files::{
     Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
     ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
     Name, New, NewNameless, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    TakesNotes, Target, TreeSize, WasRead, Writable, WriteAt, WriteEnd, WriteTo, Written,
 };
-use carrick_kernel::WaitingIn;
+use carrick_kernel::{Cx, WaitingIn};
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, NoMemory, Pool, Pooled, Ref, Sys, Transfer,
     UserRange,
 };
 use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, StreamL, Top, TreeL, Until};
-use carrick_wire::{Racy, StartError, must, stop, wrong};
-use core::ops::ControlFlow;
+use carrick_wire::{Racy, StartError, WallTime, must, stop, wrong};
+use core::{ops::ControlFlow, time::Duration};
 
 /// Context passed through [`Asker::who`] when generating a made-up file's text.
 ///
@@ -369,7 +369,23 @@ impl<S: Sys> Place<S> {
     ) -> Result<usize, NodeReadEnd> {
         self.node().read(at, me, from, to)
     }
+    /// A program has read it, listed it or mapped it. That moves the time of reading by mount(8), "relatime": only if that isn't newer than the last
+    /// write and the last change, or is a day old. Those are the trees in memory. An image is mounted with `noatime`, and has no such times.
+    pub(crate) fn was_read(&self, cx: &mut Cx<'_, S>) {
+        let kernel = cx.kernel();
+        self.read_now(&mut cx.at, &|| kernel.now().wall)
+    }
+    /// The same for a link that a walk goes through.
+    pub(crate) fn was_read_by(&self, by: &mut impl Loader<S>) {
+        by.with_a_clock(|at, now| self.read_now(at, now))
+    }
+    fn read_now(&self, at: &mut At<'_, Top>, now: &dyn Fn() -> WallTime) {
+        let holds = A_DAY;
+        self.node().0.was_read(at, &WasRead { now, holds })
+    }
 }
+
+const A_DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What Linux mounts.
 const MOUNTED: [FileSystemKind; 4] = [

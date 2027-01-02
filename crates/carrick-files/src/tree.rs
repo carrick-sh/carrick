@@ -9,7 +9,7 @@
 //! **A tree that can't be written has nothing to say about that:** each function of that half answers [`ChangeEnd::ReadOnly`] by itself.
 use crate::{
     Asker, Asks, Attr, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name, OwnerBytes,
-    ReadEnd, TreeSize, WallTime,
+    ReadEnd, TreeSize, WallTime, WasRead,
 };
 use carrick_mem::{
     AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
@@ -774,6 +774,11 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         to: &mut dyn Takes<S>,
         until: Until,
     ) -> Result<usize, ReadEnd>;
+    /// Somebody has read it. Only a tree that keeps such times has something to do, and it never waits for it. In one where nothing changes, a time
+    /// of reading doesn't either.
+    ///
+    /// Nobody may leave it out, or a tree over another one could lose it in silence.
+    fn was_read(&self, at: &mut At<'_, PositionL>, of: &Which, by: &WasRead<'_>);
     /// For a mapping, of something [kept](Self::ask). Whoever maps a file twice gets pages that agree.
     ///
     /// A touch of such a mapping may come from whoever copies between a pipe and a program's memory, with the pipe's turn. Pages in memory keep nobody waiting

@@ -18,7 +18,7 @@ use carrick_mem::{
     Space, Sys, Transfer, UserRange,
 };
 use carrick_sync::{At, Current, Ended, Killed, Top, Until};
-use carrick_wire::{Racy, StartError, index, must, stop, wrong};
+use carrick_wire::{Racy, StartError, WallTime, index, must, stop, wrong};
 use core::{ffi::CStr, iter::once};
 
 /// Where a program begins. Its other registers are zero.
@@ -46,6 +46,11 @@ const IN_A_STEP: usize = 512;
 /// Whoever loads a program: a thread, and its token.
 pub trait Loader<S: Sys> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R;
+    /// The same, and it can ask what time it is.
+    fn with_a_clock<R>(
+        &mut self,
+        what: impl FnOnce(&mut At<'_, Top>, &dyn Fn() -> WallTime) -> R,
+    ) -> R;
     /// Runs a file operation under the loader's wait policy. In Linux (`Steps`), this waits
     /// through `signal::wait_until_fatal` so fatal signals end the wait while caught signals
     /// stay pending for the way out.
@@ -79,6 +84,13 @@ impl<'a, 'b, S: Sys> Steps<'a, 'b, S> {
 impl<S: Sys> Loader<S> for Steps<'_, '_, S> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, S>) -> R) -> R {
         what(&mut self.cx.at, &self.cx.me)
+    }
+    fn with_a_clock<R>(
+        &mut self,
+        what: impl FnOnce(&mut At<'_, Top>, &dyn Fn() -> WallTime) -> R,
+    ) -> R {
+        let kernel = self.cx.kernel();
+        what(&mut self.cx.at, &|| kernel.now().wall)
     }
     fn file_wait<T>(
         &mut self,

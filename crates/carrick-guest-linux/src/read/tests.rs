@@ -7,6 +7,8 @@ use crate::{
         program, runs_in, with_handler,
     },
     exec::tests::{KILLED, both_are_at, killed_at},
+    mounting::tests::image,
+    names::tests::each_says,
 };
 use carrick_ladder::{
     alone::alone,
@@ -960,5 +962,128 @@ fn proc_child_sees_own_self() {
             "child pid must be seen through /proc/self"
         );
         stop(host);
+    })
+}
+
+/// Each call comes when the last read was long before the last write. So it moves the time of reading if it counts as a read, and leaves it otherwise. How
+/// often that is so, and by what time, `carrick-files` says.
+#[test]
+fn what_moves_the_time_of_reading() {
+    const CWD: u32 = (-100i32).cast_unsigned();
+    const NOFOLLOW: u32 = 0x100;
+    const O_CREAT: u32 = 0o100;
+    const O_NOATIME: u32 = 0o1_000_000;
+    /// Where `st_atime` is in `struct stat`: stat(3type) and the header files.
+    const READ: u32 = 72;
+    const OLD: i64 = 1000;
+    const TO: u32 = DATA + PAGE as u32;
+    const HOLE: u32 = 8;
+    alone("read::tests::what_moves_the_time_of_reading", || {
+        let mut texts = Texts::default();
+        let [file, link, folder] = ["file", "link", "a_folder"].map(|path| texts.at(path));
+        texts.0.resize(texts.0.len().next_multiple_of(8), 0);
+        let old = DATA + texts.0.len() as u32;
+        texts.0.extend(bytes_of(&[OLD, 0, 2 * OLD, 0]));
+        let mut rows = Vec::from([
+            ("a file", call(SYS_OPEN, [file, O_CREAT | 2, 0o644]), 3),
+            ("its bytes", call(SYS_WRITE, [3, file, 4]), 4),
+            ("a link", call(SYS_SYMLINK, [file, link]), 0),
+            ("a folder", call(SYS_MKDIR, [folder, 0o755]), 0),
+            ("opened", call(SYS_OPEN, [folder, 0]), 4),
+            ("quietly", call(SYS_OPEN, [file, O_NOATIME]), 5),
+        ]);
+        let fault = no(Errno::EFAULT);
+        let free = DATA + 64 * PAGE as u32;
+        let calls = [
+            ("a read", file, call(SYS_PREAD64, [3, TO, 1, 0]), 1, true),
+            (
+                "a read at the end",
+                file,
+                call(SYS_PREAD64, [3, TO, 1, 4]),
+                0,
+                true,
+            ),
+            (
+                "a read of nothing",
+                file,
+                call(SYS_PREAD64, [3, TO, 0, 0]),
+                0,
+                true,
+            ),
+            (
+                "a read to nowhere",
+                file,
+                call(SYS_PREAD64, [3, HOLE, 1, 0]),
+                fault,
+                true,
+            ),
+            (
+                "a read where it is",
+                file,
+                call(SYS_READ, [3, TO, 1]),
+                0,
+                true,
+            ),
+            (
+                "a read with O_NOATIME",
+                file,
+                call(SYS_PREAD64, [5, TO, 1, 0]),
+                1,
+                false,
+            ),
+            ("an open", file, call(SYS_OPEN, [file, 0]), 6, false),
+            (
+                "a mapping",
+                file,
+                maps(free, PAGE as u32, 1, 2 | 0x10, 3, 0),
+                free.into(),
+                true,
+            ),
+            (
+                "a listing without room",
+                folder,
+                call(SYS_GETDENTS64, [4, TO, 8]),
+                no(Errno::EINVAL),
+                true,
+            ),
+            (
+                "a listing",
+                folder,
+                call(SYS_GETDENTS64, [4, TO, 512]),
+                48,
+                true,
+            ),
+            ("readlink", link, call(SYS_READLINK, [link, TO, 8]), 4, true),
+            (
+                "a walk through a link",
+                link,
+                call(SYS_OPEN, [link, 0]),
+                7,
+                true,
+            ),
+        ];
+        for (what, path, step, answer, _) in calls {
+            rows.extend([
+                (
+                    "long ago",
+                    call(SYS_UTIMENSAT, [CWD, path, old, NOFOLLOW]),
+                    0,
+                ),
+                (what, step, answer),
+                (
+                    "its times",
+                    call(SYS_NEWFSTATAT, [CWD, path, TO, NOFOLLOW]),
+                    0,
+                ),
+                ("when it was read", call(SYS_WRITE, [1, TO + READ, 8]), 8),
+            ])
+        }
+        let mut host = boot_on(1);
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        let old = OLD.cast_unsigned();
+        for ((what, .., moves), read) in calls.iter().zip(words(&said)) {
+            assert_eq!(read != old, *moves, "whether it was read: {what}")
+        }
+        stop(host)
     })
 }

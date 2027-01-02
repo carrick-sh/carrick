@@ -8,8 +8,8 @@ use carrick_files::{
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
     Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, Part, ReadEnd,
     Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenMove, SeenNode, SeenThere, Source,
-    Stamps, SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, What,
-    Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Stamps, SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime, WasRead,
+    What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -342,6 +342,7 @@ impl Tree<Fake> for Shelf {
     ) -> Result<Bytes<Fake>, FileEnd> {
         Err(FileEnd::OtherKind)
     }
+    fn was_read(&self, _: &mut At<'_, PositionL>, _: &Which, _: &WasRead<'_>) {}
     /// Its bytes are there.
     fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(

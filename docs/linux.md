@@ -1175,7 +1175,7 @@ Nobody has chosen these for good. Don't rely on them.
   An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there and write to them. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
 
 - **When something was last read.**
-  `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
+  In a tree in memory it's as on Linux with `relatime` *(record: `last_read`)*. Any `read`, `readv` or `pread64` that gets to the file counts, also one of no bytes, one at the end, and one into memory that isn't there. So do a mapping, a list of a folder's names, `readlink`, and a walk through a link. Not yet: starting a program, and reading a pipe with a name. An image is mounted with `noatime`, so nothing there ever says when it was read.
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.

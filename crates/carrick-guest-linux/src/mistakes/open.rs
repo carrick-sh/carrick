@@ -32,4 +32,7 @@ carrick_wire::mistakes! {
     FchdirSkipsAliveCheck => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "fchdir gone /proc/2"];
     /// A device opens with `O_DIRECT`, and Linux says EINVAL.
     ADeviceTakesODirect => ["carrick-guest-linux devices::tests::what_doesnt_open" says "O_DIRECT"];
+    /// A program asks where a link leads, and the link doesn't say so.
+    ReadlinkIsNoRead => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "readlink"];
 }

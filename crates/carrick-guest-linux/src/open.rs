@@ -716,6 +716,9 @@ fn way_of<S: Sys>(
             | FileEnd::TooLong,
         )) => other.into_early(Errno::ENOENT),
     })?;
+    if !wrong!(ReadlinkIsNoRead) {
+        link.was_read(cx)
+    }
     put(cx, to.first(way.len())?, &way)
 }
 fn link_at<S: Sys>(

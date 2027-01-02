@@ -77,6 +77,12 @@ impl Loader<OneEach> for Cx {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, OneEach>) -> R) -> R {
         what(&mut self.at, &self.me)
     }
+    fn with_a_clock<R>(
+        &mut self,
+        what: impl FnOnce(&mut At<'_, Top>, &dyn Fn() -> carrick_wire::WallTime) -> R,
+    ) -> R {
+        what(&mut self.at, &|| carrick_wire::WallTime(0))
+    }
     fn file_wait<T>(
         &mut self,
         mut once: impl FnMut(

@@ -2,7 +2,7 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr,
-    Takes, Times, Tree, TreeId, TreeSize, Which,
+    Takes, Times, Tree, TreeId, TreeSize, WasRead, Which,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
@@ -362,6 +362,7 @@ impl<S: Sys> Tree<S> for Image {
         }
         Ok(Bytes::new(at, way)?)
     }
+    fn was_read(&self, _: &mut At<'_, PositionL>, _: &Which, _: &WasRead<'_>) {}
     fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
         // Whatever is wrong with the file, the read says it.
         let Ok((_, What::File(file))) = self.reader().and_then(|all| all.node(nr(of))) else {

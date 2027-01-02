@@ -3,10 +3,10 @@
 use super::{Cx, Node, in_the_kernel};
 use carrick_arch::PAGE;
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, Finds, Gives, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made,
-    Mark, MayGetAName, MemoryTrees, Name, New, NewKind, NewNameless, NewTimes, NewTree, Note,
-    OwnerBytes, Refused, SameNames, Seen, SeenMove, SeenThere, Stamps, Target, TreeId, WallTime,
-    Whose, WriteAt, WriteEnd, WriteTo,
+    Asker, Change, ChangeEnd, FileEnd, Finds, Gives, HasNames, IfThere, Keeps, Kind, Letter,
+    Limits, Made, Mark, MayGetAName, MemoryTrees, Name, New, NewKind, NewNameless, NewTimes,
+    NewTree, Note, OwnerBytes, Refused, SameNames, Seen, SeenMove, SeenThere, Stamps, Target,
+    Times, TreeId, WallTime, WasRead, Whose, WriteAt, WriteEnd, WriteTo,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -18,6 +18,7 @@ use carrick_linux_abi::Owner;
 use carrick_mem::{AccessError, Pool, Pooled, Ref, Tally, TreeRoom, as_dyn};
 use carrick_sync::{At, Current, Drain, StreamL, TreeL, Until};
 use carrick_wire::{Count, Racy, image::LONGEST_TARGET};
+use std::time::Duration;
 
 static TREES: MemoryTrees<Fake> = MemoryTrees::new();
 pub const NO_LIMIT: Limits = Limits {
@@ -126,6 +127,21 @@ impl Cx<'_, '_, '_> {
         let by = &Asker::nobody(self.me);
         let target = to(folder, new.as_bytes(), IfThere::Refuse);
         file.link(self.at, by, target, Until::default(), &mut may_move)
+    }
+    /// Somebody reads it then, and a time of reading holds for ten nanoseconds. Whether it's another one now.
+    pub fn read_moves(&mut self, file: &Node, at: i64) -> bool {
+        let when = |cx: &mut Self| cx.attr(file).expect("it's there").times;
+        let before = when(self);
+        let (now, holds) = (&|| WallTime(at), Duration::from_nanos(10));
+        file.was_read(self.at, &WasRead { now, holds });
+        let after = when(self);
+        let same = Times {
+            read: after.read,
+            ..before
+        };
+        assert_eq!(after, same, "a read moves no other time");
+        assert!(after.read == before.read || after.read.0 == at, "to where");
+        after.read != before.read
     }
     fn nameless(&mut self, folder: &Node, later: MayGetAName) -> Result<Node, ChangeEnd> {
         let by = &Asker::nobody(self.me);
@@ -1121,6 +1137,75 @@ fn a_change_of_a_name_sets_the_times() {
     })
 }
 
+/// Whatever changes a file, the next read moves the time of reading, and the one after that doesn't.
+#[test]
+fn a_read_moves_its_time() {
+    in_the_kernel("memory::a_read_moves_its_time", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        let sets = |cx: &mut Cx<'_, '_, '_>, times| {
+            let by = &Asker::nobody(cx.me);
+            let change = Change {
+                runnable: None,
+                owner: None,
+                times,
+            };
+            file.change(cx.at, by, Until::default(), &mut |_, _| Ok(change))
+                .expect("nobody refuses")
+        };
+        let read = |at| NewTimes {
+            read: Some(WallTime(at)),
+            ..NewTimes::default()
+        };
+        sets(cx, at(0, 20).node);
+        let mut missed = Vec::new();
+        let mut then = |cx: &mut Cx<'_, '_, '_>, what: &'static str, time| {
+            if [cx.read_moves(&file, time), cx.read_moves(&file, time + 1)] != [true, false] {
+                missed.push(what)
+            }
+        };
+        then(cx, "nobody has read it", 30);
+        let mut from = Zeros(4);
+        let written = |at| NewTimes {
+            written: Some(WallTime(at)),
+            ..NewTimes::default()
+        };
+        let end = WriteTo {
+            at: WriteAt::End,
+            most: 100,
+            times: &|| written(40),
+        };
+        let by = &Asker::nobody(cx.me);
+        file.write(cx.at, by, end, &mut from, Until::default())
+            .expect("there is room");
+        then(cx, "a write", 50);
+        let look = &mut |_: &mut At<'_, _>, _| Ok(());
+        file.cut(cx.at, by, (5, &|| written(60)), Until::default(), look)
+            .expect("there is room");
+        then(cx, "a new length", 65);
+        sets(cx, at(0, 70).node);
+        then(cx, "a new mode", 75);
+        let target = Target {
+            stamps: at(0, 80),
+            ..to(&root, b"second", IfThere::Refuse)
+        };
+        file.link(cx.at, by, target, Until::default(), &mut may_move)
+            .expect("the name is free");
+        then(cx, "a second name", 85);
+        sets(cx, read(3));
+        then(cx, "a time by hand", 90);
+        assert_eq!(missed, [""; 0], "the read after what moves nothing");
+
+        // It's 90 by now, and was changed at 80.
+        let after = [99, 100, 105].map(|at| cx.read_moves(&file, at));
+        assert_eq!(after, [false, true, false], "a time holds for so long");
+        sets(cx, read(80));
+        let twice = [70, 70].map(|at| cx.read_moves(&file, at));
+        assert_eq!(twice, [true, false], "read and changed at the same moment");
+        sets(cx, read(200));
+        assert!(!cx.read_moves(&file, 110), "a time in the future stays");
+    })
+}
 /// A folder's move takes two tries, and a personality hears only of the one in which it happens.
 #[test]
 fn a_look_comes_once() {

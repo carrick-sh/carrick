@@ -37,6 +37,12 @@ impl Loader<Fake> for By<'_, '_, '_> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, Fake>) -> R) -> R {
         what(self.at, self.me)
     }
+    fn with_a_clock<R>(
+        &mut self,
+        what: impl FnOnce(&mut At<'_, Top>, &dyn Fn() -> WallTime) -> R,
+    ) -> R {
+        what(self.at, &|| WallTime(0))
+    }
     fn file_wait<T>(
         &mut self,
         mut once: impl FnMut(

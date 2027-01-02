@@ -146,7 +146,7 @@ pub(crate) struct FileFlags {
     pub(crate) nonblocking: bool,
     /// For a file in an image. It changes nothing, because there is no cache that a read could go around.
     pub(crate) direct: bool,
-    /// The same. No read changes a time.
+    /// A read leaves the time of reading alone.
     pub(crate) no_atime: bool,
 }
 /// What open(2) was given, and only `F_GETFL` still shows.

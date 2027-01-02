@@ -6,8 +6,8 @@ use super::names::{
 };
 use super::wrong;
 use carrick_files::{
-    ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, MayGetAName, Note, OwnerBytes, Refused, Seen,
-    Stamps, TreeId, Whose,
+    ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, MayGetAName, NewTimes, Note, OwnerBytes,
+    Refused, Seen, Stamps, TreeId, WallTime, WasRead, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
@@ -15,7 +15,10 @@ use carrick_kernel::model::{
 };
 use carrick_mem::{Pool, Pooled, Ref, as_dyn};
 use carrick_sync::{At, Drain, Ended, TreeL};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 carrick_kernel::scenarios! {
     two_folders_move_into_each_other = two_folders_move_into_each_other::<SHIPS>, None, None;
@@ -33,6 +36,8 @@ carrick_kernel::scenarios! {
     open_it_or_make_it = open_it_or_make_it::<SHIPS>, None, Some(3);
     an_open_file_goes_wherever_it_is = an_open_file_goes_wherever_it_is::<SHIPS>, None, None;
     a_tree_ends_in_parts = a_tree_ends_in_parts::<SHIPS>, None, None;
+    a_read_beside_a_write = a_read_beside_a_write::<SHIPS>, None, None;
+    a_read_beside_a_time_by_hand = a_read_beside_a_time_by_hand::<SHIPS>, None, None;
 }
 
 /// Each hold is as short as can be, so that others come in between.
@@ -697,4 +702,62 @@ fn a_tree_ends_in_parts<const SHIPS: bool>() {
     assert_eq!(tree.goes(), 1, "how many folders go in one part");
     join_all::<SHIPS>();
     nothing_is_left::<SHIPS>()
+}
+
+/// A file that was read and written then, and what somebody does with it on another CPU meanwhile.
+fn read_beside<const SHIPS: bool>(
+    (read, written): (i64, i64),
+    reads_at: i64,
+    does: impl FnOnce(&File<Loom<SHIPS>>),
+    then: impl FnOnce(&File<Loom<SHIPS>>),
+) {
+    Tree::<SHIPS>::with(|tree| {
+        let (_, node) = tree
+            .makes((tree.root, 'f'), Kind::File)
+            .expect("there is room");
+        node.file.stamps(&mut top(), both_at(Some(read), written));
+        let file = node.file.clone();
+        beside::<SHIPS>(move || {
+            reads(&file, reads_at);
+            drop(file);
+            drains::<SHIPS>()
+        });
+        does(&node.file);
+        join_all::<SHIPS>();
+        then(&node.file);
+        drop(node);
+        drains::<SHIPS>();
+        1
+    })
+}
+fn both_at(read: Option<i64>, written: i64) -> NewTimes {
+    NewTimes {
+        read: read.map(WallTime),
+        written: Some(WallTime(written)),
+        ..NewTimes::default()
+    }
+}
+/// A time of reading holds for five nanoseconds.
+fn reads<const SHIPS: bool>(file: &File<Loom<SHIPS>>, at: i64) {
+    let (now, holds) = (&|| WallTime(at), Duration::from_nanos(5));
+    file.was_read(&mut top(), &WasRead { now, holds })
+}
+fn last_read<const SHIPS: bool>(file: &File<Loom<SHIPS>>) -> i64 {
+    let attr = file.attr(&mut top(), TreeId::new(9000), WE);
+    attr.times.read.0
+}
+/// Somebody reads a file while it is written to. Whoever reads it once both are done moves the time, because the last read was before the write.
+fn a_read_beside_a_write<const SHIPS: bool>() {
+    let writes = |file: &File<Loom<SHIPS>>| file.stamps(&mut top(), both_at(None, 10));
+    read_beside::<SHIPS>((2, 1), 9, writes, |file| {
+        reads(file, 11);
+        assert_eq!(last_read(file), 11, "a read after the write")
+    })
+}
+/// Somebody reads a file while somebody else sets that time by hand, to one in the future. That one stays.
+fn a_read_beside_a_time_by_hand<const SHIPS: bool>() {
+    let sets = |file: &File<Loom<SHIPS>>| file.stamps(&mut top(), both_at(Some(100), 2));
+    read_beside::<SHIPS>((1, 2), 9, sets, |file| {
+        assert_eq!(last_read(file), 100, "the time that was set by hand")
+    })
 }

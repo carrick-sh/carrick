@@ -110,6 +110,18 @@ carrick_wire::mistakes! {
     TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
     /// A write, or a cut, asks the clock and waits for the file's turn then. Whoever was faster has a later time, and the file's goes backwards.
     TheTimeIsFromBeforeTheTurn => ["carrick-ladder bytes::whoever_is_later_brings_a_later_time" says "the time of whoever came last"];
+    /// A file changes, and whoever reads it then goes by what was so before. Its time of reading never moves again until it's a day old.
+    AChangeForgetsTheReaders => ["carrick-ladder memory::a_read_moves_its_time" says "the read after what moves nothing"];
+    /// The same, if a read comes between a change and what it says to those who read.
+    ReadersHearOfItAfterTheHold => ["carrick-files trees::many::a_read_beside_a_write" says "a read after the write"];
+    /// Whoever reads finds that the time should move. Meanwhile somebody sets it by hand, and that is lost.
+    AReaderLooksOnlyOnce => ["carrick-files trees::many::a_read_beside_a_time_by_hand" says "the time that was set by hand"];
+    /// A file was written to just after it was read, in the same tick. No read shows after that.
+    ReadAtOnceIsReadSince => ["carrick-ladder memory::a_read_moves_its_time" says "read and changed at the same moment"];
+    /// A file that nobody changes says for ever that it was read on its first day.
+    ATimeOfReadingHoldsForEver => ["carrick-ladder memory::a_read_moves_its_time" says "a time holds for so long"];
+    /// A folder gets a new file, and nobody sees any more when it was read.
+    ALayerNotesNoRead => ["carrick-ladder layer::a_read_leaves_the_image_alone" says "a layer's own"];
     /// A file gets longer than whoever writes to it may make it.
     AWriteForgetsItsEnd => ["carrick-ladder bytes::what_cant_be_written" says "up to the end that it may have"];
     /// A limit that isn't a whole number of pages gives less than somebody asked for.

@@ -585,6 +585,30 @@ fn names_come_and_go_in_a_layer() {
         }
     })
 }
+/// What a layer only shows keeps the time that it has in the image, and a read makes no record of it. What has one is as in any other tree.
+#[test]
+fn a_read_leaves_the_image_alone() {
+    in_the_kernel("layer::a_read_leaves_the_image_alone", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let before = pieces();
+        let moves = [9, 99].map(|at| cx.read_moves(&root, at));
+        assert_eq!(moves, [false, false], "a folder of the image");
+        assert_eq!(pieces(), before, "what a read takes");
+        let by = &Asker::nobody(cx.me);
+        let new = New {
+            stamps: memory::at(i64::MAX - 30, i64::MAX - 30),
+            ..memory::new(b"new", NewKind::File)
+        };
+        let made = root.make(cx.at, by, new, Until::default(), &mut may);
+        let Ok(Made::New(made)) = made else {
+            panic!("it wasn't there")
+        };
+        for (what, of) in [("the folder that it came into", &root), ("itself", &made)] {
+            let moves = [20, 19].map(|ago| cx.read_moves(of, i64::MAX - ago));
+            assert_eq!(moves, [true, false], "a layer's own: {what}")
+        }
+    })
+}
 /// A file of the image has two names, and one of them goes. It's the same file by the other one, and says that it has one name now.
 #[test]
 fn a_file_loses_one_of_two_names() {

@@ -225,4 +225,7 @@ carrick_wire::mistakes! {
     AnyMountsFilesAreCode => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mmap to run, and programs may run there: false"];
     /// The same with one more step: it maps the file to read, and then asks for the right to run it.
     CodeComesLater => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "mprotect to run, and programs may run there: false"];
+    /// A program that maps a file and reads it there has never read it.
+    AMappingIsNoRead => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a mapping"];
 }

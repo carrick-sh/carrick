@@ -26,4 +26,10 @@ carrick_wire::mistakes! {
     /// A wait for the host while holding a folder's position ignores a kill, so whoever waits for the folder hangs too.
     AWaitUnderThePosition => ["carrick-guest-linux folders::tests::a_kill_ends_a_wait_under_the_position"
         says "a kill did not end the wait under the position"];
+    /// A program lists a folder, and the folder doesn't say so.
+    AListIsNoRead => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a listing"];
+    /// The same if no name had room.
+    AFailedListIsNone => ["carrick-guest-linux read::tests::what_moves_the_time_of_reading"
+        says "a listing without room"];
 }
