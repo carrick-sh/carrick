@@ -100,9 +100,9 @@ carrick_wire::mistakes! {
     /// A touch brings an entry for the page beside it too, which is only room. The program writes there, and nobody hears of it.
     ANeighbourMayBeOnlyRoom => ["carrick-ladder rows::a_program_writes_where_only_room_was" says "the room has bytes"];
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
-    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
+    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already_f_m" says "faults: not as on Linux"];
     /// A page is there, and it may not be used like that. The program hears that nothing is there.
-    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
+    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already_f_m" says "faults: not as on Linux"];
     /// The list of threads counts a change only as it begins. So two of them look like none, and each second time a list that stands still seems to change.
     AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
     /// The count says that a change is over before the first link has changed.

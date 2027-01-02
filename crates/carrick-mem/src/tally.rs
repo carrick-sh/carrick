@@ -287,8 +287,8 @@ pub struct Share<S: Sys> {
     of: Ref<Purse<S>>,
     /// Bare: a count of bytes.
     bytes: usize,
-    /// Bare: so much of what has a limit.
-    many: usize,
+    /// Bare: so much of what has a limit. 32 bits, as for the parts: so many objects have a share in hand, also on the stack.
+    many: u32,
     parts: Parts,
 }
 /// Of so many parts is one thing that has a limit, such as an operation with its pieces. All of an owner's together have a limit of their own.
@@ -398,6 +398,7 @@ impl<S: Sys> Purse<S> {
         } else {
             index(most.parts.0.into())
         };
+        let counted = u32::try_from(many).map_err(|_| NoMore::Things)?;
         if !takes::<S>(&this.many, many, things) {
             return Err(NoMore::Things);
         }
@@ -412,7 +413,7 @@ impl<S: Sys> Purse<S> {
         Ok(Share {
             of: this.clone(),
             bytes,
-            many,
+            many: counted,
             parts,
         })
     }
@@ -473,13 +474,16 @@ impl<S: Sys> Share<S> {
     ///
     /// Bare: two counts of things.
     pub fn becomes(&mut self, many: usize, most: usize) -> bool {
+        let Ok(many) = u32::try_from(many) else {
+            return false;
+        };
         match many.checked_sub(self.many) {
             Some(0) => {}
-            Some(more) if !takes::<S>(&self.of.many, more, most) => return false,
+            Some(more) if !takes::<S>(&self.of.many, index(more.into()), most) => return false,
             Some(_) => {}
             None => {
                 let fewer = self.many.saturating_sub(many);
-                self.of.many.sub(fewer as u64, Relaxed);
+                self.of.many.sub(fewer.into(), Relaxed);
             }
         }
         self.many = many;
@@ -492,7 +496,7 @@ impl<S: Sys> Drop for Share<S> {
             return;
         }
         if self.many != 0 {
-            self.of.many.sub(self.many as u64, Relaxed);
+            self.of.many.sub(self.many.into(), Relaxed);
         }
         if self.parts != Parts(0) && !wrong!(PartsStayCounted) {
             self.of.parts.sub(self.parts.0.into(), Relaxed);

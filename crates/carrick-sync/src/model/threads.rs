@@ -1519,12 +1519,27 @@ fn one_watch_twice<const SHIPS: bool>() {
 }
 /// The same, and it's granted between its two joins. Either the wait is over before the second one, or the kernel stops. Nothing may race with
 /// that grant.
+///
+/// The set gives the second one only once the token is there. A model ends at its first stop, so without that it may never come to this order.
 fn one_watch_granted_and_listed_again<const SHIPS: bool>() {
+    struct Twice<'a, const SHIPS: bool>(std::pin::Pin<&'a dyn Watched<Loom<SHIPS>>>);
+    impl<const SHIPS: bool> WatchSet<Loom<SHIPS>> for Twice<'_, SHIPS> {
+        fn nth(&self, n: usize) -> Option<std::pin::Pin<&dyn Watched<Loom<SHIPS>>>> {
+            // Loom doesn't know of the story, so this hides no race.
+            while n == 1 && !did_anyone("has added") {
+                loom::thread::yield_now()
+            }
+            (n < 2).then_some(self.0)
+        }
+    }
     let (w, g) = (World::<SHIPS>::new(), gate(Tokens::<false>(0)));
-    let t = go!([g] add(&g));
+    let t = go!([g] {
+        add(&g);
+        carrick_model::note("has added")
+    });
     let me = w.me(0);
     let x = pin!(Watch::new(&**g, &me, 1));
-    let _ = wait_any(&mut top(), &me, &[x.as_ref(), x.as_ref()], FOREVER);
+    let _ = wait_any_of(&mut top(), &me, &Twice(x.as_ref()), FOREVER);
     join(t);
 }
 /// Safe code may give another watch each time that it's asked. A wait asks once, and leaves what it has joined.

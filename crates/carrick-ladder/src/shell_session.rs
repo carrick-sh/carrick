@@ -7,7 +7,10 @@
 //! public log says only `N lines aren't shown here` followed by each line's identifier encrypted
 //! with the nightly public key (`night-seed.pub.pem`, same RSA-OAEP-SHA256 format as
 //! `random::night`).
-use carrick_wire::wrong;
+use crate::programs::TargetArch;
+pub use carrick::Noted;
+use carrick_linux_abi::{aarch64, x86_64};
+use carrick_wire::{Event, wrong};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -223,6 +226,48 @@ pub const SESSION: &[SessionLine] = &[
         which: WhichImage::Both,
         script: "rm -rf /tmp/c_s2 && mkdir -p /tmp/c_s2 && cat <<'EOF' > /tmp/c_s2/in\npear\napple\nbanana\nEOF\nsort /tmp/c_s2/in | grep -v '^banana$' > /tmp/c_s2/out && cat /tmp/c_s2/out && rm -rf /tmp/c_s2",
     },
+    // Writable-root lines (deterministic on Docker x2: no dates, no disk sizes, sorted).
+    // `make` is omitted because neither pinned Debian 13.8 nor Alpine 3.25.1 ships `make`.
+    SessionLine {
+        id: "find_name_exec",
+        which: WhichImage::Both,
+        script: "rm -rf /tmp/c_fne && mkdir -p /tmp/c_fne/sub && printf 'a\\n' > /tmp/c_fne/one.txt && printf 'b\\n' > /tmp/c_fne/sub/two.txt && printf 'c\\n' > /tmp/c_fne/skip.log && find /tmp/c_fne -name '*.txt' -exec cat {} + | sort && rm -rf /tmp/c_fne",
+    },
+    SessionLine {
+        id: "xargs_basic",
+        which: WhichImage::Both,
+        script: "printf 'one\\ntwo\\nthree\\n' | xargs -n 1 printf '[%s]\\n'",
+    },
+    SessionLine {
+        id: "sed_inplace",
+        which: WhichImage::Both,
+        script: "rm -rf /tmp/c_sed && mkdir -p /tmp/c_sed && printf 'hello world\\n' > /tmp/c_sed/f && sed -i 's/world/carrick/' /tmp/c_sed/f && cat /tmp/c_sed/f && rm -rf /tmp/c_sed",
+    },
+    SessionLine {
+        id: "chmod_ls_mode",
+        which: WhichImage::Both,
+        script: "rm -rf /tmp/c_chm && mkdir -p /tmp/c_chm && printf 'x\\n' > /tmp/c_chm/f && chmod 0751 /tmp/c_chm/f && ls -l /tmp/c_chm/f | awk '{print $1}' && chmod 0600 /tmp/c_chm/f && ls -l /tmp/c_chm/f | awk '{print $1}' && rm -rf /tmp/c_chm",
+    },
+    SessionLine {
+        id: "ln_hard_and_sym",
+        which: WhichImage::Both,
+        script: "rm -rf /tmp/c_ln && mkdir -p /tmp/c_ln && printf 'data\\n' > /tmp/c_ln/orig && ln /tmp/c_ln/orig /tmp/c_ln/hard && ln -s orig /tmp/c_ln/sym && cat /tmp/c_ln/hard /tmp/c_ln/sym && readlink /tmp/c_ln/sym && rm -rf /tmp/c_ln",
+    },
+    SessionLine {
+        id: "du_paths",
+        which: WhichImage::Both,
+        script: "rm -rf /tmp/c_du && mkdir -p /tmp/c_du/sub && printf 'abc\\n' > /tmp/c_du/sub/f && du -a /tmp/c_du | awk '{print $2}' | sort && rm -rf /tmp/c_du",
+    },
+    SessionLine {
+        id: "df_header",
+        which: WhichImage::Both,
+        script: "df / | awk 'NR==1{print $1}'",
+    },
+    SessionLine {
+        id: "script_fn_trap_rc",
+        which: WhichImage::Both,
+        script: "rm -rf /tmp/c_sc && mkdir -p /tmp/c_sc && cat <<'EOF' > /tmp/c_sc/run.sh\n#!/bin/sh\ntrap 'echo trapped' EXIT\ngreet() { echo \"hi $1\"; }\ngreet carrick\nexit 7\nEOF\nchmod +x /tmp/c_sc/run.sh && /tmp/c_sc/run.sh; rc=$?; rm -rf /tmp/c_sc; echo \"rc=$rc\"",
+    },
 ];
 
 /// Lines that apply to `image`, in session order.
@@ -265,6 +310,189 @@ pub enum RunStatus {
     KernelStop,
 }
 
+/// Common Linux `syscalls(2)` names not yet in `carrick-linux-abi`, x86-64.
+const EXTRA_SYSCALLS_X86_64: &[(u32, &str)] = &[
+    (40, "sendfile"),
+    (73, "flock"),
+    (78, "getdents"),
+    (82, "rename"),
+    (97, "getrlimit"),
+    (117, "setresuid"),
+    (118, "getresuid"),
+    (119, "setresgid"),
+    (120, "getresgid"),
+    (125, "capget"),
+    (126, "capset"),
+    (135, "personality"),
+    (160, "setrlimit"),
+    (161, "chroot"),
+    (165, "mount"),
+    (166, "umount2"),
+    (188, "setxattr"),
+    (189, "lsetxattr"),
+    (190, "fsetxattr"),
+    (191, "getxattr"),
+    (192, "lgetxattr"),
+    (193, "fgetxattr"),
+    (197, "removexattr"),
+    (198, "lremovexattr"),
+    (199, "fremovexattr"),
+    (253, "inotify_init"),
+    (254, "inotify_add_watch"),
+    (255, "inotify_rm_watch"),
+    (264, "renameat"),
+    (272, "unshare"),
+    (275, "splice"),
+    (276, "tee"),
+    (277, "sync_file_range"),
+    (278, "vmsplice"),
+    (285, "fallocate"),
+    (294, "inotify_init1"),
+    (295, "preadv"),
+    (296, "pwritev"),
+    (308, "setns"),
+    (316, "renameat2"),
+    (317, "seccomp"),
+    (319, "memfd_create"),
+    (326, "copy_file_range"),
+    (327, "preadv2"),
+    (328, "pwritev2"),
+    (437, "openat2"),
+];
+
+/// Common Linux `syscalls(2)` names not yet in `carrick-linux-abi`, aarch64.
+const EXTRA_SYSCALLS_AARCH64: &[(u32, &str)] = &[
+    (5, "setxattr"),
+    (6, "lsetxattr"),
+    (7, "fsetxattr"),
+    (8, "getxattr"),
+    (9, "lgetxattr"),
+    (10, "fgetxattr"),
+    (14, "removexattr"),
+    (15, "lremovexattr"),
+    (16, "fremovexattr"),
+    (26, "inotify_init1"),
+    (27, "inotify_add_watch"),
+    (28, "inotify_rm_watch"),
+    (32, "flock"),
+    (38, "renameat"),
+    (39, "umount2"),
+    (40, "mount"),
+    (47, "fallocate"),
+    (51, "chroot"),
+    (69, "preadv"),
+    (70, "pwritev"),
+    (71, "sendfile"),
+    (75, "vmsplice"),
+    (76, "splice"),
+    (77, "tee"),
+    (84, "sync_file_range"),
+    (90, "capget"),
+    (91, "capset"),
+    (92, "personality"),
+    (97, "unshare"),
+    (147, "setresuid"),
+    (148, "getresuid"),
+    (149, "setresgid"),
+    (150, "getresgid"),
+    (163, "getrlimit"),
+    (164, "setrlimit"),
+    (268, "setns"),
+    (276, "renameat2"),
+    (277, "seccomp"),
+    (279, "memfd_create"),
+    (285, "copy_file_range"),
+    (286, "preadv2"),
+    (287, "pwritev2"),
+    (437, "openat2"),
+];
+
+fn pascal_to_snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Maps a Linux syscall number to its name using `carrick-linux-abi` first (including known calls
+/// refused for an unsupported flag or command), then a `syscalls(2)` table, or `syscall N`.
+pub fn syscall_name(nr: u64, arch: TargetArch) -> String {
+    let Ok(n) = u32::try_from(nr) else {
+        return format!("syscall {nr}");
+    };
+    let abi_calls = match arch {
+        TargetArch::X86_64 => x86_64::CALLS,
+        TargetArch::Aarch64 => aarch64::CALLS,
+    };
+    if let Some((_, call)) = abi_calls.iter().find(|&&(num, _)| num == n) {
+        return pascal_to_snake(&format!("{call:?}"));
+    }
+    let extra = match arch {
+        TargetArch::X86_64 => EXTRA_SYSCALLS_X86_64,
+        TargetArch::Aarch64 => EXTRA_SYSCALLS_AARCH64,
+    };
+    if let Some((_, name)) = extra.iter().find(|&&(num, _)| num == n) {
+        return (*name).to_owned();
+    }
+    format!("syscall {nr}")
+}
+
+/// Snapshots the latest trace sequence number per CPU ring before running a line.
+pub fn snapshot_trace_marks(trace: &[Vec<Noted>]) -> Vec<u64> {
+    trace
+        .iter()
+        .map(|ring| ring.iter().map(|n| n.number).max().unwrap_or(0))
+        .collect()
+}
+
+/// Extracts `Event::UnknownCall` hits recorded after `before_marks` and returns
+/// `(counts_by_call_name, missing_from_ring)` where `missing_from_ring` is non-zero if the trace
+/// ring wrapped and kept fewer events than `total_delta` (`Count::UnknownCall`).
+pub fn extract_unknown_calls(
+    before_marks: &[u64],
+    after_trace: &[Vec<Noted>],
+    total_delta: u64,
+    arch: TargetArch,
+) -> (BTreeMap<String, u64>, u64) {
+    let mut by_call: BTreeMap<String, u64> = BTreeMap::new();
+    let mut found: u64 = 0;
+    for (cpu, ring) in after_trace.iter().enumerate() {
+        let mark = before_marks.get(cpu).copied().unwrap_or(0);
+        for noted in ring {
+            if noted.event == Event::UnknownCall && noted.number > mark {
+                *by_call.entry(syscall_name(noted.about, arch)).or_insert(0) += 1;
+                found = found.saturating_add(1);
+            }
+        }
+    }
+    let missing = total_delta.saturating_sub(found);
+    (by_call, missing)
+}
+
+fn format_call_counts(
+    calls: &BTreeMap<String, u64>,
+    missing_from_ring: u64,
+    total_unknown: u64,
+) -> String {
+    let mut parts: Vec<String> = calls.iter().map(|(k, v)| format!("{k} x{v}")).collect();
+    if missing_from_ring > 0 {
+        parts.push(format!("+{missing_from_ring} not in ring"));
+    }
+    if parts.is_empty() {
+        format!("{total_unknown} unknown calls")
+    } else {
+        parts.join(", ")
+    }
+}
+
 /// Recorded outcome of running one line in Docker or on carrick.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineRun {
@@ -273,6 +501,10 @@ pub struct LineRun {
     pub stderr: String,
     /// Delta of `Count::UnknownCall` observed while this line ran (0 on Docker).
     pub unknown_calls: u64,
+    /// Per-call counts decoded from `Event::UnknownCall` trace ring entries.
+    pub unknown_by_call: BTreeMap<String, u64>,
+    /// Number of `Count::UnknownCall` hits not present in the trace ring (ring wrapped).
+    pub unknown_missing_from_ring: u64,
 }
 
 /// One line on which Docker disagreed with itself between its two nightly runs.
@@ -305,6 +537,8 @@ pub fn check_docker_consistency(
                     stdout: String::new(),
                     stderr: "missing in second Docker run".to_owned(),
                     unknown_calls: 0,
+                    unknown_by_call: BTreeMap::new(),
+                    unknown_missing_from_ring: 0,
                 },
             }),
         }
@@ -319,6 +553,12 @@ pub struct GapEntry {
     pub stopped: Vec<LineId>,
     /// Total `Count::UnknownCall` hits across `stopped` lines (0 for message-only entries).
     pub unknown_calls: u64,
+    /// Per-call counts across `stopped` lines.
+    #[serde(default)]
+    pub calls: BTreeMap<String, u64>,
+    /// Hits counted by `Count::UnknownCall` that were not present in the trace ring.
+    #[serde(default)]
+    pub missing_from_ring: u64,
 }
 
 /// A line that matched Docker's output and exit code, yet triggered unknown system call(s).
@@ -326,6 +566,10 @@ pub struct GapEntry {
 pub struct WorksWithUnknown {
     pub line: LineId,
     pub unknown_calls: u64,
+    #[serde(default)]
+    pub calls: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub missing_from_ring: u64,
 }
 
 /// Publicly shareable summary of one night's run (never contains kernel-stop line names).
@@ -348,7 +592,16 @@ pub struct NightDiff {
 /// Extracts a concise, stable message key from carrick's differing stderr/status.
 fn message_key(docker: &LineRun, carrick: &LineRun) -> String {
     if carrick.unknown_calls > 0 {
-        return "unknown calls".to_owned();
+        if !carrick.unknown_by_call.is_empty() {
+            let names: Vec<&str> = carrick.unknown_by_call.keys().map(String::as_str).collect();
+            let prefix = if names.len() == 1 {
+                "unknown call"
+            } else {
+                "unknown calls"
+            };
+            return format!("{prefix}: {}", names.join(", "));
+        }
+        return "unknown calls (not in ring)".to_owned();
     }
     match carrick.status {
         RunStatus::Timeout => return "timeout".to_owned(),
@@ -386,7 +639,8 @@ pub fn summarize(
     docker: &BTreeMap<LineId, LineRun>,
     carrick: &BTreeMap<LineId, LineRun>,
 ) -> (NightReport, Vec<LineId>) {
-    let mut by_key: BTreeMap<String, (Vec<LineId>, u64)> = BTreeMap::new();
+    type GapAcc = (Vec<LineId>, u64, BTreeMap<String, u64>, u64);
+    let mut by_key: BTreeMap<String, GapAcc> = BTreeMap::new();
     let mut works_with_unknown = Vec::new();
     let mut stopped_lines = Vec::new();
     let mut dropped_one = false;
@@ -395,7 +649,7 @@ pub fn summarize(
         let Some(c) = carrick.get(line) else {
             let entry = by_key
                 .entry("missing on carrick".to_owned())
-                .or_insert_with(|| (Vec::new(), 0));
+                .or_insert_with(|| (Vec::new(), 0, BTreeMap::new(), 0));
             entry.0.push(line.clone());
             continue;
         };
@@ -409,6 +663,8 @@ pub fn summarize(
                 works_with_unknown.push(WorksWithUnknown {
                     line: line.clone(),
                     unknown_calls: c.unknown_calls,
+                    calls: c.unknown_by_call.clone(),
+                    missing_from_ring: c.unknown_missing_from_ring,
                 });
             }
             continue;
@@ -418,21 +674,31 @@ pub fn summarize(
             continue;
         }
         let key = message_key(d, c);
-        let entry = by_key.entry(key).or_insert_with(|| (Vec::new(), 0));
+        let entry = by_key
+            .entry(key)
+            .or_insert_with(|| (Vec::new(), 0, BTreeMap::new(), 0));
         entry.0.push(line.clone());
         entry.1 = entry.1.saturating_add(c.unknown_calls);
+        for (name, count) in &c.unknown_by_call {
+            *entry.2.entry(name.clone()).or_insert(0) += count;
+        }
+        entry.3 = entry.3.saturating_add(c.unknown_missing_from_ring);
     }
 
     let mut gaps: Vec<GapEntry> = by_key
         .into_iter()
-        .map(|(key, (mut stopped, unknown_calls))| {
-            stopped.sort();
-            GapEntry {
-                key,
-                stopped,
-                unknown_calls,
-            }
-        })
+        .map(
+            |(key, (mut stopped, unknown_calls, calls, missing_from_ring))| {
+                stopped.sort();
+                GapEntry {
+                    key,
+                    stopped,
+                    unknown_calls,
+                    calls,
+                    missing_from_ring,
+                }
+            },
+        )
         .collect();
     gaps.sort_by(|a, b| {
         b.stopped
@@ -593,11 +859,12 @@ pub fn format_public_log(
         for entry in &tonight.gaps {
             let names: Vec<String> = entry.stopped.iter().map(ToString::to_string).collect();
             if entry.unknown_calls > 0 {
+                let detail =
+                    format_call_counts(&entry.calls, entry.missing_from_ring, entry.unknown_calls);
                 let _ = writeln!(
                     out,
-                    "  {} line(s) ({} unknown calls)  {}  [{}]",
+                    "  {} line(s) ({detail})  {}  [{}]",
                     entry.stopped.len(),
-                    entry.unknown_calls,
                     entry.key,
                     names.join(", ")
                 );
@@ -616,11 +883,9 @@ pub fn format_public_log(
     if !tonight.works_with_unknown.is_empty() {
         let _ = writeln!(out, "\nWorks, but asked for something that is missing:");
         for item in &tonight.works_with_unknown {
-            let _ = writeln!(
-                out,
-                "  {} ({} unknown calls)",
-                item.line, item.unknown_calls
-            );
+            let detail =
+                format_call_counts(&item.calls, item.missing_from_ring, item.unknown_calls);
+            let _ = writeln!(out, "  {} ({detail})", item.line);
         }
     }
 

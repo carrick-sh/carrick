@@ -7,7 +7,7 @@ use crate::{
     ReadOrWriteBuffer,
     args::not_copied,
     arguments,
-    descriptors::{Next, OpenFile, Reads, TextState, What},
+    descriptors::{List, Next, OpenFile, Reads, TextState, What},
     devices,
     folders::in_turn,
     linux::{Early, LinuxThread},
@@ -232,10 +232,10 @@ fn read_in_place<S: Sys>(
 pub(crate) fn of_a_folder<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    next: &Mutex<Next, PositionL, S>,
+    list: &Mutex<List, PositionL, S>,
     asked: usize,
 ) -> Early {
-    match in_turn(cx, me, next, |next, _| next.at()) {
+    match in_turn(cx, me, list, |list, _| list.next.at()) {
         Ok(from) if from.behind(asked as u64).is_none() && !wrong!(AFolderHasNoFarPlaces) => {
             Errno::EINVAL.into()
         }
@@ -500,8 +500,8 @@ pub(crate) fn lseek<S: Sys>(
                 state.pos.moves(whence, by, None)
             })??),
         },
-        What::Folder(_, next) => Ok(in_turn(cx, me, next, |next, _| {
-            next.moves(whence, by, None)
+        What::Folder(_, list) => Ok(in_turn(cx, me, list, |list, _| {
+            list.next.moves(whence, by, None)
         })??),
     }
 }

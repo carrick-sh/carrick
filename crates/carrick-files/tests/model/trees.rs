@@ -374,7 +374,6 @@ fn the_name_is_another_folder_by_then<const SHIPS: bool>() {
             assert_eq!(tree.renames(1, (top, 'z'), (top, 'x')), Ok(()))
         });
         match tree.renames(0, (top, 'x'), (inside, 'x')) {
-            Ok(()) if wrong!(ARenameInsideTakesNoTurn) => 0,
             Ok(()) => 3,
             Err(No::IntoItself) => 2,
             other => panic!("what the first one hears: {other:?}"),

@@ -315,6 +315,28 @@ struct Common {
     /// The ends of the list, if it's [kept](Lists::Kept). Nobody in the kernel reads it: a tool on the host begins there.
     ends: AtomicPtr<Links>,
 }
+/// [`Common::bury`]. It has a name, because the lint that adds up frames looks for it: nothing else ends a last `Ref`.
+///
+/// # Safety
+/// `errand` is the first field of an object whose last `Ref` has gone, and it's on no list.
+unsafe fn bury<S: Sys>(errand: NonNull<Errand>) {
+    #[expect(clippy::disallowed_methods, reason = "the mistake is just that")]
+    if wrong!(ADropEndsItAtOnce) {
+        // SAFETY: none. That's the mistake.
+        unsafe {
+            let run = errand.as_ref().run;
+            return run(errand, &mut At::enter().lend());
+        }
+    }
+    // SAFETY: `push` doesn't sleep. The object is on no list of errands, because it was still in
+    // use, and it stays until its errand has run.
+    unsafe {
+        if wrong!(OnlyFramesAreOnTheirWay) {
+            return S::drain_list(|list| list.push(errand));
+        }
+        on_its_way::<S>(errand)
+    }
+}
 impl Common {
     const fn new<S: Sys>(size: Size, list: Lists) -> Common {
         Common {
@@ -331,24 +353,7 @@ impl Common {
                 // SAFETY: the caller's.
                 unsafe { S::memory().heap.give(at, piece, size) }
             },
-            bury: |errand| {
-                #[expect(clippy::disallowed_methods, reason = "the mistake is just that")]
-                if wrong!(ADropEndsItAtOnce) {
-                    // SAFETY: none. That's the mistake.
-                    unsafe {
-                        let run = errand.as_ref().run;
-                        return run(errand, &mut At::enter().lend());
-                    }
-                }
-                // SAFETY: `push` doesn't sleep. The object is on no list of errands, because it was still in
-                // use, and it stays until its errand has run.
-                unsafe {
-                    if wrong!(OnlyFramesAreOnTheirWay) {
-                        return S::drain_list(|list| list.push(errand));
-                    }
-                    on_its_way::<S>(errand)
-                }
-            },
+            bury: bury::<S>,
             live: AtomicUsize::new(0),
             ends: AtomicPtr::new(ptr::null_mut()),
         }
