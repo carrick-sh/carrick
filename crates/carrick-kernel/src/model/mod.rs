@@ -76,6 +76,18 @@ macro_rules! scenarios {
 mod about;
 #[cfg(test)]
 mod alone;
+/// What `about.rs` takes from Linux's own crate. No scenario here has a file.
+#[cfg(test)]
+mod at_file {
+    use carrick_mem::{Pooled, Sys};
+    use carrick_sync::{At, Drain};
+    use std::marker::PhantomData;
+    /// Nobody makes one here.
+    pub(super) struct Running<S: Sys>(PhantomData<fn() -> S>);
+    impl<S: Sys> Pooled for Running<S> {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+}
 #[cfg(test)]
 mod bells;
 #[cfg(test)]
