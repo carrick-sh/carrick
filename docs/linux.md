@@ -97,7 +97,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT`, `O_TRUNC` and `O_TMPFILE` work. A file of `O_TMPFILE` gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -172,6 +172,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`memfd_create`:** A file in memory, to read and to write. It's in no folder, and `linkat` gives it no name (EXDEV). What it takes counts as the container's memory. Nobody can seal it, also not with `MFD_ALLOW_SEALING`: `F_ADD_SEALS` and `F_GET_SEALS` are ENOSYS, and are counted (#5825). `MFD_NOEXEC_SEAL` and `MFD_HUGETLB` are ENOSYS, and are counted. Nobody keeps its name, which Linux shows only in `/proc`.
 
 - **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
 
@@ -1170,7 +1172,7 @@ Nobody has chosen these for good. Don't rely on them.
   Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
 
 - **Trees in memory over an image.**
-  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there and write to them. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
 
 - **When something was last read.**
   `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
@@ -1239,17 +1241,17 @@ Nobody has chosen these for good. Don't rely on them.
 
 ## Missing, and often wanted
 
-- **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
+- **Files of an image that can be written.** A program can write only in a tree in memory, such as `/dev/shm` or one that an embedder
+  mounts, and a few files of its own process in `/proc`. All else of its root is read-only (#5916).
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
   `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`
   exist
-  under `/proc`, and nothing can be put into `/tmp`.
+  under `/proc`, and nothing can be put into `/tmp`, if nobody has mounted a tree there.
 
-- **Shared memory with a name.** A program shares memory only with its children. There is no
-  `memfd_create` and no System V shared memory. `/dev/shm` is there, and `shm_open` makes a file in it, but `ftruncate` is ENOSYS, so the file stays empty.
+- **Shared memory with a name.** `shm_open` makes a file in `/dev/shm`, `memfd_create` makes one without a name, and `ftruncate` gives either its length. But
+  a file can't be mapped yet so that two write to it, so a program shares memory that it writes to only with its children. There is no System V shared memory.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

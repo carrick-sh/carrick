@@ -4,8 +4,9 @@ use super::{Cx, Node, in_the_kernel};
 use carrick_arch::PAGE;
 use carrick_files::{
     Asker, ChangeEnd, FileEnd, Finds, Gives, HasNames, IfThere, Keeps, Kind, Letter, Limits, Made,
-    Mark, MemoryTrees, Name, New, NewKind, NewTimes, NewTree, Note, OwnerBytes, Refused, SameNames,
-    Seen, SeenMove, SeenThere, Stamps, Target, TreeId, WallTime, Whose, WriteAt, WriteEnd, WriteTo,
+    Mark, MayGetAName, MemoryTrees, Name, New, NewKind, NewNameless, NewTimes, NewTree, Note,
+    OwnerBytes, Refused, SameNames, Seen, SeenMove, SeenThere, Stamps, Target, TreeId, WallTime,
+    Whose, WriteAt, WriteEnd, WriteTo,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -125,6 +126,16 @@ impl Cx<'_, '_, '_> {
         let by = &Asker::nobody(self.me);
         let target = to(folder, new.as_bytes(), IfThere::Refuse);
         file.link(self.at, by, target, Until::default(), &mut may_move)
+    }
+    fn nameless(&mut self, folder: &Node, later: MayGetAName) -> Result<Node, ChangeEnd> {
+        let by = &Asker::nobody(self.me);
+        let new = NewNameless {
+            runnable: false,
+            owner: OwnerBytes::ZERO,
+            times: at(5, 7).node,
+            later,
+        };
+        folder.make_nameless(self.at, by, new, Until::default(), &mut may)
     }
     pub fn names(&mut self, folder: &Node) -> Vec<String> {
         let (all, _) = (self.list(folder, Mark::default(), usize::MAX)).expect("it's there");
@@ -742,6 +753,124 @@ fn a_file_has_more_than_one_name() {
         }
         cx.settles();
         assert_eq!(by.held().0, before, "the names have gone")
+    })
+}
+/// A file is in no folder, and somebody has it. It gets one name if it may, and from then on it's a file like any other.
+#[test]
+fn a_file_without_a_name_may_get_one() {
+    in_the_kernel("memory::a_file_without_a_name_may_get_one", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
+        let dir = cx.folder(&root, "dir");
+        cx.settles();
+        let (before, its_folder) = (by.held(), changed(cx, &dir));
+        for later in [MayGetAName::No, MayGetAName::Yes] {
+            let file = cx.nameless(&dir, later).expect("there is room");
+            let attr = cx.attr(&file).expect("it's open");
+            assert_eq!((attr.kind, attr.links), (Kind::File, 0));
+            assert_eq!(changed(cx, &file), 7, "its own times");
+            assert!(cx.names(&dir).is_empty(), "no folder has it");
+            assert!(cx.called(&file).is_err(), "it's in no folder");
+            let end = cx.removes(&file, None);
+            assert!(matches!(end, Err(ChangeEnd::Missing)), "{end:?}");
+
+            let taken = cx.links(&file, (&root, "dir"));
+            let taken = matches!(taken, Err(ChangeEnd::Taken));
+            assert!(taken, "a taken name comes first");
+            let end = cx.links(&file, (&root, "one"));
+            if later == MayGetAName::No {
+                let refused = matches!(end, Err(ChangeEnd::Missing));
+                assert!(refused, "this one never gets a name: {end:?}");
+                continue;
+            }
+            end.expect("it may get one");
+            assert!(cx.go(&root, "one").same(&file), "it has that name");
+            cx.links(&file, (&root, "two")).expect("it has one");
+            assert_eq!(cx.attr(&file).expect("it's open").links, 2);
+            for name in ["one", "two"] {
+                cx.removes(&root, Some(name)).expect("it's there")
+            }
+            let late = cx.links(&file, (&root, "late"));
+            let refused = matches!(late, Err(ChangeEnd::Missing));
+            assert!(refused, "its last name has gone: {late:?}")
+        }
+        assert_eq!(changed(cx, &dir), its_folder, "its folder hears nothing");
+        cx.settles();
+        assert_eq!(by.held(), before, "they go with their last user");
+
+        // The folder is only there for the look, so it may have gone.
+        cx.removes(&root, Some("dir")).expect("it's empty");
+        let file = cx.nameless(&dir, MayGetAName::Yes);
+        cx.links(&file.expect("nobody asks for more"), (&root, "one"))
+            .expect("it may get one");
+        let file = cx.go(&root, "one");
+        let none = cx.nameless(&file, MayGetAName::Yes);
+        assert!(matches!(none.map(drop), Err(ChangeEnd::NoFolder)));
+    })
+}
+/// A look sees the folder, and may refuse. Then there is no file.
+#[test]
+fn a_look_decides_on_a_file_without_a_name() {
+    in_the_kernel("memory::a_look_decides_on_a_file_without_a_name", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by.clone(), NO_LIMIT).expect("there is memory");
+        cx.settles();
+        let (before, its) = (by.held(), cx.attr(&root).expect("it's there").id);
+        let new = NewNameless {
+            runnable: false,
+            owner: OwnerBytes::ZERO,
+            times: NewTimes::default(),
+            later: MayGetAName::Yes,
+        };
+        let mut asked = 0;
+        let refuses = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            asked += 1;
+            assert!(seen.node.is_none() && seen.new.is_none());
+            assert_eq!(seen.folder.expect("there is one").id, its);
+            Err(Refused)
+        };
+        let who = &Asker::nobody(cx.me);
+        let end = root.make_nameless(cx.at, who, new, Until::default(), refuses);
+        let refused = matches!(end.map(drop), Err(ChangeEnd::Refused(Refused)));
+        assert!(refused && asked == 1, "a look comes once");
+        cx.settles();
+        assert_eq!(by.held(), before, "nothing has changed")
+    })
+}
+/// It has a place among the files of its tree from the start. Its first name takes that one, and each further name takes one more *(asked once: a tmpfs of
+/// Linux 6.12)*.
+#[test]
+fn a_full_tree_of_files_without_a_name() {
+    in_the_kernel("memory::a_full_tree_of_files_without_a_name", |cx| {
+        let limits = Limits {
+            files: Some(2),
+            ..NO_LIMIT
+        };
+        let root = grows(cx, limits).expect("there is memory");
+        let [one, _two] = [(); 2].map(|()| {
+            cx.nameless(&root, MayGetAName::Yes)
+                .expect("there is room for two")
+        });
+        let third = cx.nameless(&root, MayGetAName::Yes);
+        assert!(
+            matches!(third.map(drop), Err(ChangeEnd::NoRoom)),
+            "one without a name takes a place too"
+        );
+        let named = cx.links(&one, (&root, "one"));
+        assert!(
+            named.is_ok(),
+            "its first name takes no other place: {named:?}"
+        );
+        let second = cx.links(&one, (&root, "again"));
+        assert!(matches!(second, Err(ChangeEnd::NoRoom)), "{second:?}");
+        // The place goes with its name, and then with the file.
+        cx.removes(&root, Some("one")).expect("it's there");
+        cx.settles();
+        let full = cx.makes(&root, "three", NewKind::File);
+        assert!(matches!(full.map(drop), Err(ChangeEnd::NoRoom)));
+        drop(one);
+        cx.settles();
+        cx.file(&root, "three");
     })
 }
 /// What a personality sees of one more name, and what its times are. It may refuse, and then nothing has changed.

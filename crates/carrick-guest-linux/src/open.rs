@@ -23,7 +23,7 @@ use crate::{
     write_file,
 };
 use carrick_arch::Arch;
-use carrick_files::{Data, FileEnd, Kind, Made, Writable};
+use carrick_files::{Data, FileEnd, Kind, Made, MayGetAName, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
@@ -163,7 +163,20 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
 ) -> Result<OpenFile<S>, Early> {
-    let (mut file, is_new) = found_or_new(cx, me, (folder, path), how, (flags, rights))?;
+    let (mut file, is_new) = match how {
+        How::Nameless { never_named, .. } => {
+            let later = if never_named && !wrong!(AnExclusiveFileGetsAName) {
+                MayGetAName::No
+            } else {
+                MayGetAName::Yes
+            };
+            let there = nameless(cx, me, (folder, path), (how, flags), (rights, later))?;
+            (new_file(there, how, flags), IsNew::Yes)
+        }
+        How::File { .. } | How::Place { .. } => {
+            found_or_new(cx, me, (folder, path), how, (flags, rights))?
+        }
+    };
     let writes = is_written(cx, me, &file, how)?;
     if is_new == IsNew::No {
         empties(cx, me, &file, how)?
@@ -229,13 +242,14 @@ fn is_written<S: Sys>(
     file: &OpenFile<S>,
     how: How,
 ) -> Result<Option<Writes<S>>, Early> {
-    let (
-        What::File(place, _),
+    let (access, truncate) = match how {
         How::File {
             access, truncate, ..
-        },
-    ) = (file.what(), how)
-    else {
+        } => (access, truncate),
+        How::Nameless { access, .. } if !wrong!(NobodyWritesToANamelessFile) => (access, false),
+        How::Nameless { .. } | How::Place { .. } => return Ok(None),
+    };
+    let What::File(place, _) = file.what() else {
         return Ok(None);
     };
     if !access.writes() && !truncate {
@@ -250,7 +264,7 @@ fn is_written<S: Sys>(
 fn last(how: How) -> Last {
     let follows = |follow| if follow { Last::Follow } else { Last::Itself };
     match how {
-        How::Place { follow, .. } | How::Nameless { follow } => follows(follow),
+        How::Place { follow, .. } | How::Nameless { follow, .. } => follows(follow),
         How::File { make, follow, .. } => match make {
             Some(Make::IfMissing | Make::New) => Last::Make { follow },
             None => follows(follow),
@@ -289,12 +303,42 @@ fn makes<S: Sys>(
     found.to = To::There(There { place, attr });
     Ok(is_new)
 }
+/// `O_TMPFILE`: a new file that no folder has.
+#[inline(never)]
+fn nameless<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    path: (RelativeTo, &Path<S>),
+    how: (How, OpenFlags<C>),
+    (rights, later): (Rights, MayGetAName),
+) -> Result<There<S>, Early> {
+    let folder = folder_for_it(cx, me, path, how)?;
+    let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
+    names::make_nameless(cx, me, &folder, (mode, later))
+}
+/// Linux's order: what is there, whether anybody may write there (EROFS), and whether that tree has files without a name (EOPNOTSUPP) *(record:
+/// `nameless`)*.
+#[inline(never)]
+fn folder_for_it<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, path): (RelativeTo, &Path<S>),
+    (how, flags): (How, OpenFlags<C>),
+) -> Result<There<S>, Early> {
+    let found = find(cx, me, folder, path, last(how))?;
+    at_the_end(how, flags, found.kind(), found.wants, found.writable)?;
+    let there = found.there()?;
+    if !there.place.can().makes.nameless {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+    Ok(there)
+}
 /// Whatever its rights say, who has made it has it open as they asked. Nobody asks for more than that it's a file.
 #[inline(never)]
 fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> OpenFile<S> {
     let access = match how {
-        How::File { access, .. } => access,
-        How::Place { .. } | How::Nameless { .. } => Access::Neither,
+        How::File { access, .. } | How::Nameless { access, .. } => access,
+        How::Place { .. } => Access::Neither,
     };
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
@@ -341,10 +385,6 @@ fn opened<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<AtTheEnd<S>, Early> {
     let kind = found.kind();
-    // Nobody has written yet how a program makes a file without a name.
-    if found.makes_files && matches!(how, How::Nameless { .. }) {
-        return Err(Early::Unwritten);
-    }
     let kind = at_the_end(how, flags, kind, found.wants, found.writable)?;
     let devices = found.devices;
     let there = found.there()?;
@@ -375,7 +415,8 @@ fn opened<S: Sys, C: Cpu>(
             };
             (what, access)
         }
-        How::Nameless { .. } => return Err(Errno::EROFS.into()),
+        // `nameless` makes those.
+        How::Nameless { .. } => return Err(Early::Unwritten),
     };
     let (now, kept) = remembered(flags);
     let open = OpenFile::opened(what, access, now, kept);
@@ -433,7 +474,13 @@ fn at_the_end<C: Cpu>(
     let kind = what_is(there, or_a_folder(folder))?;
     match kind {
         Kind::Link => Err(Errno::ELOOP),
-        Kind::Folder if matches!(how, How::Nameless { .. }) => Err(Errno::EROFS),
+        Kind::Folder if matches!(how, How::Nameless { .. }) => {
+            if read_only {
+                Err(Errno::EROFS)
+            } else {
+                Ok(kind)
+            }
+        }
         Kind::Folder
             if (make.is_some() || truncate || access != Access::Read)
                 && !wrong!(AFolderCanBeWritten) =>

@@ -221,7 +221,7 @@ impl Takes {
             | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
             | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
             | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "LinkFlags"
-            | "MayReplace" | "NewUser" | "NewGroup" => &[Choice],
+            | "MayReplace" | "MemfdFlags" | "NewUser" | "NewGroup" => &[Choice],
             _ => return None,
         })
     }

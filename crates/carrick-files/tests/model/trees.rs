@@ -1,12 +1,13 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
 use super::names::{
-    Aim, Another, Begins, Called, Few, Files, Full, Inside, Left, Moves, Names, Opened, Shares, Was,
+    Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Left, Moves, Names, Opened,
+    Shares, Was,
 };
 use super::wrong;
 use carrick_files::{
-    ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps,
-    TreeId, Whose,
+    ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, MayGetAName, Note, OwnerBytes, Refused, Seen,
+    Stamps, TreeId, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
@@ -27,6 +28,7 @@ carrick_kernel::scenarios! {
     a_file_moves_into_a_folder_that_goes = a_file_moves_into_a_folder_that_goes::<SHIPS>, None, None;
     a_folder_moves_into_one_that_goes = a_folder_moves_into_one_that_goes::<SHIPS>, None, Some(3);
     one_more_name_beside_a_remove = one_more_name_beside_a_remove::<SHIPS>, None, None;
+    two_first_names_at_once = two_first_names_at_once::<SHIPS>, Some(3), Some(3);
     an_open_beside_a_remove = an_open_beside_a_remove::<SHIPS>, None, None;
     open_it_or_make_it = open_it_or_make_it::<SHIPS>, None, Some(3);
     an_open_file_goes_wherever_it_is = an_open_file_goes_wherever_it_is::<SHIPS>, None, None;
@@ -215,6 +217,22 @@ impl<const SHIPS: bool> Tree<SHIPS> {
         let done = (self.names).remove(&mut top(), what, (STAMPS, WE), &mut may);
         drains::<SHIPS>();
         Ok(done?)
+    }
+    /// One more name in the root.
+    fn links(&self, file: &Ref<File<Loom<SHIPS>>>, name: Name) -> Result<(), ChangeEnd> {
+        let what = Another {
+            file: file.clone(),
+            folder: self.root,
+            name,
+            stamps: STAMPS,
+            whose: WE,
+        };
+        let room = &|gets| match gets {
+            Gets::ItsFirst | Gets::OneMore => Ok(None),
+        };
+        let done = (self.names).link(&mut top(), what, room, &mut |_, _| Ok(()));
+        drains::<SHIPS>();
+        done
     }
     /// The next name behind a mark.
     fn next(&self, folder: FileNr, behind: Mark) -> Option<(Name, Mark)> {
@@ -495,16 +513,8 @@ fn one_more_name_beside_a_remove<const SHIPS: bool>() {
             drains::<SHIPS>();
             links.links
         });
-        let what = Another {
-            file: node.file.clone(),
-            folder: top,
-            name: 'g',
-            stamps: STAMPS,
-            whose: WE,
-        };
+        let linked = tree.links(&node.file, 'g');
         let at = &mut carrick_kernel::model::platform::top();
-        let linked = (tree.names).link(at, what, &|| Ok(None), &mut |_, _| Ok(()));
-        drains::<SHIPS>();
         join_all::<SHIPS>();
         let without_it = other.lock().unwrap().take().expect("it has stopped");
         let links = node.file.attr(at, tree.names.id, WE).links;
@@ -518,6 +528,53 @@ fn one_more_name_beside_a_remove<const SHIPS: bool>() {
         assert!(
             is_right,
             "a file without a name gets one: {linked:?}, {without_it} and then {links} links, {names} names"
+        );
+        names
+    })
+}
+/// Two give a file without a name its first one, and one of them removes theirs again. Each lets go of the file at its end. Either it still has the other
+/// name, or its last one has gone, and then it never gets one more.
+fn two_first_names_at_once<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let at = &mut carrick_kernel::model::platform::top();
+        // The folder is only for the look.
+        let folder = tree.makes((tree.root, 'd'), Kind::Folder);
+        let (_, folder) = folder.expect("there is room");
+        let new = Begins {
+            kind: Kind::File,
+            ..NEW
+        };
+        let new = ((new, MayGetAName::Yes), WE, Inside::Nothing);
+        let node = (tree.names).make_nameless(at, &folder.file, new, &no_shares, &mut may);
+        let node = node.expect("there is room");
+        drop(folder);
+        assert_eq!(tree.removes((tree.root, 'd')), Ok(()));
+        let its = node.file.clone();
+        let other = on_another_cpu(tree, move |tree| {
+            let first = tree.links(&its, 'g');
+            if first.is_ok() {
+                assert_eq!(tree.removes((tree.root, 'g')), Ok(()));
+            }
+            let at = &mut carrick_kernel::model::platform::top();
+            let links = its.attr(at, tree.names.id, WE).links;
+            drop(its);
+            drains::<SHIPS>();
+            (first, links)
+        });
+        let linked = tree.links(&node.file, 'h');
+        drop(node);
+        drains::<SHIPS>();
+        join_all::<SHIPS>();
+        let (first, then) = other.lock().unwrap().take().expect("it has stopped");
+        assert!(first.is_ok(), "nobody takes its names away: {first:?}");
+        let names = tree.lists(tree.root).len();
+        let is_right = matches!(
+            (&linked, then, names),
+            (Ok(()), 1, 1) | (Err(ChangeEnd::Missing), 0, 0)
+        );
+        assert!(
+            is_right,
+            "its last name has gone, and it gets one more: {linked:?}, {then} links and then {names} names"
         );
         names
     })

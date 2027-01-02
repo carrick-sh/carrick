@@ -15,8 +15,8 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
-    LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
-    SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
+    LookAtMove, Mapped, Mark, MayGetAName, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew,
+    SeenNode, SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Bytes, Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
@@ -96,8 +96,10 @@ struct Kept<S: Sys> {
     /// It counts for its container until it goes.
     share: Option<Share<S>>,
     /// The place of its last name among the tree's files. Whoever still has the file keeps that place with it *(asked: a tmpfs of Linux 6.12)*. A file
-    /// that never had a name will have one here from its beginning.
+    /// that never had a name has one here from its beginning.
     place: Option<Share<S>>,
+    /// Whether a file without a name may still get its first one. Only who made it so says that, and the first name takes it away.
+    later: MayGetAName,
 }
 /// What a removed folder has kept goes with it, and that may be the last one that keeps another removed folder. So each of them is a part of its own,
 /// however many there are.
@@ -180,6 +182,7 @@ impl<S: Sys> File<S> {
             way_up,
             share: None,
             place: None,
+            later: MayGetAName::No,
         };
         *kept.owner(whose) = its.owner;
         kept.stamp(its.stamps.node);
@@ -404,6 +407,13 @@ pub struct Shares<S: Sys> {
     pub file: Option<Share<S>>,
     /// As of each other name that it gets.
     pub name: Option<Share<S>>,
+}
+/// Which name a file gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gets {
+    /// The file has a place among those of its tree already, and the name takes that one.
+    ItsFirst,
+    OneMore,
 }
 /// The tree has as many files as it may have.
 #[derive(Clone, Copy, Debug)]
@@ -731,6 +741,64 @@ impl<N: Called, S: Sys> Names<N, S> {
             Ok((Was::Made, all.adds(at, folder, (new_one, name), new.stamps)))
         })
     }
+    /// Makes a file that is in no folder. This is its only user, and it goes with the last one.
+    ///
+    /// `folder` is only for the look, and may have been removed already. `room` is asked as in [`make`](Names::make).
+    pub fn make_nameless<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        folder: &File<S>,
+        (new, whose, has): ((Begins, MayGetAName), Whose, Inside<S>),
+        room: &dyn Fn() -> Result<Shares<S>, Full>,
+        look: &mut Look<'_>,
+    ) -> Result<Opened<S>, ChangeEnd> {
+        let (begins, later) = new;
+        let file = self.new_file(at, (begins, whose), has, None)?;
+        self.all.with(at, |_, at| {
+            let Shares { file: share, name } = room()?;
+            let attr = folder.attr(at, self.id, whose);
+            look(
+                at,
+                Seen {
+                    folder: Some(&attr),
+                    node: None,
+                    new: None,
+                },
+            )?;
+            file.changes(at, |kept| {
+                kept.links = 0;
+                kept.share = share;
+                kept.later = if wrong!(AnyNamelessFileGetsAName) {
+                    MayGetAName::Yes
+                } else {
+                    later
+                };
+                if !wrong!(ANamelessFileTakesNoPlace) {
+                    kept.place = name
+                }
+            });
+            Ok(Opened {
+                entry: NO_ENTRY,
+                file,
+            })
+        })
+    }
+    /// It has a number that no other file of this tree has or will have.
+    fn new_file<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        new: (Begins, Whose),
+        has: Inside<S>,
+        way_up: Option<Ref<WayUp<S>>>,
+    ) -> Result<Ref<File<S>>, TakeError> {
+        // A number that nobody gets in the end is no loss.
+        let nr = self.all.with(at, |all, _| {
+            let nr = all.next_file;
+            all.next_file = nr.next();
+            nr
+        });
+        Ref::new(at, &self.files.files, File::new(nr, new, has, way_up))
+    }
     /// All memory for a new file.
     #[inline(never)]
     fn needs<H: MayAllocate>(
@@ -753,13 +821,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             }
             Kind::File | Kind::Link | Kind::Special => (None, None),
         };
-        // A number that nobody gets in the end is no loss.
-        let nr = self.all.with(at, |all, _| {
-            let nr = all.next_file;
-            all.next_file = nr.next();
-            nr
-        });
-        let file = Ref::new(at, &self.files.files, File::new(nr, new, has, way_up))?;
+        let file = self.new_file(at, new, has, way_up)?;
         Ok(Needs {
             name,
             room,
@@ -917,12 +979,13 @@ impl<N: Called, S: Sys> Names<N, S> {
             .saturating_add(size_of::<(Mark, N)>())
             .saturating_add(size_of::<(EntryNr, Place<N>)>())
     }
-    /// The file gets one more name, if it still has one. `room` is asked as in [`make`](Names::make).
+    /// The file gets one more name, if it still has one, or the first one, if it may. `room` is asked as in [`make`](Names::make), and says nothing for a
+    /// first name, because the file brings its place along.
     pub fn link<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         what: Another<N, S>,
-        room_for_it: &dyn Fn() -> Result<Option<Share<S>>, Full>,
+        room_for_it: &dyn Fn(Gets) -> Result<Option<Share<S>>, Full>,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
         let room = Room {
@@ -930,6 +993,18 @@ impl<N: Called, S: Sys> Names<N, S> {
             list: Vacant::new(at)?,
         };
         let place = Vacant::new(at)?;
+        let may_be = |at: &mut At<'_, TreeL>, file: &File<S>| {
+            (file.kept).with(at, |kept, _| match (kept.links, kept.later) {
+                (0, MayGetAName::Yes) => Ok(Gets::ItsFirst),
+                (0, MayGetAName::No) if !wrong!(WhatHasGoneGetsAName) => Err(ChangeEnd::Missing),
+                _ => Ok(Gets::OneMore),
+            })
+        };
+        let early = if wrong!(TheFirstNameIsAskedForInAnotherHold) {
+            Some(self.all.with(at, |_, at| may_be(at, &what.file)))
+        } else {
+            None
+        };
         // What isn't used goes back after the hold.
         let mut needs = Some((what, room, place));
         self.all.with(at, |all, at| {
@@ -944,12 +1019,11 @@ impl<N: Called, S: Sys> Names<N, S> {
             if file.kind == Kind::Folder {
                 return Err(ChangeEnd::NotThisKind);
             }
-            let links = file.kept.with(at, |kept, _| kept.links);
-            // A file that never had a name may get one on Linux, and a tree in memory makes none yet.
-            if links == 0 && !wrong!(WhatHasGoneGetsAName) {
-                return Err(ChangeEnd::Missing);
-            }
-            let its_place = room_for_it()?;
+            let gets = match early {
+                Some(early) => early,
+                None => may_be(at, file),
+            }?;
+            let its_place = room_for_it(gets)?;
             let attr = to.itself.file.attr(at, self.id, whose);
             let its = (NO_ENTRY, &**file, HasNames::No);
             self.sees(at, its, whose, |at, node| {
@@ -965,6 +1039,15 @@ impl<N: Called, S: Sys> Names<N, S> {
                 )
             })?;
             let (what, room, place) = must(needs.take(), UNUSED);
+            let its_place = match gets {
+                Gets::ItsFirst => what.file.kept.with(at, |kept, _| {
+                    if !wrong!(AFirstNameMayComeAgain) {
+                        kept.later = MayGetAName::No
+                    }
+                    kept.place.take()
+                }),
+                Gets::OneMore => its_place,
+            };
             all.links(at, what, its_place, (room, place));
             Ok(())
         })

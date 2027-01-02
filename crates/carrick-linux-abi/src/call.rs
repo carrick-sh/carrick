@@ -91,6 +91,8 @@ calls! {
     /// Only its length changes, by its path and by a descriptor.
     Truncate,
     Ftruncate,
+    /// A file in memory that no folder has.
+    MemfdCreate,
     Fsync,
     Fdatasync,
     Chdir,
@@ -445,6 +447,7 @@ pub mod x86_64 {
         SYS_GETCPU = 309 => Getcpu,
         SYS_RENAMEAT2 = 316 => Renameat2,
         SYS_GETRANDOM = 318 => Getrandom,
+        SYS_MEMFD_CREATE = 319 => MemfdCreate,
         SYS_STATX = 332 => Statx,
         SYS_RSEQ = 334 => Rseq,
         SYS_PIDFD_SEND_SIGNAL = 424 => PidfdSendSignal,
@@ -615,6 +618,7 @@ pub mod aarch64 {
         SYS_PRLIMIT64 = 261 => Prlimit64,
         SYS_RENAMEAT2 = 276 => Renameat2,
         SYS_GETRANDOM = 278 => Getrandom,
+        SYS_MEMFD_CREATE = 279 => MemfdCreate,
         SYS_STATX = 291 => Statx,
         SYS_RSEQ = 293 => Rseq,
         SYS_PIDFD_SEND_SIGNAL = 424 => PidfdSendSignal,
