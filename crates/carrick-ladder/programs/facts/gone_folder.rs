@@ -7,7 +7,7 @@ const AFTER: Option<After> = After::ends(
 pub const PROGRAM: Program = Program::manual(
     "gone_folder",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         after: AFTER,
 
         ..Facts::of(Case::plain("gone_folder"))

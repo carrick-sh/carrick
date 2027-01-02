@@ -1552,15 +1552,18 @@ fn walk_way_records_too_long_without_failing() {
                     folder: here.clone(),
                 };
                 let rel = by.path("./prog");
-                let mut exe = None;
-                let got = walk_way(by, &mounts, loc, &rel, Last::Follow, &mut exe);
-                let found = got.expect("walk_way must succeed on >4096 byte path");
+                let mut step = None;
+                let got = walk_with_its_step(by, &mounts, loc, &rel, Last::Follow, &mut step);
+                let found = got.expect("the file is there");
+                let step = step.expect("it has a name");
+                let exe = build_way(by, &mounts, root.clone(), step);
+                let exe = exe.expect("walk_way must succeed on >4096 byte path");
                 assert!(
                     found.kind().is_some(),
                     "file at depth {depth} must be found"
                 );
                 assert!(
-                    matches!(exe, Some(crate::about::ExePath::TooLong)),
+                    matches!(exe, crate::about::ExePath::TooLong),
                     "depth {depth} must record ExePath::TooLong"
                 );
             }
