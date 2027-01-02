@@ -28,7 +28,7 @@ use carrick_sync::{
 use carrick_wire::ForAPage;
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, ThreadMap, WakeKind,
-    check, must, stop, stumbling, wrong,
+    WallTime, check, must, stop, stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
@@ -543,6 +543,9 @@ impl<A: Arch> Sys for Real<A> {
     /// The same on every CPU, so the thread may move meanwhile.
     fn memory() -> &'static Memory<Self> {
         ThisCpu::<Self>::mine().ground.memory
+    }
+    fn wall_at(then: Ticks) -> WallTime {
+        Desk::<A>::here().times.at(then).wall
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         // SAFETY: only its own CPU ever borrows it, and `f` neither sleeps nor borrows it again.
@@ -2980,6 +2983,8 @@ pub(crate) struct Desk<A: Arch> {
     ///
     /// Bare: a count of locks.
     objects: Cell<u32>,
+    /// For [`Sys::wall_at`].
+    times: Times,
     /// Length of one 3 ms time slice in counter ticks.
     slice_ticks: Ticks,
 }
@@ -2992,9 +2997,9 @@ impl<A: Arch> Desk<A> {
     #[inline(always)]
     fn new(
         ground: Ground<Real<A>>,
-        queue: &'static Locked<RunQueue, CpuL, Real<A>>,
-        checker: &'static Checker,
+        (queue, checker): (&'static Locked<RunQueue, CpuL, Real<A>>, &'static Checker),
         crash: &'static CrashRecord,
+        times: Times,
         lengths: Lengths,
     ) -> Desk<A> {
         Desk {
@@ -3009,6 +3014,7 @@ impl<A: Arch> Desk<A> {
             left: Cell::new(None),
             steps: Cell::new(0),
             objects: Cell::new(0),
+            times,
             slice_ticks: lengths.slice,
         }
     }
@@ -3017,15 +3023,15 @@ impl<A: Arch> Desk<A> {
     pub(crate) unsafe fn install(
         place: *mut Desk<A>,
         ground: Ground<Real<A>>,
-        queue: &'static Locked<RunQueue, CpuL, Real<A>>,
-        checker: &'static Checker,
+        (queue, checker): (&'static Locked<RunQueue, CpuL, Real<A>>, &'static Checker),
         crash: &'static CrashRecord,
+        times: Times,
         lengths: Lengths,
     ) -> &'static Desk<A> {
         // SAFETY: the caller's.
         unsafe {
             // Written where it's made: it's too large to lie on the stack twice.
-            place.write(Desk::new(ground, queue, checker, crash, lengths));
+            place.write(Desk::new(ground, (queue, checker), crash, times, lengths));
             A::cpu().set_kernel(place.cast());
         }
         Self::here()

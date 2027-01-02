@@ -5,9 +5,9 @@ use super::{
     memory::{NO_LIMIT, grows_for},
     range,
 };
-use carrick_arch::{CpuId, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Arch, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Refused,
+    Asker, Change, ChangeEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Refused,
     SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{
@@ -19,7 +19,7 @@ use carrick_ladder::{
 use carrick_mem::{
     AccessError, Maps, Mark, NewMapping, PageNr, Piece, Ref, Source, Space, Sys, Tally, Transfer,
 };
-use carrick_sync::{At, Current, PagesL, SizeL, Top, TreeL, Until};
+use carrick_sync::{At, Current, PagesL, SizeL, Ticks, Top, TreeL, Until};
 use carrick_wire::Racy;
 use std::{
     sync::{
@@ -461,6 +461,138 @@ fn a_look_says_whether_it_is_mapped() {
         cx.settles();
         sees(cx, Mapped::No)
     })
+}
+
+/// A program touches a file's page through a mapping, to write there. So the file has been written, and whoever looks next knows when. It goes by the
+/// touch, as on a tmpfs of Linux: one more write to a page that the program has already doesn't count.
+#[test]
+fn a_write_through_a_mapping_has_a_time() {
+    const PAGES: usize = 5;
+    let hand = |written: i64| NewTimes {
+        written: Some(WallTime(written)),
+        changed: Some(WallTime(written)),
+        ..NewTimes::default()
+    };
+    in_the_kernel("bytes::a_write_through_a_mapping_has_a_time", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        cx.cuts(&file, (PAGES * PAGE) as u64, hand(-5));
+        let shared = mapped(cx, &file, carrick_mem::Mapped::Shared, PAGES);
+        let own = mapped(
+            cx,
+            &file,
+            |source| carrick_mem::Mapped::Private(Some(source)),
+            PAGES,
+        );
+        let times = |cx: &mut Cx<'_, '_, '_>| {
+            let times = cx.attr(&file).expect("it's there").times;
+            (times.written, times.changed)
+        };
+        let both = |at: i64| (WallTime(at), WallTime(at));
+        // The clock stands still by itself. So each step has a time of its own only if the test sees to it.
+        FakeCpu::let_the_clock_run();
+        let later = || {
+            let Ticks(now) = FakeCpu::now();
+            FakeCpu::skip_to(Ticks(now + FakeCpu::HZ));
+            Fake::wall_at(FakeCpu::now())
+        };
+
+        later();
+        writes_to(cx, &own, 0);
+        assert_eq!(times(cx), both(-5), "only its program sees that");
+
+        let before = later();
+        writes_to(cx, &shared, 0);
+        let after = later();
+        let (first, changed) = times(cx);
+        assert!(
+            (before..after).contains(&first) && changed == first,
+            "the first write to a page: {before:?}, {first:?}, {changed:?}, {after:?}"
+        );
+        writes_to(cx, &shared, 0);
+        assert_eq!(times(cx), (first, first), "one more to the same page");
+        reads_from(cx, &shared, 1);
+        later();
+        writes_to(cx, &shared, 1);
+        assert_eq!(times(cx), (first, first), "it has read that page before");
+
+        // Nobody looks in between. A cut doesn't either, and `change` does.
+        later();
+        writes_to(cx, &shared, 2);
+        cx.cuts(&file, (PAGES * PAGE) as u64, hand(7));
+        assert_eq!(times(cx), both(7), "the one that was set last");
+        let last = later();
+        writes_to(cx, &shared, 3);
+        let only_changed = NewTimes {
+            changed: Some(WallTime(9)),
+            ..NewTimes::default()
+        };
+        changes(cx, &file, only_changed);
+        let (written, changed) = times(cx);
+        assert!(written >= last, "the touch before that counts: {written:?}");
+        assert_eq!(changed, WallTime(9), "this one was set by hand");
+
+        drop((shared, own));
+        cx.settles()
+    })
+}
+/// All of a file, for a program that may write there.
+fn mapped(
+    cx: &mut Cx<'_, '_, '_>,
+    file: &Node,
+    kind: impl FnOnce(Source<Fake>) -> carrick_mem::Mapped<Fake>,
+    pages: usize,
+) -> Ref<Space<Fake>> {
+    let by = &Asker::nobody(cx.me);
+    let object = file.object(cx.at, by, MayWrite::Yes, Until::default());
+    let most = Rights {
+        write: true,
+        execute: false,
+    };
+    let source = Source {
+        object: object.expect("a file can be mapped"),
+        first: PageNr(0),
+        most,
+        keeps: None,
+    };
+    let new = NewMapping {
+        rights: Some(most),
+        mark: Mark::default(),
+        what: kind(source),
+    };
+    let all = VaRange {
+        start: UserVa::new(START).expect("an address of a program"),
+        pages: Pages(pages),
+    };
+    let space = Space::<Fake>::new(cx.at).expect("there is memory");
+    let (at, me) = (&mut *cx.at, cx.me);
+    let done = space.change(at, me, |list, at| list.map(at, me, all, new));
+    done.expect("there is memory");
+    space
+}
+/// The first bytes of this page of the program's.
+fn of_page(
+    space: &Space<Fake>,
+    page: usize,
+) -> Transfer<'_, Fake, impl Iterator<Item = carrick_mem::UserRange>> {
+    Transfer::new(space, range(START + (page * PAGE) as u64, 1))
+}
+fn writes_to(cx: &mut Cx<'_, '_, '_>, space: &Space<Fake>, page: usize) {
+    let done = of_page(space, page).put(cx.at, cx.me, &Racy::of(&mut [1]));
+    done.expect("the program may write there")
+}
+fn reads_from(cx: &mut Cx<'_, '_, '_>, space: &Space<Fake>, page: usize) {
+    let done = of_page(space, page).get(cx.at, cx.me, &Racy::of(&mut [0]));
+    done.expect("the program may read there")
+}
+fn changes(cx: &mut Cx<'_, '_, '_>, file: &Node, times: NewTimes) {
+    let by = &Asker::nobody(cx.me);
+    let change = Change {
+        times,
+        ..Change::default()
+    };
+    let done = file.change(cx.at, by, Until::default(), &mut |_, _| Ok(change));
+    done.expect("nobody refuses")
 }
 
 /// A tree has so many pages and no more, and they are the memory of whoever it was made for.
