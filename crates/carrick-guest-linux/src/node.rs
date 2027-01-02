@@ -14,9 +14,9 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Keeps, Listed, ListedEnd, Look,
-    LookAtChange, Made, Mark, MayWrite, MountAs, MountWord, Name, New, PlaceCalled, ReadEnd,
-    Refused, Seen, Stamps, TakesNotes, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, IfThere, Keeps, Listed,
+    ListedEnd, Look, LookAtChange, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord, Name, New,
+    PlaceCalled, ReadEnd, Refused, Seen, Stamps, TakesNotes, Target, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -133,6 +133,42 @@ impl<S: Sys> Place<S> {
             self.0.node().remove(tok, asker, what, until, look)
         })
     }
+    /// Whether both were found in the same mount. A file never gets a name in another one, also if that has the same tree: link(2).
+    pub(crate) fn in_one_mount(&self, other: &Place<S>) -> bool {
+        self.0.mount() == other.0.mount()
+    }
+    /// What a walk gives out may be only a number, and only what is kept can be changed.
+    fn kept<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<carrick_files::Node<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
+            (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing)
+        })
+    }
+    /// One more name for this file, in `folder`.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn link<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (folder, name, stamps): (&Place<S>, Name<'_>, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        let kept = self.kept(at, me)?;
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there: IfThere::Refuse,
+                stamps,
+            };
+            kept.link(tok, asker, to, until, look)
+        })
+    }
     /// Changes what is known of this file, whatever names it has by now.
     ///
     /// Bare: `look` is the caller's own code, and nothing in it is a number.
@@ -142,11 +178,7 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
         look: &mut LookAtChange<'_>,
     ) -> Result<(), NodeStays> {
-        // What a walk gives out may be only a number, and only what is kept can be changed.
-        let kept = wait_to_change(at, me, |tok, asker, until| {
-            let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
-            (self.0.node()).ask(tok, asker, None, Keeps::File, until, sees_nothing)
-        })?;
+        let kept = self.kept(at, me)?;
         wait_to_change(at, me, |tok, asker, until| {
             kept.change(tok, asker, until, look)
         })

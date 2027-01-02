@@ -40,6 +40,19 @@ fn each_call_knows_its_own_flags_of_a_path() {
     }
     assert_eq!(StatFlags::from_arg(0), Some(StatFlags(PathFlags::NONE)));
 }
+/// link(2): its flag for a link is another one, and says the opposite. An empty path may be there too, and it knows nothing else.
+#[test]
+fn linkat_follows_only_if_asked() {
+    for raw in some_flags() {
+        let known = raw & 0xffff_ffff & !0x1400 == 0;
+        let want = known.then_some(LinkFlags(PathFlags {
+            follow: raw & 0x400 != 0,
+            may_be_empty: raw & 0x1000 != 0,
+        }));
+        assert_eq!(LinkFlags::from_arg(raw), want, "linkat with {raw:#x}");
+    }
+    assert_eq!(LinkFlags::from_arg(0), Some(LinkFlags::NONE));
+}
 /// access(2): `X_OK` is 1, `W_OK` 2 and `R_OK` 4, and 0 is only whether it's there.
 #[test]
 fn what_access_asks() {
