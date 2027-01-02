@@ -34,6 +34,7 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
         if (/^    timeout-minutes: [0-9]+/) limit[job] = $2
         if (/^    if: needs.what.outputs.code == .false.$/) for_documents[job] = 1
         if (/^    if: needs.what.outputs.full == .true.$/) { for_full[job] = 1; tiers = 1 }
+        if (/^    if: needs.what.outputs.batch == .true.$/) { for_batch[job] = 1; has_batch = 1 }
         if (/^    needs: / && job == "limits") { needs = $0 " "; gsub(/[^a-z0-9-]+/, " ", needs) }
         next
     }
@@ -62,14 +63,16 @@ printf '%s\n' "$times" | awk -v ours="${GITHUB_JOB-}" -v silent="$silent" '
             split(line[i], word, "\"")
             if (line[i] ~ /^  "[a-z0-9-]+": [{]$/) job = word[2]
             if (line[i] ~ /^    "result": "/) result[job] = word[4]
-            if (job == "what" && line[i] ~ /^      "(full|later)": "/) says[word[2]] = word[4]
+            if (job == "what" && line[i] ~ /^      "(full|later|batch)": "/) says[word[2]] = word[4]
         }
         if (tiers && (ours || lines) && says["full"] !~ /^(true|false)$/) wrong("nobody says whether this was the full set")
+        if (has_batch && (ours || lines) && says["batch"] !~ /^(true|false)$/) wrong("nobody says whether this was a batch")
         for (job in limit) {
             if (job == "limits" || !(ours || lines)) continue
             if (!(job in result)) wrong("nobody says how " job " ended")
             else if (result[job] == "skipped" && job in for_documents) continue
             else if (result[job] == "skipped" && job in for_full && says["full"] == "false") left_out = left_out " " job
+            else if (result[job] == "skipped" && job in for_batch && says["batch"] == "false") continue
             else if (result[job] != "success") wrong(job " did not pass: " result[job])
         }
         if (tiers && says["full"] == "true") print "This was the full set for this branch. Only a batch tries every planted mistake."

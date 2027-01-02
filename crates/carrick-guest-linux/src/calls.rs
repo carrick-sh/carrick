@@ -67,7 +67,7 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let above = |shift: u32| (n >> shift & 0x7fff) << 32;
         let mut args = match low_half(n) {
-            SYS_STATX | SYS_GETSOCKOPT | 25 => {
+            SYS_STATX | SYS_GETSOCKOPT | SYS_SETSOCKOPT | 25 => {
                 [half(one), one >> 32, half(two), two >> 32, n >> 32, 0]
             }
             SYS_FADVISE64 if n >> 32 == WHOLE => [half(one), 0, two, one >> 32, 0, 0],
@@ -249,8 +249,8 @@ pub(crate) fn advise(fd: u32, len: i64, advice: u32) -> Step {
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
-    let has_a_fifth = n == SYS_STATX || n == SYS_GETSOCKOPT;
-    assert!(N < 5 || has_a_fifth, "only these two have a fifth here");
+    let has_a_fifth = [SYS_STATX, SYS_GETSOCKOPT, SYS_SETSOCKOPT].contains(&n);
+    assert!(N < 5 || has_a_fifth, "only these have a fifth here");
     Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
 }
 /// `mmap` of a file, from this page of it on. Linux doesn't look at the upper bits of the rights, so they have the last two.
@@ -1094,7 +1094,7 @@ fn sleeps_beside_the_next_connect(fills: &[(Step, i64)], child: Step, then: &[St
     assert_eq!(first, want, "it breaks, and is connected again");
     rest.to_vec()
 }
-/// A byte is there for the next one.
+/// A byte is there for the next one. Linux says EPIPE of this *(record: `tcp_next_connect`)*.
 #[test]
 fn a_read_from_before_ends_beside_the_next_connection() {
     alone(
@@ -1102,7 +1102,8 @@ fn a_read_from_before_ends_beside_the_next_connection() {
         || {
             let sends = call(SYS_SENDTO, [SOCKET + 2, DATA, 1, 0]);
             let answers = sleeps_beside_the_next_connect(&[], READS, &[sends]);
-            assert_eq!(answers, [1, 0, 2], "its own connection is over");
+            let want = [1, no(Errno::EPIPE), 2];
+            assert_eq!(answers, want, "its own connection is over");
         },
     )
 }
@@ -1168,7 +1169,8 @@ fn a_read_from_before_hears_no_later_error() {
             let breaks = [sends, call(SYS_CLOSE, [SOCKET + 2])];
             sleeps_beside_the_next_connect(&[], READS, &breaks)
         };
-        assert_eq!(answers, [1, 0, 0, 2], "that error is for others");
+        let want = [1, 0, no(Errno::EPIPE), 2];
+        assert_eq!(answers, want, "that error is for others");
     })
 }
 /// `MSG_PEEK` and `MSG_TRUNC` together, of recv(2).
@@ -1228,6 +1230,46 @@ fn a_connect_from_before_hears_nothing_of_the_next_one() {
             assert_eq!(answers, want, "its own connect was called off");
         },
     )
+}
+/// `SO_RCVTIMEO` and `SO_SNDTIMEO` are a hundredth of a second, and nobody comes. Real Linux has the rest, in `tcp_time_limits`.
+#[test]
+fn a_call_with_a_limit_comes_back() {
+    const LIMIT: u32 = DATA + 16;
+    const LISTENER: u32 = 3;
+    const CLIENT: u32 = 4;
+    const LATE: u32 = 5;
+    alone("calls::a_call_with_a_limit_comes_back", || {
+        let has_limit = |of, option| call(SYS_SETSOCKOPT, [of, 1, option, LIMIT, 16]);
+        let (reads, writes) = (|of| has_limit(of, 20), |of| has_limit(of, 21));
+        let new = call(SYS_SOCKET, [INET, STREAM, 0]);
+        let connects = |of| call(SYS_CONNECT, [of, DATA, 16]);
+        let steps = [
+            (new, 3),
+            (reads(LISTENER), 0),
+            (call(SYS_BIND, [LISTENER, DATA, 16]), 0),
+            (call(SYS_LISTEN, [LISTENER, 0]), 0),
+            (call(SYS_ACCEPT, [LISTENER, 0, 0]), no(Errno::EAGAIN)),
+            (new, 4),
+            (reads(CLIENT), 0),
+            (connects(CLIENT), 0),
+            (
+                call(SYS_RECVFROM, [CLIENT, SOME_ROOM, 1, 0]),
+                no(Errno::EAGAIN),
+            ),
+            // There is room for one who waits to be accepted.
+            (new, 5),
+            (writes(LATE), 0),
+            (connects(LATE), no(Errno::EINPROGRESS)),
+            (connects(LATE), no(Errno::EALREADY)),
+        ];
+        let a_hundredth = [0u64, 10_000];
+        let data = [&HERE[..], bytes_of(&a_hundredth)].concat();
+        let mut host = boot_on(1);
+        host.let_the_clock_run();
+        let (_, answers) = runs(&mut host, 1, &program(&steps.map(|(step, _)| step), &data));
+        assert_eq!(answers, steps.map(|(_, answer)| answer));
+        stop(host)
+    })
 }
 /// `SO_RCVBUF`, `TCP_KEEPIDLE` and `IP_TOS` are some that Linux knows: socket(7), tcp(7), ip(7). Nobody here does, and that is counted.
 #[test]

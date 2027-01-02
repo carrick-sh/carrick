@@ -827,6 +827,22 @@ impl<S: Sys> Stands<S> {
     pub fn end(self) -> Ref<Connected<S>> {
         self.end
     }
+    /// This connect of its socket, and no later one.
+    pub(crate) fn connect(&self) -> OneLife<S> {
+        self.end.client().clone()
+    }
+    /// It [gives up](Self::gives_up), and nobody will ever have this end. So if it was let in, the socket says "not connected", and the other end hears
+    /// an ordinary close.
+    pub(crate) fn calls_off(self, at: &mut At<'_, Drain>) {
+        let stood = self.gives_up(at);
+        if stood == Stood::NotThere && !wrong!(ASocketShowsAConnectionThatNobodyHas) {
+            self.end.client().says_at_a_drain(at, |face| {
+                if matches!(face.phase, Phase::Connecting | Phase::Connected) {
+                    face.isnt_in(Phase::Stopped, Unheard::CalledOff)
+                }
+            })
+        }
+    }
     /// The client closes its socket, or wants no connection any more. At the door it takes itself out. If it isn't there any more, it is an ordinary
     /// close. Whoever waits for it hears that it's [off](Unheard::CalledOff), and the socket is as good as new.
     pub fn gives_up(&self, at: &mut At<'_, Drain>) -> Stood {
