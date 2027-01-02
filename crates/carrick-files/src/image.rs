@@ -5,6 +5,7 @@ use crate::{
     Sought, Takes, Times, Tree, TreeId, TreeSize, Which,
     tree::{self, ask_where_nobody_writes, without_holes},
 };
+use carrick_arch::Pages;
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
 use carrick_sync::{At, Current, PositionL, StreamL, Top, Until};
 use carrick_wire::{
@@ -253,7 +254,6 @@ impl<S: Sys> Tree<S> for Image {
                 What::Link(way) => way.len(),
                 What::Folder(_) | What::Special => 0,
             },
-            pages: None,
             links: if wrong!(EachFileHasOneName) {
                 1
             } else {
@@ -263,6 +263,9 @@ impl<S: Sys> Tree<S> for Image {
             runnable: facts.runnable || wrong!(AnythingRuns),
             owner: facts.owner,
         })
+    }
+    fn pages(&self, _: &mut At<'_, PositionL>, _: &Which) -> Option<Pages> {
+        None
     }
     fn alive(
         &self,

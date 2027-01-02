@@ -10,6 +10,7 @@ use crate::{
     TakesNotes, Tree, TreeSize, Which, Whose,
     tree::{self, ask_where_nobody_writes},
 };
+use carrick_arch::Pages;
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Drain, PositionL, StreamL, Top, Until};
 use carrick_wire::{image::LONGEST_TARGET, must, wrong};
@@ -550,6 +551,9 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         _: Until,
     ) -> Result<Attr, FileEnd> {
         self.0.attr(&mut at.lend(), by, of.key())
+    }
+    fn pages(&self, _: &mut At<'_, PositionL>, _: &Which) -> Option<Pages> {
+        None
     }
     fn alive(
         &self,

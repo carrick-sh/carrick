@@ -13,6 +13,7 @@ use crate::{
     signal::{self, AtWait},
     write_file::Unwritten,
 };
+use carrick_arch::Pages;
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
     Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, KeptRoom,
@@ -319,6 +320,10 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
     ) -> Result<Attr, NodeEnd> {
         self.node().attr(at, me)
+    }
+    /// [`carrick_files::Tree::pages`].
+    pub(crate) fn pages<H: MayWaitForever>(&self, at: &mut At<'_, H>) -> Option<Pages> {
+        self.0.node().pages(at)
     }
     pub(crate) fn whole_tree<W: AtWait<S>>(
         &self,

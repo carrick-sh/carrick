@@ -11,6 +11,7 @@ use crate::{
     Asker, Asks, Attr, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name, OwnerBytes,
     ReadEnd, TreeSize, WallTime,
 };
+use carrick_arch::Pages;
 use carrick_mem::{
     AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
 };
@@ -697,6 +698,11 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         of: &Which,
         until: Until,
     ) -> Result<Attr, FileEnd>;
+    /// So many pages of a file are there, if this tree can have less or more of them than its size says: a hole has none, and room behind the end has
+    /// some. `None` for all else. It isn't in the [attributes](Attr), because those go many ways, and hardly anybody wants to know this.
+    ///
+    /// Nobody may leave it out, or a tree over another one could lose it in silence.
+    fn pages(&self, at: &mut At<'_, PositionL>, of: &Which) -> Option<Pages>;
     /// Whether it's still there.
     fn alive(
         &self,

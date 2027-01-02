@@ -532,12 +532,13 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         of: &Which,
         _: Until,
     ) -> Result<Attr, FileEnd> {
-        let file = file::<S>(of);
-        let mut attr = file.attr(at, self.names.id, by.whose);
-        if let Inside::Bytes(data) = &file.has {
-            attr.pages = Some(data.pages(at))
+        Ok(file::<S>(of).attr(at, self.names.id, by.whose))
+    }
+    fn pages(&self, at: &mut At<'_, PositionL>, of: &Which) -> Option<Pages> {
+        match &file::<S>(of).has {
+            Inside::Bytes(data) => Some(data.pages(at)),
+            Inside::Way(_) | Inside::Nothing => None,
         }
-        Ok(attr)
     }
     fn alive(
         &self,

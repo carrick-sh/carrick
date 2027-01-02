@@ -67,7 +67,6 @@ impl Under {
             },
             kind,
             size: 0,
-            pages: None,
             links: match kind {
                 Kind::Folder => 2 + folders as u32,
                 Kind::File | Kind::Link | Kind::Special => 1,

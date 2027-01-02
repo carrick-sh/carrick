@@ -17,6 +17,7 @@ use crate::{
     over::{self, Above, Aim, Before, Below, Has, Names, Over, Parts, Place, Removals, Wants},
     wrong,
 };
+use carrick_arch::Pages;
 use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
     Array, Bytes, MemObject, Pool, Pooled, Purse, Ref, Sys, TakeError, Tally, as_dyn,
@@ -599,6 +600,10 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let file = nr::<S>(of);
         let below = self.attr_below(at, by, file, until)?;
         (self.names).attr(at, (file, has(of)), below.as_ref(), by.whose)
+    }
+    /// Nothing of its own has bytes yet: see [`Tree::read`] here.
+    fn pages(&self, _: &mut At<'_, PositionL>, _: &Which) -> Option<Pages> {
+        None
     }
     fn alive(
         &self,

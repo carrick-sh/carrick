@@ -1247,7 +1247,6 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                         id: self.id(key),
                         kind,
                         size: 0,
-                        pages: None,
                         links: if kind == Kind::Folder { 2 } else { 1 },
                         times: Times::all(WallTime(1)),
                         runnable: kind == Kind::Folder,

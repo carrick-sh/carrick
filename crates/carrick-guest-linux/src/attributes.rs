@@ -9,7 +9,7 @@ use crate::{
     node::Place as NodePlace,
     paths::{Last, Who, find, find_there, may_with, path_of},
 };
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Pages};
 use carrick_files::{Attr, FileId, Kind, OwnerBytes, TreeId, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -31,7 +31,7 @@ const PAGE: u32 = 4096;
 ///
 /// An image has only one time, because the host's packer keeps no other. There all three are that one, and so they are in each tree that we have so
 /// far.
-fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
+fn info_of(file: &Attr, on: FileSystemKind, pages: Option<Pages>) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
     // An image doesn't say how large a folder is, and `/proc` says 0.
     let size = match file.kind {
@@ -48,7 +48,7 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
         is: owner.is,
         size,
         at_once: PAGE,
-        blocks: match file.pages {
+        blocks: match pages {
             Some(pages) if !wrong!(AHoleHasBlocks) => blocks_of(pages.0 as u64),
             Some(_) | None => in_blocks(size),
         },
@@ -60,6 +60,16 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
         modified: file.times.written.into(),
         changed: file.times.changed.into(),
     })
+}
+/// What the stat family says of what is at this place.
+fn info_at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &Attr,
+    place: &NodePlace<S>,
+) -> Result<FileInfo, Early> {
+    let (on, pages) = (kind_at(cx, me, place), place.pages(&mut cx.at));
+    Ok(info_of(file, on, pages)?)
 }
 fn kind_at<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -135,7 +145,7 @@ fn at<S: Sys>(
     match path {
         Some(path) => {
             let there = find_there(cx, me, to, &path, last)?;
-            info_of(&there.attr, kind_at(cx, me, &there.place)).map_err(Early::from)
+            info_at(cx, me, &there.attr, &there.place)
         }
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
@@ -163,7 +173,7 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
         Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
         Err(NoInfo::Of(node)) => {
             let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-            info_of(&attr, kind_at(cx, me, node)).map_err(Early::from)
+            info_at(cx, me, &attr, node)
         }
     }
 }
@@ -175,7 +185,7 @@ fn now<S: Sys>(
     let attr = file.attr(cx, me);
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
-    info_of(&attr, kind_at(cx, me, file)).map_err(Early::from)
+    info_at(cx, me, &attr, file)
 }
 
 arguments! {

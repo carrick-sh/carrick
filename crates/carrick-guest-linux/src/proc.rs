@@ -570,7 +570,6 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             id: self.id(key),
             kind,
             size: 0,
-            pages: None,
             links,
             times: Times::all(PROC_TIME),
             runnable: kind == Kind::Folder,

@@ -79,7 +79,6 @@ impl<const SHIPS: bool> File<SHIPS> {
             },
             kind: Kind::File,
             size: 0,
-            pages: None,
             links: 1,
             times: Times::all(WallTime(0)),
             runnable: true,

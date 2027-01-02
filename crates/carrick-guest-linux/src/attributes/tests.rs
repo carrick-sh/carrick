@@ -573,7 +573,6 @@ fn stat_tells_the_times_apart() {
         },
         kind: Kind::File,
         size: 0,
-        pages: None,
         links: 1,
         times: carrick_files::Times {
             made: WallTime(SECOND),
@@ -584,7 +583,7 @@ fn stat_tells_the_times_apart() {
         runnable: false,
         owner: OwnerBytes::of(&owner),
     };
-    let info = info_of(&file, FileSystemKind::Image).expect("it isn't damaged");
+    let info = info_of(&file, FileSystemKind::Image, None).expect("it isn't damaged");
     let times = [info.accessed, info.modified, info.changed];
     let should = [2, 3, 4].map(|n| TimeSpec::from(WallTime(n * SECOND)));
     assert_eq!(times, should, "each time in its place");

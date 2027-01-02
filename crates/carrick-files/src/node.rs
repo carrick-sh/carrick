@@ -119,9 +119,6 @@ pub struct Attr {
     pub kind: Kind,
     /// Bare: how many bytes a file has, or the way of a link. 0 for all else.
     pub size: u64,
-    /// So many pages of a file are there, if its tree can have less or more of them than its size says: a hole has none, and room behind the end has some.
-    /// `None` for all else, and in a [look](crate::Look), which has the tree's own hold and asks no file for its pages there.
-    pub pages: Option<Pages>,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     pub links: u32,
     pub times: Times,
@@ -382,6 +379,10 @@ impl<S: Sys> Node<S> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Attr, until)?;
         self.ask_its_tree(|tree, which| tree.attr(&mut at.lend(), by, which, until))
+    }
+    /// [`Tree::pages`].
+    pub fn pages<H: MayWaitForever>(&self, at: &mut At<'_, H>) -> Option<Pages> {
+        self.ask_its_tree(|tree, which| tree.pages(&mut at.lend(), which))
     }
 
     /// About the tree that it's in, and the same for all that is in there.

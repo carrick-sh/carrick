@@ -129,7 +129,6 @@ impl<S: Sys> Own<S> {
             id,
             kind: self.kind,
             size: self.size,
-            pages: None,
             links: self.links,
             times: self.times,
             runnable: self.runnable,

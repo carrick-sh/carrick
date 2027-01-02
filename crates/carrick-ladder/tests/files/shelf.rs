@@ -133,7 +133,6 @@ pub fn new_shelf(at: &mut At<'_, Top>, nr: u64) -> Node<Fake> {
         id: FileId { tree: id, nr: 1 },
         kind: Kind::Folder,
         size: 0,
-        pages: None,
         links: 2,
         times: Times::all(WallTime(0)),
         runnable: false,
@@ -282,6 +281,9 @@ impl Tree<Fake> for Shelf {
             size: it.len(),
             ..it.kept().attr(by.whose)
         }))
+    }
+    fn pages(&self, _: &mut At<'_, PositionL>, _: &Which) -> Option<Pages> {
+        None
     }
     fn alive(
         &self,
