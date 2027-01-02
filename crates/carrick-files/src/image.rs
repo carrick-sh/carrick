@@ -1,10 +1,11 @@
 //! A packed image's tables, one record at a time.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd, RowNr,
-    SaysTimes, Takes, Times, Tree, TreeId, TreeSize, Which,
-    tree::{self, ask_where_nobody_writes},
+    Frozen, Keeps, KeptRoom, Key, Kind, Lasts, Listed, ListedEnd, Look, Mark, MayWrite, ReadEnd,
+    RowNr, SaysTimes, Sought, Takes, Times, Tree, TreeId, TreeSize, Which,
+    tree::{self, ask_where_nobody_writes, without_holes},
 };
+use carrick_arch::Pages;
 use carrick_mem::{Bytes, ImageBytes, MemObject, Ref, Sys};
 use carrick_sync::{At, Current, PositionL, StreamL, Top, Until};
 use carrick_wire::{
@@ -263,6 +264,9 @@ impl<S: Sys> Tree<S> for Image {
             owner: facts.owner,
         })
     }
+    fn pages(&self, _: &mut At<'_, PositionL>, _: &Which) -> Option<Pages> {
+        None
+    }
     fn alive(
         &self,
         _: &mut At<'_, PositionL>,
@@ -403,13 +407,38 @@ impl<S: Sys> Tree<S> for Image {
         }
         Ok(some.len())
     }
-    /// Nobody ever does.
+    /// An image has all bytes of its files.
+    fn finds(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        match self.reader()?.node(nr(of))?.1 {
+            What::File(file) => Ok(without_holes(file.piece().len(), from, sought)),
+            What::Folder(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
+        }
+    }
+    /// Nobody ever does, nor keeps room here.
     fn for_writing(
         &self,
         _: &mut At<'_, PositionL>,
         _: &Asker<'_, S>,
         _: &Which,
         _: &SaysTimes<'_>,
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
+    }
+    fn keeps_room(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: (KeptRoom, &SaysTimes<'_>),
         _: Until,
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)

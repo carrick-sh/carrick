@@ -2,6 +2,8 @@
 carrick_wire::mistakes! {
     /// A long file comes page by page, because nobody has said that it will be read.
     AReadTellsTheHostNothing => ["carrick-ladder objects::soon::a_file_that_is_read_twice_is_wanted_once" says "all of a file"];
+    /// Whoever reads the list of mounts finds one that no path leads to.
+    ATreeKeptApartIsListed => ["carrick-ladder a_tree_kept_apart_is_in_no_list" says "the list of mounts has a tree"];
     /// A folder's last name is there for whoever lists it, and for nobody who asks for it.
     ASearchMissesTheLastName => ["carrick-ladder every_name_is_found_and_no_other" says "is in a folder of"];
     /// Whoever asks a folder for a name gets a file of the next folder.
@@ -14,6 +16,8 @@ carrick_wire::mistakes! {
     AnyWayIsRight => [
         "carrick-ladder a_folder_says_the_way_to_it" says "this isn't the way to it",
         "carrick-ladder two_wrong_numbers_are_damage" says "nobody hears of it"];
+    /// A program copies a file that it has made longer, and the copy takes room for all that nobody has written.
+    ALayerHasNoHoles => ["carrick-ladder layer::bytes_are_where_the_image_has_them" says "in a layer"];
     /// Above the root, a program hears of an I/O error.
     TheRootHasNoParent => ["carrick-ladder the_roots_parent_is_the_root" says "the root is in itself"];
     /// Each part of a list begins with the last name of the part before it.
@@ -202,6 +206,18 @@ carrick_wire::mistakes! {
         "carrick-ladder memory::each_name_is_one_of_its_files" says "a full tree takes one more name"];
     /// A file whose last name has gone is still there for whoever has it open, and its tree counts it no more. So nobody ever finds the tree full.
     WhatHasNoNameIsNoFile => ["carrick-ladder memory::a_tree_has_no_more_files_than_it_may" says "somebody has it open"];
+    /// A file without a name takes no place in its tree. So nobody ever finds the tree full of them.
+    ANamelessFileTakesNoPlace => ["carrick-ladder memory::a_full_tree_of_files_without_a_name" says "one without a name takes a place too"];
+    /// A full tree can't give a file its first name, although the file has a place in it.
+    AFirstNameTakesAPlaceToo => ["carrick-ladder memory::a_full_tree_of_files_without_a_name" says "its first name takes no other place"];
+    /// Whoever made the file said that it never gets a name, and it gets one.
+    AnyNamelessFileGetsAName => ["carrick-ladder memory::a_file_without_a_name_may_get_one" says "this one never gets a name"];
+    /// A file had its first name, and that has been removed. It gets another first one.
+    AFirstNameMayComeAgain => ["carrick-ladder memory::a_file_without_a_name_may_get_one" says "its last name has gone"];
+    /// A file that is in no folder says that it's the top of its tree.
+    ANamelessFileIsTheRoot => ["carrick-ladder memory::a_file_without_a_name_may_get_one" says "it's in no folder"];
+    /// Whether a file may get its first name is asked in a hold before the one that gives it. In between it may have had one that has gone again.
+    TheFirstNameIsAskedForInAnotherHold => ["carrick-files trees::many::two_first_names_at_once" says "its last name has gone, and it gets one more"];
     /// Nobody pays for where a link leads, and that may be as much as a page.
     AWayCountsNothing => ["carrick-ladder memory::a_link_leads_somewhere" says "whose memory a link's way is"];
     /// Nobody asks how many files a tree may have.

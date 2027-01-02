@@ -1,7 +1,7 @@
 {
   "program": "two_renames",
   "arch": "aarch64",
-  "program_sha256": "c293fa51e20552e29bfd3cd1c3f437fc4346b8dbe6d4c920ab7d34271ffbfc59",
+  "program_sha256": "7aba1dbda1fce9d4257613b9256cf15da5bff2e7518302dced3132103b79b6b7",
   "args": [
     "root"
   ],
@@ -21,10 +21,9 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c824f0fcae3d43928bf5e569c39b8264f62e3dac24ebe87fe46f9eaac6011315",
+    "by_sha256": "90a519281485d154ba51132f5afb9932a11995790391b8db370b65b89c9a5420",
     "noticed": [
       34,
-      35,
       49,
       56,
       57,
@@ -40,6 +39,8 @@
       222,
       276
     ],
-    "unnoticed": []
+    "unnoticed": [
+      35
+    ]
   }
 }

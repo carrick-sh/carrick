@@ -28,6 +28,7 @@ mod linux;
 mod listed;
 mod load;
 mod machine;
+mod memfd;
 mod memory;
 mod mounting;
 mod moves;
@@ -42,6 +43,7 @@ mod proc;
 mod process;
 mod read;
 mod regs;
+mod room;
 mod rseq;
 mod signal;
 mod signalfd;
@@ -86,6 +88,8 @@ carrick_wire::mistakes_of!(
     listed,
     load,
     machine,
+    memfd,
+    room,
     memory,
     mounting,
     moves,

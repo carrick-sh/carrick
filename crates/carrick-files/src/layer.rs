@@ -9,18 +9,21 @@
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made, Makes, Mapped,
-    Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes, RowNr, SameNames,
-    SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
-    Whose, WriteEnd, WriteTo, Written,
-    memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, writes},
+    Frozen, Held, Keeps, KeptRoom, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made,
+    Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes,
+    RowNr, SameNames, SaysTimes, SeenCut, Sought, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
+    TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    memory::{
+        FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, keeps_room, reads,
+        writes,
+    },
     names::{Begins, NO_ENTRY, Was},
     node::APage,
     over::{
         self, Above, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets,
         Wants,
     },
-    wrong,
+    without_holes, wrong,
 };
 use carrick_arch::Pages;
 use carrick_kernel::{Secret, parts::Portions};
@@ -254,6 +257,20 @@ impl<S: Sys> Layer<S> {
     fn is_below(&self, file: FileNr) -> Option<Which> {
         let below = self.below();
         (file < below.free_numbers().file).then(|| below.which(file))
+    }
+    /// The bytes that this layer has for a file that somebody has [open for writing](Tree::for_writing).
+    fn opened_for_writing(
+        &self,
+        at: &mut At<'_, PositionL>,
+        of: &Which,
+    ) -> (FileNr, Ref<MemObject<S>>) {
+        let file = nr::<S>(of);
+        let bytes = self.names.bytes(at, file);
+        let bytes = must(
+            bytes,
+            "somebody writes to a file that nobody has opened for writing",
+        );
+        (file, bytes)
     }
     /// It's the same file, and in another tree.
     fn ours(&self, id: FileId) -> FileId {
@@ -761,6 +778,11 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let below = self.attr_below(at, by, file, until)?;
         (self.names).attr(at, (file, has(of)), below.as_ref(), by.whose)
     }
+    /// What the tree below has isn't this one's, and has no holes.
+    fn pages(&self, at: &mut At<'_, PositionL>, of: &Which) -> Option<Pages> {
+        let bytes = self.names.bytes(at, nr::<S>(of))?;
+        Some(bytes.pages(at))
+    }
     fn alive(
         &self,
         at: &mut At<'_, PositionL>,
@@ -904,6 +926,25 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
         self.below().read(at, me, &which, from, to, until)
     }
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        until: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        let file = nr::<S>(of);
+        if let Some(bytes) = self.names.bytes(at, file) {
+            if wrong!(ALayerHasNoHoles) {
+                return Ok(without_holes(bytes.len(at), from, sought));
+            }
+            return Ok(bytes.finds(at, by.me, from, sought));
+        }
+        let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
+        (self.below()).finds(at, by, &which, from, sought, until)
+    }
     /// The file's own, if it has some. Otherwise the pages are those of the tree below, and all containers over one image share them.
     fn object(
         &self,
@@ -950,14 +991,21 @@ impl<S: Sys> Tree<S> for Layer<S> {
         from: &mut dyn Source<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
-        let file = nr::<S>(of);
-        let bytes = self.names.bytes(at, file);
-        let bytes = must(
-            bytes,
-            "somebody writes to a file that nobody has opened for writing",
-        );
+        let (file, bytes) = self.opened_for_writing(at, of);
         let stamps = |at: &mut At<'_, StreamL>, times| self.names.stamps(at, file, times);
         writes(&bytes, at, by.me, (to, from), until, &stamps)
+    }
+    fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        room: (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        let (file, bytes) = self.opened_for_writing(at, of);
+        let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
+        keeps_room(&bytes, at, by.me, room, until, &stamps)
     }
     /// The first change of a file may be this. Then only what stays is copied, and the rest happens to the copy.
     fn cut(

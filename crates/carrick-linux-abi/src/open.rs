@@ -17,8 +17,12 @@ pub enum How {
         /// Not with `O_NOFOLLOW`, and not with `O_CREAT` and `O_EXCL`.
         follow: bool,
     },
-    /// `O_TMPFILE`: a new file without a name, in that folder.
-    Nameless { follow: bool },
+    /// `O_TMPFILE`: a new file without a name, in that folder. With `O_EXCL` it never gets one.
+    Nameless {
+        access: Access,
+        follow: bool,
+        never_named: bool,
+    },
 }
 /// `O_CREAT`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +54,11 @@ impl How {
         let access = flags.access();
         if has(OpenFlag::NAMELESS) {
             let writes = access != Access::Read;
-            return (folder && writes).then_some(How::Nameless { follow });
+            return (folder && writes).then_some(How::Nameless {
+                access,
+                follow,
+                never_named: has(OpenFlag::EXCL),
+            });
         }
         Some(How::File {
             access,

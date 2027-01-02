@@ -1,5 +1,9 @@
 //! What can go wrong in `open.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A program has asked for a file that never gets a name, and somebody gives it one.
+    AnExclusiveFileGetsAName => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "it never gets a name"];
+    /// Somebody runs a file while the one who made it without a name still writes to it.
+    NobodyWritesToANamelessFile => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "whoever writes to it"];
     /// Somebody has opened a pipe with a name, and there is no memory for the open file. Its end stays open, and whoever comes to write finds a reader.
     AFileWithoutRoomStaysOpen => ["carrick-guest-linux open::tests::an_open_without_memory_leaves_no_end" says "nobody has it open, and its pipe is still there"];
     /// Somebody opens a pipe with a name and says that it mustn't wait. It waits all the same for the other end.
@@ -28,6 +32,8 @@ carrick_wire::mistakes! {
     FchdirSkipsAliveCheck => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "fchdir gone /proc/2"];
     /// A device opens with `O_DIRECT`, and Linux says EINVAL.
     ADeviceTakesODirect => ["carrick-guest-linux devices::tests::what_doesnt_open" says "O_DIRECT"];
+    /// A program asks how a file is open that it has made without a name, and hears that it's a folder.
+    AnOpenForgetsThatItHadNoName => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "how it was opened"];
     /// open(2) empties the file, and then there is no memory for its record. The program hears ENOMEM, and what was in the file has gone.
     TheRecordComesLast => ["carrick-guest-linux open::tests::a_refused_open_empties_nothing" says "a refused open changes nothing"];
     /// A program empties a file and only reads it. It counts as a writer until it begins to cut, and then somebody can start the file and has it emptied.

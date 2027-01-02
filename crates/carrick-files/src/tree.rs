@@ -11,9 +11,11 @@ use crate::{
     Asker, Asks, Attr, AttributeText, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name,
     OwnerBytes, ReadEnd, TreeSize, WallTime,
 };
+use carrick_arch::Pages;
 use carrick_mem::{
     AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
 };
+pub use carrick_mem::{Grows, KeptRoom, Sought};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, StreamL, Top, TreeL,
     Until,
@@ -503,6 +505,15 @@ pub enum WriteAt {
     /// Wherever that is by then. It's found and written under one turn, so two who write there never write over each other.
     End,
 }
+/// What [`Tree::finds`] says of a file without holes that is so long: all of it is bytes, and the only hole is its end.
+///
+/// Bare: a file's length in bytes, and places in it.
+pub fn without_holes(len: u64, from: u64, sought: Sought) -> Option<u64> {
+    (from < len).then_some(match sought {
+        Sought::Bytes => from,
+        Sought::AHole => len,
+    })
+}
 /// Where bytes go, and what goes with them.
 #[derive(Clone, Copy)]
 pub struct WriteTo<'a> {
@@ -762,6 +773,11 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         of: &Which,
         until: Until,
     ) -> Result<Attr, FileEnd>;
+    /// So many pages of a file are there, if this tree can have less or more of them than its size says: a hole has none, and room behind the end has
+    /// some. `None` for all else. It isn't in the [attributes](Attr), because those go many ways, and hardly anybody wants to know this.
+    ///
+    /// Nobody may leave it out, or a tree over another one could lose it in silence.
+    fn pages(&self, at: &mut At<'_, PositionL>, of: &Which) -> Option<Pages>;
     /// Whether it's still there.
     fn alive(
         &self,
@@ -849,6 +865,21 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         to: &mut dyn Takes<S>,
         until: Until,
     ) -> Result<usize, ReadEnd>;
+    /// Where the next bytes of a file are from there on, or the next [hole](Sought::AHole). `None` from its end on, and where no more bytes come. What
+    /// it says may be old as soon as it has.
+    ///
+    /// A tree that knows of no holes answers with [`without_holes`]. Nobody may leave it out, or a tree over another one could lose them in silence.
+    ///
+    /// Bare: places in the file.
+    fn finds(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        from: u64,
+        sought: Sought,
+        until: Until,
+    ) -> Result<Option<u64>, FileEnd>;
     /// For a mapping, of something [kept](Self::ask). Whoever maps a file twice gets pages that agree.
     ///
     /// A touch of such a mapping may come from whoever copies between a pipe and a program's memory, with the pipe's turn. Pages in memory keep nobody waiting
@@ -1117,6 +1148,18 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
+    /// Keeps room for bytes that come later, in something that is [open for writing](Self::for_writing). If there isn't enough for all of it, nothing has
+    /// changed, and no time has moved.
+    ///
+    /// Nobody may leave it out, or a tree that takes bytes would say that nobody can write there.
+    fn keeps_room(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        room: (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd>;
     /// Returns once it lasts as far as the tree does. A tree that nobody can change has nothing to do.
     fn sync(
         &self,

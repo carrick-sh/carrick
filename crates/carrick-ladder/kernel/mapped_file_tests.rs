@@ -15,8 +15,8 @@ use carrick_arch::{PAGE, Pages, UserVa};
 use carrick_bare::Meeting;
 use carrick_ladder::one_each::{OneEach, Place};
 use carrick_mem::{
-    AccessError, Cut, Goes, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Source,
-    TouchError, Transfer, TreeRoom, WriteAt,
+    AccessError, Cut, Goes, Grows, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Sought,
+    Source, TouchError, Transfer, TreeRoom, WriteAt,
 };
 use carrick_sync::{PositionL, Until, finishes};
 use carrick_wire::Count;
@@ -30,6 +30,7 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_fork_looks_at_the_parents_mappings" => alone(cx, a_fork_looks_at_the_parents_mappings),
         "a_fork_beside_a_cut_of_copies" => a_fork_beside_a_cut_of_copies(cx),
         "a_mapping_ends_with_its_file" => alone(cx, a_mapping_ends_with_its_file),
+        "a_program_writes_where_only_room_was" => alone(cx, a_program_writes_where_only_room_was),
         "a_hole_needs_room" => alone(cx, a_hole_needs_room),
         "a_cut_takes_pages_from_programs" => alone(cx, a_cut_takes_pages_from_programs),
         "a_cut_finds_a_file_behind_many_others" => alone(cx, a_cut_finds_a_file_behind_many_others),
@@ -119,6 +120,44 @@ fn has(cx: &mut Cx, file: &File, page: usize) -> u8 {
     let mut byte = [0];
     file_tests::read(cx, file, (page * PAGE) as u64, &mut byte);
     byte[0]
+}
+
+/// Room without bytes is a hole until a program touches it, whether that reads or writes. A touch of one page brings an entry for none that is only room:
+/// nobody would hear of a write there.
+fn a_program_writes_where_only_room_was(cx: &mut Cx) {
+    let room = room(cx, None);
+    let file = file_of(cx, &room, 4);
+    let (kept, _) = file_tests::keeps_room(cx, &file, (0, 4 * PAGE), i64::MAX as u64, Grows::No);
+    kept.expect("there is room");
+    let next = |cx: &mut Cx, page: usize, sought| {
+        let next = file_tests::finds(cx, &file, (page * PAGE) as u64, sought);
+        next.map(|place| (place / PAGE as u64) as usize)
+    };
+    let space = Active::own(cx);
+    show(cx, &space, range(place(0), 4), WRITE, file.clone());
+    assert_eq!(next(cx, 0, Sought::Bytes), None, "nobody has touched it");
+    for page in [0, 2] {
+        assert_eq!(finds(cx, &space, place(page)), Some(0), "room is zeros");
+        assert_eq!(
+            next(cx, page, Sought::Bytes),
+            Some(page),
+            "a touch is enough"
+        );
+        assert_eq!(
+            next(cx, page, Sought::AHole),
+            Some(page + 1),
+            "the next is only room"
+        );
+        write(cx, &space, place(page + 1), 7).expect("it may be written");
+        let bytes = next(cx, page + 1, Sought::Bytes);
+        assert_eq!(bytes, Some(page + 1), "the room has bytes now")
+    }
+    assert_eq!(
+        next(cx, 0, Sought::AHole),
+        Some(4),
+        "the end is the next hole"
+    );
+    assert_eq!(room.taken(), Pages(4), "no page came twice")
 }
 
 /// Whoever writes to a private mapping has a copy of the page from then on, and the file never hears of it. Until then the program finds what the file
@@ -400,6 +439,13 @@ fn a_mapping_ends_with_its_file(cx: &mut Cx) {
     assert_eq!(finds(cx, &space, end_of(1)), Some(0), "the old rest");
     assert_eq!(finds(cx, &space, place(2)), Some(0), "a hole");
     assert_eq!(finds(cx, &space, place(3)), Some(b'x'), "a new page");
+    // The same if only room makes the file longer.
+    write(cx, &space, end_of(3), 5).expect("the page is there");
+    let all = (0, 4 * PAGE);
+    let (kept, _) = file_tests::keeps_room(cx, &file, all, i64::MAX as u64, Grows::Yes);
+    kept.expect("there is room");
+    let rest = finds(cx, &space, end_of(3));
+    assert_eq!(rest, Some(0), "the old rest in a file with more room");
     write(cx, &space, place(2), 6).expect("it may be written");
     let mut byte = [0];
     for (page, want) in [(0, 8), (2, 6)] {

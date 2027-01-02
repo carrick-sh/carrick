@@ -172,6 +172,8 @@ pub(crate) struct FileFlags {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Kept {
     pub(crate) folder: bool,
+    /// `O_TMPFILE`, which has [`folder`](Self::folder) too.
+    pub(crate) nameless: bool,
     pub(crate) no_follow: bool,
     /// `O_DSYNC`, and `O_SYNC` has both.
     pub(crate) data_sync: bool,

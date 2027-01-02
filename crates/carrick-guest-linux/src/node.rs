@@ -13,12 +13,14 @@ use crate::{
     signal::{self, AtWait},
     write_file::Unwritten,
 };
+use carrick_arch::Pages;
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, KeptRoom,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
+    MountWord, Name, New, NewNameless, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen,
+    Sought, Stamps, SyncLevel, TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo,
+    Written,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -123,6 +125,20 @@ impl<S: Sys> Place<S> {
         wait_to_change(at, me, |tok, asker, until| {
             let made = self.0.make(tok, asker, new, until, look)?;
             Ok(made.map(Place))
+        })
+    }
+    /// Makes a file that no folder has, in the tree of this one.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn make_nameless<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        new: NewNameless,
+        look: &mut Look<'_>,
+    ) -> Result<Place<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            (self.0.make_nameless(tok, asker, new, until, look)).map(Place)
         })
     }
     /// Takes a name out of this folder.
@@ -332,6 +348,10 @@ impl<S: Sys> Place<S> {
     ) -> Result<Attr, NodeEnd> {
         self.node().attr(at, me)
     }
+    /// [`carrick_files::Tree::pages`].
+    pub(crate) fn pages<H: MayWaitForever>(&self, at: &mut At<'_, H>) -> Option<Pages> {
+        self.0.node().pages(at)
+    }
     pub(crate) fn whole_tree<W: AtWait<S>>(
         &self,
         at: &mut W,
@@ -468,6 +488,23 @@ impl<S: Sys> Mounts<S> {
         self.0
             .all()
             .map(|carrick_files::Mounted { root, on }| (Place(root), on))
+    }
+    /// A tree that no path leads to: [`carrick_files::Mounts::keeps_apart`].
+    pub(crate) fn keeps_apart(
+        &mut self,
+        at: &mut At<'_, impl carrick_sync::MayAllocate>,
+        root: Node<S>,
+        kind: impl Into<MountKind>,
+    ) -> Result<(), carrick_files::MountError> {
+        let how = MountAs {
+            writable: Writable::Yes,
+            word: word_of(kind.into()),
+        };
+        self.0.keeps_apart(at, root.0, how)
+    }
+    /// Its root.
+    pub(crate) fn apart(&self) -> Option<Place<S>> {
+        self.0.apart().map(Place)
     }
     /// Whether anybody may run a file of this mount. Nobody else decides that: `execve`, `access` and `mmap` ask here.
     pub(crate) fn programs(&self, place: &Place<S>) -> Programs {
@@ -900,6 +937,33 @@ impl<S: Sys> Node<S> {
     ) -> Result<(), NodeStays> {
         wait_to_change(at, me, |tok, asker, until| {
             self.0.cut(tok, asker, to, until, look)
+        })
+    }
+    /// [`carrick_files::Node::finds`].
+    ///
+    /// Bare: places in the file.
+    pub(crate) fn finds<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        from: u64,
+        sought: Sought,
+    ) -> Result<Option<u64>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.finds(tok, asker, from, sought, until)
+        })
+    }
+    /// [`carrick_files::Node::keeps_room`].
+    ///
+    /// Bare: what says the file's new times.
+    pub(crate) fn keeps_room<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        room: (KeptRoom, &SaysTimes<'_>),
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps_room(tok, asker, room, until)
         })
     }
     /// [`carrick_files::Node::sync`].

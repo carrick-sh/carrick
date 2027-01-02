@@ -42,6 +42,7 @@ mod gives;
 mod itimer;
 mod machine;
 mod mapping;
+mod memfd;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod moving;
@@ -53,6 +54,7 @@ mod pidfd;
 mod prctl;
 mod program;
 mod records;
+mod room;
 mod rseq;
 mod script;
 mod signal;
@@ -108,6 +110,7 @@ pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
     MoveFlags, NewRights, PageSize, Stretch, SyncFlags,
 };
+pub use memfd::MemfdFlags;
 pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
@@ -125,6 +128,7 @@ pub use program::{
     BadProgram, HEAD, LONGEST_PATH, MOST_SEGMENTS, More, Parsed, Part, Program, path_of_interpreter,
 };
 pub use records::*;
+pub use room::Allocates;
 pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, RseqSignature};
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};

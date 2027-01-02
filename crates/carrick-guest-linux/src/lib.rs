@@ -66,6 +66,7 @@ mod listed;
 mod load;
 mod long_list;
 mod machine;
+mod memfd;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -84,6 +85,7 @@ mod proc;
 mod process;
 mod read;
 mod regs;
+mod room;
 mod rseq;
 mod signal;
 mod signalfd;

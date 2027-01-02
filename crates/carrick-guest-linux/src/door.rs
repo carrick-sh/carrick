@@ -22,6 +22,7 @@ use crate::links;
 use crate::linux::Early;
 use crate::linux::LinuxThread;
 use crate::machine;
+use crate::memfd;
 use crate::memory;
 use crate::moves;
 use crate::names;
@@ -33,6 +34,7 @@ use crate::polls;
 use crate::prctl;
 use crate::process;
 use crate::read;
+use crate::room;
 use crate::rseq;
 use crate::signal;
 use crate::signalfd;
@@ -269,6 +271,7 @@ door_dispatch! {
         Call::Chmod => passed.to(|args| change::chmod(cx, me, args)),
         Call::Chown => passed.to(|args| change::chown(cx, me, args)),
         Call::Creat => passed.to(|args| open::creat(cx, me, args)),
+        Call::Fallocate => passed.to(|args| room::fallocate(cx, me, args)),
         Call::Fchmod => passed.to(|args| change::fchmod(cx, me, args)),
         Call::Fchmodat => passed.to(|args| change::fchmodat(cx, me, args)),
         Call::Fchmodat2 => passed.to(|args| change::fchmodat2(cx, me, args)),
@@ -286,6 +289,7 @@ door_dispatch! {
         Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
         Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
         Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),
+        Call::MemfdCreate => passed.to(|args| memfd::memfd_create(cx, me, args)),
         Call::Mkdir => passed.to(|args| names::mkdir(cx, me, args)),
         Call::Mkdirat => passed.to(|args| names::mkdirat(cx, me, args)),
         Call::Mknod => passed.to(|args| names::mknod(cx, me, args)),

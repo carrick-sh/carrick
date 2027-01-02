@@ -5,11 +5,12 @@
 //! [`Shown`] holds a generated file's text for one open file descriptor, building a refreshed
 //! copy beside the previous one so a mid-way failure never leaves a half-built text behind.
 use crate::{
-    Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, HasAttributes, Keeps, Kind,
-    Lasts, Listed, ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes,
-    SaysTimes, Takes, TakesNotes, Tree, TreeSize, Which, Whose,
+    Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, HasAttributes, Keeps,
+    KeptRoom, Kind, Lasts, Listed, ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes,
+    ReadEnd, Removes, SaysTimes, Sought, Takes, TakesNotes, Tree, TreeSize, Which, Whose,
     tree::{self, ask_where_nobody_writes},
 };
+use carrick_arch::Pages;
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
 use carrick_sync::{At, ChangeL, Current, Drain, PositionL, StreamL, Top, Until};
 use carrick_wire::{image::LONGEST_TARGET, must, wrong};
@@ -552,6 +553,9 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
     ) -> Result<Attr, FileEnd> {
         self.0.attr(&mut at.lend(), by, of.key())
     }
+    fn pages(&self, _: &mut At<'_, PositionL>, _: &Which) -> Option<Pages> {
+        None
+    }
     fn alive(
         &self,
         at: &mut At<'_, PositionL>,
@@ -677,6 +681,17 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
     ) -> Result<usize, ReadEnd> {
         Err(FileEnd::OtherKind.into())
     }
+    fn finds(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: u64,
+        _: Sought,
+        _: Until,
+    ) -> Result<Option<u64>, FileEnd> {
+        Err(FileEnd::OtherKind)
+    }
     /// Its texts belong to whoever has them open.
     fn for_writing(
         &self,
@@ -687,6 +702,16 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
         _: Until,
     ) -> Result<(), ChangeEnd> {
         Ok(())
+    }
+    fn keeps_room(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: &Which,
+        _: (KeptRoom, &SaysTimes<'_>),
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
     }
     fn object(
         &self,

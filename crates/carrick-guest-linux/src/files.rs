@@ -578,6 +578,7 @@ where
         (now.direct, OpenFlag::DIRECT),
         (now.no_atime, OpenFlag::NOATIME),
         (kept.folder, OpenFlag::DIRECTORY),
+        (kept.nameless, OpenFlag::NAMELESS),
         (kept.no_follow, OpenFlag::NOFOLLOW),
         (kept.data_sync, OpenFlag::DATA_SYNC),
         (kept.file_sync, OpenFlag::FILE_SYNC),

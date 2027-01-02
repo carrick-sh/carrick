@@ -1118,8 +1118,9 @@ fn writes(
     op: carrick_files::later::Op,
 ) -> Result<(), FileEnd> {
     use carrick_files::{
-        ChangeEnd, IfThere, Keeps, MayGetAName, New, NewKind, NewNameless, NewTimes, Seen, SeenCut,
-        SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo, later::Op,
+        ChangeEnd, Grows, IfThere, Keeps, KeptRoom, MayGetAName, New, NewKind, NewNameless,
+        NewTimes, Seen, SeenCut, SeenMove, Stamps, SyncLevel, Target, WriteAt, WriteEnd, WriteTo,
+        later::Op,
     };
     let (until, name) = (Until::default(), Name::new(b"new").expect("a name"));
     let (stamps, times) = (Stamps::default(), NewTimes::default());
@@ -1181,6 +1182,17 @@ fn writes(
             })
         }
         Op::Cut => file.cut(at, by, (0, &|| times), until, look_at_cut),
+        Op::KeepsRoom => {
+            let (from, len, most) = (0, 1, u64::MAX);
+            let end = Grows::No;
+            let room = KeptRoom {
+                from,
+                len,
+                most,
+                end,
+            };
+            file.keeps_room(at, by, (room, &|| times), until)
+        }
         // There is nothing to do.
         Op::Sync => match file.sync(at, by, SyncLevel::Data, until) {
             Ok(()) => Err(ChangeEnd::ReadOnly),
@@ -1196,6 +1208,7 @@ fn writes(
         | Op::LookAt
         | Op::Target
         | Op::Object
+        | Op::Finds
         | Op::WholeTree => panic!("{op:?} only reads"),
     };
     match end {
@@ -1211,7 +1224,7 @@ fn writes(
 fn every_file_op_waits_and_hears_a_kill() {
     use carrick_bare::Meeting;
     use carrick_files::{
-        ChangeEnd, MayWrite,
+        ChangeEnd, MayWrite, Sought,
         later::{self, Op},
     };
     use carrick_ladder::one_each::{OneEach, OwnSeat, Place};
@@ -1221,7 +1234,7 @@ fn every_file_op_waits_and_hears_a_kill() {
     static SLEEPS: Meeting = Meeting::new("file op parks at its wait gate");
     static KILLED: Meeting = Meeting::new("file op parks to be killed");
     static VICTIM: AtomicPtr<Word<Fake>> = AtomicPtr::new(std::ptr::null_mut());
-    const OPS: [Op; 21] = [
+    const OPS: [Op; 23] = [
         Op::Attr,
         Op::Lookup,
         Op::Called,
@@ -1243,6 +1256,8 @@ fn every_file_op_waits_and_hears_a_kill() {
         Op::Sync,
         Op::Object,
         Op::MakeNameless,
+        Op::Finds,
+        Op::KeepsRoom,
     ];
     alone("every_file_op_waits_and_hears_a_kill", || {
         let image = packed(|packer| {
@@ -1325,6 +1340,11 @@ fn every_file_op_waits_and_hears_a_kill() {
                         assert_eq!(size.bytes, bytes, "the whole image");
                         Ok(())
                     }
+                    Op::Finds => {
+                        let found = file.finds(at, &asker, 3, Sought::AHole, Until::default())?;
+                        assert_eq!(found, Some(11), "its only hole is its end");
+                        Ok(())
+                    }
                     Op::Object => {
                         let object = file.object(at, &asker, MayWrite::No, Until::default());
                         match object.map(drop) {
@@ -1343,6 +1363,7 @@ fn every_file_op_waits_and_hears_a_kill() {
                     | Op::Write
                     | Op::Cut
                     | Op::MakeNameless
+                    | Op::KeepsRoom
                     | Op::Sync => writes(at, &asker, space, (dir, file), op),
                 }
             };
@@ -1378,6 +1399,20 @@ fn every_file_op_waits_and_hears_a_kill() {
                         .unwrap_or_else(|why| panic!("{op:?} failed when open: {why:?}"));
                     let after = later::seen::<Fake, _>(cx.at, op);
                     assert_eq!(after, before + 1, "{op:?} waits at the gate");
+                }
+                // All of it is bytes. Each operation above asks once, so these questions are here.
+                let asker = carrick_files::Asker::nobody(cx.me);
+                for (from, sought, next) in [
+                    (3, Sought::Bytes, Some(3)),
+                    (11, Sought::Bytes, None),
+                    (11, Sought::AHole, None),
+                ] {
+                    let found = file.finds(cx.at, &asker, from, sought, Until::default());
+                    assert_eq!(
+                        found.expect("the gate is open"),
+                        next,
+                        "{sought:?} from {from} on"
+                    );
                 }
             }
             barrier.wait();
@@ -1707,6 +1742,36 @@ fn mounts_enforce_max_limit() {
             mounts.mount(cx.at, top, name, None, root, Writable::No),
             Err(MountError::TooMany),
             "exceeding MAX_MOUNTS is refused"
+        );
+    });
+}
+
+/// A tree that no path leads to: nobody finds it in the list of mounts, it takes no mount's room, and it counts as a file system of its own.
+#[test]
+fn a_tree_kept_apart_is_in_no_list() {
+    use carrick_files::{Mounts, Writable};
+    let img = packed(|p| {
+        p.folder(&at("/m"), ABOUT).unwrap();
+    });
+    in_the_kernel("a_tree_kept_apart_is_in_no_list", |cx| {
+        let root = root_of(&img);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        assert!(mounts.apart().is_none(), "nobody has made one");
+        mounts
+            .keeps_apart(cx.at, root.clone(), Writable::No)
+            .expect("there is room");
+        let (top, apart) = (mounts.root(), mounts.apart().expect("it's kept"));
+        assert!(apart.node().same(top.node()), "it's the tree that came");
+        assert!(!apart.same(&top), "another mount of the same tree");
+        let name = Name::new(b"m").unwrap();
+        for _ in 1..Mounts::<Fake>::MAX_MOUNTS {
+            mounts
+                .mount(cx.at, top.clone(), name, None, root.clone(), Writable::No)
+                .expect("the tree kept apart takes no mount's room");
+        }
+        assert!(
+            mounts.all().all(|one| !one.root.same(&apart)),
+            "the list of mounts has a tree that no path leads to"
         );
     });
 }
