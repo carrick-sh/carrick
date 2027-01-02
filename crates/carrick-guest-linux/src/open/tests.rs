@@ -161,10 +161,13 @@ fn open_says_what_linux_said() {
         };
         let path = by.path(path);
         letter(&match walk(by, mounts, from.clone(), &path, last(how)) {
-            Ok(found) => opened(found, how, flags).map(|end| match end {
-                AtTheEnd::Open(file) => file,
-                AtTheEnd::Pipe(..) => panic!("no name here is a pipe"),
-            }),
+            Ok(found) => {
+                let its = ItsFile::AtItsPath(found, Came::WasThere);
+                at_the_end_of(&its, how, flags).and_then(|end| match end {
+                    End::Pipe(_) => panic!("no name here is a pipe"),
+                    End::New | End::WasThere(_) => its_file(its, end, how, flags),
+                })
+            }
             Err(why) => Err(by.early(why)),
         })
     }
