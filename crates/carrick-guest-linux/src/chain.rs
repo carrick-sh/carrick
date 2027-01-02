@@ -224,8 +224,9 @@ where
             if wrong!(NobodyLooksBehindTheSixth) && scripts == MOST_SCRIPTS {
                 return Err(Errno::ELOOP.into());
             }
-            let ran = interpreter_at(by, from, script.interpreter)?;
-            (*file, its) = (ran.file, ran.its);
+            let next = interpreter_at(by, from, script.interpreter)?;
+            *file = next.file;
+            its = next.its;
             scripts = scripts.saturating_add(1);
         }
     }

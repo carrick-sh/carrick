@@ -492,9 +492,10 @@ fn walk_inner<S: Sys>(
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    let mut walk = Walk::begins(by, (mounts, from), path, last, step)?;
-    let end = walk.arrives(by).map_err(|why| walk.has_gone(why))?;
-    Ok(walk.ends(end))
+    match Walk::begins(by, (mounts, from), path, last, step) {
+        Ok(walk) => walk.finds(by),
+        Err(why) => Err(why),
+    }
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -545,6 +546,12 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             wants: Wants::Anything,
             step,
         })
+    }
+    fn finds(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
+        match self.arrives(by) {
+            Ok(end) => Ok(self.ends(end)),
+            Err(why) => Err(self.has_gone(why)),
+        }
     }
     /// What it has found, once it has gone all of its way.
     ///
