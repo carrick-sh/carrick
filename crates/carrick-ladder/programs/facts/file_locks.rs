@@ -26,7 +26,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: Some(Container::WithARootToWrite("it locks a file in its root")),
             after: AFTER,
             ..Facts::of(Case {

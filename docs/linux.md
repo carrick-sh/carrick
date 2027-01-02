@@ -229,7 +229,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ioctl`:** `FIOCLEX`, `FIONCLEX`, `FIONBIO`, and `FIONREAD` of a file, of a pipe and of the program's input. There are no terminals, so whatever is for them is ENOTTY, as is what Linux doesn't know. No two files share blocks, so `FICLONE` is EOPNOTSUPP, and `cp` then copies. ENOSYS for `FIONREAD` of an output, and for what Linux knows of some files and carrick doesn't: `FIGETBSZ`, `FIBMAP`, `FIOQSIZE`, `FIOASYNC`, the attributes, `FIEMAP`, copies that share their blocks, `FS_IOC_GETFSUUID`, the older names of `fallocate` (`FS_IOC_RESVSP` and four more), and freezing a file system.
 
-- **`flock`:** All of it, for a file, a folder, a device and a named pipe in a tree in memory *(record: `file_locks`)*. ENOSYS, and counted, for what is in an image or under `/proc`, and for a pipe, an eventfd and their like. On Linux those have locks too. As on Linux, whoever changes from one kind to the other first lets go of what they have: with `LOCK_NB` they may end up with nothing.
+- **`flock`:** All of it, for a file, a folder, a device and a named pipe in a tree in memory or in a container's root *(record: `file_locks`)*. ENOSYS, and counted, in a root that can only be read, under `/proc`, and for a pipe, an eventfd and their like. A lock of a program that has just ended may still be there for a moment (#6087). On Linux those have locks too. As on Linux, whoever changes from one kind to the other first lets go of what they have: with `LOCK_NB` they may end up with nothing.
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
