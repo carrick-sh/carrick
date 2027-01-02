@@ -12,18 +12,18 @@ use carrick_kernel::{drain_here, finishes, lookout::Times};
 use carrick_mem::{Pool, Pooled, Purse, Ref, Tally};
 use carrick_net::{AClose, By, Connected, Ways};
 use carrick_sync::{At, Drain};
+use library::{Hears, Tells};
 use std::{
     boxed::Box,
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use tells::{Hears, Tells};
 
 #[path = "../../src/streams/tells.rs"]
 #[expect(
     dead_code,
     reason = "a program's question about its owner has no scenario here"
 )]
-mod tells;
+mod library;
 
 carrick_kernel::scenarios! {
     news_beside_the_end = news_beside_the_end::<SHIPS>, None;
