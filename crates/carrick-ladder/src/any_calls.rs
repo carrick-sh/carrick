@@ -198,8 +198,9 @@ impl Takes {
             "TextList" => &[Texts],
             "MarkedVa" => &[Pages],
             "ChildStack" | "Word" => &[Record],
-            "Length" | "LengthOf" | "RoomFor" | "RoomForGroups" | "RoomForCpus" | "RseqLen"
-            | "Offset" | "MapOffset" | "EpollSize" | "FirstCount" | "AlarmIn" => &[Length],
+            "Length" | "LengthInBytes" | "LengthOf" | "RoomFor" | "RoomForGroups"
+            | "RoomForCpus" | "RseqLen" | "Offset" | "MapOffset" | "EpollSize" | "FirstCount"
+            | "AlarmIn" => &[Length],
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
             | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
