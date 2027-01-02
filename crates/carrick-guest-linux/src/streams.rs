@@ -718,7 +718,7 @@ impl<S: Sys> Socket<S> {
             there,
             claim,
         };
-        Ok(Self::with(&mut cx.at, belongs, face, options, is)?)
+        Ok(Self::with(&mut cx.at, belongs, face, options, (is, None))?)
     }
 
     // ---- who connects ----
