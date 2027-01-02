@@ -8,7 +8,7 @@
 //! and which table it is, isn't. So whoever follows them takes every table that could be meant.
 //!
 //! This reads arm64 only, where each instruction is a word. Arm DDI 0487, C4.1 and C6.2, has all of them.
-use carrick_wire::Cursor;
+use carrick_wire::{Cursor, wrong};
 use std::{
     array,
     collections::{BTreeMap, BTreeSet},
@@ -18,6 +18,9 @@ use std::{
 /// Behind how it goes, its size and its alignment.
 pub const FIRST_FUNCTION: usize = 3;
 const ALIGNMENT: u64 = 16;
+/// Where an object with a count has that, and then its pool: `carrick_mem::ref_::Inner`.
+const COUNT: u64 = 16;
+const POOL: u64 = 24;
 
 /// One type's functions behind a `dyn`.
 pub struct Table {
@@ -68,14 +71,26 @@ impl<'a> Contents<'a> {
     }
 }
 
+/// Whose table it is. In doubt it's a loan: then a call may lead to the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Whose {
+    /// That of a closure that somebody above lends.
+    Lent,
+    /// What the table is about lies behind a count, in a `Ref<dyn …>`: the call asks for its alignment first, to find where it begins. A
+    /// closure that somebody lends has none.
+    ARef,
+    /// It's no table, but the pool of an object whose count has just gone down. That was the last `Ref`, and the call buries the object.
+    APool,
+    /// It's no table, but a struct with functions in it, such as what the scheduler does for the rest of the kernel. Its first argument is a part
+    /// of something that the code has at hand. What a `dyn` is about always comes as it was, from beside its table.
+    AStruct,
+}
 /// A call whose function comes out of a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Through {
     /// Which of the table's words.
     pub place: usize,
-    /// What the table is about lies behind a count, in a `Ref<dyn …>`: the call asks for its alignment first, to find where it begins. A
-    /// closure that somebody lends has none.
-    pub is_counted: bool,
+    pub whose: Whose,
     pub instead: bool,
 }
 /// What the code of one function does with pointers.
@@ -101,6 +116,8 @@ enum Is {
     Known(u64),
     /// It has been read so far behind the value with this number.
     Read(usize, u64),
+    /// The address so far behind it.
+    Behind(usize, u64),
 }
 struct Registers<'a> {
     file: &'a Contents<'a>,
@@ -110,6 +127,9 @@ struct Registers<'a> {
     numbers: usize,
     /// Those whose alignment somebody has read.
     counted: BTreeSet<usize>,
+    /// Those whose count has gone up or down, and the pools of these.
+    let_go: BTreeSet<usize>,
+    pools: BTreeSet<usize>,
 }
 const SP: usize = 31;
 impl Registers<'_> {
@@ -146,7 +166,11 @@ impl Registers<'_> {
         if far == ALIGNMENT {
             self.counted.insert(from.number);
         }
-        self.new_one(Is::Read(from.number, far))
+        let value = self.new_one(Is::Read(from.number, far));
+        if far == POOL && self.let_go.contains(&from.number) {
+            self.pools.insert(value.number);
+        }
+        value
     }
     fn keeps(&mut self, register: usize, base: usize, far: u64) {
         if base == SP {
@@ -181,6 +205,8 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
         kept: BTreeMap::new(),
         numbers: 32,
         counted: BTreeSet::new(),
+        let_go: BTreeSet::new(),
+        pools: BTreeSet::new(),
     };
     let mut found = Pointers::default();
     let mut through = Vec::new();
@@ -196,8 +222,11 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
                 Is::Known(at) => {
                     found.calls.insert((at, instead));
                 }
-                Is::Read(table, far) => through.push((table, far, instead)),
-                Is::Anything => {}
+                Is::Read(table, far) => {
+                    let of_a_part = matches!(registers.get(0).is, Is::Behind(_, 1..));
+                    through.push((table, far, instead, of_a_part))
+                }
+                Is::Anything | Is::Behind(..) => {}
             }
             continue;
         }
@@ -226,6 +255,18 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
                 let at = at.wrapping_add(more);
                 found.makes.insert(at);
                 registers.set(to, Is::Known(at))
+            }
+            0b10_0100_0100 if base != SP => {
+                let far = u64::from(bits(word, 10, 12));
+                let from = registers.get(base).number;
+                registers.set(to, Is::Behind(from, far))
+            }
+            // ldadd, 64 bits, in each order
+            _ if word & 0xff20_fc00 == 0xf820_0000 => {
+                if let Is::Behind(object, COUNT) = registers.get(base).is {
+                    registers.let_go.insert(object);
+                }
+                registers.set(to, Is::Anything)
             }
             // ldr, 64 bits
             0b11_1110_0101 => {
@@ -264,11 +305,19 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
     }
     found.through = through
         .into_iter()
-        .filter_map(|(table, far, instead)| {
+        .filter_map(|(table, far, instead, of_a_part)| {
             let place = usize::try_from(far / 8).ok()?;
             Some(Through {
                 place,
-                is_counted: registers.counted.contains(&table),
+                whose: if registers.pools.contains(&table) {
+                    Whose::APool
+                } else if registers.counted.contains(&table) {
+                    Whose::ARef
+                } else if of_a_part && !wrong!(AStructIsALoan) {
+                    Whose::AStruct
+                } else {
+                    Whose::Lent
+                },
                 instead,
             })
         })
@@ -330,16 +379,47 @@ mod tests {
             "it's in the file"
         );
         assert!(found.makes.contains(&0x3040), "the table's address");
-        let through = |place, is_counted, instead| Through {
-            place,
-            is_counted,
-            instead,
-        };
         let all = [
-            through(3, true, false),
-            through(4, false, true),
-            through(15, true, false),
+            through(3, Whose::ARef, false),
+            through(4, Whose::Lent, true),
+            through(15, Whose::ARef, false),
         ];
         assert_eq!(found.through, BTreeSet::from(all));
+    }
+    fn through(place: usize, whose: Whose, instead: bool) -> Through {
+        Through {
+            place,
+            whose,
+            instead,
+        }
+    }
+    #[test]
+    fn who_lets_go_of_an_object_calls_its_pool() {
+        let file = Contents::new(Vec::new());
+        // add x8, x0, #16; mov x9, #-1; ldaddl x9, x8, [x8]; ldr x8, [x0, #24]; ldr x8, [x8, #40]; blr x8
+        let all = [
+            0x9100_4008_u32,
+            0x9280_0009,
+            0xf869_0108,
+            0xf940_0c08,
+            0xf940_1508,
+            0xd63f_0100,
+        ];
+        let found = in_arm64(0x1000, &bytes(&all), &file).through;
+        let pool = through(5, Whose::APool, false);
+        assert_eq!(found, BTreeSet::from([pool]), "its count went down");
+        // Without the count it may be a closure that somebody lends.
+        let found = in_arm64(0x1000, &bytes(&all[3..]), &file).through;
+        let loan = through(5, Whose::Lent, false);
+        assert_eq!(found, BTreeSet::from([loan]), "nobody has counted");
+    }
+    #[test]
+    fn what_is_done_with_a_part_is_no_closure() {
+        let file = Contents::new(Vec::new());
+        // ldr x8, [x29, #344]; add x0, x29, #0x68; ldr x8, [x8, #136]; blr x8
+        let code = [0xf940_afa8_u32, 0x9101_a3a0, 0xf940_4508, 0xd63f_0100];
+        let found = in_arm64(0x1000, &bytes(&code), &file).through;
+        let its = through(17, Whose::AStruct, false);
+        assert_eq!(found, BTreeSet::from([its]), "a part of what it has");
     }
 }

@@ -9,10 +9,14 @@
 //! If functions call each other in a circle, it goes round no more than once. So a thread can be deeper than this says.
 //!
 //! **A pointer may lead to too many.** A call to a tree may reach each of them. One to a closure may reach any that a function above it has
-//! made, for the same place in its table. No function counts twice on one way.
+//! made, for the same place in its table. No function counts twice on one way. Whoever lets go of an object's last `Ref` calls a pointer too, and
+//! where that one leads is known: `BURIES`.
+//!
+//! **What it leaves out:** a function that lies in a struct of ours, such as those of the scheduler that the rest of the kernel calls. What these have
+//! on the stack is in no sum.
 use crate::{
     Build, Cpu, Sections,
-    pointers::{self, Contents, Table, Through},
+    pointers::{self, Contents, Table, Through, Whose},
 };
 use carrick_elf::{Elf, Machine};
 use carrick_wire::{Cursor, index, wrong};
@@ -49,7 +53,8 @@ pub const A_FORK: Way = Way {
 /// and the program's vector registers on top, which are 1,040 on x86-64 and 560 on arm64. On x86-64 each call adds 8 more.
 pub const ANY_CALL: Way = Way {
     what: "the deepest call",
-    from: "carrick_guest_linux::door::enter",
+    // Each call of a program comes through this one. It's in the table of a thread's role, so the compiler never puts it into its caller.
+    from: "<carrick_guest_linux::linux::LinuxThread<S> as carrick_kernel::role::ThreadRole<S>>::syscall",
     until: "it gives its CPU away",
     to: &["carrick_kernel::sched::step_aside"],
     ships: Most {
@@ -72,6 +77,8 @@ const STOPS: &[&str] = &[
 const A_ROLE: &str = " as carrick_kernel::role::";
 /// Whose table is a tree's.
 const A_TREE: &str = " as carrick_files::tree::Tree<";
+/// What a pool does with an object whose last `Ref` has gone. Each pool has the same one.
+const BURIES: &str = "carrick_mem::ref_::bury";
 /// A tree that has others below it, and is never below one itself.
 const OVER_OTHERS: &str = "carrick_files::layer::";
 /// So many ways are kept from each function on, the deepest first. The deepest one may have a function twice, with what is above it.
@@ -129,6 +136,8 @@ pub struct Calls {
     /// The tables behind a `dyn`, by their address.
     tables: BTreeMap<u64, Table>,
     trees: Vec<Tree>,
+    /// Who [buries](BURIES) an object.
+    buries: Vec<u64>,
 }
 struct Function {
     name: String,
@@ -189,6 +198,12 @@ impl Calls {
             calls.all.insert(at, function);
         }
         calls.knows_trees();
+        let buries = calls.all.iter().filter(|(_, its)| its.name == BURIES);
+        calls.buries = buries.map(|(&at, _)| at).collect();
+        let mut through = calls.all.values().flat_map(|its| &its.through);
+        if calls.buries.is_empty() && through.any(|call| call.whose == Whose::APool) {
+            return Err(format!("objects end, and nothing is called {BURIES}"));
+        }
         Ok(calls)
     }
     fn knows_trees(&mut self) {
@@ -334,7 +349,19 @@ impl Looks<'_> {
         if wrong!(NobodyFollowsAPointer) {
             return;
         }
-        if !call.is_counted {
+        if call.whose == Whose::APool && !wrong!(ALastRefGoesAnywhere) {
+            let calls = self.calls;
+            for &at in &calls.buries {
+                let next = Step { at, ..step };
+                self.calls_one(ends, (step, function), (next, call.instead))
+            }
+            return;
+        }
+        // Which struct it is, the code doesn't say, and none of ours is a closure's table. So nobody follows it.
+        if call.whose == Whose::AStruct {
+            return;
+        }
+        if call.whose != Whose::ARef {
             let bytes = if call.instead { 0 } else { function.frame };
             let steps = vec![(bytes, step)];
             return keep(ends, End::AClosure(call.place), Deep { bytes, steps });
@@ -520,9 +547,9 @@ mod tests {
             ("end", 7, &[]),
         ]);
         let place = FIRST_FUNCTION;
-        let through = |is_counted| Through {
+        let through = |whose| Through {
             place,
-            is_counted,
+            whose,
             instead: false,
         };
         let gets =
@@ -534,9 +561,9 @@ mod tests {
             all.tables.insert(table, Table { places });
         }
         all.knows_trees();
-        for (at, is_counted) in [(1, true), (3, false)] {
+        for (at, whose) in [(1, Whose::ARef), (3, Whose::Lent)] {
             let its = all.all.get_mut(&at).expect("it's there");
-            its.through.insert(through(is_counted));
+            its.through.insert(through(whose));
         }
         all.all.get_mut(&0).expect("it's there").makes.insert(0x40);
         let depth = all.deepest(WAY).expect("a way through a pointer");
@@ -547,6 +574,39 @@ mod tests {
             "through a pointer"
         );
         assert_eq!(depth.bytes, 10 + 20 + 300 + 20 + 50 + 5 + 7);
+    }
+    #[test]
+    fn a_last_ref_leads_to_no_closure() {
+        // `a` lends a closure to `b`. That only lets go of an object, and then it goes on to the end.
+        let mut all = calls(&[
+            ("a", 10, &[1]),
+            ("b", 20, &[4]),
+            ("a::closure", 5_000, &[4]),
+            (BURIES, 3, &[]),
+            ("end", 7, &[]),
+        ]);
+        let mut places = vec![0; FIRST_FUNCTION];
+        places.push(2);
+        all.tables.insert(0x20, Table { places });
+        all.buries.push(3);
+        all.all.get_mut(&0).expect("it's there").makes.insert(0x20);
+        let call = Through {
+            place: FIRST_FUNCTION,
+            whose: Whose::APool,
+            instead: false,
+        };
+        let b = all.all.get_mut(&1).expect("it's there");
+        b.through.insert(call);
+        let depth = all.deepest(WAY).expect("a way to the end");
+        assert_eq!(names(&depth), ["a", "b", "end"], "it only buries");
+        // And what burying itself needs counts.
+        let end = Called {
+            at: 4,
+            instead: false,
+        };
+        all.all.get_mut(&3).expect("it's there").calls.insert(end);
+        let depth = all.deepest(WAY).expect("a way to the end");
+        assert_eq!(names(&depth), ["a", "b", BURIES, "end"]);
     }
     #[test]
     fn calls_are_read_from_the_code() {
