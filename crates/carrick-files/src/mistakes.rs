@@ -108,6 +108,8 @@ carrick_wire::mistakes! {
     TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
     /// A write, or a cut, asks the clock and waits for the file's turn then. Whoever was faster has a later time, and the file's goes backwards.
     TheTimeIsFromBeforeTheTurn => ["carrick-ladder bytes::whoever_is_later_brings_a_later_time" says "the time of whoever came last"];
+    /// Somebody sets a file's times by hand, and a write through a mapping from before that comes back at the next look.
+    ATimeByHandForgetsTheTouch => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the one that was set last"];
     /// A file gets longer than whoever writes to it may make it.
     AWriteForgetsItsEnd => ["carrick-ladder bytes::what_cant_be_written" says "up to the end that it may have"];
     /// A limit that isn't a whole number of pages gives less than somebody asked for.
@@ -372,8 +374,8 @@ carrick_wire::mistakes! {
     AKeptFolderForgetsItsPlace => [
         "carrick-files a_folder_over_another::many::somebody_has_a_folder_that_goes" says "`..` leads to where the folder was last",
         "carrick-files a_folder_over_another::ships::somebody_has_a_folder_that_goes" says "`..` leads to where the folder was last",
-        "carrick-files a_folder_over_another::many::somebody_works_in_a_folder_that_goes" says "FolderHasGone",
-        "carrick-files a_folder_over_another::ships::somebody_works_in_a_folder_that_goes" says "FolderHasGone"];
+        "carrick-files a_folder_over_another::many::somebody_works_in_a_folder_that_goes" says "whoever has gone keeps the folder above",
+        "carrick-files a_folder_over_another::ships::somebody_works_in_a_folder_that_goes" says "whoever has gone keeps the folder above"];
     /// Somebody lists a folder in which very many names of the image have gone. They are killed, and go on to the end.
     AListOverGoneNamesIsDeaf => ["carrick-ladder layer::a_list_over_gone_names_hears_a_kill" says "a list goes on after a kill"];
     /// A folder had very many names of the image, and all of them have gone. Now it goes too, and nobody else gets the CPU until the last of them is out.
@@ -551,5 +553,5 @@ carrick_wire::mistakes! {
         "carrick-files a_file_is_kept::many::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened",
         "carrick-files a_file_is_kept::ships::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened"];
     /// Nobody keeps what a walk finds. Somebody removes it before the next step, and the program hears ESRCH: no such process.
-    AWalkFindsOnlyANumber => ["carrick-guest-linux paths::tests::a_name_goes_while_somebody_walks" says "it has gone, and the walk says"];
+    AWalkFindsOnlyANumber => ["carrick-ladder layer::what_was_found_can_be_opened" says "was found, and nobody can ask about it"];
 }
