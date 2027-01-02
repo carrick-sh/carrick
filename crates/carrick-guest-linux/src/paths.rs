@@ -492,8 +492,13 @@ fn walk_inner<S: Sys>(
 ) -> Result<Found<S>, WalkEnd> {
     Walk::begins(by, (mounts, from), path, last, step)?.ends(by)
 }
-/// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
-const A_LINK_COSTS: usize = 8;
+/// How many [steps](Loader::step) a name takes. In a container's own root each one is looked up in the layer, and kept: 128 of them took 76 µs there and 22 µs in an image
+/// (fake CPU, x86-64, the best of 200). So a stretch has 64 names, in less than 40 µs.
+///
+/// Bare: a count of steps.
+const A_NAME_COSTS: usize = 2;
+/// As much as eight names: it takes memory for the text, and copies up to 4 KiB.
+const A_LINK_COSTS: usize = 8 * A_NAME_COSTS;
 /// path_resolution(7): 40, in one path.
 const MOST_LINKS: u32 = 40;
 
@@ -672,7 +677,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         loop {
             let cost = match self.one_name(by)? {
                 One::End(end) => return Ok(end),
-                One::Name => 1,
+                One::Name => A_NAME_COSTS,
                 One::Link => A_LINK_COSTS,
             };
             if wrong!(AWalkNeverBreathes) {

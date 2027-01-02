@@ -504,9 +504,12 @@ fn a_long_walk_breathes() {
             let found = by.walk(&mounts, &place, path, Last::Follow);
             found.expect("a long way to the root");
             let steps = by.steps;
-            assert!(steps >= names, "{names} names in {steps} steps");
             assert!(
-                steps <= names + 40 * A_LINK_COSTS + 1,
+                steps >= names * A_NAME_COSTS,
+                "{names} names in {steps} steps"
+            );
+            assert!(
+                steps <= names * A_NAME_COSTS + 40 * A_LINK_COSTS + A_NAME_COSTS,
                 "{names} names in {steps} steps"
             );
         }
