@@ -26,6 +26,7 @@ fn a_file_system_says_what_it_is() {
         (FileSystemKind::Image, 1, image, 1, READ_ONLY),
         (FileSystemKind::Image, 4096, image, 1, READ_ONLY),
         (FileSystemKind::Image, 4097, image, 2, READ_ONLY),
+        (FileSystemKind::Layer, 4097, image, 2, 0x420),
         (FileSystemKind::Pipes, 0, pipes, 0, 0x20),
         (FileSystemKind::Devices, 0, devices, 0, 0x1022),
     ] {

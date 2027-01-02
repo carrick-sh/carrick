@@ -10,14 +10,18 @@ use super::{
     },
     layer, over, pieces,
 };
-use carrick_arch::{PAGE, Pages};
+use carrick_arch::{CpuId, PAGE, Pages};
 use carrick_files::{
     Asker, ChangeEnd, FileEnd, Mapped, MayWrite, NewTimes, NoLayer, Refused, SeenCut, WallTime,
     WriteAt,
 };
 use carrick_ladder::fake_cpu::{Fake, Refuse};
 use carrick_mem::{MemObject, Ref, Tally};
-use carrick_sync::{At, PagesL, Until};
+use carrick_sync::{At, Ended, PagesL, Until};
+
+#[path = "breaks_off.rs"]
+mod breaks_off;
+use breaks_off::{Breaks, breaks_off};
 
 /// How long the image's files are.
 const LONG: usize = 3 * PAGE + 5;
@@ -192,8 +196,38 @@ fn a_cut_copies_what_stays() {
         assert!(cx.cuts(&file, LONG as u64, written(9)).1);
         let mut zeros = text();
         zeros[to..].fill(0);
-        assert!(cx.all_of(&file) == zeros, "what was cut off is there again")
+        assert!(cx.all_of(&file) == zeros, "what was cut off is there again");
+        cx.settles();
+
+        // It had another change before, and its time of writing is a new one all the same.
+        cx.removes(&root, Some("same")).expect("it's there");
+        let file = cx.keeps(&root, Some("file")).expect("it's there");
+        assert!(cx.cuts(&file, 1, written(8)).1);
+        let when = cx.attr(&file).expect("it's there").times.written;
+        assert_eq!(when, WallTime(8), "when it was cut")
     })
+}
+/// As truncate(2) has it: a walk gives out a number, and whoever changes the file keeps it first. The container's file is shorter then, and the image's isn't.
+#[test]
+fn what_was_looked_up_is_kept_and_cut() {
+    in_the_kernel(
+        "layer::first_open::what_was_looked_up_is_kept_and_cut",
+        |cx| {
+            let image = image();
+            let [root, beside] = [(); 2].map(|()| over(cx, &image));
+            let looked_up = cx.go(&root, "other");
+            let kept = cx.keeps(&looked_up, None).expect("it's there");
+            assert!(cx.cuts(&kept, 7, written(8)).1);
+            drop(kept);
+            cx.settles();
+            for it in [looked_up, cx.go(&root, "other")] {
+                assert!(cx.all_of(&it) == text()[..7], "the container's file")
+            }
+            for it in [cx.go(&beside, "other"), cx.go(&image, "other")] {
+                assert!(cx.all_of(&it) == text(), "the image has changed")
+            }
+        },
+    )
 }
 /// There is room for a part of a file. Nobody can write, all its room is back, and the file is what it was. The same if the look at a cut refuses. Then there is
 /// room, and it goes.
@@ -236,6 +270,58 @@ fn a_copy_that_fails_changes_nothing() {
         },
     )
 }
+impl Cx<'_, '_, '_> {
+    /// The tree below gives one page of a file and then does this. What an open and a cut say to that, and that nothing of the copy has stayed.
+    fn copies_what_breaks_off(&mut self, breaks: Breaks) -> [ChangeEnd; 2] {
+        let root = breaks_off(self, LONG as u64, breaks);
+        let root = over(self, &root);
+        let file = self.keeps(&root, Some("file")).expect("it's there");
+        let before = self.attr(&file).expect("it's there");
+        // The turn to copy stays as long as the file is open, so an open that fails comes first.
+        let free = self.space(&root).free;
+        let open = self.may_write(&file, changed(5));
+        let (by, until) = (&Asker::nobody(self.me), Until::default());
+        let to = LONG as u64 - 1;
+        let cut = file.cut(self.at, by, (to, &|| written(8)), until, &mut |_, _| Ok(()));
+        self.settles();
+        assert!(
+            open.is_err() && cut.is_err(),
+            "half a copy: {open:?}, {cut:?}"
+        );
+        let after = self.attr(&file).expect("it's there");
+        assert_eq!(after, before, "it has changed");
+        assert_eq!(self.space(&root).free, free, "how much room there is");
+        [open, cut].map(|end| end.expect_err("looked at above"))
+    }
+}
+/// The image is damaged: a file has less than it says. Or the tree below can't read a page. A program hears that, and never that there is no room.
+#[test]
+fn a_copy_says_why_it_failed() {
+    in_the_kernel("layer::first_open::a_copy_says_why_it_failed", |cx| {
+        // At a page's end, and in the middle of one.
+        for more in [0, PAGE / 2] {
+            for why in cx.copies_what_breaks_off(Breaks::Ends(more)) {
+                let is_damage = matches!(why, ChangeEnd::File(FileEnd::Damaged));
+                assert!(is_damage, "why there is no copy, {more} bytes on: {why:?}")
+            }
+        }
+        for why in cx.copies_what_breaks_off(Breaks::Denies) {
+            let is_it = matches!(why, ChangeEnd::File(FileEnd::Denied));
+            assert!(is_it, "why there is no copy: {why:?}")
+        }
+    })
+}
+/// A kill comes in the middle of a copy. Nobody copies the rest, and nobody hears that there is no room.
+#[test]
+fn a_kill_ends_a_copy() {
+    in_the_kernel("layer::first_open::a_kill_ends_a_copy", |cx| {
+        let kills = Breaks::Meets(|at| Fake::kill(at, CpuId(0)));
+        for why in cx.copies_what_breaks_off(kills) {
+            let is_kill = matches!(why, ChangeEnd::File(FileEnd::Ended(Ended::Killed(_))));
+            assert!(is_kill, "why there is no copy: {why:?}")
+        }
+    })
+}
 /// The container pays for the pages of its files, and for whoever waits to copy one.
 #[test]
 fn a_copy_counts_for_the_container() {
@@ -255,6 +341,7 @@ fn a_copy_counts_for_the_container() {
             .collect();
         cx.settles();
         let before = by.held().0;
+        let empty = cx.space(&root).bytes;
         let most = cx.leaves(&program, 1);
         for file in &files {
             let no = cx.may_write(file, changed(5));
@@ -271,8 +358,8 @@ fn a_copy_counts_for_the_container() {
         let more = by.held().0 - before;
         let pages = MANY * LONG.div_ceil(PAGE);
         assert!(more >= pages, "the copy counts: {more} pages");
-        let size = cx.space(&root);
-        assert!(size.bytes as usize >= pages * PAGE, "{size:?}");
+        let new = cx.space(&root).bytes - empty;
+        assert_eq!(new as usize, pages * PAGE, "how much is in it");
         drop((files, root));
         cx.settles();
         assert_eq!(by.held().0, 0, "the layer has gone")
@@ -324,6 +411,20 @@ fn without_memory_nobody_copies() {
                 before,
                 "pieces stayed behind, without request {which}"
             )
+        }
+    })
+}
+/// A folder and a link have no bytes, whether they are the image's or the container's.
+#[test]
+fn only_a_file_can_be_written() {
+    in_the_kernel("layer::first_open::only_a_file_can_be_written", |cx| {
+        let root = over(cx, &image());
+        let folder = cx.folder(&root, "folder");
+        for it in [root, folder] {
+            let it = cx.keeps(&it, None).expect("it's there");
+            let no = cx.may_write(&it, changed(5));
+            let is_none = matches!(no, Err(ChangeEnd::File(FileEnd::OtherKind)));
+            assert!(is_none, "it's no file: {no:?}")
         }
     })
 }

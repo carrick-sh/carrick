@@ -1,8 +1,9 @@
 //! How long the lock of a tree in memory is held at most, counted in steps (plan of slice 6 on #5439, section 2). It's the kernel's own tree, on the fake
 //! CPU.
 use carrick_files::{
-    Asker, IfThere, Letter, Limits, Made, Mark, MemoryTrees, Name, New, NewKind, NewTimes, NewTree,
-    Node, OwnerBytes, SameNames, Stamps, Target, TreeId, Whose,
+    Asker, AttributeName, Change, IfThere, Letter, Limits, Made, Mark, MemoryTrees, Name, New,
+    NewAttribute, NewKind, NewTimes, NewTree, Node, OwnerBytes, PutIf, SameNames, Seen, Stamps,
+    Target, TreeId, Whose,
 };
 use carrick_kernel::{Secret, finishes};
 use carrick_ladder::{
@@ -10,7 +11,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Setup},
     one_each::own_errands,
 };
-use carrick_mem::{STEPS_IN_ONE_HOLD, Tally};
+use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD, Tally};
 use carrick_sync::{At, Top, Until};
 use std::ops::ControlFlow;
 
@@ -185,6 +186,61 @@ fn holds_are_short(same: SameNames) {
                 done.expect("the name is free")
             });
             drop(file);
+            let one = makes_called(at, &from, "with attributes");
+            let puts = |at: &mut At<'_, Top>, n| {
+                let name = long(n);
+                let new = NewAttribute {
+                    name: AttributeName::new(name.as_bytes()).expect("a name"),
+                    value: Bytes::new(at, b"1").expect("there is memory"),
+                    when: PutIf::Always,
+                };
+                let looks = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(Change::default());
+                let done = one.put_attribute(at, by, new, until, looks);
+                done.expect("there is room")
+            };
+            (0..MANY).for_each(|n| puts(at, n));
+            short(at, "a new attribute", |at, n| puts(at, MANY + n));
+            short(at, "another value", |at, n| puts(at, far(n)));
+            short(at, "a look at an attribute", |at, n| {
+                let name = long(far(n));
+                let name = AttributeName::new(name.as_bytes()).expect("a name");
+                let found = one.attribute(at, by, name, until, &mut |_, _| Ok(()));
+                assert!(found.expect("it may").is_some(), "it's there")
+            });
+            short(at, "a part of a list of attributes", |at, _| {
+                let mut heard = 0;
+                let end = one.attributes(at, by, until, &mut |_, _| {
+                    heard += 1;
+                    match heard {
+                        100 => ControlFlow::Break(()),
+                        _ => ControlFlow::Continue(()),
+                    }
+                });
+                end.expect("it's there");
+            });
+            short(at, "an attribute goes", |at, n| {
+                let name = long(far(n) + 1);
+                let name = AttributeName::new(name.as_bytes()).expect("a name");
+                let looks = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(Change::default());
+                let gone = one.take_attribute(at, by, name, until, looks);
+                gone.expect("it's there")
+            });
+            let what = (Name::new(b"with attributes").ok(), Stamps::default());
+            let gone = from.remove(at, by, what, until, &mut |_, _| Ok(()));
+            gone.expect("it's there");
+            own_errands(&mut at.lend());
+            drop(one);
+            let (_, steps) = Fake::longest_hold(|| {
+                own_errands(&mut at.lend());
+                finishes::<Fake>(&mut at.lend());
+                own_errands(&mut at.lend())
+            });
+            println!("the longest hold of the end of all attributes: {steps} steps");
+            assert!(steps > 0, "they have gone");
+            assert!(
+                steps <= STEPS_IN_ONE_HOLD.into(),
+                "too many steps in one hold: {steps}"
+            );
             short(at, "a folder goes", |at, n| {
                 let name = long(far(n) + 5);
                 let what = (Name::new(name.as_bytes()).ok(), Stamps::default());

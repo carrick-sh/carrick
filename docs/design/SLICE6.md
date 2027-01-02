@@ -167,6 +167,7 @@ A tree of its own kind: memory above, any tree below. It holds only what differs
 - **A folder from the image may get another name.** Docker allows it on some machines and says EXDEV on others *(record, #5813)*.
 - **What earlier slices left for it:** each container has its own name and its own `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`; and a working folder that isn't there is made, as Docker does.
 - **It counts for the container,** and has no limit unless somebody sets one.
+- **Whoever starts a container says whether its root can only be read,** as with Docker's `--read-only`. Then there is no layer at all, and the image itself is the root.
 
 **Done when** the programs of 6.4 and 6.5 agree with their records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
 
@@ -205,15 +206,11 @@ So the order of an open is: its flags and the path's text, the descriptor's numb
 - **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
 - **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and stops it. So every way to a descriptor that may write goes through one place in the code. A test takes each line of the table above, and writes then or hears EBADF.
 
-*Open until a program's root is a layer:* `write`, `truncate` and `ftruncate` are built, but they have only met a tree in memory, and a mapping for writing isn't built yet. No program's root is a layer before commit 8. So the test of the table comes with commit 8. **Until then no program has gone through any of these:**
-- `O_WRONLY` and `O_RDWR` of a file of the image, the same with `O_CREAT` that finds it, and through `/proc/self/fd/N`
-- `O_TRUNC` of a file of the image, with `O_RDONLY` too, and `truncate` by a path
-- what copies nothing: `O_RDONLY`, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, and `access` with `W_OK`
-- the refusals: EMFILE, EACCES, EEXIST, ENOTDIR, ETXTBSY, EROFS, and EINVAL for a length
-- a device, a pipe with a name, a folder and a link in the image
-- `chmod`, `chown`, `utimes`, `link` and `rename` of a file of the image
-
-What the tree does for them has its tests and its model in `carrick-files`. Of the calls, only one thing is tested, on a tree in memory: an open with `O_TRUNC` that hears ENOMEM leaves the file as it was.
+*Which programs have gone through this:* a container's root is a layer now, unless whoever starts it says that it can only be read. The test `what_gets_bytes_of_its_own` takes the lines of the table, and each of them writes then or hears EBADF: an open to write, for both, with `O_CREAT` and with `O_TRUNC`, `truncate`, all that copies nothing, and EMFILE, EEXIST, ENOTDIR and ETXTBSY. An open that hears ENOMEM has its own test, on a tree in memory. **No program has tried these yet:**
+- an open through `/proc/self/fd/N`, which isn't built
+- a mapping for writing, which isn't built either
+- EACCES: everybody is root
+- `link` and `rename` of a file of the image, which come after this
 
 *Planted:* an open for writing that doesn't copy; a refused open that copies; the open file's record comes last, and there is no memory for it; step 5 sets the time though a `chmod` has come during the copy; a mapping that takes the image's pages though the file has its own bytes; the turn goes before the bytes come; step 5 writes back what was read before; whoever has waited copies again; a half copy stays with its room; the last user takes the bytes along; and those of the sketch from before.
 

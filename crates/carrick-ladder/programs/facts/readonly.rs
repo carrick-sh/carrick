@@ -22,8 +22,8 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::Later {
                 slice: Slice(3),
-                until: Until::Slice(6),
-                why: "somebody runs that program, and Linux says ETXTBSY. Carrick says EROFS on purpose, until files can be written",
+                until: Until::AProgramNeedsIt,
+                why: "somebody runs that program, and Linux says ETXTBSY. Carrick says EROFS on purpose: a root that can only be read has no layer, and so no place for a note that somebody runs the file",
             },
             ..Facts::of(Case {
                 files: Files::Of(Image::Yardstick),

@@ -32,7 +32,7 @@ mod pack;
 
 #[cfg(not(miri))]
 use carrick::System;
-pub use carrick_linux_abi::{Device, Feature, Features, Gid, MissingNeed, Mode, Uid};
+pub use carrick_linux_abi::{Device, Feature, Features, Gid, MissingNeed, Mode, RootIs, Uid};
 pub use carrick_pack::{Contents, PackError, TreePath, WritesIt};
 pub use carrick_wire::WallTime;
 pub use container::{BadContainer, Container, Settings};

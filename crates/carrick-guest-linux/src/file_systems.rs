@@ -1,6 +1,6 @@
 //! Which file system something is on: statfs(2) and fstatfs(2).
 //!
-//! Each image is one of its own, as large as its packed file, and nobody can write there. `docs/linux.md` says what differs from what
+//! Each image is one of its own, as large as its packed file, and nobody can write there. A container's root over it has what was written there too. `docs/linux.md` says what differs from what
 //! Docker shows.
 use crate::descriptors::NoInfo;
 use crate::{
