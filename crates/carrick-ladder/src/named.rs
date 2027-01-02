@@ -185,21 +185,21 @@ pub fn run_already_f_m(arch: TargetArch) -> Vec<&'static Case> {
         .filter(|case| case.name >= "f" && case.name < "n")
         .collect()
 }
-/// The second part of [`run_already`], by case name (`"n" <= name < "s"`).
+/// The third part of [`run_already`], by case name (`"n" <= name < "s"`).
 pub fn run_already_n_r(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
         .filter(|case| case.name >= "n" && case.name < "s")
         .collect()
 }
-/// The third part of [`run_already`], by case name (`"s" <= name < "t"`).
+/// The fourth part of [`run_already`], by case name (`"s" <= name < "t"`).
 pub fn run_already_s(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
         .filter(|case| case.name >= "s" && case.name < "t")
         .collect()
 }
-/// The fourth part of [`run_already`], by case name (`name >= "t"`).
+/// The fifth part of [`run_already`], by case name (`name >= "t"`).
 pub fn run_already_t_z(arch: TargetArch) -> Vec<&'static Case> {
     run_already(arch)
         .into_iter()
