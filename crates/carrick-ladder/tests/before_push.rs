@@ -837,9 +837,149 @@ fn low_disk_space_warns_without_failing() {
     );
 }
 
+/// Strips `//` line comments so prose mentions (e.g. `// as in Docker`) do not hide a test file.
+fn strip_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let code = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        out.push_str(code);
+        out.push('\n');
+    }
+    out
+}
+
+/// Returns whether a test file's code (excluding `//` comments) looks like a source- or list-only
+/// test (no VM, Docker, or loom/fake model, and reads source/lists).
+fn is_source_or_list_test(src: &str) -> bool {
+    let code = strip_line_comments(src);
+    let has_vm = [
+        "build_kernel",
+        "Machine::",
+        "carrick_bare::alone",
+        "carrick_soft",
+        "carrick_kvm",
+        "on_carrick",
+        "launch_case",
+        "ForCarrick",
+    ]
+    .iter()
+    .any(|k| code.contains(k));
+    let has_docker = code.to_ascii_lowercase().contains("docker")
+        || code.contains("on_linux")
+        || code.contains("NativeRecord");
+    let has_model = code.contains("loom::")
+        || code.contains("carrick_model")
+        || code.contains("Fake::")
+        || code.contains("fake_cpu");
+    let reads_source_or_lists = [
+        "read_to_string",
+        "include_str!",
+        "read_dir",
+        "CARGO_MANIFEST_DIR",
+        "Feature::ALL",
+        "SYS_",
+    ]
+    .iter()
+    .any(|k| code.contains(k));
+    !has_vm && !has_docker && !has_model && reads_source_or_lists
+}
+
+/// Parses `cargo test ... -p <crate> ... --test <name> ... [-- --exact <fn>...]` commands from a
+/// shell script (joining backslash-continued lines), returning `(crate, target, exact_names)`.
+fn parse_script_cargo_tests(script: &str) -> Vec<(String, String, Vec<String>)> {
+    let mut logical = Vec::new();
+    let mut buf = String::new();
+    for raw in script.lines() {
+        let trimmed = raw.trim_end();
+        if let Some(prefix) = trimmed.strip_suffix('\\') {
+            buf.push_str(prefix);
+            buf.push(' ');
+        } else {
+            buf.push_str(trimmed);
+            logical.push(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        logical.push(buf);
+    }
+
+    let mut found = Vec::new();
+    for line in logical {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().copied() == Some("run_exact_tests") && tokens.len() >= 4 {
+            let exact = tokens[3..].iter().map(|s| (*s).to_owned()).collect();
+            found.push((tokens[1].to_owned(), tokens[2].to_owned(), exact));
+            continue;
+        }
+        if tokens.first().copied() != Some("cargo") || tokens.get(1).copied() != Some("test") {
+            continue;
+        }
+        let mut crate_name: Option<&str> = None;
+        let mut targets = Vec::new();
+        let mut exact = Vec::new();
+        let mut i = 2;
+        while i < tokens.len() {
+            match tokens[i] {
+                "-p" | "--package" if i + 1 < tokens.len() => {
+                    crate_name = Some(tokens[i + 1]);
+                    i += 2;
+                }
+                "--test" if i + 1 < tokens.len() => {
+                    targets.push(tokens[i + 1]);
+                    i += 2;
+                }
+                "--" => {
+                    if tokens.get(i + 1).copied() == Some("--exact") {
+                        exact.extend(tokens[i + 2..].iter().map(|s| (*s).to_owned()));
+                    }
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if let Some(c) = crate_name {
+            for t in targets {
+                found.push((c.to_owned(), t.to_owned(), exact.clone()));
+            }
+        }
+    }
+    found
+}
+
+/// Verifies that every `--exact` test name in a `cargo test` command exists as `fn <name>(` in the
+/// corresponding test target's source file(s).
+fn missing_exact_tests(root: &Path, parsed: &[(String, String, Vec<String>)]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (crate_name, target, exact) in parsed {
+        if exact.is_empty() {
+            continue;
+        }
+        let tests_dir = root.join("crates").join(crate_name).join("tests");
+        for name in exact {
+            let (file_path, fn_name) = if let Some((module, short)) = name.split_once("::") {
+                (tests_dir.join(target).join(format!("{module}.rs")), short)
+            } else {
+                (tests_dir.join(format!("{target}.rs")), name.as_str())
+            };
+            let needle = format!("fn {fn_name}(");
+            let exists = fs::read_to_string(&file_path)
+                .map(|src| strip_line_comments(&src).contains(&needle))
+                .unwrap_or(false);
+            if !exists {
+                missing.push(format!("{crate_name} --test {target} -- --exact {name}"));
+            }
+        }
+    }
+    missing
+}
+
 /// Every workspace test target that only reads source, docs, workflows, Cargo metadata, or ABI/call
 /// lists (without starting a VM, Docker, loom/fake model, or kernel build) must be run by
-/// `scripts/before-push.sh` or explicitly exempted below with a reason.
+/// `scripts/before-push.sh` or explicitly exempted below with a reason, and every `--exact` test
+/// name in `scripts/before-push.sh` must still exist.
 #[test]
 fn every_source_and_list_test_is_in_before_push() {
     // Test files that match the static heuristic but are intentionally outside default `before-push.sh`.
@@ -858,15 +998,18 @@ fn every_source_and_list_test_is_in_before_push() {
         ("carrick-ladder", "reasons"),
         // Unit tests of individual ABI/host types rather than cross-file source/list checks.
         ("carrick-guest-linux", "linux"),
+        ("carrick-linux", "pack"),
         ("carrick-linux-abi", "about"),
         ("carrick-linux-abi", "flags"),
         ("carrick-linux-abi", "payload"),
         ("carrick-linux-abi", "time"),
+        ("carrick-linux-abi", "who"),
         ("carrick-machine", "ram"),
     ];
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let script = fs::read_to_string(root.join("scripts/before-push.sh")).expect("before-push.sh");
+    let parsed = parse_script_cargo_tests(&script);
     let crates_dir = root.join("crates");
     let mut missing = Vec::new();
 
@@ -894,43 +1037,15 @@ fn every_source_and_list_test_is_in_before_push() {
                 continue;
             };
             let text = fs::read_to_string(&src_path).expect("read test");
-            let has_vm = [
-                "build_kernel",
-                "Machine::",
-                "carrick_bare::alone",
-                "carrick_soft",
-                "carrick_kvm",
-                "on_carrick",
-                "launch_case",
-                "ForCarrick",
-            ]
-            .iter()
-            .any(|k| text.contains(k));
-            let has_docker = text.to_ascii_lowercase().contains("docker")
-                || text.contains("on_linux")
-                || text.contains("NativeRecord");
-            let has_model = text.contains("loom::")
-                || text.contains("carrick_model")
-                || text.contains("Fake::")
-                || text.contains("fake_cpu");
-            let reads_source_or_lists = [
-                "read_to_string",
-                "include_str!",
-                "read_dir",
-                "CARGO_MANIFEST_DIR",
-                "Feature::ALL",
-                "SYS_",
-            ]
-            .iter()
-            .any(|k| text.contains(k));
-            if has_vm || has_docker || has_model || !reads_source_or_lists {
+            if !is_source_or_list_test(&text) {
                 continue;
             }
             if EXEMPT.contains(&(crate_name.as_str(), target_name.as_str())) {
                 continue;
             }
-            let flag = format!("--test {target_name}");
-            let is_present = script.contains(&flag)
+            let is_present = parsed
+                .iter()
+                .any(|(c, t, _)| c == &crate_name && t == &target_name)
                 && !(wrong!(MissingSourceTestGoesUnnoticed) && target_name == "layers");
             if !is_present {
                 missing.push(format!("{crate_name} --test {target_name}"));
@@ -940,5 +1055,63 @@ fn every_source_and_list_test_is_in_before_push() {
     assert!(
         missing.is_empty(),
         "source/list test missing from scripts/before-push.sh (add it there or exempt with a reason): {missing:?}"
+    );
+
+    let bad_exact = missing_exact_tests(&root, &parsed);
+    assert!(
+        bad_exact.is_empty(),
+        "--exact test name in scripts/before-push.sh does not exist: {bad_exact:?}"
+    );
+
+    // Self-checks for the parser and comment-stripping heuristic.
+    assert!(
+        is_source_or_list_test("// as in Docker\nlet _ = include_str!(\"x\");\n"),
+        "a comment mentioning Docker must not hide a source/list test"
+    );
+    let sample = parse_script_cargo_tests(
+        "cargo test --locked -p carrick-ladder --test limits --test facts\n",
+    );
+    assert!(
+        !sample
+            .iter()
+            .any(|(c, t, _)| c == "carrick-ladder" && t == "limit"),
+        "prefix `--test limit` must not match `--test limits`"
+    );
+    assert!(
+        !sample
+            .iter()
+            .any(|(c, t, _)| c == "carrick-linux-abi" && t == "facts"),
+        "matching `--test` in another crate must not satisfy a different crate"
+    );
+    let bogus =
+        parse_script_cargo_tests("run_exact_tests carrick-ladder native early::no_such_test\n");
+    assert!(
+        !missing_exact_tests(&root, &bogus).is_empty(),
+        "misspelled --exact test name must be reported"
+    );
+}
+
+#[test]
+fn exact_test_running_fewer_than_named_fails_and_writes_no_receipt() {
+    let short = if wrong!(ShortExactTestCountIgnored) {
+        "0"
+    } else {
+        "1"
+    };
+    let (ok, said, _, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tcrates/carrick-ladder/src/lib.rs"),
+            ("FAKE_EXACT_SHORT", short),
+        ],
+        &[],
+    );
+    assert!(!ok, "fewer exact tests than named must fail: {said}");
+    assert!(
+        said.contains("ran ") && said.contains("named test(s)"),
+        "expected mismatch count diagnostic: {said}"
+    );
+    assert!(
+        receipt.is_empty(),
+        "short exact test run must write no receipt: {receipt:?}"
     );
 }

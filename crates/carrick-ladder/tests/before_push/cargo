@@ -29,7 +29,26 @@ clippy)
     [ "${FAKE_CLIPPY_FAIL-}" != "1" ]
     ;;
 test)
-    [ "${FAKE_LIST_FAIL-}" != "1" ]
+    if [ "${FAKE_LIST_FAIL-}" = "1" ]; then
+        exit 1
+    fi
+    # Count exact test names after `-- --exact` and emit Cargo's summary line.
+    shift
+    exact_count=0
+    in_exact=0
+    for arg in "$@"; do
+        if [ "$in_exact" = "1" ]; then
+            exact_count=$((exact_count + 1))
+        elif [ "$arg" = "--exact" ]; then
+            in_exact=1
+        fi
+    done
+    if [ "$in_exact" = "1" ]; then
+        if [ "${FAKE_EXACT_SHORT-}" = "1" ] && [ "$exact_count" -gt 0 ]; then
+            exact_count=$((exact_count - 1))
+        fi
+        echo "test result: ok. $exact_count passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+    fi
     ;;
 build)
     exit 0

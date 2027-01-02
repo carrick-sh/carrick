@@ -145,16 +145,38 @@ cargo fmt --all --check
 rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs
 find crates/carrick-ladder/programs/std/src -name '*.rs' -exec rustfmt --edition 2024 --check {} +
 
+# Runs a set of tests by exact name and fails if fewer passed than were named (Cargo exits 0 when
+# an `--exact` filter matches nothing after a test is renamed or removed).
+run_exact_tests() {
+    pkg="$1"
+    target="$2"
+    shift 2
+    want="$#"
+    rc=0
+    out=$(cargo test --locked -p "$pkg" --test "$target" -- --exact "$@") || rc=$?
+    if [ -n "$out" ]; then
+        printf '%s\n' "$out"
+    fi
+    if [ "$rc" -ne 0 ]; then
+        return "$rc"
+    fi
+    ran=$(printf '%s\n' "$out" | awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }')
+    if [ "$ran" -lt "$want" ]; then
+        echo "before-push.sh: $pkg --test $target ran $ran of $want named test(s); a test may have been renamed or removed." >&2
+        return 1
+    fi
+}
+
 current_step="2/$total_steps source and list tests"
 echo "before-push.sh: [2/$total_steps] source and list tests"
 cargo test --locked -p carrick-linux-abi --test every_number --test features
 cargo test --locked -p carrick-guest-linux --test door --test order
 cargo test --locked -p carrick-ladder --bin sort_probes \
     --test bare --test facts --test layers --test limits --test plant --test soft_arm64 --test tiers --test workflows
-cargo test --locked -p carrick-ladder --test any_calls -- --exact \
+run_exact_tests carrick-ladder any_calls \
     the_source_says_what_each_call_takes \
     a_seed_is_a_list_and_no_call_is_left_out
-cargo test --locked -p carrick-ladder --test native -- --exact \
+run_exact_tests carrick-ladder native \
     early::the_lists_are_the_page \
     early::every_early_case_has_its_program \
     early::what_must_pass_isnt_only_recorded \
