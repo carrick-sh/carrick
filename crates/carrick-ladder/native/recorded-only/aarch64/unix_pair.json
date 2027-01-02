@@ -1,0 +1,35 @@
+{
+  "program": "unix_pair",
+  "arch": "aarch64",
+  "program_sha256": "0d245bd9c2939e771b620b17e2b0951ba8d57740418c656eb3b5d4a165239a2b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 713,
+  "stdout_sha256": "7d16f8208d559b6c8f9284fc34b6569ca53833051af3a1e6e6239e8f0dca710b",
+  "stdout": "bytes both ways\n  write a->b 2\n  read b 2\n  b matches 1\n  write b->a 2\n  read a 2\n  a matches 1\nclose without unread\n  poll after close 8213\n  read after close 0\n  write after close -32\n  poll after write 8213\nclose with unread on peer\n  write a->b 2\n  poll after close 8221\n  first read -104\n  second read 0\n  write after close -32\n  poll after read 8213\nclose after writing to peer\n  write b->a 2\n  poll before read 8213\n  first read 2\n  matches 1\n  second read 0\nepoll with EPOLLIN|EPOLLRDHUP|EPOLLET\n  before close 0\n  after close 1\n      for 1\n        events 8209\n  second wait 0\nprotocols and family\n  AF_UNIX proto 0\n    rc 0\n  AF_UNIX proto 1\n    rc 0\n  AF_UNIX proto 2\n    rc -93\n  AF_INET stream rc -95\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "388d58485a22e8f8523d9e0eb8a5c685abac2eeacc809c7ad673a3811c3ee968",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      63,
+      64,
+      73,
+      134,
+      199
+    ],
+    "unnoticed": []
+  }
+}
