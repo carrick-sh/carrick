@@ -11,9 +11,9 @@
 | Thing | What it owns | Who has it |
 |---|---|---|
 | **Table of ports** | who may have which port, and who gets what comes there. One for TCP and one for UDP in one `Network`, and both may have the same number *(asked once)* | as in `NETWORK.md` |
-| **`Inbox`** | the messages, whom it takes them from (all, or one peer), whether it's over. One short lock | its socket, and a send that is in it |
+| **`Inbox`** | the messages, whom it takes them from (all, or one peer), whether it's over, and an error that nobody has heard. One short lock, so one hold decides what a reader hears | its socket, and a send that is in it |
 | **`Message`** | sender, bytes, its share of the limit. It never changes | the queue, or whoever took it or peeks |
-| **`Face`** | something to read, room, "nobody was there" | the socket, and whoever watches |
+| **`Face`** | a copy of what the inbox has (something to read, an error), and room | the socket, and whoever watches |
 
 - **The table has two things for each socket.** Its **claim** says who else may bind there. Its **place** says who gets a message: by the address, or once it's connected by the address and its peer. Several may have the same one, and the newest is in front.
 - **A `connect` changes the place and never the claim,** in one hold. So no message in between finds nobody, and whoever couldn't bind beside the socket still can't.
@@ -24,7 +24,7 @@
 
 **The orders that matter**
 
-1. **Send:** make the message, one look at the table, one hold of the inbox. If that is over by now, or takes only somebody else's, look at the table once more. If the next inbox is no good either, the message is **lost**, so a send always ends. **Only the table says "nobody is there"**, by a look that finds nobody.
+1. **Send:** make the message. If memory has to be waited for, that is here, in the call and before anything has begun. Then one look at the table, one hold of the inbox. If that is over by now, or takes only somebody else's, look at the table once more. If the next inbox is no good either, the message is **lost**, so a send always ends. **Only the table says "nobody is there"**, by a look that finds nobody.
 2. **Receive:** one hold takes the message out, and then it's copied. If the program's memory is bad, the message is gone *(asked once)*. A peek takes a reference and leaves it.
 3. **Connect:** first the table, then the inbox. What was there before stays, whoever sent it *(asked once)*. One `bind`, `connect`, or first send that claims a port at a time (`NameL`).
 4. **Close:** out of the table, then the inbox is over, then its messages go (`Portions`). No sender hears of it.
@@ -38,7 +38,7 @@
 | **A container** | 16 MiB, counted the same way, for all that its programs have sent and nobody has read. A guess. One `Purse`, and its memory is in the `Tally`. **The sender's container counts, as for a stream, and that is meant** | the newest is lost |
 | No memory | The sender waits for it, as every request does. The bytes lie in single pages | If that is refused: ENOBUFS |
 
-**The core says "went", "lost" or "nobody is there".** Linux's side makes one answer of the first two. For the third, a connected sender hears ECONNREFUSED at its next call, whatever that is: once, before any message, and also after another `connect`. A reader that sleeps wakes for it. An unconnected one hears nothing *(asked once)*, but with `IP_RECVERR`. On Windows it hears 10054, until `SIO_UDP_CONNRESET` is off. So each socket says whether it wants to hear, and the core puts it at the face. There is no queue of errors at first: `MSG_ERRQUEUE` says EAGAIN, a difference for `docs/linux.md`.
+**The core says "went", "lost" or "nobody is there".** Linux's side makes one answer of the first two. For the third, a connected sender hears ECONNREFUSED at its next call, whatever that is: once, before any message, and also after another `connect`. A reader that sleeps wakes for it. An unconnected one hears nothing *(asked once)*, but with `IP_RECVERR`. On Windows it hears 10054, until `SIO_UDP_CONNRESET` is off. So each socket says whether it wants to hear, and the error goes into its inbox. There is no queue of errors at first: `MSG_ERRQUEUE` says EAGAIN, a difference for `docs/linux.md`.
 
 ## 3. What programs do *(Linux: asked once)*
 
