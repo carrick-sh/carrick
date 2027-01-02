@@ -140,12 +140,12 @@ const SLICE: [&str; 19] = [
     "creat mkdir mkdirat mknod mknodat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
      futimesat utimensat sync listxattr llistxattr flistxattr",
     // Slice 6: links, and more than one name (#5819, 6.5).
-    "symlink symlinkat link linkat",
+    "symlink symlinkat link linkat rename renameat renameat2",
     // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
     "bind listen accept accept4 connect getsockname setsockopt getsockopt",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
-const ONLY_X86: [&str; 33] = [
+const ONLY_X86: [&str; 34] = [
     "access",
     "alarm",
     "arch_prctl",
@@ -169,6 +169,7 @@ const ONLY_X86: [&str; 33] = [
     "pipe",
     "poll",
     "readlink",
+    "rename",
     "rmdir",
     "select",
     "signalfd",
