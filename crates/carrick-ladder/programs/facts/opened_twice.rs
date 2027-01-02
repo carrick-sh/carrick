@@ -14,7 +14,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         // It makes a file in memory.
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             after: AFTER,
             ..Facts::of(Case {
                 name: "opened_twice-memory",

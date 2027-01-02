@@ -3,7 +3,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "shared_writes",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         container: Some(Container::WithMounts(
             &[Mounted::new("/a", Mib(1))],
             "it fills a tree in memory that has room for 1 MiB",
