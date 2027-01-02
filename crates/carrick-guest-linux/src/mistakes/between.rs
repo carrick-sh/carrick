@@ -30,6 +30,10 @@ carrick_wire::mistakes! {
     TheNullDeviceGivesZeros => ["carrick-guest-linux between::tests::devices_give_and_take" says "null gives nothing"];
     /// The full device takes a pipe's bytes, and they are gone.
     TheFullDeviceSwallows => ["carrick-guest-linux between::tests::devices_give_and_take" says "full takes nothing"];
+    /// `sendfile` and `splice` from the random device: behind the first 512 bytes of each page the same ones come again. A program may take them for a key.
+    OnlyTheFirstPieceIsRandom => ["carrick-ladder cases_that_run_already_a_e" says "devices_between: not as on Linux"];
+    /// `splice` takes bytes for a place in a device behind which they don't all fit, and they are gone.
+    NoLengthIsTooMuchForADevice => ["carrick-ladder cases_that_run_already_a_e" says "devices_between: not as on Linux"];
     /// A program gives a place for a device, and hears another one.
     ADeviceHasPlaces => ["carrick-guest-linux between::tests::devices_give_and_take" says "the place"];
     /// `sendfile` refuses a folder as a source also if it's to send nothing.

@@ -120,7 +120,9 @@ fn random_page<S: Sys>(kernel: &Kernel<S>, at: &mut At<'_, StreamL>, to: &Racy<'
     while done < to.len() {
         let len = to.len().saturating_sub(done).min(PIECE);
         let ours = must(bytes.get_mut(..len), "a piece is no longer");
-        kernel.random(at, ours);
+        if done == 0 || !wrong!(OnlyTheFirstPieceIsRandom) {
+            kernel.random(at, ours);
+        }
         must(to.part(done, len), "it is a part of what is left").copy_from(ours);
         done = done.saturating_add(len)
     }
