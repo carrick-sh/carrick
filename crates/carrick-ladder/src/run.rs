@@ -364,7 +364,25 @@ pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
 pub fn launch_case(case: &Case) -> LaunchSpec {
     case_with(case, |runs| kept(runs.name, runs.form, || image_for(runs)))
 }
-/// The same for whoever runs each case once. Its image goes with its machine: each one is an open file, and a Mac allows 256.
+/// This case's program, its files and its trees, and other arguments.
+pub fn launch_case_with(case: &Case, args: &[&str]) -> LaunchSpec {
+    let image = kept(case.name, case.form, || image_for(case));
+    let started = case.started();
+    let args = started
+        .iter()
+        .map(String::as_str)
+        .take(1)
+        .chain(args.iter().copied());
+    let args: Vec<_> = args.map(text).collect();
+    with_output(with_trees(
+        its_mounts(case),
+        Features::default(),
+        image,
+        &args,
+        &[],
+    ))
+}
+/// The same as [`launch_case`] for whoever runs each case once. Its image goes with its machine: each one is an open file, and a Mac allows 256.
 pub fn launch_case_once(case: &Case) -> LaunchSpec {
     case_with(case, image_for)
 }

@@ -56,6 +56,10 @@ carrick_wire::mistakes! {
     ALongReadIsDeaf => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "pages read after a kill"];
     /// Somebody reads a file from one end to the other, and no other thread gets the CPU meanwhile.
     ALongReadKeepsItsCpu => ["carrick-ladder rows::a_long_read_gives_way_and_ends" says "how often it gives way"];
+    /// What a program writes to a file goes to a page of its own first, and from there into the file's.
+    AWriteTakesADetour => ["carrick-ladder a_file_in_memory_costs_exactly_this" says "100 rounds of write on 1 CPUs"];
+    /// What a program reads from a file goes to a page of its own first, and from there to the program.
+    AReadTakesADetour => ["carrick-ladder a_file_in_memory_costs_exactly_this" says "100 rounds of read on 1 CPUs"];
     /// The lists of a file's pages take no place in the machine's room, and a file with many holes takes more than its pages say.
     AListTakesNoRoom => ["carrick-ladder rows::a_list_takes_room_too" says "places for pages and lists"];
     /// A cut gives the file's turn back, and only then do its pages go. Somebody makes the file longer meanwhile.

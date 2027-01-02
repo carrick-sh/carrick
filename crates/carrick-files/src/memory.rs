@@ -13,6 +13,8 @@ use crate::{
         Names, Opened, Shares, Was, Way,
     },
 };
+#[cfg(carrick_planted)]
+use carrick_arch::Arch;
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
@@ -23,6 +25,8 @@ use carrick_sync::{
     At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PagesL, PositionL, SizeL,
     StreamL, Top, Until,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::{Count, Gpa, image::Soon};
 use carrick_wire::{Racy, image::LONGEST_TARGET, must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
@@ -650,7 +654,16 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         }
     }
     /// All of it is there.
-    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
+    fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {
+        #[cfg(carrick_planted)]
+        if wrong!(AFileInMemoryIsWantedSoon) {
+            let first = Gpa(0)..Gpa(PAGE as u64);
+            if let Some(stretch) = Soon::with(&first, first.start) {
+                <S::A as Arch>::wanted_soon(stretch);
+                S::count(Count::WantedSoon)
+            }
+        }
+    }
     fn read(
         &self,
         at: &mut At<'_, StreamL>,

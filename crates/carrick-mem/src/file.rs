@@ -635,6 +635,21 @@ impl<S: Sys> Data<S> {
                 }
                 None => Piece::Zeros(zeros(some)),
             };
+            #[cfg(carrick_planted)]
+            let detour = match &piece {
+                Piece::Bytes(bytes) if wrong!(AReadTakesADetour) => {
+                    let detour = S::memory().frames.take(at);
+                    let detour = detour.map_err(|_| AccessError::NoMemory)?;
+                    bytes.move_to(&must(detour.bytes().part(0, bytes.len()), "it's a page"));
+                    Some(detour)
+                }
+                Piece::Bytes(_) | Piece::Zeros(_) => None,
+            };
+            #[cfg(carrick_planted)]
+            let piece = match detour.as_ref().and_then(|one| one.bytes().part(0, some)) {
+                Some(bytes) => Piece::Bytes(bytes),
+                None => piece,
+            };
             to(at, me, piece)?;
             drop(page);
             done += some;
@@ -748,7 +763,27 @@ impl<S: Sys> Data<S> {
             })
         }
         let bytes = page.bytes().part(within.start, within.len());
-        let (copied, end) = from(at, me, &must(bytes, "it's inside of the page"));
+        let bytes = must(bytes, "it's inside of the page");
+        #[cfg(carrick_planted)]
+        let detour = match wrong!(AWriteTakesADetour).then(|| S::memory().frames.take(at)) {
+            Some(Err(why)) => return (0, Err(why.into())),
+            Some(Ok(detour)) => Some(detour),
+            None => None,
+        };
+        #[cfg(carrick_planted)]
+        let (copied, end) = match detour
+            .as_ref()
+            .and_then(|one| one.bytes().part(0, bytes.len()))
+        {
+            Some(detour) => {
+                let came = from(at, me, &detour);
+                detour.move_to(&bytes);
+                came
+            }
+            None => from(at, me, &bytes),
+        };
+        #[cfg(not(carrick_planted))]
+        let (copied, end) = from(at, me, &bytes);
         drop(page);
         let gone = self.has.with(at, |has, _| {
             if copied > 0 {

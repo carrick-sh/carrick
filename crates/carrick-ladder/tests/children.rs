@@ -17,7 +17,10 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{ANSWERS, beside_the_code, launch, launch_case, launch_timed, status, watched},
+    run::{
+        ANSWERS, beside_the_code, launch, launch_case, launch_case_with, launch_timed, status,
+        watched,
+    },
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -2056,11 +2059,24 @@ impl Rounds {
         cuts: Cuts,
         fair: impl Fn(u64, &Counts) -> Counts,
     ) -> Rounds {
-        let [some, twice] = [rounds, 2 * rounds].map(|rounds| {
-            let machine = machine(cpus, 64 << 20);
+        let starts = |rounds: u64| {
             let args = args(rounds);
             let args: Vec<_> = args.iter().map(String::as_str).collect();
-            let running = machine.run(launch(programs::named(program), &args));
+            launch(programs::named(program), &args)
+        };
+        Self::started_so(starts, rounds, cpus, cuts, fair)
+    }
+    /// The same for whatever starts so.
+    fn started_so(
+        starts: impl Fn(u64) -> LaunchSpec,
+        rounds: u64,
+        cpus: u32,
+        cuts: Cuts,
+        fair: impl Fn(u64, &Counts) -> Counts,
+    ) -> Rounds {
+        let [some, twice] = [rounds, 2 * rounds].map(|rounds| {
+            let machine = machine(cpus, 64 << 20);
+            let running = machine.run(starts(rounds));
             let output = running.expect("a launch").wait_with_output();
             let output = output.expect("it runs");
             assert_eq!(status(output.end), RecordStatus::Exited(0), "{output:?}");
@@ -2451,6 +2467,73 @@ fn a_pipe_costs_exactly_this() {
                     alarms < switches,
                     "{name}: Alarm={alarms} should stay well below Switch={switches}"
                 );
+            }
+        }
+    })
+}
+/// What a program does with files in memory. The host hears of none of it, and each byte is copied once. As above, no number comes from a run.
+///
+/// **That a byte is copied once shows in two numbers.** One copy goes between the program and the kernel for the whole page. If its bytes went
+/// through another page on their way, that would be one more frame. And nothing smaller than a page could take them all: that would be more copies.
+///
+/// What a look-up in an image costs is in `image_operations_work_counts`.
+#[test]
+fn a_file_in_memory_costs_exactly_this() {
+    /// Calls, copies, frames that come and go, and faults.
+    type Cost = [i64; 4];
+    let kinds: [(&str, Cost); 10] = [
+        // `openat`, which copies the path, and `close`.
+        ("open", [2, 1, 0, 0]),
+        // `unlinkat` copies it once more. An empty file has no page.
+        ("make", [3, 2, 0, 0]),
+        ("write", [1, 1, 0, 0]),
+        // `pwrite64` brings the file's page, and the list for the pages of 2 MiB that this one is the first of. `ftruncate` lets both go.
+        ("grow", [2, 1, 2, 0]),
+        ("read", [1, 1, 0, 0]),
+        // Each of the two pages is copied once.
+        ("across", [1, 2, 0, 0]),
+        // `lseek`, and `getdents64` until it says that there is no more. Each name's record is written in three parts: what is known of the
+        // file, its name, and the zero behind that. `.` and `..` are names too.
+        ("list", [3, 3 * 7, 0, 0]),
+        ("long", [5, 3 * 102, 0, 0]),
+        // Two paths, there and back.
+        ("rename", [2, 4, 0, 0]),
+        // `mmap` and `munmap`. The first byte that is read there asks for the page, and that's the file's own.
+        ("touch", [2, 0, 0, 1]),
+    ];
+    alone(move || {
+        let mut early = SLICES.iter().flat_map(|early| early.run(host()));
+        let case = early.find(|case| case.name == "file_costs");
+        let case = case.expect("it runs already");
+        for cpus in [1, 2] {
+            for (kind, [calls, copies, frames, faults]) in kinds {
+                let starts = |rounds: u64| launch_case_with(case, &[kind, &rounds.to_string()]);
+                let rounds =
+                    Rounds::started_so(starts, ROUNDS, cpus, &[], |_, counts| counts.clone());
+                let name = format!("{kind} on {cpus} CPUs");
+                // Nobody else is there, and it never waits.
+                rounds.on(
+                    cpus,
+                    &name,
+                    Turns {
+                        alone: 0,
+                        most: 0,
+                        once: 0,
+                    },
+                );
+                rounds.each_cost(
+                    &name,
+                    &[
+                        (Count::WantedSoon, 0),
+                        (Count::Call, calls),
+                        (Count::Copy, copies),
+                        (Count::FrameOut, frames),
+                        (Count::FrameBack, frames),
+                        (Count::Fault, faults),
+                        (Count::PageCopied, 0),
+                        (Count::ListCopied, 0),
+                    ],
+                )
             }
         }
     })
