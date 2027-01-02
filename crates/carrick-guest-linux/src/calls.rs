@@ -962,6 +962,35 @@ fn a_socket_keeps_its_flag() {
         stop(host)
     })
 }
+/// No mistake: it guards against one that nobody has thought of. Each part of a pair gives back what it has by a rule with a mistake of its own.
+///
+/// Each program has a pair with bytes on their way in both directions. It closes one end with some of them unread, and its own end closes the other one.
+#[test]
+fn pairs_leave_nothing_behind() {
+    const ROUNDS: u32 = 1_000;
+    const UNIX: u32 = 1;
+    alone("calls::pairs_leave_nothing_behind", || {
+        let mut host = boot();
+        let steps = [
+            call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, SOME_ROOM]),
+            call(SYS_WRITE, [3, DATA, 100]),
+            call(SYS_WRITE, [4, DATA, 100]),
+            call(SYS_READ, [4, SOME_ROOM, 1]),
+            call(SYS_CLOSE, [4]),
+        ];
+        let program = program_with(Features::default(), &steps, &[]);
+        let mut next = 1..;
+        let has = [(); 2].map(|()| {
+            for id in next.by_ref().take(ROUNDS as usize) {
+                let (_, answers) = runs(&mut host, id, &program);
+                assert_eq!(answers, [0, 100, 100, 1, 0], "a pair of its own")
+            }
+            host.out()
+        });
+        assert_eq!(has[0], has[1], "after 1,000 pairs, and after 2,000");
+        stop(host)
+    })
+}
 /// A connection without a byte. `MSG_DONTWAIT` counts for its one call, and whoever forgets it sleeps for ever.
 #[test]
 fn a_call_that_mustnt_wait_says_so() {
