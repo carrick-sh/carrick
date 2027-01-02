@@ -582,6 +582,57 @@ fn what_a_yield_leaves_out() {
     assert!(!old(&outcomes(None, [sends, yields_between])));
 }
 
+/// Whoever gives way may be left for free, and may also go on while nobody else makes a step.
+#[test]
+fn whoever_gives_way_may_go_on() {
+    // With the lock nobody sees an old value, so only the order says what it finds.
+    let looks: Body = |s| {
+        let _held = s.lock.lock().unwrap();
+        s.x.load(SeqCst)
+    };
+    let gives_way: Body = |s| {
+        for i in 1..=3 {
+            let held = s.lock.lock().unwrap();
+            s.x.store(i, SeqCst);
+            drop(held);
+            thread::give_way()
+        }
+        0
+    };
+    let after_each = [[0, 1, 3], [0, 2, 3], [0, 3, 3]];
+    check("limit 0", Some(0), [gives_way, looks], after_each);
+    let all = [[0, 0, 3], [0, 1, 3], [0, 2, 3], [0, 3, 3]];
+    check("no limit", None, [gives_way, looks], all);
+    check("limit 1", Some(1), [gives_way, looks], all);
+}
+
+/// Nobody can go on as a thread gives way for the second time. Then it wakes one, and that one may go on
+/// at once, for free.
+#[test]
+fn an_offer_stands_until_somebody_can_take_it() {
+    let all = Arc::new(StdMutex::new(BTreeSet::new()));
+    let seen = all.clone();
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(0);
+    builder.check(move || {
+        let (value, seen) = (Arc::new(Mutex::new(0)), seen.clone());
+        let its = value.clone();
+        let other = thread::spawn(move || {
+            thread::park();
+            seen.lock().unwrap().insert(*its.lock().unwrap());
+        });
+        thread::give_way();
+        thread::give_way();
+        other.thread().unpark();
+        for i in 1..=2 {
+            *value.lock().unwrap() = i
+        }
+        other.join().unwrap();
+    });
+    let got = all.lock().unwrap().clone();
+    assert_eq!(got, BTreeSet::from([0, 2]), "what the other one finds");
+}
+
 /// The others go on, and a third one has made no step, while a thread yields four times. At the fifth
 /// time that one goes first.
 #[test]

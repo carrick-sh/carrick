@@ -1,8 +1,8 @@
 //! Mock implementation of `std::thread`.
 
 pub use crate::rt::thread::AccessError;
-pub use crate::rt::yield_now;
 use crate::rt::{self, Execution, Location};
+pub use crate::rt::{give_way, yield_now};
 
 #[doc(no_inline)]
 pub use std::thread::panicking;

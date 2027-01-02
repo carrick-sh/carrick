@@ -33,6 +33,9 @@ pub(crate) struct Thread {
     /// Version at which the thread last yielded
     pub last_yield: Option<u16>,
 
+    /// It has given way, and nobody else could go on since.
+    pub gives_way: bool,
+
     /// Number of times the thread yielded
     pub yield_count: usize,
 
@@ -105,6 +108,7 @@ impl Thread {
             released: VersionVec::new(),
             dpor_vv: VersionVec::new(),
             last_yield: None,
+            gives_way: false,
             yield_count: 0,
             locals: BTreeMap::new(),
         }
