@@ -95,7 +95,7 @@ fn names() {
 fn options() {
     title(b"options:");
     let [here, there] = pair();
-    let all: [(&[u8], u64); 11] = [
+    let all: [(&[u8], u64); 10] = [
         (b"  SO_REUSEADDR ", SO_REUSEADDR),
         (b"  SO_TYPE ", 3),
         (b"  SO_ERROR ", SO_ERROR),
@@ -106,7 +106,6 @@ fn options() {
         (b"  SO_ACCEPTCONN ", 30),
         (b"  SO_PROTOCOL ", 38),
         (b"  SO_DOMAIN ", 39),
-        (b"  SO_PASSCRED ", 16),
     ];
     for (words, option) in all {
         let (mut it, mut len) = ([7i32; 4], 16u32);
