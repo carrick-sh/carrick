@@ -153,22 +153,25 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
 ) -> Result<Ref<OpenFile<S>>, Early> {
-    if let How::Nameless { never_named, .. } = how {
-        let later = if never_named && !wrong!(AnExclusiveFileGetsAName) {
-            MayGetAName::No
-        } else {
-            MayGetAName::Yes
-        };
-        let there = nameless(cx, me, (folder, path), (how, flags), (rights, later))?;
-        return opens(cx, me, ItsFile::New(there), how, flags);
-    }
-    let mut found = find(cx, me, folder, path, last(how))?;
-    let its = if makes(cx, me, &mut found, how, rights)? {
-        ItsFile::New(found.there()?)
+    let its = if matches!(how, How::Nameless { .. }) {
+        ItsFile::Nameless(nameless(cx, me, (folder, path), (how, flags), rights)?)
     } else {
-        ItsFile::WasThere(found)
+        found_or_new(cx, me, (folder, path), how, rights)?
     };
     opens(cx, me, its, how, flags)
+}
+#[inline(never)]
+fn found_or_new<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, path): (RelativeTo, &Path<S>),
+    how: How,
+    rights: Rights,
+) -> Result<ItsFile<S>, Early> {
+    let mut found = find(cx, me, folder, path, last(how))?;
+    let is_new = makes(cx, me, &mut found, how, rights)?;
+    let came = if is_new { Came::New } else { Came::WasThere };
+    Ok(ItsFile::AtItsPath(found, came))
 }
 /// What is left of an open once its file is there. Whoever empties the file and then only reads writes until it's empty, and no longer.
 #[inline(never)]
@@ -180,8 +183,8 @@ fn opens<S: Sys, C: Cpu>(
     flags: OpenFlags<C>,
 ) -> Result<Ref<OpenFile<S>>, Early> {
     let made = match &its {
-        ItsFile::New(_) => Came::New,
-        ItsFile::WasThere(_) => Came::WasThere,
+        ItsFile::Nameless(_) => Came::New,
+        ItsFile::AtItsPath(_, came) => *came,
     };
     let mut file = its_file(cx, me, its, how, flags)?;
     let mut writes = is_written(cx, me, &file, how)?;
@@ -211,10 +214,10 @@ fn opens<S: Sys, C: Cpu>(
     drop(writes);
     Ok(file)
 }
-/// The file of an open: one that it has made, with a name or without one, or what its path leads to.
+/// The file of an open: a new one that no folder has, or what its path leads to by now.
 enum ItsFile<S: Sys> {
-    New(There<S>),
-    WasThere(Found<S>),
+    Nameless(There<S>),
+    AtItsPath(Found<S>, Came),
 }
 /// Whether open(2) has made the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -230,10 +233,23 @@ fn its_file<S: Sys, C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
 ) -> Result<OpenFile<S>, Early> {
-    let found = match its {
-        ItsFile::New(there) => return Ok(new_file(there, how, flags)),
-        ItsFile::WasThere(found) => found,
+    let new = match its {
+        ItsFile::Nameless(there) => there,
+        ItsFile::AtItsPath(found, Came::New) => found.there()?,
+        ItsFile::AtItsPath(found, Came::WasThere) => {
+            return an_old_one(cx, me, found, how, flags);
+        }
     };
+    Ok(new_file(new, how, flags))
+}
+#[inline(never)]
+fn an_old_one<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    found: Found<S>,
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
     let changes = found.makes_files;
     let mut file = what_is_there(cx, me, found, how, flags)?;
     if changes {
@@ -362,10 +378,16 @@ fn nameless<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     path: (RelativeTo, &Path<S>),
-    how: (How, OpenFlags<C>),
-    (rights, later): (Rights, MayGetAName),
+    (how, flags): (How, OpenFlags<C>),
+    rights: Rights,
 ) -> Result<There<S>, Early> {
-    let folder = folder_for_it(cx, me, path, how)?;
+    let never = matches!(how, How::Nameless { never_named, .. } if never_named);
+    let later = if never && !wrong!(AnExclusiveFileGetsAName) {
+        MayGetAName::No
+    } else {
+        MayGetAName::Yes
+    };
+    let folder = folder_for_it(cx, me, path, (how, flags))?;
     let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
     names::make_nameless(cx, me, &folder, (mode, later))
 }
