@@ -4,12 +4,15 @@
 
 use carrick_ladder::{
     folder::Folder,
+    programs::TargetArch,
     shell_session::{
-        GapEntry, ImageName, LineId, LineRun, NightReport, OAEP_PADDING, RunStatus, SESSION,
-        STOPPED_ENCRYPTED_PREFIX, check_docker_consistency, diff_nights, format_public_log,
-        lines_for, run_openssl, should_write_kept, summarize, timeout_status,
+        GapEntry, ImageName, LineId, LineRun, NightReport, Noted, OAEP_PADDING, RunStatus, SESSION,
+        STOPPED_ENCRYPTED_PREFIX, check_docker_consistency, diff_nights, extract_unknown_calls,
+        format_public_log, lines_for, run_openssl, should_write_kept, snapshot_trace_marks,
+        summarize, syscall_name, timeout_status,
     },
 };
+use carrick_wire::Event;
 use std::{
     collections::{BTreeMap, BTreeSet},
     process::Command,
@@ -21,6 +24,19 @@ fn ok_run(stdout: &str) -> LineRun {
         stdout: stdout.to_owned(),
         stderr: String::new(),
         unknown_calls: 0,
+        unknown_by_call: BTreeMap::new(),
+        unknown_missing_from_ring: 0,
+    }
+}
+
+fn plain_run(status: RunStatus, stdout: &str, stderr: &str) -> LineRun {
+    LineRun {
+        status,
+        stdout: stdout.to_owned(),
+        stderr: stderr.to_owned(),
+        unknown_calls: 0,
+        unknown_by_call: BTreeMap::new(),
+        unknown_missing_from_ring: 0,
     }
 }
 
@@ -32,12 +48,11 @@ fn differing_line_is_always_listed() {
     docker.insert(line.clone(), ok_run("hello\n"));
     carrick.insert(
         line.clone(),
-        LineRun {
-            status: RunStatus::Exited(1),
-            stdout: String::new(),
-            stderr: "sh: 1: cannot create /tmp/c_redir: Read-only file system\n".to_owned(),
-            unknown_calls: 0,
-        },
+        plain_run(
+            RunStatus::Exited(1),
+            "",
+            "sh: 1: cannot create /tmp/c_redir: Read-only file system\n",
+        ),
     );
 
     let (report, stopped) = summarize(&docker, &carrick);
@@ -88,12 +103,7 @@ fn kernel_stop_is_never_shown_in_public_log() {
     docker.insert(secret_line.clone(), ok_run("ok\n"));
     carrick.insert(
         secret_line.clone(),
-        LineRun {
-            status: RunStatus::KernelStop,
-            stdout: String::new(),
-            stderr: String::new(),
-            unknown_calls: 0,
-        },
+        plain_run(RunStatus::KernelStop, "", ""),
     );
 
     let (report, stopped) = summarize(&docker, &carrick);
@@ -156,6 +166,8 @@ fn works_with_unknown_calls_is_separate_non_failure_section() {
             stdout: "/etc/group\n/etc/passwd\n".to_owned(),
             stderr: String::new(),
             unknown_calls: 3,
+            unknown_by_call: BTreeMap::from([("fcntl".to_owned(), 2), ("rename".to_owned(), 1)]),
+            unknown_missing_from_ring: 0,
         },
     );
 
@@ -165,11 +177,15 @@ fn works_with_unknown_calls_is_separate_non_failure_section() {
     assert_eq!(report.works_with_unknown.len(), 1);
     assert_eq!(report.works_with_unknown[0].line, line);
     assert_eq!(report.works_with_unknown[0].unknown_calls, 3);
+    assert_eq!(report.works_with_unknown[0].calls.get("fcntl"), Some(&2));
+    assert_eq!(report.works_with_unknown[0].calls.get("rename"), Some(&1));
 
     let diff = diff_nights(None, &report);
     let log = format_public_log(&diff, &report, &stopped, None).expect("log");
     assert!(
-        log.contains("Works, but asked for something that is missing:\n  debian:ls_etc_files (3 unknown calls)"),
+        log.contains(
+            "Works, but asked for something that is missing:\n  debian:ls_etc_files (fcntl x2, rename x1)"
+        ),
         "{log}"
     );
 }
@@ -196,25 +212,16 @@ fn night_diff_puts_new_and_gone_first_and_sorts_gaps_by_count() {
         docker.insert(l.clone(), ok_run("ok\n"));
         carrick.insert(
             l,
-            LineRun {
-                status: RunStatus::Exited(1),
-                stdout: String::new(),
-                stderr: "mkdir: cannot create: Read-only file system\n".to_owned(),
-                unknown_calls: 0,
-            },
+            plain_run(
+                RunStatus::Exited(1),
+                "",
+                "mkdir: cannot create: Read-only file system\n",
+            ),
         );
     }
     let l_to = LineId::new(ImageName::Alpine, "hang");
     docker.insert(l_to.clone(), ok_run("ok\n"));
-    carrick.insert(
-        l_to.clone(),
-        LineRun {
-            status: RunStatus::Timeout,
-            stdout: String::new(),
-            stderr: String::new(),
-            unknown_calls: 0,
-        },
-    );
+    carrick.insert(l_to.clone(), plain_run(RunStatus::Timeout, "", ""));
 
     let (tonight, _) = summarize(&docker, &carrick);
     assert_eq!(tonight.gaps.len(), 2);
@@ -231,6 +238,8 @@ fn night_diff_puts_new_and_gone_first_and_sorts_gaps_by_count() {
                 LineId::new(ImageName::Debian, "old_fixed"),
             ],
             unknown_calls: 0,
+            calls: BTreeMap::new(),
+            missing_from_ring: 0,
         }],
         works_with_unknown: Vec::new(),
         stopped_count: 0,
@@ -290,23 +299,10 @@ fn hidden_line_leaves_nothing_else_in_log() {
     let mut carrick = BTreeMap::new();
     docker.insert(line_a.clone(), ok_run("ok\n"));
     docker.insert(line_b.clone(), ok_run("ok\n"));
-    carrick.insert(
-        line_a.clone(),
-        LineRun {
-            status: RunStatus::KernelStop,
-            stdout: String::new(),
-            stderr: String::new(),
-            unknown_calls: 0,
-        },
-    );
+    carrick.insert(line_a.clone(), plain_run(RunStatus::KernelStop, "", ""));
     carrick.insert(
         line_b.clone(),
-        LineRun {
-            status: RunStatus::Exited(1),
-            stdout: String::new(),
-            stderr: "err: Read-only file system\n".to_owned(),
-            unknown_calls: 0,
-        },
+        plain_run(RunStatus::Exited(1), "", "err: Read-only file system\n"),
     );
 
     let previous = NightReport {
@@ -314,6 +310,8 @@ fn hidden_line_leaves_nothing_else_in_log() {
             key: "Read-only file system".to_owned(),
             stopped: vec![line_a.clone(), line_b.clone()],
             unknown_calls: 0,
+            calls: BTreeMap::new(),
+            missing_from_ring: 0,
         }],
         works_with_unknown: Vec::new(),
         stopped_count: 0,
@@ -361,6 +359,75 @@ fn session_lines_have_unique_ids_for_each_image() {
             line.id
         );
     }
-    assert!(lines_for(ImageName::Debian).len() >= 18);
-    assert!(lines_for(ImageName::Alpine).len() >= 17);
+    assert!(lines_for(ImageName::Debian).len() >= 26);
+    assert!(lines_for(ImageName::Alpine).len() >= 25);
+}
+
+#[test]
+fn unknown_call_numbers_are_named_and_ring_overflow_is_noted() {
+    assert_eq!(syscall_name(72, TargetArch::X86_64), "fcntl");
+    assert_eq!(syscall_name(82, TargetArch::X86_64), "rename");
+    assert_eq!(syscall_name(9999, TargetArch::X86_64), "syscall 9999");
+    assert_eq!(syscall_name(25, TargetArch::Aarch64), "fcntl");
+    assert_eq!(syscall_name(276, TargetArch::Aarch64), "renameat2");
+
+    let before = vec![vec![Noted {
+        number: 10,
+        time: 100,
+        event: Event::UnknownCall,
+        thread: 1,
+        about: 72,
+        and: 0,
+    }]];
+    let marks = snapshot_trace_marks(&before);
+    let after = vec![vec![
+        Noted {
+            number: 10,
+            time: 100,
+            event: Event::UnknownCall,
+            thread: 1,
+            about: 72,
+            and: 0,
+        },
+        Noted {
+            number: 20,
+            time: 200,
+            event: Event::UnknownCall,
+            thread: 1,
+            about: 82,
+            and: 0,
+        },
+        Noted {
+            number: 25,
+            time: 250,
+            event: Event::UnknownCall,
+            thread: 1,
+            about: 82,
+            and: 0,
+        },
+    ]];
+    let (calls, missing) = extract_unknown_calls(&marks, &after, 5, TargetArch::X86_64);
+    assert_eq!(calls, BTreeMap::from([("rename".to_owned(), 2)]));
+    assert_eq!(missing, 3);
+
+    let line = LineId::new(ImageName::Debian, "sed_inplace");
+    let docker = BTreeMap::from([(line.clone(), ok_run("ok\n"))]);
+    let carrick = BTreeMap::from([(
+        line,
+        LineRun {
+            status: RunStatus::Exited(1),
+            stdout: String::new(),
+            stderr: "sed: rename failed\n".to_owned(),
+            unknown_calls: 5,
+            unknown_by_call: calls,
+            unknown_missing_from_ring: missing,
+        },
+    )]);
+    let (report, stopped) = summarize(&docker, &carrick);
+    let diff = diff_nights(None, &report);
+    let log = format_public_log(&diff, &report, &stopped, None).expect("log");
+    assert!(
+        log.contains("rename x2, +3 not in ring") && log.contains("unknown call: rename"),
+        "{log}"
+    );
 }

@@ -3,6 +3,7 @@
 # Checked by `check_types_list` in `any_calls.rs`.
 AcceptFlags = Choice
 AccessFlags = Choice
+AddressForNobody = Record, Length
 Advice = Choice
 AlarmIn = Length
 ArchPrctl = Choice
@@ -42,6 +43,7 @@ MarkedVa = Pages
 MaskBytes = Length, Record
 MaskChange = Choice
 MayReplace = Choice
+MessageFlags = Choice
 MoveFlags = Choice
 NamedAddress = Record, Length
 NewDevice = Choice
@@ -84,6 +86,7 @@ RseqAsks = Choice
 RseqLen = Length
 RseqSignature = Choice
 SelectBelow = Descriptor
+Shutdown = Choice
 Signal = Signal
 SignalFdFlags = Choice
 SignalFdOf = Descriptor

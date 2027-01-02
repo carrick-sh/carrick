@@ -1,7 +1,7 @@
 {
   "program": "copyup",
   "arch": "x86_64",
-  "program_sha256": "55597d121e11114c63d7c295885da5aad7c96b19ed830d34a6d3e59936cd5210",
+  "program_sha256": "ae7913e10136bca6a7a2fcecc30a74727510e201fce7a61e30ba1c42744aa5f1",
   "args": [
     "mapped-later"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "18a15abba71c0becc70ac7e5f6fecba776f100664949f6a48fb65bb30892bce3",
+    "by_sha256": "b6cd1d1ac2e4ff0c652521e7f008087d15e91b1bb201d1a9a61cfb12c3469363",
     "noticed": [
       1,
       9,

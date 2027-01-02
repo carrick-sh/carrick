@@ -19,7 +19,7 @@ Nothing here is built. No signature on this page has been compiled.
 
 A server and its clients run in one container. They find each other at `127.0.0.1` or `::1`, send and receive, close or break off, and wait with `poll` or `epoll`. Node's and Go's tests that connect to themselves are the measure, and a web server with a client beside it is the demonstration. A Linux and a Windows program in one network reach each other too.
 
-**Not here:** anything that crosses to the host, names, datagrams, urgent data, and Unix sockets, but for one pair. Datagrams get a page of their own. Unix sockets come with slice 7, and use the streams and the queue of this page without its ports (section 3). The pair that nginx needs comes straight after N5, as N5b (owner, 2027-01-01).
+**Not here:** anything that crosses to the host, names, datagrams, urgent data, and Unix sockets, but for one pair. Datagrams have [a page of their own](DATAGRAMS.md). Unix sockets come with slice 7, and use the streams and the queue of this page without its ports (section 3). The pair that nginx needs comes straight after N5, as N5b (owner, 2027-01-01).
 
 ## 2. Four rules that carry the rest
 
@@ -82,6 +82,7 @@ pub struct Shows {
     room: There,           // at least a third of the most is free
     comes: Direction,      // Open, Ended, Broken: what the other side did
     goes: Direction,       // the same for what we send
+    unheard: Unheard,      // what went wrong, as long as nobody has been told
     has_gone: bool,        // nobody has this socket any more, by a number or in a call
     ends_waits: bool,      // whoever waits here goes (Windows)
     breaks_off: bool,      // its end is a break, whoever is the last one (`SO_LINGER` with 0 seconds)
@@ -92,7 +93,7 @@ pub struct Shows {
 - **A direction changes once, and the first one stays.** If the other side has ended cleanly and the connection breaks later, reading still says "the end", and only sending says "broken" *(`tcp_breaks`)*. So a break reaches each direction that is still open. If both have ended, nobody hears of it.
 - **Bytes that had come before a break stay there.** Linux gives them out first and then says ECONNRESET *(`tcp_breaks`)*. On Windows they are lost *(Windows)*. So whoever reads says which of the two it wants, and the core does both.
 - **Whoever ends its own reading** hears the end as soon as nothing is there. Bytes may still come, and can be read *(`tcp_halves`)*. So "no byte after the end" holds for a sender's end, not for this one.
-- **"Broken" is a state, and never used up.** Linux tells an error once: a read says ECONNRESET, and the next one says the end *(`tcp_breaks`)*. Which calls have told it is kept in Linux's own part of the socket.
+- **"Broken" is a state, and never used up. What went wrong is told once** *(`unheard`)*. On Linux a read says ECONNRESET, and the next one says the end *(`tcp_breaks`)*. That is in the face too, set in the hold that breaks it and taken out in the hold that tells it. So two threads that ask at once don't both get it. It says more than the state does: whether the other end had ended before, that nobody has listened, or that this end has called its connect off. A system that tells errors by the state alone never takes it out.
 - **Whoever looks and whoever waits ask the same function.** `poll` gives the face what was asked and its own look, and the wait goes by that. When the two were apart, a look found something in a new socket and the wait didn't, and a thread slept for ever beside a refused connect.
 - **Room shows once a third is free,** as on Linux, where `poll` was silent until 0.9 of 2.6 MB had been read *(asked once)*. Whoever writes and doesn't sleep uses any free page. Nobody can sleep for ever by this: a reader that has taken all has freed all.
 - **What is news** *(`tcp_signs`)*: each piece that comes, also if nobody has read the one before, and each connection that gets into the queue. Who watches for both directions then hears of the room as well, because an edge tells all that is so. It's no news that the other side has read something, unless there was no room before. An end or a break is news once, and telling the error makes none.
@@ -141,6 +142,7 @@ pub struct Shows {
 12. **Whoever speaks at a face does so for one of its lives:** for what the socket has become since one change, such as one connect. A socket whose connect was refused may connect anew, and an end of the first try may still be somewhere, about to say "nobody is here any more" or that it breaks. So an end keeps the change that began its connect, and each word of it is compared with that in the same hold that says it. If the socket has gone on to something else, nothing is said. Looking first and speaking in a later hold isn't enough: the next connect fits in between.
 
 13. **Whoever finds a listener in the table of ports makes it listen.** The table alone decides whether a socket listens. The first client may come while the `listen` is still on its way, and whoever watched the socket before hears of that one, once. So the client opens the queue in the hold in which it lines up, and an accept hears "it doesn't listen" only while nobody has ever come. If only the `listen` opened it, a watcher could be told of a client and then be refused, and the client would stay there until another one comes.
+14. **A call from before, and a socket that connects anew.** Its connection has broken, and another thread has heard that. So each question at a face says for which life it asks, and the hold that looks at everything else, and puts the sleeper into the line, compares that first. A life that is over counts as a broken connection, and its error has been told. Whoever waits is woken by the break, and by the next `begins` too: a break wakes in portions, and its last ones may come after that.
 
 **What stays in a half after a break** goes with the next turn there, or with the way. It counts until then.
 
@@ -307,7 +309,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds`, `tcp_connects` and `tcp_sleepers` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
 
-**N5b. Done when,** in two steps. After N5: `unix_pair` and `unix_rights` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
+**N5b. Done when,** in two steps. After N5: `unix_pair_told`, `unix_rights`, `unix_rights_full` and `unix_pair_signs` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: `unix_pair` agrees too, and nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
 
 **N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect, or from before the `listen`, that hears nothing.
 
@@ -374,12 +376,12 @@ Traced with `bpftrace` in Docker, with `nginx:1.27` on Linux 6.12 on x86-64: sta
 
 **The file belongs to the bytes that it came with.** It stands in a short list beside that half of the way, with its place in the stream, and keeps the open file as a table would. The list has a short lock of its own. The turn of the half can't guard it, because an end that goes can't sleep, and so can't take a turn.
 
-1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again. They do the same if not one byte found room or could be read from the program's memory: then nothing was sent, and the numbers below go back too.
+1. **Somebody sends:** in their turn they put bytes in first, and then the files into the list. A reader needs the turn too, so it finds both or nothing. If not one byte found room, or could be read from the program's memory, nothing was sent, and no file was ever in the list.
 2. **Somebody reads:** in their turn they take out what belongs to the bytes that they read. It goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
-3. **The reader's end goes:** it says so at its face first, and then takes the files out, a few at a time. The thread that runs finishes that, as for a listener's clients.
+3. **The reader's end goes:** in one hold of the list it says that this is over, and takes the first files out. Then it takes out the others, a few at a time. The thread that runs finishes that, as for a listener's clients. Whoever sends after the first hold finds the list over, and keeps its files.
 4. **The writer's end goes:** nothing changes for what is on its way.
 
-The sender and a reader's end that goes meet at the same face, so whoever comes second sees what the other one has left. It's the same argument as for bytes (section 6). Files are taken out in a hold, and closed after it.
+The list alone says whether it's over, so it doesn't matter when the face hears of that. Files are taken out in a hold, and closed after it.
 
 **A ring is never let in.** An end that lies in its own pair, or two that lie in each other's, would keep each other for ever. Linux looks for such rings and clears them away. We don't build that for nginx. Two rules keep every ring out:
 
@@ -390,7 +392,9 @@ So ends never lie more than one deep, and a ring would need two. Every other kin
 
 **One number at each end is enough for both rules.** An end is free, or so many are on their way to it, or it is on its way itself, so many times. It is never two of these at once. Whoever sends first says at the receiving end "one more is on its way to you", and then at each end in the message "you are on your way". Each is a short hold of that end alone. If one of them can't, those before it take back what they said. So no lock sees two pairs. Of two sends at once that would make a ring at most one gets through, and sometimes none.
 
-Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, so it goes into `docs/linux.md` with N5b. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
+All of this is in the turn, and after the look for room, so whoever is killed as it waits has marked nothing yet. The marks come before the files go into the list, because a reader's end may go at any moment, and it takes back the marks of what it finds there. Whoever takes files out of a list takes back their marks, and nobody else does. If no byte went in, or the list was over, the sender takes them back itself.
+
+Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. Linux lets all of it in *(record: `unix_ring`)*. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, and it stands in `docs/linux.md`. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
 
 ### What is the core's, and what is Linux's
 
@@ -398,6 +402,6 @@ The core's half of a way learns one thing: something may stand beside its bytes,
 
 ### To settle before the code
 
-1. **The model comes first:** two sends that would make a ring together, a send beside a reader's end that goes, a send that finds no room, and a read beside all of them.
-2. **Who waits if a file's close has to ask the host?** It should be the same as at the end of a program.
+1. **The model comes first.** It's there: `files_sketch.rs` in the models of `carrick-net` has two sends that would make a ring together, a send beside a reader's end that goes, a send that finds no room, and a read beside all of them. It tries every order, and finds each of the wrong shapes in it.
+2. **Who waits if a file's close has to ask the host?** Nobody in here. The last user of an open file lets go of it at a drain point, where nobody can wait, and it's the same if that user is a list.
 3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once. The last rows of the table come from a second reader's questions, on the same Linux 6.12.

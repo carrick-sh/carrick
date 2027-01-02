@@ -56,4 +56,6 @@ carrick_wire::mistakes! {
     EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
     /// There is room for more events than an `int` can count the bytes of, and the call takes that.
     RoomForAnyCountOfEvents => ["carrick-ladder epolls::a_set_refuses_what_linux_refuses" says "what a set refuses"];
+    /// `sendto` with an address that isn't there sends all the same.
+    NobodyLooksWhetherAnAddressIsThere => ["carrick-ladder cases_that_run_already_t_z" says "tcp_messages: not as on Linux"];
 }

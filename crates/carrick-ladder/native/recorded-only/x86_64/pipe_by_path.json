@@ -1,0 +1,51 @@
+{
+  "program": "pipe_by_path",
+  "arch": "x86_64",
+  "program_sha256": "7bc9a910fcf5cade2090f603e1b2e8ee6d79e24c7d27309ab88de3c940007b43",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 732,
+  "stdout_sha256": "e72ad6d5606448fa917ab9df9c5912a82f149c93e5098165861f7b9bbc58f374",
+  "stdout": "how it can be opened:\n  access 3 -22\n  access 3, and it mustn't wait -22\n  O_DIRECT to read -22\n  O_DIRECT for both ends -22\n  O_DIRECTORY -20\n  O_TRUNC for both ends 1\n  O_CREAT for both ends 1\n  F_GETFL says what it was given 3074\n  and that is 3074\nboth ends are open, and three bytes are in it:\n  fstat: its kind and rights 4516\n  its length 0\n  FIONREAD 0\n  so many 3\n  F_GETPIPE_SZ 65536\n  F_SETPIPE_SZ 4096\n  lseek -29\n  pread -29\n  pwrite -29\n  ftruncate -22\n  fsync -22\n  fdatasync -22\n  fadvise -29\n  mmap -19\n  getdents -20\n  fchdir -20\n  fchmod 0\n  the bytes are there 3\nthree bytes are in it, the last one who has it open closes it, and somebody still waits in open:\n  it waits on 1\n  a new reader reads 3\n  and then 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "119c3041de3a21a8bb9baf19d9e1ae0b8c74eb90ab977e57b807db93b85d8aa9",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      8,
+      9,
+      13,
+      16,
+      17,
+      18,
+      24,
+      39,
+      56,
+      72,
+      74,
+      75,
+      77,
+      80,
+      81,
+      91,
+      202,
+      217,
+      221,
+      257,
+      259
+    ],
+    "unnoticed": []
+  }
+}
