@@ -1889,11 +1889,53 @@ pub fn save_manifest(
     Ok(())
 }
 
+/// Which subset of the prebuilt pack a `mistakes-build` job produces.
+///
+/// `Core` and `Ladder` partition all workspace packages into two disjoint sets so two machines can
+/// build the prebuilt pack in parallel while `Core` also builds and records the kernel/tool extras.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrebuiltScope {
+    All,
+    Core,
+    Ladder,
+}
+
+impl PrebuiltScope {
+    /// Parses `CARRICK_MISTAKES_PREBUILT_SCOPE`. Unset or empty means [`PrebuiltScope::All`].
+    pub fn parse(value: Option<&std::ffi::OsStr>) -> Result<Self, String> {
+        let Some(value) = value.filter(|s| !s.is_empty()) else {
+            return Ok(Self::All);
+        };
+        match value.to_str() {
+            Some("all") => Ok(Self::All),
+            Some("core") => Ok(Self::Core),
+            Some("ladder") => Ok(Self::Ladder),
+            _ => Err(format!(
+                "CARRICK_MISTAKES_PREBUILT_SCOPE must be `core`, `ladder`, or `all`, got {value:?}"
+            )),
+        }
+    }
+
+    /// Whether this scope builds and records test binaries for `package`.
+    pub fn includes_package(self, package: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Core => package != "carrick-ladder",
+            Self::Ladder => package == "carrick-ladder",
+        }
+    }
+
+    /// Whether this scope builds and records the shared kernel/tool extras.
+    pub fn includes_extras(self) -> bool {
+        matches!(self, Self::All | Self::Core)
+    }
+}
+
 /// How a `mistakes` run interacts with a prebuilt pack of planted kernels and test binaries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PrebuiltMode {
     None,
-    Read(PathBuf),
+    Read(Vec<PathBuf>),
     Write {
         manifest: PathBuf,
         files: Option<PathBuf>,
@@ -1903,7 +1945,8 @@ pub enum PrebuiltMode {
 /// Resolves `CARRICK_MISTAKES_PREBUILT_READ` / `WRITE` / `FILES` against CLI filter arguments.
 ///
 /// Empty strings count as unset; setting both `READ` and `WRITE` is refused; setting `WRITE`
-/// alongside any part, lane, `--since`, `--near`, or `--all` filter is refused.
+/// alongside any part, lane, `--since`, `--near`, or `--all` filter is refused. `READ` may hold
+/// one path or a comma-separated list of manifest paths.
 pub fn resolve_prebuilt_mode(
     read: Option<&std::ffi::OsStr>,
     write: Option<&std::ffi::OsStr>,
@@ -1934,8 +1977,20 @@ pub fn resolve_prebuilt_mode(
             files: files.map(PathBuf::from),
         });
     }
-    if let Some(manifest) = read {
-        return Ok(PrebuiltMode::Read(PathBuf::from(manifest)));
+    if let Some(manifests) = read {
+        let text = manifests
+            .to_str()
+            .ok_or_else(|| "CARRICK_MISTAKES_PREBUILT_READ must be valid UTF-8".to_owned())?;
+        let mut paths = Vec::new();
+        for piece in text.split(',') {
+            if piece.is_empty() && !wrong!(EmptyPrebuiltVarCountsAsSet) {
+                return Err(format!(
+                    "CARRICK_MISTAKES_PREBUILT_READ has an empty path in {text:?}"
+                ));
+            }
+            paths.push(PathBuf::from(piece));
+        }
+        return Ok(PrebuiltMode::Read(paths));
     }
     Ok(PrebuiltMode::None)
 }
@@ -2020,62 +2075,101 @@ pub fn required_prebuilt_extras(host_target: &str) -> [String; 10] {
     ]
 }
 
-/// Loads a prebuilt manifest and verifies its commit, required kernel extras, and every binary's SHA-256 digest.
+/// Loads one prebuilt manifest and verifies its commit, required kernel extras, and every binary's SHA-256 digest.
 pub fn load_manifest(
     root: &Path,
     expected_commit: &str,
     manifest_path: &Path,
     required_extras: &[String],
 ) -> Result<Vec<TestBinary>, String> {
-    let text = std::fs::read_to_string(manifest_path)
-        .map_err(|why| format!("read {}: {why}", manifest_path.display()))?;
-    let manifest: PrebuiltManifest =
-        serde_json::from_str(&text).map_err(|why| format!("parse manifest: {why}"))?;
-    if manifest.commit != expected_commit && !wrong!(WrongCommitIgnored) {
-        return Err(format!(
-            "prebuilt binaries are for commit {}, not {expected_commit}",
-            manifest.commit
-        ));
+    load_manifests(
+        root,
+        expected_commit,
+        &[manifest_path.to_path_buf()],
+        required_extras,
+    )
+}
+
+/// Loads one or more prebuilt manifests, verifying each commit, all required extras across them,
+/// every extra and binary SHA-256 digest, and that no `(package, target)` appears twice.
+pub fn load_manifests(
+    root: &Path,
+    expected_commit: &str,
+    manifest_paths: &[PathBuf],
+    required_extras: &[String],
+) -> Result<Vec<TestBinary>, String> {
+    if manifest_paths.is_empty() {
+        return Err("no prebuilt manifest paths given".to_owned());
+    }
+    let mut present_extras = BTreeSet::new();
+    let mut seen_packages = BTreeSet::new();
+    let mut seen_exes = BTreeSet::new();
+    let mut binaries = Vec::new();
+    for manifest_path in manifest_paths {
+        let text = std::fs::read_to_string(manifest_path)
+            .map_err(|why| format!("read {}: {why}", manifest_path.display()))?;
+        let manifest: PrebuiltManifest =
+            serde_json::from_str(&text).map_err(|why| format!("parse manifest: {why}"))?;
+        if manifest.commit != expected_commit && !wrong!(WrongCommitIgnored) {
+            return Err(format!(
+                "prebuilt binaries are for commit {}, not {expected_commit}",
+                manifest.commit
+            ));
+        }
+        for extra in &manifest.extras {
+            present_extras.insert(extra.path.clone());
+            if !wrong!(MissingExtraIgnored) {
+                let full = root.join(&extra.path);
+                let got = sha256_file(&full)?;
+                if got != extra.sha256 && !wrong!(WrongDigestIgnored) {
+                    return Err(format!(
+                        "prebuilt extra {} digest mismatch: want {}, got {got}",
+                        extra.path, extra.sha256
+                    ));
+                }
+            }
+        }
+        let mut this_manifest_packages = BTreeSet::new();
+        for entry in manifest.binaries {
+            if seen_packages.contains(&entry.package) {
+                return Err(format!(
+                    "prebuilt package {} appears in more than one manifest",
+                    entry.package
+                ));
+            }
+            if !seen_exes.insert(entry.exe.clone()) {
+                return Err(format!(
+                    "prebuilt binary ({}, {}, {}) appears in more than one manifest",
+                    entry.package, entry.target, entry.exe
+                ));
+            }
+            this_manifest_packages.insert(entry.package.clone());
+            let exe = root.join(&entry.exe);
+            let got = sha256_file(&exe)?;
+            if got != entry.sha256 && !wrong!(WrongDigestIgnored) {
+                return Err(format!(
+                    "prebuilt binary {} digest mismatch: want {}, got {got}",
+                    entry.exe, entry.sha256
+                ));
+            }
+            binaries.push(TestBinary {
+                package: entry.package,
+                target: entry.target,
+                exe,
+                manifest_dir: root.join(entry.manifest_dir),
+                manifest_path: root.join(entry.manifest_path),
+                tests: entry.tests,
+                uses_vm: entry.uses_vm,
+            });
+        }
+        seen_packages.extend(this_manifest_packages);
     }
     if !wrong!(MissingRequiredKernelIgnored) {
-        let present: BTreeSet<&str> = manifest.extras.iter().map(|e| e.path.as_str()).collect();
         for needed in required_extras {
-            if !present.contains(needed.as_str()) {
+            if !present_extras.contains(needed.as_str()) {
                 return Err(format!("prebuilt manifest lacks required extra {needed}"));
             }
         }
-    }
-    if !wrong!(MissingExtraIgnored) {
-        for extra in &manifest.extras {
-            let full = root.join(&extra.path);
-            let got = sha256_file(&full)?;
-            if got != extra.sha256 && !wrong!(WrongDigestIgnored) {
-                return Err(format!(
-                    "prebuilt extra {} digest mismatch: want {}, got {got}",
-                    extra.path, extra.sha256
-                ));
-            }
-        }
-    }
-    let mut binaries = Vec::with_capacity(manifest.binaries.len());
-    for entry in manifest.binaries {
-        let exe = root.join(&entry.exe);
-        let got = sha256_file(&exe)?;
-        if got != entry.sha256 && !wrong!(WrongDigestIgnored) {
-            return Err(format!(
-                "prebuilt binary {} digest mismatch: want {}, got {got}",
-                entry.exe, entry.sha256
-            ));
-        }
-        binaries.push(TestBinary {
-            package: entry.package,
-            target: entry.target,
-            exe,
-            manifest_dir: root.join(entry.manifest_dir),
-            manifest_path: root.join(entry.manifest_path),
-            tests: entry.tests,
-            uses_vm: entry.uses_vm,
-        });
     }
     Ok(binaries)
 }
@@ -2098,27 +2192,34 @@ fn job_section<'a>(workflow: &'a str, name: &str) -> Option<&'a str> {
     Some(rest)
 }
 
-/// Checks that `mistakes-build` builds and writes the prebuilt pack and `mistakes` shards read it.
+/// Checks that `mistakes-build` builds and writes the prebuilt packs (`core` and `ladder`) and
+/// `mistakes` shards read both manifests.
 pub fn check_pack_wiring(workflow: &str) -> Result<(), String> {
     if wrong!(MistakesPackWorkflowNotChecked) {
         return Ok(());
     }
     let build_job = job_section(workflow, "mistakes-build")
         .ok_or_else(|| "missing mistakes-build job".to_owned())?;
+    let has_matrix = build_job
+        .lines()
+        .any(|line| line.trim() == "part: [core, ladder]");
+    if !has_matrix {
+        return Err("mistakes-build must set matrix `part: [core, ladder]`".to_owned());
+    }
     let has_build_cmd = build_job
         .lines()
         .any(|line| line.trim() == "- run: scripts/mistakes.sh");
     if !has_build_cmd {
         return Err("mistakes-build must run `scripts/mistakes.sh` (without arguments)".to_owned());
     }
-    let has_write_env = build_job
-        .lines()
-        .any(|line| line.trim() == "CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json");
-    if !has_write_env {
-        return Err(
-            "mistakes-build must set CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json"
-                .to_owned(),
-        );
+    let want_write =
+        "CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest-${{ matrix.part }}.json";
+    if !build_job.lines().any(|line| line.trim() == want_write) {
+        return Err(format!("mistakes-build must set `{want_write}`"));
+    }
+    let want_scope = "CARRICK_MISTAKES_PREBUILT_SCOPE: ${{ matrix.part }}";
+    if !build_job.lines().any(|line| line.trim() == want_scope) {
+        return Err(format!("mistakes-build must set `{want_scope}`"));
     }
     let mistakes_job =
         job_section(workflow, "mistakes").ok_or_else(|| "missing mistakes job".to_owned())?;
@@ -2131,7 +2232,7 @@ pub fn check_pack_wiring(workflow: &str) -> Result<(), String> {
             "mistakes shard must run `scripts/mistakes.sh ${{ matrix.part }} ...`".to_owned(),
         );
     }
-    let want_read = "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}";
+    let want_read = "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest-core.json,target/planted/manifest-ladder.json' || '' }}";
     if !mistakes_job.lines().any(|line| line.trim() == want_read) {
         return Err(format!("mistakes job must set `{want_read}`"));
     }
@@ -2246,8 +2347,15 @@ mod tests {
         );
         assert_eq!(
             resolve_prebuilt_mode(r, None, None, true).expect("read with filter ok"),
-            PrebuiltMode::Read(PathBuf::from("r.json"))
+            PrebuiltMode::Read(vec![PathBuf::from("r.json")])
         );
+        assert_eq!(
+            resolve_prebuilt_mode(Some(OsStr::new("a.json,b.json")), None, None, true)
+                .expect("two read manifests ok"),
+            PrebuiltMode::Read(vec![PathBuf::from("a.json"), PathBuf::from("b.json")])
+        );
+        resolve_prebuilt_mode(Some(OsStr::new("a.json,")), None, None, true)
+            .expect_err("empty segment in read list must be refused");
 
         let empty_report = Report {
             noticed: Vec::new(),
@@ -2440,5 +2548,225 @@ mod tests {
                 "healthy test `carrick-ladder missing_alone` not found in compiled test list",
             ]
         );
+    }
+
+    #[test]
+    fn prebuilt_scopes_partition_every_package_once() {
+        use std::ffi::OsStr;
+        assert_eq!(PrebuiltScope::parse(None).unwrap(), PrebuiltScope::All);
+        assert_eq!(
+            PrebuiltScope::parse(Some(OsStr::new(""))).unwrap(),
+            PrebuiltScope::All
+        );
+        assert_eq!(
+            PrebuiltScope::parse(Some(OsStr::new("core"))).unwrap(),
+            PrebuiltScope::Core
+        );
+        assert_eq!(
+            PrebuiltScope::parse(Some(OsStr::new("ladder"))).unwrap(),
+            PrebuiltScope::Ladder
+        );
+        PrebuiltScope::parse(Some(OsStr::new("other"))).expect_err("unknown scope must be refused");
+
+        let extra: Vec<&str> = {
+            #[cfg(carrick_planted)]
+            {
+                every_mistake()
+                    .into_iter()
+                    .flat_map(|m| m.tests)
+                    .map(|w| w.test.split_once(' ').expect("`package test::path`").0)
+                    .collect()
+            }
+            #[cfg(not(carrick_planted))]
+            {
+                Vec::new()
+            }
+        };
+        let packages: BTreeSet<&str> = [
+            "carrick",
+            "carrick-bare",
+            "carrick-guest-linux",
+            "carrick-kernel",
+            "carrick-ladder",
+            "carrick-mem",
+            "carrick-net",
+        ]
+        .into_iter()
+        .chain(extra)
+        .collect();
+        assert!(!packages.is_empty());
+        let mut core_count = 0;
+        let mut ladder_count = 0;
+        for pkg in &packages {
+            let in_core = PrebuiltScope::Core.includes_package(pkg);
+            let in_ladder = PrebuiltScope::Ladder.includes_package(pkg);
+            assert!(
+                in_core ^ in_ladder,
+                "package {pkg} must be in exactly one of core or ladder"
+            );
+            core_count += usize::from(in_core);
+            ladder_count += usize::from(in_ladder);
+        }
+        assert!(core_count > 0 && ladder_count > 0);
+        assert!(PrebuiltScope::Core.includes_extras());
+        assert!(!PrebuiltScope::Ladder.includes_extras());
+    }
+
+    #[test]
+    fn load_manifests_merges_two_packs_and_rejects_duplicates() {
+        let root = Folder::new("prebuilt-two-manifests").expect("temp folder");
+        let extra = root.join("extra-bin");
+        let core_exe = root.join("core-bin");
+        let ladder_exe = root.join("ladder-bin");
+        let ladder_same_name_bin = root.join("rebalance-bin");
+        let ladder_same_name_test = root.join("rebalance-test");
+        let manifest_toml = root.join("Cargo.toml");
+        std::fs::write(&extra, b"runner").expect("write extra");
+        std::fs::write(&core_exe, b"core-exe").expect("write core exe");
+        std::fs::write(&ladder_exe, b"ladder-exe").expect("write ladder exe");
+        std::fs::write(&ladder_same_name_bin, b"rebalance-bin").expect("write bin");
+        std::fs::write(&ladder_same_name_test, b"rebalance-test").expect("write test");
+        std::fs::write(&manifest_toml, b"[package]").expect("write toml");
+
+        let core_bin = TestBinary {
+            package: "carrick-kernel".to_owned(),
+            target: "lib".to_owned(),
+            exe: core_exe,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml.clone(),
+            tests: BTreeSet::from(["t_core".to_owned()]),
+            uses_vm: false,
+        };
+        let ladder_bin = TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "plant".to_owned(),
+            exe: ladder_exe,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml.clone(),
+            tests: BTreeSet::from(["t_ladder".to_owned()]),
+            uses_vm: false,
+        };
+        // A single crate can have both a `bin` target and an integration `test` target with the
+        // same name (e.g. `src/bin/rebalance.rs` and `tests/rebalance.rs`): distinct executables
+        // in the same manifest must load cleanly.
+        let same_name_bin = TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "rebalance".to_owned(),
+            exe: ladder_same_name_bin,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml.clone(),
+            tests: BTreeSet::new(),
+            uses_vm: false,
+        };
+        let same_name_test = TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "rebalance".to_owned(),
+            exe: ladder_same_name_test,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml.clone(),
+            tests: BTreeSet::from(["t_rebalance".to_owned()]),
+            uses_vm: false,
+        };
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let m_core = root.join("manifest-core.json");
+        let m_ladder = root.join("manifest-ladder.json");
+        save_manifest(
+            &root,
+            commit,
+            &[extra.as_path()],
+            std::slice::from_ref(&core_bin),
+            &m_core,
+            None,
+        )
+        .expect("save core manifest");
+        save_manifest(
+            &root,
+            commit,
+            &[],
+            &[ladder_bin, same_name_bin, same_name_test],
+            &m_ladder,
+            None,
+        )
+        .expect("save ladder manifest");
+
+        let req = vec!["extra-bin".to_owned()];
+        let loaded = load_manifests(&root, commit, &[m_core.clone(), m_ladder.clone()], &req)
+            .expect("two manifests with same-name bin+test in one manifest load together");
+        assert_eq!(loaded.len(), 4);
+
+        let missing_extra = load_manifests(&root, commit, std::slice::from_ref(&m_ladder), &req)
+            .expect_err("ladder manifest alone lacks required extra");
+        assert!(missing_extra.contains("extra-bin"), "{missing_extra}");
+
+        let dup = load_manifests(&root, commit, &[m_core.clone(), m_core.clone()], &req)
+            .expect_err("duplicate package across manifests must be refused");
+        assert!(dup.contains("more than one manifest"), "{dup}");
+
+        // A second manifest with another target from the same package must also be refused.
+        let other_core_exe = root.join("other-core-bin");
+        std::fs::write(&other_core_exe, b"other-core-exe").expect("write other core");
+        let other_core_bin = TestBinary {
+            package: "carrick-kernel".to_owned(),
+            target: "other".to_owned(),
+            exe: other_core_exe,
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml,
+            tests: BTreeSet::from(["t_other".to_owned()]),
+            uses_vm: false,
+        };
+        let m_split_pkg = root.join("manifest-split-pkg.json");
+        save_manifest(&root, commit, &[], &[other_core_bin], &m_split_pkg, None)
+            .expect("save split-pkg manifest");
+        let split_err = load_manifests(&root, commit, &[m_core.clone(), m_split_pkg], &req)
+            .expect_err("same package in two manifests must be refused");
+        assert!(split_err.contains("more than one manifest"), "{split_err}");
+
+        let m_wrong = root.join("manifest-wrong.json");
+        save_manifest(&root, "deadbeef", &[], &[core_bin], &m_wrong, None)
+            .expect("save wrong commit manifest");
+        let wrong_commit = load_manifests(&root, commit, &[m_core, m_wrong], &req)
+            .expect_err("mismatched commit in second manifest must be refused");
+        assert!(wrong_commit.contains("deadbeef"), "{wrong_commit}");
+    }
+
+    #[test]
+    fn every_workspace_package_and_binary_lands_in_exactly_one_prebuilt_half() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+        let out = Command::new(cargo)
+            .args(["metadata", "--no-deps", "--offline", "--format-version=1"])
+            .current_dir(&root)
+            .output()
+            .expect("cargo metadata");
+        assert!(out.status.success(), "cargo metadata failed");
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse cargo metadata");
+        let packages = json["packages"].as_array().expect("packages array");
+        assert!(!packages.is_empty());
+        let mut core_targets = 0usize;
+        let mut ladder_targets = 0usize;
+        for pkg in packages {
+            let name = pkg["name"].as_str().expect("package name");
+            let in_core = PrebuiltScope::Core.includes_package(name);
+            let in_ladder = PrebuiltScope::Ladder.includes_package(name);
+            assert!(
+                in_core ^ in_ladder,
+                "workspace package `{name}` must be in exactly one of core or ladder"
+            );
+            let targets = pkg["targets"].as_array().expect("targets array");
+            for t in targets {
+                let tname = t["name"].as_str().expect("target name");
+                assert!(
+                    in_core ^ in_ladder,
+                    "target ({name}, {tname}) must be in exactly one half"
+                );
+                if in_core {
+                    core_targets += 1;
+                } else {
+                    ladder_targets += 1;
+                }
+            }
+        }
+        assert!(core_targets > 0 && ladder_targets > 0);
     }
 }

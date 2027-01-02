@@ -188,7 +188,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`statx`:** What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so.
 
-- **`access`, only on x86-64:** All of it. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0.
+- **`access`, only on x86-64:** All of it. A file in a mount from which no program may run is EACCES for `X_OK`, whatever its mode says *(record: `never_runs`)*. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0.
 
 - **`faccessat`:** The same.
 
@@ -242,7 +242,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`brk`:** All of it.
 
-- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
+- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
 
 - **`munmap`:** All of it.
 
@@ -346,7 +346,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
-- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
+- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, a file that nobody may run, or one in a mount from which no program may, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
 - **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`. `CLONE_VM` with `CLONE_VFORK` is `vfork`, on a stack of its own too: so do musl's `posix_spawn`, `system` and `popen` ask. With `CLONE_VM` alone both run in one memory, and the child has no other stack for its handlers *(records: `clone-lends`, `clone-stack`, `lent`, `lent-numbers`)*. With `CLONE_VFORK` alone the child has a copy, and its parent waits all the same *(record: `clone-vfork`)*. **With `CLONE_FS` both have one folder and one umask:** what one changes with `chdir`, `fchdir` or `umask`, the other has too, also after one of them has run another program, and as long as either lives. `CLONE_VM` alone shares neither of the two *(record: `clone-folder`)*. With `CLONE_VM` the 0 of `CLONE_CHILD_CLEARTID` is there when the child ends or runs another program, before a parent in `CLONE_VFORK` goes on *(record: `lent-zero`)*. **`CLONE_THREAD` makes a thread,** if it shares the memory, the actions, the folders and the descriptors, as `pthread_create` asks. All four flags for its number and `CLONE_SETTLS` work with it, and `CLONE_SETTLS` for a process too *(record: `lent-register`)*. `CLONE_PIDFD` gives a descriptor of the new process or thread, which goes where `CLONE_PARENT_SETTID` would write. So both together are EINVAL, and if nothing can be written there it's EFAULT, and nobody is made *(record: `clone-pidfd`)*. EINVAL for flags that Linux doesn't take together. ENOSYS for every other flag.
 
@@ -1166,7 +1166,7 @@ Nobody has chosen these for good. Don't rely on them.
   - The image's kind and source are both `carrick`, for the reason that `statfs` has. In Docker they are `overlay`.
   - The source of a tree in memory is `tmpfs`. Docker writes `shm` for `/dev/shm`.
   - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
-  - `/proc` is `rw` and nothing else, as `statfs` has it. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
+  - `/proc` is `rw` and nothing else, as `statfs` has it. No program runs from there all the same. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
   - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
 
   `poll` says nothing of a change, because none can happen yet: there is no `mount`.
