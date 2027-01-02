@@ -13,7 +13,7 @@ use crate::{
     linux::{Early, LinuxThread},
     load::Steps,
     names,
-    node::{NodeEnd, Place},
+    node::{NodeEnd, NodeStays, Place},
     paths::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
@@ -424,7 +424,7 @@ fn may_write<S: Sys>(
         ..NewTimes::default()
     };
     let done = place.for_writing(cx, me, &changed);
-    done.map_err(|why| why.into_early(None))
+    done.map_err(NodeStays::before_a_copy)
 }
 /// What open(2) finds there.
 #[cfg_attr(

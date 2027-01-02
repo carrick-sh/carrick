@@ -2483,7 +2483,8 @@ impl<S: Sys> Member<S> {
         at: &mut At<'_, Top>,
         memory: Memory,
     ) -> Result<Ref<About<S>>, TakeError> {
-        let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
+        let its = (self.about).memory_of_a_child(at, memory, &self.all.memories)?;
+        let about = self.about.for_a_child(at, its);
         Ref::new(at, &self.all.abouts, about)
     }
     /// The rest of its fork has failed.

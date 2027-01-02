@@ -605,6 +605,18 @@ impl NodeStays {
         why.into()
     }
 }
+impl NodeStays {
+    /// The same for a call that may have to copy the whole file first, and hasn't done anything yet. If there is no room for the copy, that's for want of
+    /// memory, and the word for it is ENOSPC, as for a write.
+    pub(crate) fn before_a_copy(self) -> Early {
+        match self {
+            NodeStays::Because(ChangeEnd::NoRoom) if !wrong!(NoRoomForACopyIsAnyError) => {
+                Early::NoMemory(Errno::ENOSPC)
+            }
+            stays @ (NodeStays::Early(_) | NodeStays::Because(_)) => stays.into_early(None),
+        }
+    }
+}
 /// As [`wait_file`].
 fn wait_to_change<S: Sys, W: AtWait<S>, T>(
     at: &mut W,

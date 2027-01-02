@@ -152,6 +152,14 @@ impl Registers<'_> {
         let value = self.new_one(is);
         self.put(register, value)
     }
+    /// Somebody who was called is back, and its answer is in the first two. Nobody reads what it has left in the others, so these may keep what
+    /// they had: a jump over the call finds them as they were.
+    fn has_called(&mut self) {
+        if !wrong!(ACallGivesNothingBack) {
+            self.set(0, Is::Anything);
+            self.set(1, Is::Anything)
+        }
+    }
     /// What is so far behind the address in this register.
     fn read(&mut self, base: usize, far: u64) -> Value {
         if base == SP {
@@ -228,6 +236,12 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
                 }
                 Is::Anything | Is::Behind(..) => {}
             }
+            registers.has_called();
+            continue;
+        }
+        // bl
+        if bits(word, 26, 6) == 0b10_0101 {
+            registers.has_called();
             continue;
         }
         // The others that go somewhere, and those for the system.
@@ -421,5 +435,27 @@ mod tests {
         let found = in_arm64(0x1000, &bytes(&code), &file).through;
         let its = through(17, Whose::AStruct, false);
         assert_eq!(found, BTreeSet::from([its]), "a part of what it has");
+    }
+    #[test]
+    fn what_a_call_gives_back_is_something_new() {
+        let data = data();
+        let file = Contents::new(vec![(0x3000, &data)]);
+        let code = [
+            // adrp x1, 0x3000; add x1, x1, #0x40; add x0, x20, #0x48; bl; ldr x8, [x1, #24]; blr x8
+            0xd000_0001_u32,
+            0x9101_0021,
+            0x9101_2280,
+            0x9400_0001,
+            0xf940_0c28,
+            0xd63f_0100,
+        ];
+        let found = in_arm64(0x1000, &bytes(&code), &file);
+        let loan = through(3, Whose::Lent, false);
+        assert_eq!(
+            found.through,
+            BTreeSet::from([loan]),
+            "a closure that it got"
+        );
+        assert!(found.calls.is_empty(), "the table from before is gone");
     }
 }
