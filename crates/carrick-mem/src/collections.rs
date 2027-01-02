@@ -637,7 +637,21 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         best
     }
-    /// The same, to change its value. As for [`get_mut`](Self::get_mut), an `A` isn't made of what changes.
+    /// The entry with the lowest key that is higher.
+    pub fn behind(&self, key: &K) -> Option<(&K, &V)> {
+        let (mut place, mut best) = (&self.top, None);
+        while let Some(entry) = place {
+            S::step();
+            place = if entry.key > *key {
+                best = Some((&entry.key, &entry.value));
+                &entry.left
+            } else {
+                &entry.right
+            }
+        }
+        best
+    }
+    /// The same as [`starting_at`](Self::starting_at), to change its value. As for [`get_mut`](Self::get_mut), an `A` isn't made of what changes.
     pub fn starting_at_mut(&mut self, key: &K) -> Option<(&K, &mut V)> {
         let (mut place, mut best) = (self.top.as_deref_mut(), None);
         while let Some(entry) = place {

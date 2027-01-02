@@ -5,9 +5,9 @@
 //! [`Shown`] holds a generated file's text for one open file descriptor, building a refreshed
 //! copy beside the previous one so a mid-way failure never leaves a half-built text behind.
 use crate::{
-    Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, Keeps, Kind, Lasts, Listed,
-    ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes, SaysTimes, Takes,
-    TakesNotes, Tree, TreeSize, Which, Whose,
+    Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, Finds, HasAttributes, Keeps, Kind,
+    Lasts, Listed, ListedEnd, Look, Makes, Mark, MayWrite, Name, OwnerBytes, ReadEnd, Removes,
+    SaysTimes, Takes, TakesNotes, Tree, TreeSize, Which, Whose,
     tree::{self, ask_where_nobody_writes},
 };
 use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
@@ -513,6 +513,7 @@ impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
             makes: Makes::NOTHING,
             removes_now: Removes::No,
             finds: Finds::TheExactName,
+            attributes: HasAttributes::No,
         }
     }
     /// It says something else whenever a program does something.

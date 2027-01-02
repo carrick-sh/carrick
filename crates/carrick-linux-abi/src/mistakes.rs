@@ -410,6 +410,8 @@ carrick_wire::mistakes! {
     AnyLingerBreaksOff => ["carrick-linux-abi only_no_time_breaks_off" says "3 seconds"];
     /// `SO_RCVTIMEO` with a million microseconds is a second, and no mistake.
     ALimitHasAnyMicroseconds => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "a million microseconds"];
+    /// A program lets its reads wait for less than no time, and they wait for ever.
+    LessThanNoTimeIsForEver => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "-1 second"];
     /// `SO_RCVTIMEO` with nothing but zeros takes a limit away. No read waits any more.
     NoTimeIsALimit => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "no time"];
     /// A program hears that it could write to an image, and finds out otherwise.

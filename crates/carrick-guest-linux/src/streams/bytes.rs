@@ -6,7 +6,7 @@
 //! **No call holds `NameL` while it moves bytes or waits for the turn of somebody who does.** It takes its own reference to the connection, and lets go of
 //! the lock first. Otherwise a `getsockname` would wait for a writer, and that one for memory.
 use super::{
-    Family, Had, Is, LimitOf, Place, Socket,
+    Family, Had, IfItTakesLong, Is, LimitOf, Place, Socket,
     rights::{Files, Reading, Ready, Sending},
     time::{self, ItsTime},
 };
@@ -60,7 +60,10 @@ impl<S: Sys> Moves<'_, S> {
         if self.flags().never_waits() && !wrong!(AFlagOfOneCallIsForgotten) {
             return None;
         }
-        Some(time.of(self.file.waits(at)?))
+        match time.or_says_so(IfItTakesLong::Sleeps) {
+            IfItTakesLong::SaysSo => None,
+            IfItTakesLong::Sleeps => Some(time.of(self.file.waits(at)?)),
+        }
     }
     fn takes(&self, family: Family) -> Takes {
         let flags = self.flags();
