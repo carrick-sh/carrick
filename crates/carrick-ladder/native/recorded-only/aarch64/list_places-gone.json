@@ -1,0 +1,37 @@
+{
+  "program": "list_places",
+  "arch": "aarch64",
+  "program_sha256": "febe1743982f2d70e9beee41e911c1af8e640b4ff7dc49087730d4fa2aa8dd03",
+  "args": [
+    "gone"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 72,
+  "stdout_sha256": "2337a6ebd1095a43d1da84bf428236d1399e8cee081f6cd7eb98e48bd42c4ee1",
+  "stdout": "what hasn't come yet goes:\n  one of them has gone, and the others are 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3678b5e13dbe8e322e67fe6677f7043b0771353b3ca3c723e41ff82748bd6247",
+    "noticed": [
+      34,
+      35,
+      49,
+      56,
+      57,
+      61,
+      62,
+      64
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "program": "list_places",
+  "arch": "aarch64",
+  "program_sha256": "febe1743982f2d70e9beee41e911c1af8e640b4ff7dc49087730d4fa2aa8dd03",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 322,
+  "stdout_sha256": "493b318f2fec811a876a9d977e38d2fe6a7aeb7102a7034b6b958b1a28641502",
+  "stdout": "a name that comes after the open:\n  before the first read, it's shown 1\n  after the first read, it's shown 0\n  once more at the end 0\n  from the beginning again 1\nback to a place in the middle:\n  the others 2\n  the others, and one is new 2\n  all of them 4\nwhat hasn't come yet:\n  it has another name, and the others are 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0bc76c1b8ec5693b896ef21b58d74020b88cd4015a2027dc35f93d58bc4c1c63",
+    "noticed": [
+      34,
+      35,
+      49,
+      56,
+      57,
+      61,
+      62,
+      64,
+      276
+    ],
+    "unnoticed": []
+  }
+}

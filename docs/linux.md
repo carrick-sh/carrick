@@ -904,7 +904,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* It's the same on every host, and in each run.
 
 - **A list of a folder in memory in which names change.**
-  Each file that nobody touches meanwhile comes exactly once. What is made after the list's first read comes only once it begins again, here and on Linux *(records: `list_places`, `list_and_change`)*. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+  Each file that nobody touches meanwhile comes exactly once. What is made after the list's first read comes only once it begins again, here and on Linux *(records: `list_places`, `list_and_change`)*. On Linux some of them come twice if another file takes the place of the one that comes next, or if that one goes *(records: `list_renamed-next`, `list_places-gone`)*.
   *Why:* Nobody can want the other.
 
 - **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
