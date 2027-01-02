@@ -164,12 +164,20 @@ fn what_a_copy_refuses() {
                 // sendfile(2) asks for neither: the image is another tree, and the file is its own target.
                 ("sent from another tree", sends(THREE, FOUR), 3),
                 ("sent over itself", sends(ONE, ONE), 3),
+                // Its last three bytes, to its first three places.
+                goes_to(ONE, 3),
+                (
+                    "within one file",
+                    moves(SYS_COPY_FILE_RANGE, [ONE, 0], [ONE, places], 9, 0),
+                    3,
+                ),
             ][..],
             &shows(FOUR, 3),
+            &shows(ONE, 6),
         ]
         .concat();
         let said = each_says(&mut host, (image(), 1), &rows, &texts);
-        assert_eq!(said, b"xxx", "what is in");
+        assert_eq!(said, b"xxxdefdef", "what is in");
         stop(host)
     })
 }
@@ -284,6 +292,103 @@ fn nobody_has_to_wait() {
         ];
         let said = each_says(&mut host, (image(), 1), &rows, &texts);
         assert_eq!(said, [0, 16, 0, 0, 0, 0, 0, 0], "which signals wait");
+        stop(host)
+    })
+}
+
+/// The same where the pipe itself says it, and not the call.
+#[test]
+fn a_pipe_says_itself_that_nobody_waits() {
+    alone(
+        "between::tests::a_pipe_says_itself_that_nobody_waits",
+        || {
+            const O_NONBLOCK: u32 = 0o4000;
+            let mut host = boot_on(1);
+            let mut texts = Texts::default();
+            let ends = texts.at(PLACES);
+            let to = texts.at("to");
+            let rows = [
+                ("pipe", call(SYS_PIPE2, [ends, O_NONBLOCK]), 0),
+                opens(to, O_CREAT | RDWR, THREE),
+                (
+                    "nothing is in",
+                    moves(SYS_SPLICE, [ONE, 0], [THREE, 0], 9, 0),
+                    no(Errno::EAGAIN),
+                ),
+            ];
+            each_says(&mut host, (image(), 1), &rows, &texts);
+            stop(host)
+        },
+    )
+}
+
+/// `RLIMIT_FSIZE`: what has room goes in. Whoever had more for a full file hears of that by SIGXFSZ, but for `copy_file_range`, which hears only if nothing
+/// has room. Real Linux says so in the record of `moving_limits`.
+#[test]
+fn a_limit_holds_for_what_comes() {
+    alone("between::tests::a_limit_holds_for_what_comes", || {
+        const FSIZE: u32 = 1;
+        const BLOCK: u32 = 0;
+        const OUT: u32 = THREE;
+        const INTO: u32 = FOUR;
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        // SIGXFSZ alone, and a limit of 4 twice, each as a record of Linux's. Then a place, and how long nobody waits.
+        let signal = texts.at("\0\0\0\u{1}\0\0\0");
+        let four = texts.at("\u{4}\0\0\0\0\0\0\0\u{4}\0\0\0\0\0\0");
+        let places = texts.at("\u{3}\0\0\0\0\0\0");
+        let ends = texts.at(PLACES);
+        let [from, to, text] = ["from", "to", "abcdef"].map(|text| texts.at(text));
+        let at_once = texts.at(PLACES);
+        let pending = call(SYS_RT_SIGPENDING, [TO, 8]);
+        let takes = call(SYS_RT_SIGTIMEDWAIT, [signal, 0, at_once, 8]);
+        let sends = |len| call(SYS_SENDFILE, [TWO, ONE, 0, len]);
+        let goes = |len| moves(SYS_SPLICE, [OUT, 0], [TWO, 0], len, DOESNT_WAIT);
+        let too_long = no(Errno::EFBIG);
+        const SIGXFSZ: i64 = 25;
+        let rows = [
+            opens(from, O_CREAT | RDWR, ONE),
+            opens(to, O_CREAT | RDWR, TWO),
+            ("pipe", call(SYS_PIPE, [ends]), 0),
+            writes("six bytes", ONE, text, 6),
+            writes("six more", INTO, text, 6),
+            (
+                "it waits",
+                call(SYS_RT_SIGPROCMASK, [BLOCK, signal, 0, 8]),
+                0,
+            ),
+            ("a limit", call(SYS_PRLIMIT64, [0, FSIZE, four, 0]), 0),
+            goes_to(ONE, 0),
+            copies("what has room", ONE, TWO, 9, 4),
+            (
+                "in one file, and what has room is in front",
+                moves(SYS_COPY_FILE_RANGE, [ONE, 0], [ONE, places], 9, 0),
+                1,
+            ),
+            goes_to(TWO, 3),
+            ("there is no more", sends(9), 1),
+            ("which signals", pending, 0),
+            writes("none yet", 1, TO, 8),
+            copies("no bytes behind it", ONE, TWO, 0, too_long),
+            ("its signal", takes, SIGXFSZ),
+            goes_to(ONE, 0),
+            copies("nothing has room", ONE, TWO, 9, too_long),
+            ("its signal", takes, SIGXFSZ),
+            goes_to(TWO, 2),
+            ("some is sent", sends(9), 2),
+            ("the signal for the rest", takes, SIGXFSZ),
+            goes_to(TWO, 2),
+            ("some goes", goes(9), 2),
+            ("its signal", takes, SIGXFSZ),
+            ("nothing goes", goes(9), too_long),
+            ("its signal", takes, SIGXFSZ),
+            goes_to(TWO, 0),
+            ("the rest goes", goes(9), 4),
+            ("which signals", pending, 0),
+            writes("none any more", 1, TO, 8),
+        ];
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        assert_eq!(said, [0; 16], "which signals wait");
         stop(host)
     })
 }

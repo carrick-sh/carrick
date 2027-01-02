@@ -10,6 +10,9 @@
 //! **A device has no position, and no end as a source.** A place of the program's own is checked as for a file, and stays what it was *(record:
 //! `devices_between`)*.
 //!
+//! **No file gets longer than the process may make one** *(record: `moving_limits`)*. Whoever goes on in rounds says how much had room, and hears of the rest
+//! by a signal: sendfile and splice. copy_file_range never begins what has no room.
+//!
 //! What nobody has built yet is ENOSYS, and the door counts it: from one pipe into another, and the host's streams.
 use crate::{
     args::{PlaceOrNull, PlaceToPut},
@@ -23,12 +26,12 @@ use crate::{
     pipe,
     read::attr_of,
     signal::{self, Cut, NotYet, waits},
-    write_file::{Unwritten, longest, stays},
+    write_file::{Unwritten, longest, stays, too_long},
 };
 use carrick_files::{ChangeEnd, CopyEnd, FileEnd, Origin, PipedEnd, WriteAt, WriteEnd};
 use carrick_kernel::{
     Cx,
-    pipe::{End, Moved, Pipe, Reader, Writer},
+    pipe::{End, Moved, Pipe, Reader, There, Writer},
 };
 use carrick_linux_abi::{ByteCount, CopyFlags, Errno, Fd, Offset, Position, SpliceFlags, ToMove};
 use carrick_mem::{Ref, Sys};
@@ -271,13 +274,27 @@ fn copies<S: Sys>(
     let (file, other) = (from.1, to.1);
     let begins = Begins::of(cx, me, (&Is::of(from.0), from.2), |at| len.copies_from(at))?;
     let goes_to = Begins::of(cx, me, (&Is::of(to.0), to.2), |at| len.copies_from(at))?;
-    let len = has_behind(cx, me, (from.0, file), begins.at)?.min(len.in_one_call().get());
+    let longest = longest(cx, me);
+    let to = goes_to.at.get();
+    // Also for no bytes at all.
+    if to >= longest && !wrong!(ACopyOfNothingIsNeverTooLong) {
+        return Err(too_long(cx, me, longest));
+    }
+    let room = usize::try_from(longest.saturating_sub(to)).unwrap_or(usize::MAX);
+    let room = if wrong!(ACopyIsAsLongAsItAsks) {
+        usize::MAX
+    } else {
+        room
+    };
+    let most = len.in_one_call().get().min(room);
+    let len = has_behind(cx, me, (from.0, file), begins.at)?.min(most);
     if len == 0 {
         return Ok(ByteCount::capped(0));
     }
-    // Only what the file has counts: whoever asks for more than that may begin at its end.
-    let way = begins.at.get().abs_diff(goes_to.at.get());
-    if file.same(other) && way < len as u64 && !wrong!(ACopyRunsIntoItself) {
+    // Only what the file has and what has room counts: whoever asks for more than that may begin at its end.
+    let way = begins.at.get().abs_diff(to);
+    let meet = way < len as u64 || wrong!(ACopyInOneFileIsRefused);
+    if file.same(other) && meet && !wrong!(ACopyRunsIntoItself) {
         return Err(Errno::EINVAL.into());
     }
     let piece = Piece {
@@ -285,7 +302,7 @@ fn copies<S: Sys>(
         at: begins.at,
         len,
     };
-    let bytes = into_a_file(cx, me, &piece, (other, goes_to.at))?;
+    let bytes = into_a_file(cx, me, &piece, (other, goes_to.at), longest)?;
     // Both of them, also if the first place can't be written.
     let first = begins.goes_on(cx, me, bytes);
     let second = goes_to.goes_on(cx, me, bytes);
@@ -377,7 +394,24 @@ pub(crate) fn sendfile<S: Sys>(
             let bytes = if len == 0 {
                 0
             } else {
-                into_a_file(cx, me, &piece, (*other, goes_to.at))?
+                let longest = longest(cx, me);
+                let bytes = into_a_file(cx, me, &piece, (*other, goes_to.at), longest)?;
+                let (next, end) = (
+                    begins.at.behind(bytes as u64),
+                    goes_to.at.behind(bytes as u64),
+                );
+                if is_cut_short((bytes, len), end, longest) {
+                    let there_is_more = match (&from, next) {
+                        (Is::File(file, _), Some(next)) => {
+                            has_behind(cx, me, (&source, file), next)? > 0
+                        }
+                        _ => true,
+                    };
+                    if there_is_more {
+                        let _: Early = too_long(cx, me, longest);
+                    }
+                }
+                bytes
             };
             goes_to.goes_on(cx, me, bytes)?;
             bytes
@@ -488,6 +522,11 @@ fn through_a_pipe<S: Sys>(
 /// How long this call may wait for a pipe. Both the open file and the call can say that it may not.
 fn may_wait<S: Sys>(cx: &mut Cx<'_, S>, pipe: &OpenFile<S>, flags: SpliceFlags) -> Option<Until> {
     let waits = pipe.waits(&mut cx.at);
+    let waits = if wrong!(APipesOwnMarkSaysNothing) {
+        waits.or(Some(signal::until_a_signal()))
+    } else {
+        waits
+    };
     waits.filter(|_| !flags.never_waits() || wrong!(ASpliceWaitsAnyway))
 }
 #[inline(never)]
@@ -530,8 +569,20 @@ fn empties_a_pipe<S: Sys>(
         let came = file.takes_from(cx, me, to, (pipe, most), first);
         came_through(cx, me, came, longest)
     })?;
+    let end = begins.at.behind(bytes as u64);
+    if is_cut_short((bytes, most), end, longest) && pipe.look(&mut cx.at).there == There::Something
+    {
+        let _: Early = too_long(cx, me, longest);
+    }
     begins.goes_on(cx, me, bytes)?;
     Ok(ByteCount::capped(bytes))
+}
+/// Whether only some of the bytes had room in a file that may be no longer.
+///
+/// Bare: two counts of bytes, and a file's length in bytes.
+fn is_cut_short((bytes, most): (usize, usize), end: Option<Position>, longest: u64) -> bool {
+    let is_full = end.is_some_and(|end| end.get() >= longest);
+    bytes > 0 && bytes < most && is_full && !wrong!(NobodyHearsOfTheRest)
 }
 /// Into a device that has no use for them.
 #[inline(never)]
@@ -559,15 +610,16 @@ fn throws_away<S: Sys>(
     Ok(ByteCount::capped(bytes))
 }
 
-/// Bare: a count of bytes.
+/// Bare: a file's length in bytes, and a count of bytes.
 #[inline(never)]
 fn into_a_file<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     piece: &Piece<'_, S>,
     (to, at): (&Place<S>, Position),
+    longest: u64,
 ) -> Result<usize, Early> {
-    let (longest, kernel) = (longest(cx, me), cx.kernel());
+    let kernel = cx.kernel();
     let times = &|| written_at(kernel.now().wall);
     let done = to.copies(cx, me, (WriteAt::Place(at.get()), longest, times), piece);
     done.map(|done| done.count).map_err(|why| match why {
