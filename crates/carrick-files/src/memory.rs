@@ -1,11 +1,13 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it is a
 //! [`MemObject`] of its own, with its own locks, and the names know nothing of it but its length.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Held,
-    Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
-    Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node, OwnerBytes,
+    Asker, Asks, Attr, AttributeName, AttributeNames, AttributeText, Can, ChangeEnd, Custody, Data,
+    Each, EachAttribute, FileEnd, FileId, FileNr, Finds, HasAttributes, Held, Keeps, Kind, Lasts,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark,
+    MayWrite, Move, Name, New, NewAttribute, NewKind, NewNameless, NewTimes, Node, OwnerBytes,
     ReadEnd, Removes, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
     TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    attributes::{self, Counts},
     names::{
         Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
@@ -32,6 +34,12 @@ pub(crate) const FEW: Few = Few {
 };
 /// These lie on the stack between the hold and whoever gets them.
 pub(crate) const LISTS: usize = 8;
+
+/// What one file takes of a tree's limit of files. **The attributes of all files together take one for each 1,024 bytes of them,** as on a tmpfs of Linux
+/// *(asked)*. So whoever limits the files of a tree has limited these too.
+///
+/// Bare: a count of bytes.
+const A_FILE: usize = 1024;
 
 /// Which names mean the same. Whoever makes a tree says so, and it holds for everybody who uses that.
 #[derive(Clone, Copy)]
@@ -430,11 +438,8 @@ impl<S: Sys> MemoryTree<S> {
     /// For one more name. Each has a place among the tree's files, and room among all files in memory. What has come before this counts there too: the
     /// name's own bytes, and where a link leads.
     fn place(&self) -> Result<Share<S>, Full> {
-        let most = match self.limits.files {
-            Some(most) if !wrong!(ATreeHasNoLimit) => usize::try_from(most).unwrap_or(usize::MAX),
-            Some(_) | None => usize::MAX,
-        };
-        let share = Purse::one_more(&self.purse, ItsNames::<S>::each_name(), most).ok_or(Full)?;
+        let each = ItsNames::<S>::each_name();
+        let share = Purse::some_more(&self.purse, each, A_FILE, self.most()).ok_or(Full)?;
         self.has_room()?;
         Ok(share)
     }
@@ -444,6 +449,23 @@ impl<S: Sys> MemoryTree<S> {
             return Err(Full);
         }
         Ok(())
+    }
+    /// Its limit of files, as the purse counts it.
+    ///
+    /// Bare: a count of 1,024ths of a file.
+    fn most(&self) -> usize {
+        match self.limits.files {
+            Some(most) if !wrong!(ATreeHasNoLimit) => {
+                usize::try_from(most).map_or(usize::MAX, |most| most.saturating_mul(A_FILE))
+            }
+            Some(_) | None => usize::MAX,
+        }
+    }
+    fn counts(&self) -> Counts<'_, S> {
+        Counts {
+            purse: &self.purse,
+            most: self.most(),
+        }
     }
     fn removes<H: Level>(
         &self,
@@ -481,6 +503,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 }
                 SameNames::Letters(_) | SameNames::Bytes => Finds::TheExactName,
             },
+            attributes: HasAttributes::Yes,
         }
     }
     fn custody(&self) -> Custody {
@@ -501,7 +524,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: &Asker<'_, S>,
         _: Until,
     ) -> Result<TreeSize, FileEnd> {
-        let files = self.purse.many().saturating_add(1);
+        let files = self.purse.many().div_ceil(A_FILE as u64).saturating_add(1);
         let taken = self.room.taken();
         let most = self.room.most();
         // What its own limit leaves, what all files may still have together, and what nobody has yet. The least of them counts.
@@ -796,6 +819,77 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         (self.names).change(at, (of.held().0, file(of)), by.whose, look)
+    }
+    fn attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        name: AttributeName<'_>,
+        _: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Option<Ref<AttributeText<S>>>, ChangeEnd> {
+        let file = (of.held().0, file(of));
+        self.names.attribute(at, (file, by.whose), name, look)
+    }
+    fn attribute_names(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<AttributeNames, FileEnd> {
+        Ok(file::<S>(of).attribute_names(at, by.whose))
+    }
+    fn attributes(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+        each: &mut EachAttribute<'_>,
+    ) -> Result<ListedEnd<()>, FileEnd> {
+        let mut last = None;
+        loop {
+            let mut some = [const { None }; attributes::LISTS];
+            file::<S>(of).some_attributes(at, by.whose, last.as_ref(), &mut some);
+            for one in some {
+                let Some(one) = one else {
+                    return Ok(ListedEnd::Done);
+                };
+                if let Some(name) = AttributeName::new(&one.bytes)
+                    && let ControlFlow::Break(()) = each(at, name)
+                {
+                    return Ok(ListedEnd::Break(()));
+                }
+                last = Some(one)
+            }
+        }
+    }
+    fn put_attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        new: NewAttribute<'_, S>,
+        _: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let file = ((of.held().0, file(of)), by.whose);
+        let new = (new.name, new.value, new.when);
+        (self.names).puts_attribute(at, file, new, &self.counts(), look)
+    }
+    fn take_attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        name: AttributeName<'_>,
+        _: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let file = (of.held().0, file(of));
+        self.names.takes_attribute(at, (file, by.whose), name, look)
     }
     /// Its bytes may change from the first day.
     fn for_writing(
