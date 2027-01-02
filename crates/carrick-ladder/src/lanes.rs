@@ -92,6 +92,7 @@ pub const LANES: &[Lane] = &[
             "carrick_guest_linux::file_systems",
             "carrick_guest_linux::files",
             "carrick_guest_linux::folders",
+            "carrick_guest_linux::links",
             "carrick_guest_linux::listed",
             "carrick_guest_linux::mounting",
             "carrick_guest_linux::names",
