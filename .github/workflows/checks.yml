@@ -29,6 +29,7 @@ jobs:
       code: ${{ steps.tier.outputs.code }}
       full: ${{ steps.tier.outputs.full }}
       later: ${{ steps.tier.outputs.later }}
+      batch: ${{ steps.tier.outputs.batch }}
       miri: ${{ steps.miri.outputs.miri }}
       checks: ${{ steps.checks.outputs.checks }}
     steps:
@@ -460,12 +461,33 @@ jobs:
           lscpu
           sudo dmesg | tail -300
 
+  # Debian's and Alpine's official images, which an ordinary run of the tests leaves out because they come from a registry. The night of
+  # 2 January found what a batch had changed there, so each batch asks them too, with every exact count of a program's start. A change
+  # alone doesn't.
+  official-images:
+    needs: what
+    if: needs.what.outputs.batch == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Hosted runners have KVM, but only root may open it.
+      - run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: rustup toolchain install --no-self-update
+      - run: scripts/official-images.sh
+
   # GitHub stops a job at its limit, and then nobody hears what it would have said. This warns once a job has used more
   # than 60% of it. `always`, because it has to run after a job that was stopped too, but not for documents alone. It
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, mistakes-arm64, records, soft-arm64, only-builds-arm64, slices]
+    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, mistakes-arm64, records, soft-arm64, only-builds-arm64, slices, official-images]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

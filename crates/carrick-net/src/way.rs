@@ -24,7 +24,9 @@ use super::{Direction, Face, Faces, OneLife, Phase, Shows, Unheard, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait},
+    half::{
+        self, Begins, Goes, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait,
+    },
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
@@ -563,7 +565,7 @@ impl<S: Sys> Connected<S> {
             } else {
                 UNTIL_A_PAUSE
             };
-            let mut wrote = ring.write(at, me, from, (begins, most), &mut bytes);
+            let mut wrote = ring.write(at, me, from, (begins, Goes::AsBytes, most), &mut bytes);
             if bytes > before {
                 asked = None
             }
@@ -573,7 +575,13 @@ impl<S: Sys> Connected<S> {
             };
             if matches!(may_wait, Some(None)) && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
-                wrote = ring.write(at, me, from, (begins, usize::MAX), &mut bytes)
+                wrote = ring.write(
+                    at,
+                    me,
+                    from,
+                    (begins, Goes::AsBytes, usize::MAX),
+                    &mut bytes,
+                )
             }
             beside.has_gone_in(at, bytes.saturating_sub(before));
             wrote?;

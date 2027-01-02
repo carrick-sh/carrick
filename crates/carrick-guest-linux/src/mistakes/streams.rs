@@ -20,7 +20,7 @@ carrick_wire::mistakes! {
     /// A stream goes to 127.255.255.255, which is everybody, and somebody listens there.
     SomebodyListensForEverybody => ["carrick-ladder cases_that_run_already_t_z" says "tcp_meets: not as on Linux"];
     /// A server has let Linux choose its port, and stops. The port stays taken, and nobody listens there.
-    AStoppedOneKeepsAnyPort => ["carrick-ladder cases_that_run_already_a_m" says "a_port_after_a_stop: not as on Linux"];
+    AStoppedOneKeepsAnyPort => ["carrick-ladder cases_that_run_already_a_e" says "a_port_after_a_stop: not as on Linux"];
     /// A connection is over, and `getpeername` still names the other end.
     WhoeverHasGoneHasAName => ["carrick-ladder cases_that_run_already_t_z" says "tcp_told: not as on Linux"];
     /// A program has asked with `SO_ERROR` why its connect was refused. The next connect says it once more.

@@ -938,6 +938,27 @@ impl TextList {
         })?;
         Ok(Texts { all, n })
     }
+    /// Where the `nth` string is. A null pointer is a bad address here, like any other.
+    ///
+    /// On the kernel's stack it has one pointer, and no room for [more](Texts) below whoever brings it (#6012).
+    ///
+    /// Bare: which of them, counted from the list's first.
+    pub(crate) fn one<S: Sys>(
+        &self,
+        space: &Space<S>,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        nth: usize,
+    ) -> Result<Text, AccessError> {
+        let one = match &self.first {
+            None => Word::ZERO,
+            Some(first) => {
+                let from = pointers(first, nth, 1).ok_or(NOT_THERE)?;
+                received(|to| Transfer::new(space, from).get(at, me, to))?
+            }
+        };
+        Ok(Text::read([left_in_memory(one)]))
+    }
     /// The `from`-th pointer, and those behind it in the same page. Nobody knows yet where the list ends, and behind its
     /// end there may be nothing any more.
     ///
