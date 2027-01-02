@@ -198,6 +198,8 @@ arguments! {
 ///
 /// Linux's order: a place below 0 (EINVAL), the descriptor (EBADF), whether it has places at all (ESPIPE), whether it's open for writing (EBADF), and
 /// then as in `write`.
+///
+/// A socket has no places, and neither `ftruncate` nor `fsync` takes one (EINVAL) *(asked once, 6.12)*.
 pub(crate) fn pwrite64<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -211,7 +213,8 @@ pub(crate) fn pwrite64<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
-        | What::Signals(_) => return Err(Errno::ESPIPE.into()),
+        | What::Signals(_)
+        | What::Socket(_) => return Err(Errno::ESPIPE.into()),
         What::File(..) | What::Folder(..) | What::Device(..) | What::Place(_)
             if !open.access().writes() =>
         {
@@ -277,7 +280,8 @@ pub(crate) fn ftruncate<S: Sys>(
         | What::Folder(..)
         | What::Timer(_)
         | What::Set(_)
-        | What::Somebody(_) => Err(Errno::EINVAL.into()),
+        | What::Somebody(_)
+        | What::Socket(_) => Err(Errno::EINVAL.into()),
     }
 }
 /// truncate(2). A length below 0 comes before the path, and what is there before whether anybody may write there *(record: `writes_files`)*.
@@ -407,7 +411,8 @@ pub(crate) fn fsync<S: Sys>(
         | What::Device(..)
         | What::Timer(_)
         | What::Set(_)
-        | What::Somebody(_) => Err(Errno::EINVAL.into()),
+        | What::Somebody(_)
+        | What::Socket(_) => Err(Errno::EINVAL.into()),
     }
 }
 

@@ -24,6 +24,8 @@ carrick_wire::mistakes! {
     AnAcceptedOneIsForgotten => ["carrick-ladder a_connection_has_its_port" says "a living connection has lost its port"];
     /// A port that had somebody once is never found again.
     APortStaysInTheTable => ["carrick-ladder nothing_is_left_behind" says "a port that nobody has is taken"];
+    /// A program changes what it lets pass beside its port, and the table goes by what it said at first.
+    NewRulesCountForTheNextClaim => ["carrick-ladder a_claim_gets_other_rules" says "it lets everything pass now"];
     /// A server listens and wants the port for itself from now on, and others still get it, as before it listened.
     AListenerKeepsItsOldRules => ["carrick-ladder a_listener_has_rules_of_its_own" says "a claim beside a listener"];
     /// A program has all ports, and its container seems to use no memory for that.
@@ -207,6 +209,16 @@ carrick_wire::mistakes! {
     ABreakIsNoNews => [
         "carrick-net a_listener_goes::many::two_wait_at_one_face" says "a break is no news for whoever reads",
         "carrick-net a_listener_goes::ships::two_wait_at_one_face" says "a break is no news for whoever reads"];
+    /// A thread sleeps in `poll` until its client has ended its sending, or until the connection breaks. It's woken, and its wait doesn't look.
+    AWatcherNeverFindsAnything => [
+        "carrick-net ways::many::one_watches_for_an_end_alone" says "a thread sleeps for ever",
+        "carrick-net ways::ships::one_watches_for_an_end_alone" says "a thread sleeps for ever",
+        "carrick-net ways::many::one_watches_for_nothing_beside_a_break" says "a thread sleeps for ever",
+        "carrick-net ways::ships::one_watches_for_nothing_beside_a_break" says "a thread sleeps for ever"];
+    /// A connect is refused, and another thread hears of that. The socket is as good as new, and a `poll` that was about to sleep there sleeps for ever.
+    ANewOneKeepsItsWatcher => [
+        "carrick-net a_listener_begins_again::many::a_watcher_beside_a_refused_connect" says "a thread sleeps for ever",
+        "carrick-net a_listener_begins_again::ships::a_watcher_beside_a_refused_connect" says "a thread sleeps for ever"];
     /// A longer queue lets somebody in, and whoever waits for clients with `epoll` doesn't hear of it.
     ALongerQueueIsNoNews => [
         "carrick-net a_queue_and_a_door::many::a_longer_queue" says "a listener's face says something else than its queue",
@@ -238,6 +250,11 @@ carrick_wire::mistakes! {
         "carrick-net a_listener_begins_again::ships::a_watcher_beside_the_first_listen" says "somebody is there, and an accept hears"];
     /// A server stops and then closes, both before its `listen` has returned. That one only stops it, and the port stays taken.
     AStopHidesALaterClose => ["carrick-ladder listeners::a_close_after_a_stop_before_the_listen" says "somebody has closed it, and it only stops"];
+    /// The other way round: a close, and then a stop. The `listen` only stops it, and the port stays taken.
+    AStopTakesACloseBack => ["carrick-ladder listeners::a_stop_after_a_close_before_the_listen" says "somebody has closed it, and it only stops"];
+    /// An accept takes the only one in the queue and lets in the next one from the door. The face says that nobody is there, and a `poll` sleeps beside a
+    /// client.
+    WhoeverIsLetInIsNoNews => ["carrick-ladder listeners::whoever_is_let_in_shows" says "the one from the door is there now"];
     /// An accept has just taken one and let in the next one, and the server stops. The accept tells the face last, and the socket says for ever that somebody
     /// is there.
     TheEndOfAQueueIsNoChange => [

@@ -696,6 +696,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Mincore
         | Call::Sigaltstack
         | Call::Getrusage
+        | Call::Getsockname
+        | Call::Getpeername
+        | Call::Getsockopt
         | Call::Sysinfo => {
             let needed = |at: &u64| IMAGE.contains(at) || STACK.contains(at);
             args.iter().any(needed)
@@ -808,8 +811,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no handler, so nothing would ever wake it.
         Call::Pause => true,
         Call::RtSigsuspend => args[1] == 8,
-        // There are no sockets.
-        Call::Socket | Call::Getpeername => false,
+        // Nobody else is there who could come to one that listens, or make room in its queue.
+        Call::Accept | Call::Accept4 | Call::Connect => true,
+        Call::Socket | Call::Bind | Call::Listen | Call::Setsockopt => false,
         // There is nobody else in this memory who could wake it.
         Call::Futex => matches!(
             FutexOperation::from_any_arg(args[1]).what,

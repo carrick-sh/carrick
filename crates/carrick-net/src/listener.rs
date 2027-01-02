@@ -380,6 +380,9 @@ impl<S: Sys> Listener<S> {
                 it.lets_one_in()
             };
             let mut says = it.says();
+            if let_in.is_some() && wrong!(WhoeverIsLetInIsNoNews) {
+                says.somebody = There::Nothing
+            }
             if wrong!(AnAcceptDoesntSayWhoCame) {
                 says.counts.came = Times::NEVER
             }
@@ -432,6 +435,7 @@ impl<S: Sys> Holds<S> {
                 Holds::EndsFirst(How::Stops)
             }
             Holds::EndsFirst(How::Stops) => Holds::EndsFirst(how),
+            Holds::EndsFirst(How::Closes) if wrong!(AStopTakesACloseBack) => Holds::EndsFirst(how),
             Holds::EndsFirst(How::Closes) => Holds::EndsFirst(How::Closes),
             Holds::Claim(_) | Holds::Gone => Holds::Gone,
         };
