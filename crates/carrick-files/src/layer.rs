@@ -1,7 +1,7 @@
 //! A container's root: a layer over a tree that nobody changes (plan of 6.6 on #5819). Each container has its own, and together they have one tree below.
 //!
-//! **Files, folders and links can be made and removed, and a file can be written.** Every other change is still
-//! [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
+//! **Files, folders and links can be made and removed, a file can be written, and it can get other attributes and more names.** To move a name, and to make a
+//! file without one, is still [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
 //! **Whoever finds a file keeps it from that same hold on,** and has it as [`Which::Held`]. Only the root, and what a list or a path to the top says, goes by number:
 //! the one that the tree below has for a file, or a new one above all of those.
@@ -9,10 +9,10 @@
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, Made,
-    Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes,
-    RowNr, SameNames, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
-    TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    Frozen, Held, Keeps, Key, Kind, Lasts, Link, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
+    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node,
+    ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes,
+    Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
     memory::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
@@ -30,7 +30,7 @@ use carrick_mem::{
 use carrick_sync::{
     At, Current, Drain, Ended, MayAllocate, NameL, PagesL, PositionL, SizeL, StreamL, Top, Until,
 };
-use carrick_wire::{Racy, check, must};
+use carrick_wire::{Racy, Ticks, check, must};
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
 
 /// The root of the tree below. Only that tree is asked for.
@@ -54,6 +54,12 @@ impl<S: Sys> over::ItsBytes for Inside<S> {
             Inside::Bytes(_) if wrong!(NobodyMapsALayersFile) => Mapped::No,
             Inside::Bytes(bytes) if bytes.is_mapped() == Maps::Somebody => Mapped::Yes,
             Inside::Bytes(_) | Inside::Nothing | Inside::Way(_) => Mapped::No,
+        }
+    }
+    fn last_touch(&self) -> Ticks {
+        match self {
+            Inside::Bytes(bytes) => bytes.last_touch(),
+            Inside::Nothing | Inside::Way(_) => Ticks(0),
         }
     }
 }
@@ -120,6 +126,10 @@ impl<S: Sys> Layers<S> {
     ///
     /// Bare: bytes.
     pub const RECORDS: [usize; 4] = ItsNames::<S>::SIZES;
+    /// What counts for one more name of a file, beside [what each name has](Self::A_NAME).
+    ///
+    /// Bare: bytes.
+    pub const A_SECOND_NAME: usize = ItsNames::<S>::A_NAME;
     /// What counts for a name beside its own bytes.
     ///
     /// Bare: bytes.
@@ -743,6 +753,21 @@ impl<S: Sys> Layer<S> {
         let aim = Aim::Entry(entry, asked.map(Asked::place::<S>));
         (self.names).change(at, (file, below.as_ref()), &aim, by.whose, look)
     }
+    #[inline(never)]
+    fn links(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (file, asked): (FileNr, &Asked<'_>),
+        stamps: Stamps,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let below = self.attr_below(at, by, file, until)?;
+        let what = (self.name(at, asked.name)?, stamps, by.whose);
+        let its = (file, below.as_ref());
+        (self.names).link(at, &asked.place(), its, what, look)
+    }
     /// What one hold of a list finds, and where to go on.
     #[inline(never)]
     fn some(
@@ -1040,6 +1065,24 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<(), ChangeEnd> {
         let asked = self.asks_entry(at, by, of, until)?;
         self.changes(at, by, (of, asked.as_ref()), until, look)
+    }
+    /// One of the image gets a record for it, and no bytes of its own.
+    fn link(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: Link<'_>,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let (_, keeper) = must(
+            keeper::<S>(what.file),
+            "whoever gives a file a name has it open",
+        );
+        let place = (nr::<S>(what.folder), what.name);
+        let asked = self.asks_to_change(at, by, place, until)?;
+        let its = (keeper.file(), &asked);
+        self.links(at, by, its, what.stamps, until, look)
     }
     fn for_writing(
         &self,

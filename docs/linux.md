@@ -123,7 +123,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`link`, only on x86-64:** The same as `linkat` without a flag.
 
-- **`linkat`:** All of it, in a tree in memory. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
+- **`linkat`:** All of it. In a root that can only be read it's EROFS. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
 
 - **`rename`, only on x86-64:** The same as `renameat`, from the current folder.
 
@@ -1284,7 +1284,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **More of files.** A program can make files and folders in its root, write them, cut them, remove them, and change their rights,
   owners and times. Of `/proc` it can only write `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` of its own process.
-  In a container's root there are no second names yet (`link` says EPERM, as on a file system without them), no other names (`rename`) and no `O_TMPFILE`.
+  In a container's root nothing gets another name (`rename`) yet, and there is no `O_TMPFILE`.
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,

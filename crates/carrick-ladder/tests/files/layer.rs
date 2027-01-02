@@ -25,6 +25,8 @@ use carrick_wire::Count;
 mod first_open;
 #[path = "rights.rs"]
 mod rights;
+#[path = "second_names.rs"]
+mod second_names;
 
 static LAYERS: Layers<Fake> = Layers::new();
 /// No image has it, and no other tree here.
@@ -377,7 +379,6 @@ fn all_other_changes_are_still_to_come() {
         let all = [
             (folder.make_nameless(cx.at, by, nameless, until, &mut may)).map(drop),
             folder.rename(cx.at, by, called, to(), until, &mut |_, _| Ok(())),
-            file.link(cx.at, by, to(), until, &mut |_, _| Ok(())),
         ];
         for (which, end) in all.into_iter().enumerate() {
             assert!(
@@ -866,12 +867,18 @@ fn without_memory_no_name_changes() {
                 let (dir, new) = (format!("d{n}"), format!("new{n}"));
                 // Each of these changes the folder by one name, or not at all.
                 type Step<'a> = &'a dyn Fn(&mut Cx<'_, '_, '_>) -> Result<(), ChangeEnd>;
-                let steps: [Step<'_>; 5] = [
+                let second = format!("second{n}");
+                let steps: [Step<'_>; 7] = [
+                    &|cx| {
+                        let file = cx.keeps(&folder, Some(n))?;
+                        cx.links(&file, (&folder, &second))
+                    },
                     &|cx| cx.makes(&folder, &new, NewKind::Folder).map(drop),
                     &|cx| cx.removes(&folder, Some(n)),
                     &|cx| cx.makes(&folder, n, NewKind::File).map(drop),
                     &|cx| cx.removes(&folder, Some(&dir)),
                     &|cx| cx.removes(&folder, Some(&new)),
+                    &|cx| cx.removes(&folder, Some(&second)),
                 ];
                 for step in steps {
                     let was = cx.names(&folder).len();
@@ -1210,13 +1217,26 @@ fn no_change_in_a_layer_is_a_long_hold() {
             };
             let (_, steps) = Fake::longest_hold(|| cx.makes(&folder, &long, kind).map(drop));
             counts("make", steps);
+            if n % 4 == 0 {
+                let file = cx.keeps(&folder, Some(name)).expect("it's there");
+                let second = format!("{name:y>250}");
+                let (done, steps) = Fake::longest_hold(|| cx.links(&file, (&folder, &second)));
+                done.expect("it's free");
+                counts("a second name", steps)
+            }
             let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(name)));
             done.expect("it's there");
             counts("a name of the image goes", steps)
         }
         let (all, steps) = Fake::longest_hold(|| cx.names(&folder));
-        assert_eq!(all.len(), MANY_NAMES);
+        assert_eq!(all.len(), MANY_NAMES + MANY_NAMES / 4);
         counts("list", steps);
+        for name in names.iter().step_by(4) {
+            let second = format!("{name:y>250}");
+            let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(&second)));
+            done.expect("it's there");
+            counts("the last name of a file of the image goes", steps)
+        }
         for name in names.iter().step_by(2) {
             let long = format!("{name:x>250}");
             let (done, steps) = Fake::longest_hold(|| cx.removes(&folder, Some(&long)));

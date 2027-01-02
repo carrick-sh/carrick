@@ -121,7 +121,7 @@ impl Cx<'_, '_, '_> {
         let target = to(folder, new.as_bytes(), there);
         of.rename(self.at, by, called, target, Until::default(), &mut may_move)
     }
-    fn links(&mut self, file: &Node, (folder, new): (&Node, &str)) -> Result<(), ChangeEnd> {
+    pub fn links(&mut self, file: &Node, (folder, new): (&Node, &str)) -> Result<(), ChangeEnd> {
         let by = &Asker::nobody(self.me);
         let target = to(folder, new.as_bytes(), IfThere::Refuse);
         file.link(self.at, by, target, Until::default(), &mut may_move)
