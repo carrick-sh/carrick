@@ -167,11 +167,7 @@ fn opens<S: Sys, C: Cpu>(
     how: How,
     flags: OpenFlags<C>,
 ) -> Result<Ref<OpenFile<S>>, Early> {
-    // What the walk found has left the stack by then. A pipe's other end may be long in coming.
-    let mut file = match its_file((found, made), how, flags)? {
-        AtTheEnd::Open(file) => file,
-        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags))?,
-    };
+    let mut file = its_file(cx, me, (found, made), how, flags)?;
     let mut writes = is_written(cx, me, &file, how)?;
     if file.access().writes() {
         file.writes_to(writes.take())
@@ -205,8 +201,23 @@ enum Came {
     New,
     WasThere,
 }
+/// What the walk found has left the stack by the time that somebody waits for a pipe's other end, which may be long in coming. And what open(2) finds has left it
+/// before the file's bytes are cut (#6012).
 #[inline(never)]
 fn its_file<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (found, came): (Found<S>, Came),
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
+    match at_its_end((found, came), how, flags)? {
+        AtTheEnd::Open(file) => Ok(file),
+        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags)),
+    }
+}
+#[inline(never)]
+fn at_its_end<S: Sys, C: Cpu>(
     (found, came): (Found<S>, Came),
     how: How,
     flags: OpenFlags<C>,
