@@ -16,3 +16,4 @@ workspace = true
 carrick-bare.workspace = true
 carrick-elf.workspace = true
 carrick-wire.workspace = true
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
