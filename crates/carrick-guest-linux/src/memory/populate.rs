@@ -13,8 +13,6 @@ use carrick_wire::{must, wrong};
 use core::num::NonZeroUsize;
 
 /// So much comes before others have their turn.
-///
-/// Bare: a count of bytes.
 const PORTION: NonZeroUsize = NonZeroUsize::new(16 * PAGE).unwrap();
 
 /// Why not all pages have come. Those before the first that couldn't are there.
