@@ -16,7 +16,9 @@
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
     LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
-    SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
+    SeenThere, Stamps, Times, TreeId, WallTime, Whose,
+    attributes::{Attributes, Record},
+    wrong,
 };
 use carrick_kernel::parts::{Ends, Portions};
 use carrick_mem::{Bytes, Map, Maps, MemObject, Pool, Pooled, Ref, Share, Sys, TakeError, Vacant};
@@ -93,6 +95,7 @@ struct Kept<S: Sys> {
     was_in: Option<Opened<S>>,
     /// A folder has it from its first day, because its end can't ask for memory.
     way_up: Option<Ref<WayUp<S>>>,
+    attributes: Option<Ref<Record<S>>>,
     /// It counts for its container until it goes.
     share: Option<Share<S>>,
     /// The place of its last name among the tree's files. Whoever still has the file keeps that place with it *(asked: a tmpfs of Linux 6.12)*. A file
@@ -132,8 +135,19 @@ impl<S: Sys> Kept<S> {
 }
 impl<S: Sys> Pooled for File<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
-        let (above, way_up) =
-            (self.kept).with(at, |kept, _| (kept.was_in.take(), kept.way_up.take()));
+        let (above, way_up, attributes) = (self.kept).with(at, |kept, _| {
+            (
+                kept.was_in.take(),
+                kept.way_up.take(),
+                kept.attributes.take(),
+            )
+        });
+        // There may be thousands of them.
+        if let Some(attributes) = attributes
+            && !wrong!(AttributesEndAtOnce)
+        {
+            Portions::ends_later(attributes)
+        }
         if let (Some(above), Some(way_up)) = (above, way_up)
             && !wrong!(TheWayUpEndsAtOnce)
         {
@@ -146,12 +160,14 @@ impl<S: Sys> Pooled for File<S> {
 pub struct Files<S: Sys> {
     files: Pool<File<S>>,
     ways_up: Pool<WayUp<S>>,
+    attributes: Attributes<S>,
 }
 impl<S: Sys> Files<S> {
     pub const fn new() -> Self {
         Files {
             files: Pool::new::<S>(),
             ways_up: Pool::new::<S>(),
+            attributes: Attributes::new(),
         }
     }
 }
@@ -178,6 +194,7 @@ impl<S: Sys> File<S> {
             notes: Notes::new(),
             was_in: None,
             way_up,
+            attributes: None,
             share: None,
             place: None,
         };
@@ -229,6 +246,14 @@ impl<S: Sys> File<S> {
     }
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
         self.kept.with(at, |kept, _| f(kept))
+    }
+    /// What personalities have written beside its bytes, once there is something.
+    pub fn attributes<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<Record<S>>> {
+        self.kept.with(at, |kept, _| kept.attributes.clone())
+    }
+    /// It had none. Whoever calls has the tree's hold.
+    pub fn gets_attributes(&self, at: &mut At<'_, TreeL>, its: Ref<Record<S>>) {
+        self.changes(at, |kept| kept.attributes = Some(its))
     }
     /// One name less or one more, or for a folder one folder in it.
     fn links<H: Level>(&self, at: &mut At<'_, H>, more: Links, stamp: NewTimes) {
@@ -619,6 +644,12 @@ impl<N: Called, S: Sys> Names<N, S> {
         };
         Ok((names, file))
     }
+    pub fn attributes(&self) -> &'static Attributes<S> {
+        &self.files.attributes
+    }
+    pub fn few(&self) -> Few {
+        self.few
+    }
     /// What a look sees of a file, and of the notes that it may change.
     fn sees<R>(
         &self,
@@ -840,6 +871,17 @@ impl<N: Called, S: Sys> Names<N, S> {
         whose: Whose,
         look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
+        self.changes(at, (entry, file), whose, look, |_| Ok(()))
+    }
+    /// The same with something else that changes in that hold, once the look has allowed it. If `also` can't, nothing has changed.
+    pub fn changes<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        (entry, file): (EntryNr, &File<S>),
+        whose: Whose,
+        look: &mut LookAtChange<'_>,
+        also: impl FnOnce(&mut At<'_, TreeL>) -> Result<R, ChangeEnd>,
+    ) -> Result<R, ChangeEnd> {
         self.all.with(at, |all, at| {
             // Its entry may have gone by now.
             let has_a_name = all.places.get(&entry).is_some() || wrong!(AnOldEntryIsShown);
@@ -856,13 +898,17 @@ impl<N: Called, S: Sys> Names<N, S> {
                     },
                 )
             })?;
+            if wrong!(ARefusedChangeSetsTheTime) {
+                file.stamps(at, change.times)
+            }
+            let also = also(at)?;
             file.changes(at, |kept| {
                 kept.runnable = change.runnable.unwrap_or(kept.runnable);
                 let owner = kept.owner(whose);
                 *owner = change.owner.unwrap_or(*owner);
                 kept.stamp(change.times)
             });
-            Ok(())
+            Ok(also)
         })
     }
     /// A name goes. A folder has to be empty.

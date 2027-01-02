@@ -138,7 +138,7 @@ impl Cx<'_, '_, '_> {
     }
 }
 /// How many pieces of the heap are out.
-fn pieces() -> u64 {
+pub fn pieces() -> u64 {
     let counts = Fake::counts();
     counts[Count::PieceOut as usize] - counts[Count::PieceBack as usize]
 }
@@ -1231,9 +1231,14 @@ fn without_memory_nothing_changes() {
                     NewKind::Folder
                 };
                 let count = cx.names(&root).len();
-                if let Err(why) = cx.makes(&root, &name, kind) {
-                    assert_eq!(cx.names(&root).len(), count, "half a file");
-                    return Err(file(why));
+                match cx.makes(&root, &name, kind) {
+                    Ok(Made::New(it) | Made::There(it)) => {
+                        cx.has_an_attribute_or_none(&it).map_err(file)?
+                    }
+                    Err(why) => {
+                        assert_eq!(cx.names(&root).len(), count, "half a file");
+                        return Err(file(why));
+                    }
                 }
                 let other = format!("{n} other");
                 let done = cx.renames((&root, &name), (&root, &other), IfThere::Refuse);

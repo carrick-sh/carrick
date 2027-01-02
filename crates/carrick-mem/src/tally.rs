@@ -276,7 +276,8 @@ pub struct Share<S: Sys> {
     of: Ref<Purse<S>>,
     /// Bare: a count of bytes.
     bytes: usize,
-    has_a_limit: bool,
+    /// Bare: so much of what has a limit.
+    many: usize,
 }
 impl<S: Sys> Pooled for Purse<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {
@@ -296,19 +297,25 @@ impl<S: Sys> Purse<S> {
     ///
     /// Bare: a count of bytes, and one of things.
     pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
+        Self::some_more(this, bytes, 1, most)
+    }
+    /// The same for something that takes `many` of the limit at once.
+    ///
+    /// Bare: a count of bytes, and two of things.
+    pub fn some_more(this: &Ref<Self>, bytes: usize, many: usize, most: usize) -> Option<Share<S>> {
         let most = if wrong!(APurseHasNoLimit) {
             usize::MAX
         } else {
             most
         };
-        if !takes::<S>(&this.many, 1, most) {
+        if !takes::<S>(&this.many, many, most) {
             return None;
         }
         this.more(bytes);
         Some(Share {
             of: this.clone(),
             bytes,
-            has_a_limit: true,
+            many,
         })
     }
     /// So many of those that have a limit.
@@ -325,7 +332,7 @@ impl<S: Sys> Purse<S> {
         Share {
             of: this.clone(),
             bytes,
-            has_a_limit: false,
+            many: 0,
         }
     }
     /// Each change counts just the frames that begin between the sum before it and the one after. So whatever CPUs do at once, all of them
@@ -352,13 +359,31 @@ impl<S: Sys> Purse<S> {
 fn frames(bytes: u64) -> u64 {
     bytes.div_ceil(PAGE as u64)
 }
+impl<S: Sys> Share<S> {
+    /// It takes so many of the limit from now on. `false` if there are too many others, and then it's as before. Its memory counts as it did.
+    ///
+    /// Bare: two counts of things.
+    pub fn becomes(&mut self, many: usize, most: usize) -> bool {
+        match many.checked_sub(self.many) {
+            Some(0) => {}
+            Some(more) if !takes::<S>(&self.of.many, more, most) => return false,
+            Some(_) => {}
+            None => {
+                let fewer = self.many.saturating_sub(many);
+                self.of.many.sub(fewer as u64, Relaxed);
+            }
+        }
+        self.many = many;
+        true
+    }
+}
 impl<S: Sys> Drop for Share<S> {
     fn drop(&mut self) {
         if wrong!(AShareStaysCounted) {
             return;
         }
-        if self.has_a_limit {
-            self.of.many.sub(1, Relaxed);
+        if self.many != 0 {
+            self.of.many.sub(self.many as u64, Relaxed);
         }
         self.of.fewer(self.bytes)
     }

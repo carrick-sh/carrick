@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod attributes;
 mod image;
 #[cfg(carrick_planted)]
 pub mod later;
@@ -32,6 +33,7 @@ mod tree;
 
 use carrick_wire::wrong;
 
+pub use attributes::AttributeText;
 pub use carrick_wire::{
     WallTime,
     image::{BadImage, BadName, Name, OwnerBytes},
