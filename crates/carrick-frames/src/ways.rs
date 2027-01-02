@@ -16,7 +16,7 @@ use std::{
 };
 
 /// The ways that have a limit. Each was too deep once.
-pub const WAYS: [Way; 1] = [A_FORK];
+pub const WAYS: [Way; 2] = [A_FORK, A_PLACE];
 /// A fork, from where its call makes a process down to whatever asks for memory. Most of the tests have a program that forks. If there is no
 /// memory, whoever asks there goes about 3 KiB deeper.
 ///
@@ -27,6 +27,18 @@ pub const A_FORK: Way = Way {
     to: ASKS_FOR_MEMORY,
     ships: 5_120,
     with_mistakes: 6_144,
+};
+/// A personality gets its place as a kernel begins, down to whatever asks for memory. It can have more than 4 KiB by itself. So it isn't on the
+/// stack once more while somebody looks for its place.
+///
+/// This had 1,920 bytes in the kernel of our tests, where Linux is the largest. In another one, with a larger personality, CPU 0 had used
+/// 12,344 bytes of its stack by then, and each machine stops above 12,288 (STACK).
+pub const A_PLACE: Way = Way {
+    what: "a personality's place",
+    from: "carrick_kernel::role::Kinds<S>::keep",
+    to: ASKS_FOR_MEMORY,
+    ships: 1_024,
+    with_mistakes: 1_024,
 };
 const ASKS_FOR_MEMORY: &[&str] = &[
     "carrick_mem::ref_::Ref<T>::made",
