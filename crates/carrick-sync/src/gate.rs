@@ -1617,6 +1617,10 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         assert_eq!(walked, Walked::ToItsEnd);
         n - left.moves
     }
+    /// Which one of two gates comes first, for whoever needs both. See [`Locked::hold_pair`](crate::Locked).
+    pub(crate) fn before(&self, other: &Self) -> bool {
+        self.inner.before(&other.inner)
+    }
     /// Holds this gate and `other`, which may be the same. In this hold the caller may change both states, and [walk](Both::walk) along those who
     /// wait there. All walks together look at so many of them at most. Then the law holds for both gates, as after every hold.
     ///

@@ -343,6 +343,15 @@ carrick_wire::mistakes! {
     /// Or can't be told anything there.
     MutexIsDeaf => ["carrick-sync model::locks::many::mutex_hears_a_signal"
         says "a thread sleeps for ever"];
+    /// Somebody who needs two turns takes them as its caller names them.
+    TurnsPairInCallOrder => [
+        "carrick-sync model::locks::many::two_turns_cross"
+            says "a thread sleeps for ever",
+        "carrick-sync model::locks::ships::two_turns_cross"
+            says "a thread sleeps for ever"];
+    /// Somebody is killed who has one of two turns and waits for the other, and keeps the one.
+    TheFirstTurnIsKept => ["carrick-sync model::locks::many::killed_at_the_second_turn"
+        says "a thread sleeps for ever"];
     /// `RwMutex::read_or_write` upgrades to a writer in place while another reader still holds the lock.
     UpgradesWithTwoReaders => ["carrick-sync model::locks::many::rw_mutex_two_upgrades"
         says "Causality violation"];

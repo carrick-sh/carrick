@@ -138,7 +138,7 @@ impl<T, L: Spin, P: Platform> Locked<T, L, P> {
         r
     }
     /// Orders two distinct locks consistently. See [`Self::hold_pair`].
-    fn before(&self, other: &Self) -> bool {
+    pub(crate) fn before(&self, other: &Self) -> bool {
         #[cfg(test)]
         {
             self.key < other.key
@@ -216,6 +216,20 @@ impl<T, L: crate::level::MayAllocate, P: Platform> Mutex<T, L, P> {
         until: Until,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> Result<R, Ended> {
+        self.takes_its_turn(at, me, until)?;
+        let mut inner = at.take::<L>();
+        // SAFETY: the turn is ours alone.
+        let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
+        self.turn.with(at, |t, _| t.give_back());
+        Ok(r)
+    }
+    /// Whoever comes back from this without an error has to give the turn back.
+    fn takes_its_turn<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        until: Until,
+    ) -> Result<(), Ended> {
         let goes = Goes::here::<P>();
         if goes == Goes::Late || self.turn.try_briefly(at, &()).is_none() {
             let until = Until {
@@ -234,16 +248,52 @@ impl<T, L: crate::level::MayAllocate, P: Platform> Mutex<T, L, P> {
             let Ok(turn) = (self.turn).wait_until(at, me, (), until, goes, veto);
             turn?;
         }
-        let mut inner = at.take::<L>();
-        // SAFETY: the turn is ours alone.
-        let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
-        self.turn.with(at, |t, _| t.give_back());
-        Ok(r)
+        Ok(())
     }
     /// For a destructor, which has the value to itself.
     pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
         // SAFETY: we have the only reference.
         self.value.with(|v| f(unsafe { &mut *v }))
+    }
+}
+
+/// Only at `StreamL`, for bytes that go from one pipe into another.
+impl<T, P: Platform> Mutex<T, crate::StreamL, P> {
+    /// The turns of two at once, in the order of their addresses, whoever asks for them and however it names them. They aren't the same one.
+    ///
+    /// Nobody else has two turns of this level: a token of it takes none. If the wait for the second one ends, the first is given back, and `f` hasn't
+    /// run.
+    pub fn with_both<H: MayWaitForever, R>(
+        &self,
+        other: &Self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, P>,
+        until: Until,
+        f: impl FnOnce(&mut T, &mut T, &mut At<'_, crate::StreamL>) -> R,
+    ) -> Result<R, Ended> {
+        check(!ptr::eq(self, other), "two turns of the same thing");
+        let (first, second) = if wrong!(TurnsPairInCallOrder) || self.turn.before(&other.turn) {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        first.takes_its_turn(at, me, until)?;
+        let mut inner = at.take::<crate::StreamL>();
+        let both = second.takes_its_turn(&mut inner, me, until).map(|()| {
+            let r = self.value.with(|a| {
+                other.value.with(|b| {
+                    // SAFETY: both turns are ours alone, and they are for two different values.
+                    let (a, b) = unsafe { (&mut *a, &mut *b) };
+                    f(a, b, &mut inner)
+                })
+            });
+            second.turn.with(&mut inner, |t, _| t.give_back());
+            r
+        });
+        if both.is_ok() || !wrong!(TheFirstTurnIsKept) {
+            first.turn.with(at, |t, _| t.give_back())
+        }
+        both
     }
 }
 

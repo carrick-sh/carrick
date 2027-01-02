@@ -22,6 +22,8 @@ scenarios! {
     mutex_hears_a_signal = mutex_hears_a_signal(), Some(3);
     mutex_kill_meets_handover = mutex_kill_meets_handover(), Some(4);
     mutex_prompt_stays_through_kill = mutex_prompt_stays_through_kill(), Some(4);
+    two_turns_cross = two_turns_cross(), Some(3);
+    killed_at_the_second_turn = killed_at_the_second_turn(), Some(3);
     rw_mutex = rw_mutex(), Some(3);
     // Bounded after RwWord added atomic steps on the fast path; unbounded exceeded 5 minutes.
     readers_share = readers_share(), Some(3);
@@ -245,6 +247,54 @@ fn while_it_is_held<const SHIPS: bool>(until: Until, end: impl FnOnce(&World<SHI
     inside.with(&mut top(), |e, _| e.0 = Some(1));
     join(holder);
     ended
+}
+type Turns<const SHIPS: bool> = Mutex<u32, StreamL, Loom<SHIPS>>;
+/// Each of two threads needs both turns, and names them in another order. Both get them, and nobody is in between.
+fn two_turns_cross<const SHIPS: bool>() {
+    set_tries(0);
+    let w = World::<SHIPS>::new();
+    let [a, b] = [5, 0].map(|n| Arc::new(Turns::<SHIPS>::new(n)));
+    let moves = |w: &World<SHIPS>, from: &Turns<SHIPS>, to: &Turns<SHIPS>, n, i| {
+        from.with_both(to, &mut top(), &w.me(i), FOREVER, |from, to, _| {
+            assert_eq!(*from + *to, 5, "something is in neither");
+            (*from, *to) = (*from - n, *to + n)
+        })
+        .unwrap()
+    };
+    // Whichever comes first, neither has to go below nothing.
+    b.with_both(&a, &mut top(), &w.me(0), FOREVER, |b, a, _| {
+        (*b, *a) = (2, 3)
+    })
+    .unwrap();
+    let t = go!([w, a, b] moves(&w, &a, &b, 1, 1));
+    moves(&w, &b, &a, 2, 0);
+    join(t);
+    let both = a.with_both(&b, &mut top(), &w.me(0), FOREVER, |a, b, _| (*a, *b));
+    assert_eq!(both.unwrap(), (4, 1))
+}
+/// Somebody has one of two turns for long, and a second thread is killed as it needs both. It has neither then, and a third one gets the other.
+fn killed_at_the_second_turn<const SHIPS: bool>() {
+    set_tries(0);
+    let (w, inside) = (World::<SHIPS>::new(), gate(Event(None)));
+    let [a, b] = [0, 0].map(|n| Arc::new(Turns::<SHIPS>::new(n)));
+    let holder = go!([w, b, inside] {
+        b.with(&mut top(), &w.me(0), FOREVER, |_, at| {
+            inside.wait(at, &w.me(0), (), FOREVER).unwrap()
+        })
+        .unwrap()
+    });
+    until_parked(1);
+    let killed = go!([w, a, b] {
+        // By the order of the two, the free one comes first.
+        a.with_both(&b, &mut top(), &w.me(1), FOREVER, |a, _, _| *a += 1)
+    });
+    w.kill(1);
+    let ended = join(killed).expect_err("somebody else had it all the time");
+    assert!(matches!(ended, Ended::Killed(_)), "{ended:?}");
+    let n = a.with(&mut top(), &w.me(2), FOREVER, |a, _| *a).unwrap();
+    assert_eq!(n, 0, "it has only one of the two, and did its work");
+    inside.with(&mut top(), |e, _| e.0 = Some(1));
+    join(holder);
 }
 fn rw_mutex<const SHIPS: bool>() {
     let w = World::<SHIPS>::new();
