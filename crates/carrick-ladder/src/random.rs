@@ -2180,14 +2180,14 @@ pub enum Reader {
     /// It runs on a machine of our own.
     Us,
 }
-/// What the log says of a find. `run` is the number of GitHub's run.
+/// What the log says of a find. `seed` is what it calls that, and `run` is the number of GitHub's run.
 ///
 /// A sequence that stops the kernel is a recipe, and so are its seed and the kernel's last words. If anybody can read the log, it has
 /// none of them.
-pub fn log_of(found: &Mismatch, reader: Reader, run: Option<&str>) -> String {
+pub fn log_of(found: &Mismatch, seed: &str, reader: Reader, run: Option<&str>) -> String {
     let is_secret = found.is_a_stop() && reader == Reader::Anybody;
     if !is_secret || wrong!(EverybodyReadsOfAStop) {
-        return format_diff(found);
+        return format_diff(found, seed);
     }
     let run = run.map(|run| format!(" (run {run})")).unwrap_or_default();
     format!("the kernel stopped, look on our own machine{run}\n")
@@ -2313,11 +2313,11 @@ fn same_or_stop(
     Ok(None)
 }
 
-pub fn format_diff(m: &Mismatch) -> String {
+/// `seed` is what the reader may know of it.
+pub fn format_diff(m: &Mismatch, seed: &str) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "=== MISMATCH seed={} kind={:?} (shrunk {} -> {} steps) ===\n",
-        m.seed,
+        "=== MISMATCH seed={seed} kind={:?} (shrunk {} -> {} steps) ===\n",
         m.diff_kind,
         m.original_len,
         m.minimized.steps.len()
