@@ -163,7 +163,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
-- **`lseek`:** All of it. A file has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
+- **`lseek`:** All of it. `SEEK_DATA` and `SEEK_HOLE` find the holes of a file in memory, page by page, and room that nobody has written to is one *(record: `keeps_room`)*. A file of an image has no holes: `SEEK_DATA` stays where it is, and `SEEK_HOLE` goes to the end. For a folder, only `SEEK_SET` and `SEEK_CUR`.
 
 - **`pread64`:** All of it.
 
@@ -172,6 +172,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fallocate`:** Room in a file in memory, also behind its end with `FALLOC_FL_KEEP_SIZE` *(record: `keeps_room`)*. If the tree hasn't room for all of it, nothing has changed. If the machine or the container then has no memory for the pages, that is ENOSPC too, and the room that is there by then stays until the file is cut or goes. `FALLOC_FL_PUNCH_HOLE` is ENOSYS, and is counted. Every other way is EOPNOTSUPP, as Linux has it for a tree in memory.
 
 - **`memfd_create`:** A file in memory, to read and to write. It's in no folder, and `linkat` gives it no name (EXDEV). What it takes counts as the container's memory. Nobody can seal it, also not with `MFD_ALLOW_SEALING`: `F_ADD_SEALS` and `F_GET_SEALS` are ENOSYS, and are counted (#5825). `MFD_NOEXEC_SEAL` and `MFD_HUGETLB` are ENOSYS, and are counted. Nobody keeps its name, which Linux shows only in `/proc`.
 

@@ -48,7 +48,10 @@ fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
         is: owner.is,
         size,
         at_once: PAGE,
-        blocks: in_blocks(size),
+        blocks: match file.pages {
+            Some(pages) if !wrong!(AHoleHasBlocks) => blocks_of(pages.0 as u64),
+            Some(_) | None => in_blocks(size),
+        },
         accessed: if wrong!(AReadIsAWrite) {
             file.times.written.into()
         } else {
@@ -80,11 +83,15 @@ pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
     };
     Device::unnamed(tree.saturating_add(BEFORE_THE_TREES))
 }
-/// Whole pages, in units of 512 bytes.
+/// Whole pages, in units of 512 bytes. For whatever has no count of its pages.
 ///
 /// Bare: a count of bytes.
 fn in_blocks(size: u64) -> Blocks {
-    Blocks(size.div_ceil(PAGE.into()).saturating_mul(8))
+    blocks_of(size.div_ceil(PAGE.into()))
+}
+/// Bare: a count of pages.
+fn blocks_of(pages: u64) -> Blocks {
+    Blocks(pages.saturating_mul(8))
 }
 /// Its rights, and its kind. EIO if the image is [damaged](kind_of) there.
 pub(crate) fn mode_of(file: &Attr) -> Result<Mode, Errno> {

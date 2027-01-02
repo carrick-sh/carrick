@@ -15,4 +15,6 @@ carrick_wire::mistakes! {
     AccessIgnoresWritable => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "faccessat2 AT_EMPTY_PATH W_OK on /proc"];
     /// `access` says that one may run a file, and `execve` says that nobody runs anything from its mount.
     AccessIgnoresItsMount => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "access to a file, and programs may run there: false"];
+    /// `stat` counts a file's blocks by its length, as if each page of it were there.
+    AHoleHasBlocks => ["carrick-guest-linux room::tests::room_comes_before_its_bytes" says "a hole has no blocks"];
 }

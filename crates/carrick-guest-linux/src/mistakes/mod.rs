@@ -43,6 +43,7 @@ mod proc;
 mod process;
 mod read;
 mod regs;
+mod room;
 mod rseq;
 mod signal;
 mod signalfd;
@@ -88,6 +89,7 @@ carrick_wire::mistakes_of!(
     load,
     machine,
     memfd,
+    room,
     memory,
     mounting,
     moves,

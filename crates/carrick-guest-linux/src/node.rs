@@ -14,10 +14,10 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewNameless, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, KeptRoom,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
+    MountWord, Name, New, NewNameless, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Sought,
+    Stamps, SyncLevel, TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -875,6 +875,33 @@ impl<S: Sys> Node<S> {
     ) -> Result<(), NodeStays> {
         wait_to_change(at, me, |tok, asker, until| {
             self.0.cut(tok, asker, to, until, look)
+        })
+    }
+    /// [`carrick_files::Node::finds`].
+    ///
+    /// Bare: places in the file.
+    pub(crate) fn finds<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        from: u64,
+        sought: Sought,
+    ) -> Result<Option<u64>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.finds(tok, asker, from, sought, until)
+        })
+    }
+    /// [`carrick_files::Node::keeps_room`].
+    ///
+    /// Bare: what says the file's new times.
+    pub(crate) fn keeps_room<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        room: (KeptRoom, &SaysTimes<'_>),
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps_room(tok, asker, room, until)
         })
     }
     /// [`carrick_files::Node::sync`].

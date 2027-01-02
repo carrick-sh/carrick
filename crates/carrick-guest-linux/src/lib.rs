@@ -86,6 +86,7 @@ mod proc;
 mod process;
 mod read;
 mod regs;
+mod room;
 mod rseq;
 mod signal;
 mod signalfd;
