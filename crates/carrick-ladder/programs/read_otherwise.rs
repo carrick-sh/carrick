@@ -21,6 +21,7 @@ const EXECVE: u64 = number(59, 221);
 const CLOCK_GETTIME: u64 = number(228, 113);
 const MKNODAT: u64 = number(259, 33);
 const FCHMOD: u64 = number(91, 52);
+const FCHMODAT: u64 = number(268, 53);
 const UTIMENSAT: u64 = number(280, 88);
 const MEMFD_CREATE: u64 = number(319, 279);
 const COPY_FILE_RANGE: u64 = number(326, 285);
@@ -84,6 +85,13 @@ fn closes(file: u64) {
 fn write(file: u64, bytes: &[u8]) -> i64 {
     call(WRITE, [file, bytes.as_ptr() as u64, bytes.len() as u64])
 }
+/// `does`, and its last read is long ago.
+#[track_caller]
+fn once(words: &[u8], file: u64, what: impl Fn() -> i64) {
+    title(words);
+    read_long_ago(file);
+    does(file, what)
+}
 /// A new file that may run, with these bytes. It's closed again, or nobody could run it.
 #[track_caller]
 fn makes(path: &CStr, fill: impl FnOnce(u64)) {
@@ -106,7 +114,7 @@ fn copies_itself(to: u64) {
     }
     closes(from)
 }
-/// It runs in a child and is over, and this is what it ends with. So nobody has to guess when.
+/// It runs in a child and is over, and this is what it ends with, or 100 and the error if it doesn't start. So nobody has to guess when.
 /// A script gets no argument: its shell gets the script's path as one.
 fn runs(path: &CStr, argument: Option<&CStr>) -> i64 {
     let child = fork();
@@ -114,11 +122,11 @@ fn runs(path: &CStr, argument: Option<&CStr>) -> i64 {
         let path = path.as_ptr() as u64;
         let argument = argument.map_or(0, |it| it.as_ptr() as u64);
         let (args, nothing) = ([path, argument, 0], [0u64]);
-        call(
+        let error = call(
             EXECVE,
             [path, args.as_ptr() as u64, nothing.as_ptr() as u64],
         );
-        exit(1)
+        exit(100 + error.unsigned_abs())
     }
     (end_of(child) >> 8).into()
 }
@@ -127,9 +135,10 @@ pub fn main(start: Start) {
     match start.part {
         b"" => {
             programs();
-            calls();
-            without_a_mount()
+            a_pipe()
         }
+        b"calls" => calls(),
+        b"memfd" => a_file_without_a_folder(),
         // A program that was started, and has nothing else to do.
         b"ends" | b"/a/script" => exit(7),
         _ => no_such_part(),
@@ -148,11 +157,33 @@ fn programs() {
     twice(b"a script, which its shell runs:", script, || {
         runs(c"/a/script", None)
     });
-    title(b"what that does to its shell:");
-    read_long_ago(program);
-    does(program, || runs(c"/a/script", None));
-    closes(program);
-    closes(script)
+    once(b"what that does to its shell:", program, || {
+        runs(c"/a/script", None)
+    });
+    [program, script].into_iter().for_each(closes);
+
+    makes(c"/a/nothing", |file| {
+        must(write(file, b"no program"));
+    });
+    makes(c"/a/empty", |_| ());
+    makes(c"/a/alone", |file| {
+        must(write(file, b"#!/a/nobody\n"));
+    });
+    makes(c"/a/quiet", copies_itself);
+    must(call(
+        FCHMODAT,
+        [AT_FDCWD, c"/a/quiet".as_ptr() as u64, 0o644],
+    ));
+    for (words, path) in [
+        (&b"a file that is no program:"[..], c"/a/nothing"),
+        (b"an empty one:", c"/a/empty"),
+        (b"a script without its shell:", c"/a/alone"),
+        (b"a program that nobody may run:", c"/a/quiet"),
+    ] {
+        let file = must(open(path, 0));
+        once(words, file, || runs(path, None));
+        closes(file)
+    }
 }
 
 fn calls() {
@@ -204,28 +235,27 @@ fn calls() {
     [file, to, reader, writer].into_iter().for_each(closes)
 }
 
-fn without_a_mount() {
+fn a_pipe() {
     must(call(
         MKNODAT,
         [AT_FDCWD, c"/a/pipe".as_ptr() as u64, A_PIPE, 0],
     ));
     let pipe = must(open(c"/a/pipe", O_RDWR | O_NONBLOCK));
-    let reads = |file| {
+    let reads = |file, len| {
         let mut byte = 0u8;
-        call(READ, [file, &raw mut byte as u64, 1])
+        call(READ, [file, &raw mut byte as u64, len])
     };
-    title(b"a pipe with a name that is empty:");
-    read_long_ago(pipe);
-    does(pipe, || reads(pipe));
-    title(b"two bytes go in:");
-    read_long_ago(pipe);
-    does(pipe, || write(pipe, b"ab"));
-    title(b"and come out:");
-    read_long_ago(pipe);
-    does(pipe, || reads(pipe));
-    does(pipe, || reads(pipe));
-    closes(pipe);
-
+    let writes = |bytes: &[u8]| write(pipe, bytes);
+    once(b"a pipe with a name that is empty:", pipe, || {
+        reads(pipe, 1)
+    });
+    once(b"no bytes go in:", pipe, || writes(b""));
+    once(b"two bytes go in:", pipe, || writes(b"ab"));
+    once(b"no bytes come out:", pipe, || reads(pipe, 0));
+    twice(b"and two do:", pipe, || reads(pipe, 1));
+    closes(pipe)
+}
+fn a_file_without_a_folder() {
     let file = must(call(MEMFD_CREATE, [c"name".as_ptr() as u64, 0]));
     must(write(file, b"four"));
     let first = || {
