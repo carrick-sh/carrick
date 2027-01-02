@@ -488,7 +488,9 @@ impl<S: Sys> Rests<S> {
         }
     }
     /// One turn, if anything is on the list. False if nothing is: it may have gone meanwhile.
-    pub(crate) fn has_a_turn(&self, at: &mut At<'_, Drain>) -> bool {
+    /// Public only for a scenario outside this crate that has no kernel's thread.
+    #[doc(hidden)]
+    pub fn has_a_turn(&self, at: &mut At<'_, Drain>) -> bool {
         let next = self.line.with(at, |line, _| line.pop());
         next.map(|next| next.has_its_turn(at)).is_some()
     }

@@ -62,6 +62,10 @@ pub trait Sys: Platform {
     /// So many who sleep by a key does somebody look at in one hold of their gate's lock, who wants to wake or to move some. A model's machine
     /// says 1 here too, and with 0 nothing builds that has a table of sleepers.
     const LOOKS_AT_ONCE: u32 = 64;
+    /// Whoever drops the last count on something sees what all others did with it, because a [`Ref`] goes with `Release` and `Acquire`. But that count
+    /// isn't loom's. So a model's machine says yes here, and then the last one asks once more for the locks that the others had, and loom knows it
+    /// too. This changes nothing, and no other machine does it.
+    const LOOKS_ONCE_MORE: bool = false;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;

@@ -1,7 +1,7 @@
 {
   "program": "busy_parts",
   "arch": "aarch64",
-  "program_sha256": "943e09d7ea6085075eab1277f748bbb21bcfd9bd0a3ecf1365879d63b37dbd6f",
+  "program_sha256": "40b401eb529fc39db0f9bd0fef8d10a87e840d80b01d21a93e81865db7eeb7c3",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "eb9ea36b9075e4c259ac5b19c1a8702e3bdc22526b568565e30d11a8211f1227",
+    "by_sha256": "ebd65d8182a3b88b01f739ad12fd4ce1b7ce6859feef2739fc516d9224e0ad3d",
     "noticed": [
       24,
       53,

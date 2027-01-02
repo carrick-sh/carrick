@@ -165,6 +165,19 @@ pub struct Memory<S: Sys> {
     #[cfg(carrick_planted)]
     pub later: crate::later::Later<S>,
 }
+/// Memory for one value that lives as long as the machine. Nobody ever gives it back, also if it gets none.
+pub struct Place<T>(NonNull<T>);
+impl<T: Send + Sync + 'static> Place<T> {
+    /// It stays here. It comes straight from where it was, and so this is a function of its own.
+    #[inline(never)]
+    pub fn gets(self, v: T) -> &'static T {
+        // SAFETY: new memory of the right size, which nobody ever gives back.
+        unsafe {
+            self.0.write(v);
+            self.0.as_ref()
+        }
+    }
+}
 impl<S: Sys> Memory<S> {
     /// Takes the start of `free` for three tables of its own: a bit for each place that a stack can have, one for each stretch of
     /// the images, and 4 bytes for each frame. `images` is what the boot record keeps for images.
@@ -229,13 +242,17 @@ impl<S: Sys> Memory<S> {
         at: &mut At<'_, H>,
         v: T,
     ) -> Result<&'static T, TakeError> {
+        Ok(self.place(at)?.gets(v))
+    }
+    /// The place alone. Whoever has something large asks for it first, because what waits for a place needs room on the stack for that
+    /// long.
+    #[inline(never)]
+    pub fn place<T: Send + Sync + 'static, H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+    ) -> Result<Place<T>, TakeError> {
         let place = Room::<S>::new(at, Layout::new::<T>())?.keep();
-        let place = place.cast::<T>();
-        // SAFETY: new memory of the right size, which nobody ever gives back.
-        unsafe {
-            place.write(v);
-            Ok(place.as_ref())
-        }
+        Ok(Place(place.cast()))
     }
     /// The same for `n` of them side by side, up to 2 MiB. Each is made where it stays, so no stack ever holds more than one.
     ///

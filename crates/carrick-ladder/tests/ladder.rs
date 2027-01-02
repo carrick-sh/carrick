@@ -720,7 +720,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // Nobody gives them a time here, so one that finds nothing would sleep for ever.
         Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
-        Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
+        Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup | Call::Msync => false,
         // It came without a path, so it can't become anything.
         Call::Execve => false,
         // And without an image, so carrick has nothing at any path. Linux has, and could even make a file there.
