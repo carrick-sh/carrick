@@ -1100,6 +1100,54 @@ fn files_for_an_end_that_has_gone_are_closed() {
         stop(host)
     })
 }
+/// As `unix_rights_many` in `programs` says it of a user of Linux, and here it's a container: no message with files goes any more once more of them are on
+/// their way than a program may have open. They count until somebody reads them, or nobody can.
+///
+/// That program becomes a user of its own, and nobody can do that in carrick yet (slice 7).
+#[test]
+fn a_container_has_only_so_many_files_on_their_way() {
+    alone(
+        "calls::a_container_has_only_so_many_files_on_their_way",
+        || {
+            const RLIMIT_NOFILE: u32 = 7;
+            const MOST: u64 = 4;
+            let mut host = boot();
+            // Two files in each message: both ends of a pipe.
+            let data = [message_with(0, [7, 8]), bytes_of(&[MOST, MOST]).to_vec()].concat();
+            let begins = [
+                call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]),
+                call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]),
+                call(SYS_PIPE, [NO_MESSAGE]),
+                call(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, DATA + MESSAGE, 0]),
+            ];
+            let (refused, goes) = (no(Errno::ETOOMANYREFS), 1);
+            let (one, another) = (sends_files(3, 0), sends_files(5, 0));
+            let then = [
+                (one, goes),
+                (one, goes),
+                // Four are as many as it may have open, and not more.
+                (one, goes),
+                (one, refused),
+                (another, refused),
+                (call(SYS_READ, [4, NO_MESSAGE, 1]), 1),
+                (one, goes),
+                (one, refused),
+                // Nobody can read them any more.
+                (call(SYS_CLOSE, [4]), 0),
+                (another, goes),
+            ];
+            let (calls, want): (Vec<_>, Vec<_>) = then.into_iter().unzip();
+            let steps = [&begins[..], &calls].concat();
+            let (_, answers) = runs(
+                &mut host,
+                1,
+                &program_with(Features::default(), &steps, &data),
+            );
+            assert_eq!(answers[begins.len()..], want);
+            stop(host)
+        },
+    )
+}
 /// An end of a pair goes through another pair, and never more than one deep: `docs/linux.md`. Once it has arrived, or its message has gone, it's free again.
 #[test]
 fn no_ring_of_ends_comes_about() {

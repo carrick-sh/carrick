@@ -11,7 +11,7 @@ use crate::{
     descriptors::{Descriptor, OpenFile, Rooms},
     files,
     linux::{Early, LinuxThread},
-    pieces_of,
+    pieces_of, signal,
     sockets::{open_at, socket_of},
     streams::{
         Family, Socket,
@@ -32,6 +32,8 @@ arguments! {
     pub(crate) struct SendmsgArgs { fd: Fd | EBADF, message: PlaceOfAMessage, flags: MessageFlags }
     pub(crate) struct RecvmsgArgs { fd: Fd | EBADF, message: PlaceOfAMessage, flags: MessageFlags }
 }
+/// So many headers, and then others may have the CPU.
+const A_FEW: usize = 64;
 /// The open files that a program names beside its bytes.
 type Named<S> = Array<Ref<OpenFile<S>>, S>;
 
@@ -87,8 +89,9 @@ fn to_send_beside<S: Sys>(
     socket: &Socket<S>,
     message: &AMessage,
 ) -> Result<Option<Ready<S>>, Early> {
-    let files = files_beside(cx, me, message.beside()?)?;
-    if message.name().has_to_be_there(cx)? == IsNamed::Yes {
+    let named = message.name().has_to_be_there(cx)?;
+    let files = files_beside(cx, me, message.sent_beside()?)?;
+    if named == IsNamed::Yes {
         return Err(Errno::EISCONN.into());
     }
     if files.is_empty() {
@@ -105,7 +108,12 @@ fn files_beside<S: Sys>(
 ) -> Result<Named<S>, Early> {
     const HEADER: usize = size_of::<BesideHeader>();
     let mut files = Array::new();
+    let mut nth = 0usize;
     while rest.len() >= HEADER {
+        nth = nth.saturating_add(1);
+        if nth.is_multiple_of(A_FEW) && !wrong!(NobodyBreathesBesideAMessage) {
+            signal::breathe(cx, me)?
+        }
         let header: BesideHeader = first_of(cx, rest)?;
         let (_, body) = split(rest, HEADER);
         let bytes = header.bytes(body.len()).ok_or(Errno::EINVAL)?;

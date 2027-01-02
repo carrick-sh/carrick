@@ -193,7 +193,7 @@ pub(crate) struct Ready<S: Sys> {
     files: Ref<Files<S>>,
 }
 impl<S: Sys> Socket<S> {
-    /// They count for the container of whoever sends them.
+    /// They count for the container in which the pair was made.
     pub(crate) fn files_to_send(
         &self,
         at: &mut At<'_, Top>,

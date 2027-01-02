@@ -681,7 +681,7 @@ impl<S: Sys> Files<S> {
         let mut reserved = [None; N];
         let mut all = Ok(());
         for place in &mut reserved {
-            match self.reserve(at(cx), rooms, numbers) {
+            match self.reserve_in(at(cx), rooms, numbers) {
                 Ok(fd) => *place = Some(fd),
                 Err(why) => {
                     all = Err(why.into());
@@ -728,7 +728,7 @@ impl<S: Sys> Files<S> {
             }
         }
     }
-    fn reserve(
+    fn reserve_in(
         &self,
         at: &mut At<'_, Top>,
         rooms: &mut Rooms<S>,

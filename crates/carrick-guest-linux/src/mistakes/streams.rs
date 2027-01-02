@@ -98,10 +98,16 @@ carrick_wire::mistakes! {
     /// A read takes a message with files, and then there is no memory for their numbers. They are lost, and the program could have tried again.
     FilesComeBeforeTheirMemory => ["carrick-ladder memory_may_run_out_anywhere_since_slice_5"
         says "unix_rights at Recvmsg: not as on Linux"];
+    /// A program says that gigabytes stand beside its message, and all of that is read.
+    AnyLengthIsBesideAMessage => ["carrick-ladder cases_that_run_already_t_z" says "unix_beside: not as on Linux"];
+    /// Many headers stand beside a message, and nobody else gets the CPU until the last one is read.
+    NobodyBreathesBesideAMessage => ["carrick-ladder messages::many_headers_give_way" says "many headers give way"];
+    /// A message has many ends of pairs in it, and each of these has files in a message of its own. All of them are closed in one go.
+    EndsInAnEndGoAtOnce => ["carrick-ladder messages::ends_in_an_end_go_in_parts" says "all of them go at once"];
     /// A program sends files and never reads them. They are as many as there is memory for.
-    AnyCountIsOnItsWay => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
+    AnyCountIsOnItsWay => ["carrick-guest-linux calls::a_container_has_only_so_many_files_on_their_way" says "left: [1, 1, 1, 1,"];
     /// Files have arrived, and count for ever. At some point nobody in the container can send any.
-    FilesAreOnTheirWayForEver => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
+    FilesAreOnTheirWayForEver => ["carrick-guest-linux calls::a_container_has_only_so_many_files_on_their_way" says "left: [1, 1, 1, -109, -109, 1, -109,"];
     /// SIGIO comes to whoever has just ended the writing of its own end.
     AnOwnerHearsOfItsOwnEnd => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_owner: not as on Linux"];
     /// The first news brings SIGIO, and none after it does.

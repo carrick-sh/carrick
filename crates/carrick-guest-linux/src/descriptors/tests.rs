@@ -86,6 +86,11 @@ fn names(at: &mut At<'_, Top>, files: &Files<Fake>, all: &[File]) -> Vec<(u32, u
     };
     files.table.with(at, table)
 }
+impl<S: Sys> Files<S> {
+    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, NoChange> {
+        self.reserve_in(at, &mut Rooms::new(), numbers)
+    }
+}
 fn fill(at: &mut At<'_, Top>, files: &Files<Fake>, fd: Fd, file: File, closes: CloseOnExec) {
     files.fill(at, [(fd, Descriptor { file, closes })].into_iter())
 }
@@ -1370,7 +1375,7 @@ fn no_hold_is_long() {
                         copied(at, me, &files).expect("memory")
                     });
                     assert_eq!(
-                        child.reserve(at, &mut Rooms::new(), numbers),
+                        child.reserve(at, numbers),
                         Ok(new),
                         "it's free in the child"
                     );

@@ -477,7 +477,16 @@ impl AMessage {
             _ => why,
         })
     }
-    /// What stands beside its bytes, or the room for that.
+    /// What stands beside the bytes that are sent. How much that is comes before where it is *(record: `unix_beside`)*.
+    pub(crate) fn sent_beside(&self) -> Result<UserRange, Errno> {
+        if left_in_memory(self.0.beside_len).0 > MessageHeader::MOST_BESIDE
+            && !wrong!(AnyLengthIsBesideAMessage)
+        {
+            return Err(Errno::ENOBUFS);
+        }
+        self.beside()
+    }
+    /// The same with any length, or the room for it.
     pub(crate) fn beside(&self) -> Result<UserRange, Errno> {
         left_in_memory(self.0.beside).range(left_in_memory(self.0.beside_len).0)
     }

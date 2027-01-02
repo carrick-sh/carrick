@@ -354,7 +354,14 @@ impl<S: Sys> Pooled for Socket<S> {
             self.options_now(at).linger.breaks_off() && !wrong!(ALingerOfNoTimeIsForgotten);
         if let Some(rights) = &self.rights {
             rights.tells.ends(at);
-            Portions::ends(rights.comes.clone(), at)
+            // There may be files in there that are ends of pairs too, each with files of its own. So each of them is a part of its own. The other end of this
+            // pair can still reach the list, and finds there that it's over.
+            let comes = rights.comes.clone();
+            if wrong!(EndsInAnEndGoAtOnce) {
+                Portions::ends(comes, at)
+            } else {
+                Portions::ends_later(comes)
+            }
         }
         let claim = match was {
             Is::Free(place) | Is::Refused(place) => return place.closes(at),

@@ -289,9 +289,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`socketpair`:** Streams of Unix, with both flags, and with the protocols 0 and 1. ESOCKTNOSUPPORT for the other types. Neither end has a name, and `getsockname` and `getpeername` say only the family *(record: `unix_pair_told`)*. Everything that works with a stream of IPv4 works with these too, and `sendmsg` and `recvmsg` besides.
 
-- **`sendmsg`:** For a pair of Unix sockets, with the flags of `sendto`. Descriptors go with the bytes (`SCM_RIGHTS`), up to 253 in one message, and each file stays open on its way *(records: `unix_rights`, `unix_rights_full`)*. ETOOMANYREFS once more are on their way than the program may have open *(record: `unix_rights_many`)*. Linux counts all files that a user has on their way, and here it's all of the container. Anything else beside the bytes is EINVAL, and counted. For a stream of IPv4 it's ENOSYS, and counted.
+- **`sendmsg`:** For a pair of Unix sockets, with the flags of `sendto`. Descriptors go with the bytes (`SCM_RIGHTS`), up to 253 in one message, and each file stays open on its way *(records: `unix_rights`, `unix_rights_full`)*. ETOOMANYREFS once more are on their way than the program may have open *(record: `unix_rights_many`)*. Linux counts all files that a user has on their way, and here it's all of the container. Up to 131,071 bytes may stand beside a message, and more is ENOBUFS *(record: `unix_beside`)*. That is what Linux has unless an administrator says otherwise (`net.core.optmem_max`). Anything else than descriptors there is EINVAL, and counted. For a stream of IPv4 it's ENOSYS, and counted.
 
-- **`recvmsg`:** The same, with the flags of `recvfrom` and `MSG_CMSG_CLOEXEC`. A file that there is no room for is closed, and `MSG_CTRUNC` says so. Without memory for the new numbers it's ENOMEM, and the message stays. That's also what happens if the program's place for its number isn't there.
+- **`recvmsg`:** The same, with the flags of `recvfrom` and `MSG_CMSG_CLOEXEC`. A file that there is no room for is closed, and `MSG_CTRUNC` says so. That's also what happens if the program's place for its number isn't there. Without memory for the new numbers it's ENOMEM, and the message stays.
 
 - **`brk`:** All of it.
 

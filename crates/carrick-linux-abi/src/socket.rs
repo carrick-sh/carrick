@@ -461,6 +461,10 @@ pub enum CameBeside {
     /// There was no room for some of it.
     NotAll,
 }
+impl MessageHeader {
+    /// So many bytes may stand beside a message that is sent. One more is ENOBUFS *(record: `unix_beside`)*. Whoever receives may have any room.
+    pub const MOST_BESIDE: u64 = 131_071;
+}
 const _: () = laid_out(size_of::<MessageHeader>() == 56 && size_of::<BesideHeader>() == 16);
 impl MessageSays {
     const CTRUNC: u32 = 8;
