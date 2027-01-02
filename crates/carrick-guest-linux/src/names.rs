@@ -11,12 +11,13 @@ use crate::{
     load::Steps,
     node::{NodeStays, Place},
     paths::{
-        Free, LastName, Path, ToAName, Wants, Who, find_name, may, no_name, path_of, walk_end,
+        Free, LastName, Path, There, ToAName, Wants, Who, find_name, may, no_name, path_of,
+        walk_end,
     },
 };
 use carrick_files::{
-    Attr, Kind, Made, Name, New, NewKind, NewTimes, OwnerBytes, Refused, Seen, SeenMove, Stamps,
-    Writable,
+    Attr, Kind, Made, MayGetAName, Name, New, NewKind, NewNameless, NewTimes, OwnerBytes, Refused,
+    Seen, SeenMove, Stamps, Writable,
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -141,6 +142,31 @@ pub(crate) fn make_file<S: Sys>(
     let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
     let new = (NewKind::File, mode, Device::NONE);
     make(cx, me, (&free.folder, free.name()), new)
+}
+
+/// The file without a name that open(2) makes with `O_TMPFILE`. This folder has to let somebody make a name in it, and it keeps its times.
+#[inline(never)]
+pub(crate) fn make_nameless<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    folder: &There<S>,
+    (rights, later): (Rights, MayGetAName),
+) -> Result<Place<S>, Early> {
+    let mode = rights.of_a_file(me.process.paths.mask(&mut cx.at));
+    let mut owner = OwnerBytes::of(&Owner::new(Device::NONE, Uid(0), Gid(0), mode));
+    belongs(&mut owner, Kind::File, Some(&folder.attr));
+    let new = NewNameless {
+        runnable: mode.lets_somebody_run(),
+        owner,
+        times: all_at(cx.kernel().now().wall),
+        later,
+    };
+    let mut why = None;
+    let made = {
+        let look = &mut looks(&mut why, |Seen { folder, .. }| may_change(folder));
+        folder.place.make_nameless(cx, me, new, look)
+    };
+    made.map_err(|stays| stays.into_early(why))
 }
 
 arguments! {

@@ -3,7 +3,9 @@
 //! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
-use crate::{Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, Node};
+use crate::{
+    Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, NewNameless, Node,
+};
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
@@ -93,6 +95,19 @@ impl<S: Sys> Place<S> {
         let made = self.node.make(at, by, new, until, look)?;
         let mount = self.mount;
         Ok(made.map(|node| Place { mount, node }))
+    }
+    /// [`Node::make_nameless`] for this folder. Its first name has to be in the same mount, as for any other file.
+    pub fn make_nameless<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        new: NewNameless,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Place<S>, ChangeEnd> {
+        let node = self.node.make_nameless(at, by, new, until, look)?;
+        let mount = self.mount;
+        Ok(Place { mount, node })
     }
     /// Whether two places refer to the same node in the same mount.
     pub fn same(&self, other: &Place<S>) -> bool {

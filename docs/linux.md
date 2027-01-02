@@ -97,7 +97,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT`, `O_TRUNC` and `O_TMPFILE` work. A file of `O_TMPFILE` gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 

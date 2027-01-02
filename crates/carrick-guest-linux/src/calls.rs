@@ -44,7 +44,7 @@ pub(crate) static ANSWERS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
 ///
 /// | | |
 /// |---|---|
-/// | `statx` | the fifth argument. In `ppoll` that's how long a set of signals is, and in all other calls it's 0 |
+/// | `statx`, `linkat` | the fifth argument. In `ppoll` that's how long a set of signals is, and in all other calls it's 0 |
 /// | `fadvise64` | [`WHOLE`] if the second number is one argument |
 /// | the others | what the first two arguments have above their lower half: see [`far`] |
 ///
@@ -67,7 +67,7 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let above = |shift: u32| (n >> shift & 0x7fff) << 32;
         let mut args = match low_half(n) {
-            SYS_STATX | 25 => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
+            SYS_STATX | SYS_LINKAT | 25 => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
             SYS_FADVISE64 if n >> 32 == WHOLE => [half(one), 0, two, one >> 32, 0, 0],
             _ => {
                 let (first, second) = (above(32) | half(one), above(47) | one >> 32);
@@ -247,7 +247,10 @@ pub(crate) fn advise(fd: u32, len: i64, advice: u32) -> Step {
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
-    assert!(N < 5 || n == SYS_STATX, "only `statx` has a fifth here");
+    assert!(
+        N < 5 || [SYS_STATX, SYS_LINKAT].contains(&n),
+        "nobody else has a fifth here"
+    );
     Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
 }
 /// `mmap` of a file, from this page of it on. Linux doesn't look at the upper bits of the rights, so they have the last two.

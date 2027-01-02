@@ -1,5 +1,9 @@
 //! What can go wrong in `open.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A program has asked for a file that never gets a name, and somebody gives it one.
+    AnExclusiveFileGetsAName => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "it never gets a name"];
+    /// Somebody runs a file while the one who made it without a name still writes to it.
+    NobodyWritesToANamelessFile => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "whoever writes to it"];
     /// A program can open a folder to write into it.
     AFolderCanBeWritten => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "folder, set 0b00000000, access 1"];
     /// A program that asks how a file is open doesn't hear that each `write` goes to the disk.

@@ -12,7 +12,7 @@ use carrick_ladder::{
     hosted::stop,
 };
 use carrick_linux::{About, Packer, TreePath};
-use carrick_linux_abi::{Errno, Gid, Mode, Uid, x86_64::*};
+use carrick_linux_abi::{Errno, Gid, Mode, MountAt, Programs, Uid, x86_64::*};
 use carrick_wire::{Cursor, WallTime};
 use core::ffi::CStr;
 use std::vec::Vec;
@@ -25,6 +25,8 @@ const O_NOFOLLOW: u32 = 0o400000;
 const O_TMPFILE: u32 = 0o20200000;
 const RDWR: u32 = 2;
 const AT_REMOVEDIR: u32 = 0x200;
+const AT_EMPTY_PATH: u32 = 0x1000;
+const AT_FDCWD: u32 = -100_i32 as u32;
 
 /// A call, and what it has to say.
 pub(crate) type Row = (&'static str, Step, i64);
@@ -294,24 +296,58 @@ pub(crate) fn times_of(stat: &[u8]) -> [[i64; 2]; 3] {
     [9, 11, 13].map(|at| [words[at], words[at + 1]])
 }
 
-/// Until the kernel has files without a name, a program hears that nobody has written them, in a tree where one could be.
+/// `O_TMPFILE`: no folder has the file, and it takes bytes. It gets one name by its descriptor, and from then on it's a file like any other. With `O_EXCL` it
+/// never gets one.
 #[test]
-fn a_file_without_a_name_isnt_written_yet() {
-    alone(
-        "names::tests::a_file_without_a_name_isnt_written_yet",
-        || {
-            let mut host = boot_on(1);
-            let mut texts = Texts::default();
-            let here = texts.at(".");
-            let rows = [(
-                "O_TMPFILE",
-                call(SYS_OPEN, [here, O_TMPFILE | RDWR, 0o600]),
-                no(Errno::ENOSYS),
-            )];
-            each_says(&mut host, (image(), 1), &rows, &texts);
-            stop(host)
-        },
-    )
+fn a_file_without_a_name_gets_one() {
+    alone("names::tests::a_file_without_a_name_gets_one", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let [here, file, second, nothing, root, proc] =
+            [".", "file", "second", "", "/", "/proc"].map(|path| texts.at(path));
+        let missing = no(Errno::ENOENT);
+        let makes = |folder, flags| call(SYS_OPEN, [folder, O_TMPFILE | RDWR | flags, 0o766]);
+        let named = |fd, name| call(SYS_LINKAT, [fd, nothing, AT_FDCWD, name, AT_EMPTY_PATH]);
+        let runs = |path| call(SYS_EXECVE, [path, 0, 0]);
+        let rows = [
+            ("in an image", makes(root, 0), no(Errno::EROFS)),
+            ("in /proc", makes(proc, 0), no(Errno::EOPNOTSUPP)),
+            ("in what is no folder", makes(file, 0), missing),
+            ("one in a folder", makes(here, 0), 3),
+            ("it takes bytes", call(SYS_WRITE, [3, DATA, 5]), 5),
+            ("and has them", call(SYS_PREAD64, [3, TO, 8, 0]), 5),
+            ("no folder has it", call(SYS_ACCESS, [file, 0]), missing),
+            ("its first name", named(3, file), 0),
+            ("there it is", call(SYS_ACCESS, [file, 0]), 0),
+            ("a second name", call(SYS_LINK, [file, second]), 0),
+            ("whoever writes to it", runs(file), no(Errno::ETXTBSY)),
+            ("one in a file", makes(file, 0), no(Errno::ENOTDIR)),
+            ("with O_EXCL", makes(here, O_EXCL), 4),
+            ("a taken name", named(4, file), no(Errno::EEXIST)),
+            ("it never gets a name", named(4, texts.at("never")), missing),
+            ("one name goes", call(SYS_UNLINK, [file]), 0),
+            ("and the other one", call(SYS_UNLINK, [second]), 0),
+            ("it gets none again", named(3, file), missing),
+        ];
+        let may_run = MountAt {
+            programs: Programs::MayRun,
+            ..at(c"/folder")
+        };
+        let steps: Vec<_> = rows.iter().map(|(_, step, _)| *step).collect();
+        let what = mounted(&[may_run], c"/folder", &steps, &texts);
+        let (_, answers) = runs_in(&mut host, image(), 1, &what);
+        for ((what, _, wants), is) in rows.iter().zip(answers) {
+            assert_eq!(is, *wants, "{what}")
+        }
+
+        let mut steps = Vec::from([makes(here, 0)]);
+        steps.extend(says(SYS_FSTAT, 3, STAT));
+        let what = mounted(&[at(c"/folder")], c"/folder", &steps, &texts);
+        let (said, _) = runs_in(&mut host, image(), 2, &what);
+        let (mode, user, group) = owner_of(&said);
+        assert_eq!((mode, user, group), (0o100_744, 0, 0), "its rights");
+        stop(host)
+    })
 }
 /// The folder that the kernel makes for a mount is as new as the container. The one in it is made after it, and that writes to this one: so the clock may
 /// have gone on between the first of its times and the other two.
