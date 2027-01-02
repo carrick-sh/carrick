@@ -274,7 +274,7 @@ impl<S: Sys> Space<S> {
     }
     /// If reclaiming pages emptied block `nr`, gives back its empty list frame and page tables and flushes CPUs.
     ///
-    /// Has a frame of its own because [`Shootdown`] is large.
+    /// Has a frame of its own, because few blocks are empty then.
     #[inline(never)]
     fn empty_block_goes(
         &self,
@@ -282,7 +282,7 @@ impl<S: Sys> Space<S> {
         layout: &mut Layout<S>,
         nr: BlockNr,
     ) -> Pages {
-        let mut old = Shootdown::new(self);
+        let mut old = Shootdown::of_an_empty_block(self);
         let gone = self.give_back_if_empty(at, layout, nr, &mut old);
         old.release(at);
         gone
@@ -359,7 +359,7 @@ impl<S: Sys> Space<S> {
     }
     /// The entries of those pages go, and every CPU flushes. A look beside a change of rights flushes for itself.
     ///
-    /// It has a frame of its own, because what is on its way out is long.
+    /// It has a frame of its own, because few turns have such a page.
     #[inline(never)]
     fn nobody_reaches(
         &self,
@@ -368,7 +368,7 @@ impl<S: Sys> Space<S> {
         pages: VaRange,
         which: &[bool; AT_ONCE],
     ) {
-        let mut old = Shootdown::new(self);
+        let mut old = Shootdown::of_entries(self);
         let mut first = 0;
         for run in which.chunk_by(|one, next| one == next) {
             if run.first() == Some(&true) {
