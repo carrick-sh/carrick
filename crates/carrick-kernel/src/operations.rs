@@ -86,31 +86,12 @@ pub struct Places<S: Sys, E: OpEnd<S>> {
     ended: Node<List<S, E>, ObjectL, S>,
     /// At the end of its side.
     pub end: E::Places,
-    #[cfg(any(test, feature = "model"))]
-    was_at: std::sync::OnceLock<Watches<S, E>>,
 }
 impl<S: Sys, E: OpEnd<S>> Default for Places<S, E> {
     fn default() -> Self {
         Places {
             ended: Node::new(),
             end: E::Places::default(),
-            #[cfg(any(test, feature = "model"))]
-            was_at: std::sync::OnceLock::new(),
-        }
-    }
-}
-/// Whoever drops the last count on an entry sees what the others did with its nodes, because a [`Ref`] goes with `Release` and `Acquire`. But that
-/// count isn't loom's. So in the model it looks once more under the locks that the others had, and loom knows it too. This changes nothing.
-#[cfg(any(test, feature = "model"))]
-impl<S: Sys, E: OpEnd<S>> Drop for Places<S, E> {
-    fn drop(&mut self) {
-        let mut at = crate::model::platform::top();
-        match self.was_at.get() {
-            Some(Watches::Ended(ended)) => {
-                ended.list.withdraw(&mut at, &self.ended);
-            }
-            Some(Watches::Side(row)) => row.side.end.withdraws(&mut at, &self.end),
-            None => {}
         }
     }
 }
@@ -137,8 +118,6 @@ impl<S: Sys, E: OpEnd<S>> Thing<Ops<E>, S> for Watches<S, E> {
         Saw { sight, signs }
     }
     fn enrols(entry: &Ref<One<S, E>>, _: Nth, at: &mut At<'_, WatchL>, (): (), awaits: Awaits) {
-        #[cfg(any(test, feature = "model"))]
-        entry.places.was_at.get_or_init(|| entry.thing.clone());
         match &entry.thing {
             Watches::Ended(ended) => {
                 (ended.list).enrol(at, entry, |one: &One<S, E>| &one.places.ended, awaits)
@@ -150,15 +129,12 @@ impl<S: Sys, E: OpEnd<S>> Thing<Ops<E>, S> for Watches<S, E> {
         }
     }
     fn withdraws(entry: &One<S, E>, gate: Nth, at: &mut At<'_, WatchL>) {
-        if gate == Nth::Second {
-            return;
+        if gate == Nth::First {
+            goes_out(entry, at)
         }
-        match &entry.thing {
-            Watches::Ended(ended) => {
-                ended.list.withdraw(at, &entry.places.ended);
-            }
-            Watches::Side(row) => row.side.end.withdraws(at, &entry.places.end),
-        }
+    }
+    fn looks_once_more(entry: &One<S, E>, at: &mut At<'_, Drain>) {
+        goes_out(entry, at)
     }
     fn audits(entry: &One<S, E>, gate: Nth, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         if gate == Nth::Second {
@@ -168,6 +144,15 @@ impl<S: Sys, E: OpEnd<S>> Thing<Ops<E>, S> for Watches<S, E> {
             Watches::Ended(ended) => idle.look(&ended.list, &entry.places.ended),
             Watches::Side(row) => row.side.end.audits(idle, &entry.places.end),
         }
+    }
+}
+/// It waits at its gate no more, if it did.
+fn goes_out<S: Sys, E: OpEnd<S>, H: Level>(entry: &One<S, E>, at: &mut At<'_, H>) {
+    match &entry.thing {
+        Watches::Ended(ended) => {
+            ended.list.withdraw(at, &entry.places.ended);
+        }
+        Watches::Side(row) => row.side.end.withdraws(at, &entry.places.end),
     }
 }
 
