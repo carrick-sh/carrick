@@ -190,13 +190,18 @@ fn by_its_number() {
 }
 
 pub fn main(start: Start) {
-    if start.part != b"" {
-        no_such_part()
-    }
     must(call(CHDIR, [at(c"/a")]));
     Action::plain(IGNORE).set(SIGPIPE);
-    other_flags();
-    other_calls();
-    who_keeps_the_bytes();
-    by_its_number()
+    match start.part {
+        b"" => {
+            other_flags();
+            other_calls();
+            who_keeps_the_bytes();
+        }
+        b"by-number" => {
+            makes_a_pipe(c"pipe");
+            by_its_number();
+        }
+        _ => no_such_part(),
+    }
 }
