@@ -7958,17 +7958,17 @@ fn image_operations_work_counts() {
             // execve compares /exec against /other, so it includes loading the second program, its page faults,
             // and the 3 PieceOut allocations that record `/proc/<pid>/exe` (last-step name, `way_to`, shared `Bytes`).
             // One more of the pieces is the count of who has the new memory.
-            // Whoever opens a file of a root that can be written has an object of their own, and the file has a record: two pieces more. An execve keeps no
-            // file, only its pages.
-            let open = match root {
-                RootIs::ReadOnly => 3,
-                RootIs::Writable => 5,
+            // In a root that can be written, a walk keeps each name that it finds, so that the file can't go before it's opened: two pieces for a name, its
+            // keeper and room for the record of it. A list asks for the folder above, which is one more, and execve(2) finds one. Whoever opens a file already has it kept then.
+            let (open, stat, dir, exec) = match root {
+                RootIs::ReadOnly => (3, 2, 0, 20),
+                RootIs::Writable => (7, 6, 2, 22),
             };
             assert_eq!(open_delta, [open, 0, 1, 0, 0], "open(+close), {root:?}");
-            assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat, {root:?}");
+            assert_eq!(stat_delta, [stat, 0, 2, 0, 0], "stat, {root:?}");
             assert_eq!(read_delta, [0, 0, 1, 0, 0], "read, {root:?}");
-            assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64, {root:?}");
-            assert_eq!(exec_delta, [20, 13, 11, 0, 0], "execve, {root:?}")
+            assert_eq!(dir_delta, [dir, 0, 15, 0, 0], "getdents64, {root:?}");
+            assert_eq!(exec_delta, [exec, 13, 11, 0, 0], "execve, {root:?}")
         }
 
         stop(host)

@@ -88,25 +88,60 @@ impl Pooled for Runs {
 }
 static RUNS: Pool<Runs> = Pool::new::<Fake>();
 
-/// Whoever looks something up gets a number. However often they do, no memory is asked for, and the layer has no record of any file.
+/// Whoever finds a file keeps it as long as they go on with it. However often somebody looks something up, nothing is left of that.
 #[test]
-fn a_look_up_takes_nothing() {
-    in_the_kernel("layer::a_look_up_takes_nothing", |cx| {
-        let root = over(cx, &root_of(&packed(one_of_each)));
-        cx.settles();
-        let before = taken();
-        let ((), asked) = Refuse::nothing(|| {
+fn a_look_up_leaves_nothing() {
+    in_the_kernel("layer::a_look_up_leaves_nothing", |cx| {
+        let image = root_of(&packed(one_of_each));
+        let round = |cx: &mut Cx<'_, '_, '_>, root: &Node| {
             for path in ["a", "a/b", "a/b/c", "a/file", "a/link", "a/null", "z"] {
-                let there = cx.go(&root, path);
+                let there = cx.go(root, path);
                 cx.attr(&there).expect("it's there");
             }
-            let folder = cx.go(&root, "a/b");
+            let folder = cx.go(root, "a/b");
             cx.parent(&folder).expect("it's in `a`");
             cx.list(&folder, Mark::FIRST, usize::MAX).expect("one name");
             let nobody = cx.lookup(&folder, b"nobody").expect("a folder");
             assert!(nobody.is_none(), "nobody has that name");
-        });
-        assert_eq!((taken() - before, asked), (0, 0), "a look-up takes memory")
+            drop(folder);
+            cx.settles()
+        };
+        // After this, what stays for the machine's life is there.
+        let another = over(cx, &image);
+        round(cx, &another);
+        let root = over(cx, &image);
+        let before = pieces();
+        for _ in 0..100 {
+            round(cx, &root);
+            assert_eq!(pieces(), before, "a look-up leaves something behind")
+        }
+    })
+}
+/// Somebody has found a file, and then its name goes, as another program removes it or gives the name to a new one. Whoever has found it opens the old one all the
+/// same, and hears that it has no name any more. That is so for what the image has and for what is new.
+#[test]
+fn what_was_found_can_be_opened() {
+    in_the_kernel("layer::what_was_found_can_be_opened", |cx| {
+        let root = over(cx, &root_of(&packed(one_of_each)));
+        let a = cx.go(&root, "a");
+        drop(cx.file(&a, "new"));
+        for called in ["file", "link", "null", "new"] {
+            let found = cx.go(&a, called);
+            let before = cx.attr(&found).expect("it's there");
+            cx.removes(&a, Some(called)).expect("it's there");
+            drop(cx.file(&a, called));
+            let now = cx.attr(&found);
+            let mut want = before;
+            want.links = 0;
+            assert_eq!(
+                now.ok(),
+                Some(want),
+                "{called} was found, and nobody can ask about it"
+            );
+            let opened = cx.keeps(&found, None);
+            assert!(opened.is_ok(), "{called} was found, and nobody can open it");
+            assert!(!cx.go(&a, called).same(&found), "{called} is a new file")
+        }
     })
 }
 /// Of 2,000 opens as much is left as of 1,000, and that is nothing. Some have left a note, some were refused, and some had the file twice.
@@ -437,7 +472,11 @@ fn without_memory_nobody_keeps_a_file() {
                     NoLayer::NotFrozen => panic!("nobody changes an image"),
                 })?;
                 for path in ["a", "a/b", "a/b/c", "a/file", "z"] {
-                    let there = cx.go(&root, path);
+                    let mut there = root.clone();
+                    for called in path.split('/') {
+                        let found = cx.lookup(&there, called.as_bytes())?;
+                        there = found.expect("it's there")
+                    }
                     all.push(cx.keeps(&there, None)?)
                 }
             }
@@ -539,12 +578,11 @@ fn names_come_and_go_in_a_layer() {
         };
         let looked = cx.go(&a, "file");
         assert!(open.same(&looked));
-        // It goes. Who has it open still has it, and who has only looked it up finds nothing.
+        // It goes. Who has it open still has it, and so does who has found it by its name.
         cx.removes(&a, Some("file")).expect("it's there");
         assert_eq!(names_of(cx, &root, "a"), ["b", "link", "null", "0"]);
         assert!(cx.lookup(&a, b"file").expect("a folder").is_none());
-        assert!(is_gone(&cx.attr(&looked)), "its number finds it");
-        assert_eq!(links(cx, &open), 0);
+        assert_eq!([links(cx, &looked), links(cx, &open)], [0, 0]);
         assert_eq!(cx.look_at(&open, 5, 9).expect("it's open"), b"bytes");
         let no = cx.removes(&a, Some("file"));
         assert!(matches!(no, Err(ChangeEnd::Missing)), "{no:?}");
@@ -575,7 +613,7 @@ fn names_come_and_go_in_a_layer() {
         let end = cx.makes(&inside, "x", NewKind::File).map(drop);
         assert!(matches!(end, Err(ChangeEnd::NoFolder)), "{end:?}");
         // Gone are `file`, `b` and `c`. `b` and `inside` are new.
-        drop((open, b));
+        drop((open, looked, b));
         cx.settles();
         assert_eq!(files_in(cx, &root), before - 3 + 2);
         for other in [&image, &beside] {
@@ -616,13 +654,13 @@ fn a_file_loses_one_of_two_names() {
         assert!(cx.names(&root).contains(&"other".to_owned()));
         assert!(!cx.names(&root).contains(&"one".to_owned()));
         cx.removes(&root, Some("other")).expect("it's there");
-        assert!(is_gone(&cx.attr(&other)), "both names have gone");
+        assert_eq!(links(cx, &other), 0, "both names have gone");
         assert_eq!(files_in(cx, &root), all - 1);
         assert!(!cx.names(&root).contains(&"other".to_owned()))
     })
 }
 /// An open file says where its name is, one of the image as one of the layer's own. Once the name has gone it says so, also if another file has it or if the
-/// folder has gone too. Whoever has only looked a file up has no name of it.
+/// folder has gone too. Whoever has found a file by its name hears the same.
 #[test]
 fn an_open_file_knows_its_name() {
     in_the_kernel("layer::an_open_file_knows_its_name", |cx| {
@@ -631,14 +669,16 @@ fn an_open_file_knows_its_name() {
         drop(cx.file(&a, "new"));
         for called in ["file", "new"] {
             let looked = cx.go(&a, called);
-            let no = cx.called(&looked).err();
-            assert!(matches!(no, Some(FileEnd::OtherKind)), "{called}: {no:?}");
             let open = cx.keeps(&a, Some(called)).expect("it's there");
-            let is = cx.called(&open).expect("a file knows what it's called");
-            let is = is.expect("it isn't the root");
-            assert!(is.above.same(&a) && *is.name == *called.as_bytes());
+            for it in [&looked, &open] {
+                let is = cx.called(it).expect("a file knows what it's called");
+                let is = is.expect("it isn't the root");
+                assert!(is.above.same(&a) && *is.name == *called.as_bytes())
+            }
             cx.removes(&a, Some(called)).expect("it's there");
-            assert!(is_gone(&cx.called(&open)), "{called} has gone");
+            for it in [&looked, &open] {
+                assert!(is_gone(&cx.called(it)), "{called} has gone")
+            }
             drop(cx.file(&a, called));
             assert!(is_gone(&cx.called(&open)), "another one is {called}")
         }
@@ -712,6 +752,8 @@ fn goes_up_from_what_has_gone(cx: &mut Cx<'_, '_, '_>, root: Node) {
     let b = cx.go(&a, "b");
     let stands = cx.keeps(&b, Some("c")).expect("it's there");
     let (nr_of_a, nr_of_b) = (a.id(), b.id());
+    let called = cx.called(&stands).expect("it's there");
+    let number = called.expect("it isn't the root").above;
     cx.removes(&stands, None).expect("it's empty");
     cx.removes(&a, Some("b")).expect("it's empty");
     cx.removes(&root, Some("a")).expect("it's empty");
@@ -721,7 +763,7 @@ fn goes_up_from_what_has_gone(cx: &mut Cx<'_, '_, '_>, root: Node) {
     let above = cx.parent(&above).expect("where that one was");
     assert_eq!(above.id(), nr_of_a);
     assert!(cx.parent(&above).expect("that one is there").same(&root));
-    assert!(is_gone(&cx.parent(&b)), "a mere number leads nowhere");
+    assert!(is_gone(&cx.parent(&number)), "a mere number leads nowhere");
     let after = cx.names(&root);
     assert!(!after.contains(&"a".to_owned()));
 }
@@ -963,9 +1005,11 @@ fn names_count_for_the_container() {
             "{MANY} names have gone: {gone} pages"
         );
         cx.removes(&root, Some("f")).expect("it's empty");
+        // Nobody works in it any more.
+        drop(folder);
         // Of each only that the file has gone is left.
         assert!(held(cx) <= gone / 4, "the folder has gone");
-        drop((folder, root));
+        drop(root);
         assert_eq!(held(cx), 0, "the layer has gone")
     })
 }
@@ -1083,6 +1127,7 @@ fn a_folder_with_many_gone_names_ends_in_parts() {
         const A_PART: u64 = 32 * 4;
         let many = pieces();
         cx.removes(&root, Some("f")).expect("it's empty");
+        drop(folder);
         own_errands(&mut cx.at.lend());
         let gone = many.saturating_sub(pieces());
         assert!(gone <= A_PART, "it ends in one go: {gone} pieces");
@@ -1094,7 +1139,7 @@ fn a_folder_with_many_gone_names_ends_in_parts() {
         }
         cx.settles();
         let many = pieces();
-        drop((folder, root));
+        drop(root);
         own_errands(&mut cx.at.lend());
         let gone = many.saturating_sub(pieces());
         assert!(

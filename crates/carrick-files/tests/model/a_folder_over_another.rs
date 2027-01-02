@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 carrick_kernel::scenarios! {
     a_folder_goes_beside_a_make = a_folder_goes_beside_a_make::<SHIPS>, Some(2), Some(2);
-    a_folder_is_made_again = a_folder_is_made_again::<SHIPS>, None, None;
+    a_folder_is_made_again = a_folder_is_made_again::<SHIPS>, Some(2), Some(2);
     a_list_beside_a_name_that_was_gone = a_list_beside_a_name_that_was_gone::<SHIPS>, None, None;
     a_list_beside_a_name_that_is_taken = a_list_beside_a_name_that_is_taken::<SHIPS>, None, None;
     two_folders_of_the_image_move_into_each_other = two_folders_move::<SHIPS>, Some(2), Some(2);

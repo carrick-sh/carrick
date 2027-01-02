@@ -2,8 +2,9 @@
 //! times, its limit, and whose memory it is.
 use super::{
     Cx, Node, Through, in_the_kernel,
+    layer::over,
     memory::{NO_LIMIT, grows_for},
-    range,
+    packed, range, root_of,
 };
 use carrick_arch::{CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
@@ -409,57 +410,63 @@ fn whoever_is_later_brings_a_later_time() {
     })
 }
 
-/// Whoever wants to change a file, or a name of it, hears whether a program has it mapped.
+/// Whoever wants to change a file, or a name of it, hears whether a program has it mapped. So it is in a container's root too.
 #[test]
 fn a_look_says_whether_it_is_mapped() {
     in_the_kernel("bytes::a_look_says_whether_it_is_mapped", |cx| {
-        let root = cx.tree();
-        let file = cx.file(&root, "file");
-        cx.cuts(&file, PAGE as u64, NewTimes::default());
-        let object = {
-            let by = &Asker::nobody(cx.me);
-            file.object(cx.at, by, MayWrite::Yes, Until::default())
-        };
-        let what = carrick_mem::Mapped::Shared(Source {
-            object: object.expect("a file can be mapped"),
-            first: PageNr(0),
-            most: Rights {
-                write: true,
-                execute: false,
-            },
-        });
-        let (rights, mark) = (None, Mark::default());
-        let new = NewMapping { rights, mark, what };
-        let all = VaRange {
-            start: UserVa::new(START).expect("an address of a program"),
-            pages: Pages(1),
-        };
-        let space = Space::<Fake>::new(cx.at).expect("there is memory");
-        let (at, me) = (&mut *cx.at, cx.me);
-        let mapped = space.change(at, me, |list, at| list.map(at, me, all, new));
-        mapped.expect("there is memory");
-        let sees = |cx: &mut Cx<'_, '_, '_>, want| {
-            let mut saw = None;
-            let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
-                saw = seen.node.map(|node| node.mapped);
-                Err(Refused)
-            };
-            let by = &Asker::nobody(cx.me);
-            let name = carrick_files::Name::new(b"file").expect("a name");
-            let what = (Some(name), Stamps::default());
-            let no = root.remove(cx.at, by, what, Until::default(), looks);
-            assert!(matches!(no, Err(ChangeEnd::Refused(_))), "{no:?}");
-            assert_eq!(saw, Some(want), "what a look sees");
-            let no = (PAGE as u64, NewTimes::default());
-            let (saw, _) = cx.cuts_if(&file, no, Err(Refused));
-            let saw = saw.map(|seen| seen.mapped);
-            assert_eq!(saw, Some(want), "what a look at a cut sees")
-        };
-        sees(cx, Mapped::Yes);
-        drop(space);
-        cx.settles();
-        sees(cx, Mapped::No)
+        let tree = cx.tree();
+        says_whether_it_is_mapped(cx, &tree);
+        let image = root_of(&packed(|_| ()));
+        let root = over(cx, &image);
+        says_whether_it_is_mapped(cx, &root)
     })
+}
+fn says_whether_it_is_mapped(cx: &mut Cx<'_, '_, '_>, root: &Node) {
+    let file = cx.file(root, "file");
+    cx.cuts(&file, PAGE as u64, NewTimes::default());
+    let object = {
+        let by = &Asker::nobody(cx.me);
+        file.object(cx.at, by, MayWrite::Yes, Until::default())
+    };
+    let what = carrick_mem::Mapped::Shared(Source {
+        object: object.expect("a file can be mapped"),
+        first: PageNr(0),
+        most: Rights {
+            write: true,
+            execute: false,
+        },
+    });
+    let (rights, mark) = (None, Mark::default());
+    let new = NewMapping { rights, mark, what };
+    let all = VaRange {
+        start: UserVa::new(START).expect("an address of a program"),
+        pages: Pages(1),
+    };
+    let space = Space::<Fake>::new(cx.at).expect("there is memory");
+    let (at, me) = (&mut *cx.at, cx.me);
+    let mapped = space.change(at, me, |list, at| list.map(at, me, all, new));
+    mapped.expect("there is memory");
+    let sees = |cx: &mut Cx<'_, '_, '_>, want| {
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen.node.map(|node| node.mapped);
+            Err(Refused)
+        };
+        let by = &Asker::nobody(cx.me);
+        let name = carrick_files::Name::new(b"file").expect("a name");
+        let what = (Some(name), Stamps::default());
+        let no = root.remove(cx.at, by, what, Until::default(), looks);
+        assert!(matches!(no, Err(ChangeEnd::Refused(_))), "{no:?}");
+        assert_eq!(saw, Some(want), "what a look sees");
+        let no = (PAGE as u64, NewTimes::default());
+        let (saw, _) = cx.cuts_if(&file, no, Err(Refused));
+        let saw = saw.map(|seen| seen.mapped);
+        assert_eq!(saw, Some(want), "what a look at a cut sees")
+    };
+    sees(cx, Mapped::Yes);
+    drop(space);
+    cx.settles();
+    sees(cx, Mapped::No)
 }
 
 /// A tree has so many pages and no more, and they are the memory of whoever it was made for.

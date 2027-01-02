@@ -3,8 +3,8 @@
 //! **Files, folders and links can be made and removed, and a file can be written.** Every other change is still
 //! [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
-//! **A look-up gives a number:** the one that the tree below has for a file, or a new one above all of those. It takes no memory and leaves nothing.
-//! Whoever keeps a file has it as [`Which::Held`].
+//! **Whoever finds a file keeps it from that same hold on,** and has it as [`Which::Held`]. Only the root, and what a list or a path to the top says, goes by number:
+//! the one that the tree below has for a file, or a new one above all of those.
 //!
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
@@ -17,10 +17,7 @@ use crate::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
     names::{Begins, Inside, NO_ENTRY, Was, Way},
-    over::{
-        self, Above, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets,
-        Wants,
-    },
+    over::{self, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets, Wants},
     wrong,
 };
 use carrick_arch::Pages;
@@ -53,6 +50,7 @@ impl<S: Sys> over::ItsBytes for Inside<S> {
     }
     fn mapped(&self) -> Mapped {
         match self {
+            Inside::Bytes(_) if wrong!(NobodyMapsALayersFile) => Mapped::No,
             Inside::Bytes(bytes) if bytes.is_mapped() == Maps::Somebody => Mapped::Yes,
             Inside::Bytes(_) | Inside::Nothing | Inside::Way(_) => Mapped::No,
         }
@@ -199,12 +197,12 @@ impl<S: Sys> Pooled for Layer<S> {
         Portions::ends(self.names.clone(), at)
     }
 }
-/// What somebody has who has only looked a file up. It's the same for one from below and for a new one.
+/// What somebody has who knows only a file's number. It's the same for one from below and for a new one.
 fn key(file: FileNr) -> Which {
     let nr = must(NonZeroU64::new(file.0), "a file has a number");
     Which::Key(Key::new(RowNr::new(0), Some(Named::new(0, nr)), None))
 }
-/// What somebody has who keeps a file. `None` for what has only been looked up.
+/// What somebody has who keeps a file. `None` for a number.
 fn keeper<S: Sys>(of: &Which) -> Option<(EntryNr, &Keeper<S>)> {
     match of {
         Which::Key(_) => None,
@@ -414,7 +412,7 @@ impl<S: Sys> Layer<S> {
         let above = self.below().above(at, by, &which, until)?;
         Ok(above.map(|(which, name)| (key(FileNr(self.below().id(&which).nr)), name)))
     }
-    /// Where the entry is by which a file was opened. Whoever has only looked it up has none.
+    /// Where the entry is by which a file was opened. Whoever knows only its number has none.
     #[inline(never)]
     fn above_an_entry(
         &self,
@@ -469,9 +467,12 @@ impl<S: Sys> Layer<S> {
             return Err(FileEnd::OtherKind.into());
         }
         let copies = &mut |at: &mut At<'_, NameL>| {
-            let which = must(self.is_below(file), "one of the layer's own has its bytes");
-            let size = must(below.as_ref(), "it's below").size;
-            let copy = self.copies(at, by.me, (&which, size), cut.as_mut(), until)?;
+            // A new file has its bytes from its first day. So this is a new folder or a new link.
+            let (Some(which), Some(below)) = (self.is_below(file), &below) else {
+                return Err(FileEnd::OtherKind.into());
+            };
+            let its = (&which, below.size);
+            let copy = self.copies(at, by.me, its, cut.as_mut(), until)?;
             Ok::<_, ChangeEnd>(Inside::Bytes(copy))
         };
         let its = (file, below.as_ref());
@@ -529,13 +530,21 @@ impl<S: Sys> Layer<S> {
             let end = match read {
                 // The tree below has less than it says.
                 Ok(_) if into.done < to.len() => {
-                    ended = Err(FileEnd::Damaged);
+                    if wrong!(AFileThatIsTooShortEndsInZeros) {
+                        into.done = to.len();
+                    } else {
+                        ended = Err(FileEnd::Damaged);
+                    }
                     Ok(())
                 }
                 Ok(_) => Ok(()),
                 Err(ReadEnd::Memory(why)) => Err(why),
                 Err(ReadEnd::File(why)) => {
-                    ended = Err(why);
+                    if wrong!(ACopyLosesAReadError) {
+                        into.done = to.len();
+                    } else {
+                        ended = Err(why);
+                    }
                     Ok(())
                 }
             };
@@ -549,8 +558,10 @@ impl<S: Sys> Layer<S> {
             Ok(written) if written.count == all || wrong!(AShortCopyIsACopy) => return Ok(()),
             // It ends early for a kill, or for want of room.
             Ok(_) => match me.word().alive() {
-                Err(why) => FileEnd::Ended(Ended::Killed(why)).into(),
-                Ok(()) => ChangeEnd::NoRoom,
+                Err(why) if !wrong!(AKillInACopyIsNoRoom) => {
+                    FileEnd::Ended(Ended::Killed(why)).into()
+                }
+                Err(_) | Ok(()) => ChangeEnd::NoRoom,
             },
             Err(carrick_mem::WriteEnd::NoRoom) => ChangeEnd::NoRoom,
             Err(carrick_mem::WriteEnd::TooLarge) => ChangeEnd::TooLarge,
@@ -663,7 +674,7 @@ impl<S: Sys> Layer<S> {
         let rooms = needs.first_mut().map(|it| &mut it.rooms);
         (self.names).remove(at, &aim, rooms, stamps, look)
     }
-    /// Somebody has looked it up, and keeps it from now on.
+    /// Somebody knows its number, and keeps it from now on.
     #[inline(never)]
     fn asks_by_number(
         &self,
@@ -832,7 +843,9 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let (made, lost) = self.names.files(at);
         size.files = size.files.saturating_add(made).saturating_sub(lost);
         let taken = bytes_of(self.room.taken());
-        size.bytes = size.bytes.saturating_add(taken);
+        if !wrong!(ALayersSizeIsItsImages) {
+            size.bytes = size.bytes.saturating_add(taken);
+        }
         size.free = free::<S>(at, Pages(usize::MAX));
         Ok(size)
     }
@@ -872,14 +885,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
             Some(_) => self.below().entry(folder, name)?,
             None => None,
         };
-        let found = (self.names).find(at, folder, self.wanted(name), below)?;
-        #[cfg(carrick_planted)]
-        if let Some(found) = found
-            && wrong!(ALookUpLeavesARecord)
-        {
-            self.names.leaves_a_record(at, found)?
-        }
-        Ok(found.map(key))
+        let found = Over::find(&self.names, at, folder, self.wanted(name), below)?;
+        Ok(found.map(|(entry, keeper)| which(entry, keeper)))
     }
     fn parent(
         &self,
@@ -891,10 +898,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let folder = nr::<S>(of);
         // Before the hold, because the tree below may have to wait for its host.
         let below = (self.is_below(folder)).map(|_| self.below().folder_above(folder));
-        Ok(match self.names.above(at, (folder, has(of)), below)? {
-            Above::Is(folder) => key(folder),
-            Above::Was(keeper) => which(NO_ENTRY, keeper),
-        })
+        let above = Over::above(&self.names, at, (folder, has(of)), below)?;
+        Ok(which(NO_ENTRY, above))
     }
     fn above(
         &self,

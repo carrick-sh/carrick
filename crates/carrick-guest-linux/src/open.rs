@@ -284,9 +284,11 @@ fn may_write<S: Sys>(
     let kernel = cx.kernel();
     let done = if truncate && !wrong!(AnEmptyFileStaysAsOld) {
         place.is_emptied(cx, me, &|| names::written_at(kernel.now().wall))
-    } else if access.writes() {
+    } else if access.writes() && !wrong!(AnOpenAsksForNoBytes) {
         let changed = || NewTimes {
             changed: Some(kernel.now().wall),
+            #[cfg(carrick_planted)]
+            written: wrong!(AnOpenSetsTheTimeOfWriting).then(|| kernel.now().wall),
             ..NewTimes::default()
         };
         place.for_writing(cx, me, &changed)

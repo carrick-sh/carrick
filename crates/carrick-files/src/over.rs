@@ -5,15 +5,17 @@
 //! **One lock has all of it,** and each change is one hold. Memory and nearly all questions to the tree below come before a hold. What a hold takes out
 //! goes after it.
 //!
-//! **Files and entries go by number:** the one from below, or a new one above all of those. No number comes twice. So whoever looks something up gets only
-//! that, which takes no memory and leaves nothing.
+//! **Files and entries go by number:** the one from below, or a new one above all of those. No number comes twice.
+//!
+//! **Whoever finds a file keeps it from that same hold on.** Otherwise somebody could remove it, or give its name to another one, before the finder is done. They
+//! would hear that nothing has that name, and there was something all the time.
 //!
 //! **Whoever keeps a file has a small object of their own,** a [`Keeper`]. To get it counts one more, in the hold that looks. Its end at a drain point
 //! counts one less, and the last one takes the record out in that same hold. So the last user and the next one are two holds of one lock, and nothing is
 //! ever half gone. Somebody who was refused goes the same way.
 //!
 //! **A name of the tree below that is removed leaves "gone" in its folder, and a file that has lost its last name is gone by its number too.** Otherwise
-//! whoever has looked it up before would still find it.
+//! whoever knows that number would still find it.
 //!
 //! **A list has two halves:** the names that the tree below has in the folder, where it has them, and then the layer's own, in the order in which they came.
 //! A name that was gone and is made again is one of the layer's own. Somebody may have passed its old place already, and would miss a file that is there.
@@ -77,7 +79,7 @@ pub struct Place<'a, N: Called> {
 /// Who asks about a file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Has {
-    /// They have looked it up. Once it has no name, they find nothing.
+    /// That is all they know. Once it has no name, they find nothing.
     ItsNumber,
     /// They keep it.
     TheFile,
@@ -93,7 +95,7 @@ pub enum Aim<'a, N: Called> {
 #[derive(Clone, Copy)]
 pub enum Wants<'a, N: Called> {
     Name(Place<'a, N>),
-    /// One that they have looked up, and what the tree below says of it.
+    /// One whose number they know, and what the tree below says of it.
     Looked(FileNr, Option<&'a Attr>),
 }
 
@@ -447,12 +449,6 @@ impl<N: Called, B: Below, S: Sys> Out<N, B, S> {
         }
     }
 }
-/// The folder above one.
-pub enum Above<N: Called, B: Below, S: Sys> {
-    Is(FileNr),
-    /// It was there when it was removed, and somebody still works in it.
-    Was(Keeps<N, B, S>),
-}
 /// One of the layer's own names.
 pub struct Lists<'a, N> {
     pub name: &'a N,
@@ -558,6 +554,19 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
             }),
         }
     }
+    /// The same for a look-up: in a folder that has gone is nothing.
+    fn found(
+        &self,
+        folder: FileNr,
+        name: N::Asked<'_>,
+        below: Option<Found>,
+    ) -> Result<Option<Here<N>>, FileEnd> {
+        self.may_have_names(folder)?;
+        if !self.is_there(folder) && !wrong!(AGoneFolderIsLookedInto) {
+            return Ok(None);
+        }
+        Ok(self.named(folder, name, below))
+    }
     fn at(&self, place: &Place<'_, N>) -> Result<Here<N>, ChangeEnd> {
         let below = place.below.map(|it| Found {
             entry: it.entry,
@@ -599,6 +608,22 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
                 }
             }
         }
+    }
+    /// The folder above one that has been removed, for somebody who keeps that. They have that one kept too.
+    fn was_in(
+        &self,
+        at: &mut At<'_, TreeL>,
+        (folder, has): (FileNr, Has),
+    ) -> Result<Keeps<N, B, S>, FileEnd> {
+        if has == Has::ItsNumber {
+            return Err(FileEnd::Gone);
+        }
+        let known = self.kept.get(&its_record(folder));
+        let rest = known.and_then(|known| known.rest.as_ref());
+        let rest = rest.ok_or(FileEnd::Gone)?;
+        let above = rest.0.with(at, |rest, _| rest.above.clone());
+        let above = above.filter(|keeper| keeper.counted().is_some());
+        above.ok_or(FileEnd::Gone)
     }
     fn attr(&self, tree: TreeId, file: FileNr, below: Option<&Attr>, whose: Whose) -> Attr {
         match self.own.get(&file) {
@@ -1003,21 +1028,53 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         )
     }
 
-    /// The number of what has this name. `below` is what the tree below has there. In a folder that has gone is nothing.
-    pub fn find<H: Level>(
-        &self,
+    /// What has this name. **From that hold on they keep it.** So whoever has found a file can open it, whatever becomes of its name meanwhile, and nobody has to
+    /// look twice. `below` is what the tree below has there. In a folder that has gone is nothing.
+    pub fn find<H: MayAllocate>(
+        this: &Names<N, B, S>,
         at: &mut At<'_, H>,
         folder: FileNr,
         name: N::Asked<'_>,
         below: Option<Found>,
-    ) -> Result<Option<FileNr>, FileEnd> {
+    ) -> Result<Option<(EntryNr, Keeps<N, B, S>)>, FileEnd> {
+        let keeper = Self::keeper(this, at, Some(folder))?;
+        // What isn't used goes back after the hold.
+        let mut room = Some(Vacant::new(at)?);
+        #[cfg(carrick_planted)]
+        if wrong!(AFoundFileIsKeptInALaterHold) {
+            return this.finds_in_two_holds(at, (folder, name, below), (keeper, room));
+        }
+        let entry = this.all.with(at, |all, _| {
+            let here = all.found(folder, name, below)?;
+            Ok::<_, FileEnd>(here.map(|here| {
+                all.counts(here.file, &keeper, &mut room);
+                if wrong!(ALookUpLeavesARecord) {
+                    all.one_more(here.file)
+                }
+                here.entry
+            }))
+        })?;
+        Ok(entry.map(|entry| (entry, keeper)))
+    }
+    #[cfg(carrick_planted)]
+    fn finds_in_two_holds<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        (folder, name, below): (FileNr, N::Asked<'_>, Option<Found>),
+        (keeper, mut room): KeepsIn<N, B, S>,
+    ) -> Result<Option<(EntryNr, Keeps<N, B, S>)>, FileEnd> {
+        let here = (self.all).with(at, |all, _| all.found(folder, name, below))?;
+        let Some(here) = here else {
+            return Ok(None);
+        };
         self.all.with(at, |all, _| {
-            all.may_have_names(folder)?;
-            if !all.is_there(folder) && !wrong!(AGoneFolderIsLookedInto) {
-                return Ok(None);
+            if !all.is_there(here.file) {
+                return Err(FileEnd::Gone);
             }
-            Ok(all.named(folder, name, below).map(|here| here.file))
-        })
+            all.counts(here.file, &keeper, &mut room);
+            Ok(())
+        })?;
+        Ok(Some((here.entry, keeper)))
     }
     /// What is known of a file. `below` is what the tree below says.
     pub fn attr<H: Level>(
@@ -1273,18 +1330,6 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             new: None,
         };
         Ok(look(at, seen)?)
-    }
-    /// What a look-up must never do.
-    #[cfg(carrick_planted)]
-    pub fn leaves_a_record<H: MayAllocate>(
-        &self,
-        at: &mut At<'_, H>,
-        file: FileNr,
-    ) -> Result<(), TakeError> {
-        let mut room = Some(Vacant::new(at)?);
-        self.all
-            .with(at, |all, _| all.has_a_record(file, &mut room));
-        Ok(())
     }
     fn loses<H: Level>(&self, at: &mut At<'_, H>, file: FileNr) {
         if wrong!(TheLastUserTakesTwoHolds) {
@@ -1614,35 +1659,30 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             Ok(Mark::at(next.get().saturating_sub(1)))
         })
     }
-    /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. The root's is the root. `below` is what the tree
-    /// below says, if it has this one.
-    pub fn above<H: Level>(
-        &self,
+    /// The folder that this one is in, also if that was before it was removed, and if that one has gone too. Whoever asks keeps it from that hold on. The root's is
+    /// the root. `below` is what the tree below says, if it has this one.
+    pub fn above<H: MayAllocate>(
+        this: &Names<N, B, S>,
         at: &mut At<'_, H>,
         (folder, has): (FileNr, Has),
         below: Option<Result<FileNr, FileEnd>>,
-    ) -> Result<Above<N, B, S>, FileEnd> {
-        self.all.with(at, |all, at| {
+    ) -> Result<Keeps<N, B, S>, FileEnd> {
+        let keeper = Self::keeper(this, at, None)?;
+        let mut room = Some(Vacant::new(at)?);
+        let was = this.all.with(at, |all, at| {
             all.may_have_names(folder)?;
             if !all.is_there(folder) && !wrong!(TheWayUpDoesntAskTheFolder) {
-                if has == Has::ItsNumber {
-                    return Err(FileEnd::Gone);
-                }
-                let rest = all
-                    .kept
-                    .get(&its_record(folder))
-                    .and_then(|known| known.rest.as_ref());
-                let rest = rest.ok_or(FileEnd::Gone)?;
-                let above = rest.0.with(at, |rest, _| rest.above.clone());
-                let above = above.filter(|keeper| keeper.counted().is_some());
-                return above.map(Above::Was).ok_or(FileEnd::Gone);
+                return all.was_in(at, (folder, has)).map(Some);
             }
             let its = all.folders.get(&folder).and_then(|its| its.above.as_ref());
-            Ok(Above::Is(match its {
+            let above = match its {
                 Some((above, _)) => *above,
                 None => must(below, BELOW)?,
-            }))
-        })
+            };
+            all.counts(above, &keeper, &mut room);
+            Ok(None)
+        })?;
+        Ok(was.unwrap_or(keeper))
     }
     /// The same with its name there, for one of the layer's own. `None` if the tree below says it.
     pub fn called<H: Level>(
