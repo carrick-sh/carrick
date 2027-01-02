@@ -245,7 +245,7 @@ pub const GETUID: Miss = Miss {
 pub const SETUID: Miss = Miss {
     name: "setuid",
     call: both(105, 146),
-    why: "setuid: the program wants to be alone with what Linux counts for a user, and where it may not change that, it is",
+    why: "setuid: the program wants to be alone with what Linux counts for a user, and often it is already",
 };
 pub const PAUSE: Miss = Miss {
     name: "pause",

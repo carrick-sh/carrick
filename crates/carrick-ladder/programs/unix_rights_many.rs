@@ -10,7 +10,6 @@ use shared::*;
 use shared_signals::limit;
 
 const SETUID: u64 = number(105, 146);
-const GETRANDOM: u64 = number(318, 278);
 const SOCKETPAIR: u64 = number(53, 199);
 const SENDMSG: u64 = number(46, 211);
 const IOCTL: u64 = number(16, 29);
@@ -28,13 +27,13 @@ struct Rights {
     kind: i32,
     fds: [i32; 8],
 }
-/// Linux may count together what all of a user's programs have on their way, and root has many of them on a machine. So this becomes a user that nobody else
-/// is. Where it may not, it says nothing: then it stays who it is, and is alone there.
+/// Linux counts together what all programs of a user have on their way, and root has others on a machine *(one of them made it 20 and not 21 once)*. So there
+/// this becomes a user that nobody else is. Process 1 has a container of its own, and stays who it is.
 fn is_a_user_of_its_own() {
-    let mut some = [0u8; 4];
-    must(call(GETRANDOM, [some.as_mut_ptr() as u64, 4, 0]));
-    let user = 0x1000_0000 | u32::from_ne_bytes(some) >> 4;
-    call(SETUID, [user.into()]);
+    let me = must(call(GETPID, []));
+    if me != 1 {
+        call(SETUID, [0x1000_0000 + me]);
+    }
 }
 #[track_caller]
 fn pair() -> [u64; 2] {
