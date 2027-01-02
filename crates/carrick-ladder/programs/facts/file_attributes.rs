@@ -28,5 +28,18 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("file_attributes")
             })
         },
+        Facts {
+            due: Due::With(Slice(7)),
+            container: Some(Container::WithMounts(
+                &[Mounted::new("/a", Mib(1))],
+                "its child becomes another user, and asks who may set and read attributes in a tree in memory",
+            )),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "file_attributes-another-user",
+                args: &["another-user"],
+                ..Case::plain("file_attributes")
+            })
+        },
     ],
 );

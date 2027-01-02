@@ -2,12 +2,12 @@
 #![no_main]
 
 //! Extended attributes: setxattr(2), getxattr(2), listxattr(2), removexattr(2), each also with `l` and `f` in front, and xattr(7). In `/a`, a tree in memory,
-//! and with `root` on the container's own root.
+//! and with `root` on the container's own root. With `another-user`, who may: a child becomes user 1000, asks and ends.
 //!
 //! **What the pages don't say:** which mistake comes first where there are two, what root of a container may set, in which order a list is, which times move,
 //! and how a tree in memory counts them.
 //!
-//! One thread, and no signal. Once a child becomes another user, asks, and ends. It makes its files in a folder of its own.
+//! One thread and no signal, and a child only with `another-user`. It makes its files in a folder of its own.
 
 mod shared;
 mod shared_files;
@@ -409,6 +409,7 @@ fn who_may() {
     }
     title(b"root, in another one's sticky folder:");
     say(b"  set ", sets(c"u/own_sticky", NAME, b"1", 0));
+    made(sets(c"u/root600", c"security.capability", &MAY_BE_RAW, 0));
     title(b"another user:");
     let child = fork();
     if child == 0 {
@@ -418,6 +419,10 @@ fn who_may() {
             title(words);
             say(b"    get ", gets(path, NAME, 32));
             say(b"    get what isn't there ", gets(path, c"user.no", 32));
+            say(
+                b"    get a capability ",
+                gets(path, c"security.capability", 32),
+            );
             say(b"    list ", lists(path, 0));
             say(b"    set ", sets(path, NAME, b"22", 0));
             say(
@@ -503,6 +508,10 @@ fn other_places() {
 pub fn main(start: Start) {
     let folder = match start.arguments().nth(1) {
         None => c"/a",
+        Some(part) if part == c"another-user" => {
+            must(call(CHDIR, [at(c"/a")]));
+            return who_may();
+        }
         Some(part) if part == c"root" => {
             made(call(MKDIRAT, [AT_FDCWD, at(c"/attributes"), 0o755]));
             c"/attributes"
@@ -516,7 +525,6 @@ pub fn main(start: Start) {
     lists_and_links();
     descriptors();
     times();
-    who_may();
     if folder == c"/a" {
         how_they_count();
         other_places()
