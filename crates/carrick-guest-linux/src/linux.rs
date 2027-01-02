@@ -90,7 +90,7 @@ impl<S: Sys> Linux<S> {
         Ok(Kept {
             families: Self::keeps_families(kinds, at)?,
             trees: Self::keeps_trees(kinds, at)?,
-            streams: S::memory().keep(at, Streams::default())?,
+            streams: Streams::kept(at)?,
         })
     }
     #[inline(never)]

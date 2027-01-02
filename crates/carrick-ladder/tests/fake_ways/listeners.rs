@@ -2,9 +2,9 @@
 use super::*;
 use carrick_ladder::alone::stops;
 use carrick_net::{
-    Accepted, Began, Direction, End as Place, Face, Faces, Host, IfFull, ItsClaim, Lets, Listeners,
-    Listening, Most, Net, Network, No, Ours, Pass, Phase, Port, Ready, Room, Stands, Wants, Which,
-    connects,
+    AClose, Accepted, Began, Direction, End as Place, Face, Faces, Host, IfFull, ItsClaim, Lets,
+    Listeners, Listening, Most, Net, Network, No, Ours, Pass, Phase, Port, Ready, Room, Stands,
+    Wants, Which, connects,
 };
 
 static FACES: LazyLock<Faces<Fake>> = LazyLock::new(Faces::default);
@@ -112,7 +112,7 @@ impl Program<'_, '_> {
             bytes: &self.tallies[which],
             itself: &self.purses[which],
         };
-        let ends = WAYS.pair(self.at, Pages(4), [by(0), by(1)]);
+        let ends = WAYS.pair(self.at, Pages(4), [by(0), by(1)], AClose::EndsWhatItSends);
         let [one, other] = ends.expect("there is memory");
         self.lets_go(other);
         one

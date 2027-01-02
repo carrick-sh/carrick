@@ -22,10 +22,10 @@ use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     AddressLen, Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids,
     CloneRecord, CloneRecordLen, Cpu, CpuMask, EpollRoom, Errno, Event, ExitCode, Fd, FdBits,
-    FdRange, FdWord, FromAnyArg, FromArg, FutexNumber, Gives, InMemory, Iovec, Many, OptionLen,
-    OptionNumber, ParentTid, PollFd, Refusal, Rlimit, RoomFor as RoomSaid, RseqArea, RseqCpus,
-    RseqPlace, SetForPselect, SigInfo, SignalSet, SockaddrIn, ToGroup, WaitKind, WaitidBounds,
-    WaitsFor, Word,
+    FdRange, FdWord, FromAnyArg, FromArg, FutexNumber, Gives, InMemory, Iovec, Many, MessageHeader,
+    MessageSays, OptionLen, OptionNumber, ParentTid, PollFd, Refusal, Rlimit, RoomFor as RoomSaid,
+    RseqArea, RseqCpus, RseqPlace, SetForPselect, SigInfo, SignalSet, SockaddrIn, ToGroup,
+    WaitKind, WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -395,17 +395,24 @@ pub(crate) struct AddressForNobody {
     at: Arg,
     len: Arg,
 }
+/// Whether a call has an address at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsNamed {
+    Yes,
+    No,
+}
 impl AddressForNobody {
-    pub(crate) fn has_to_be_there<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+    pub(crate) fn has_to_be_there<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<IsNamed, Early> {
         if self.at.0 == 0 || wrong!(NobodyLooksWhetherAnAddressIsThere) {
-            return Ok(());
+            return Ok(IsNamed::No);
         }
         let len: AddressLen = self.len.read(Errno::EINVAL)?;
         let mut all = [0u8; AddressLen::MOST];
         let to = must(all.get_mut(..len.bytes()), "no address is longer");
         let from = self.at.range(to.len() as u64)?;
         let copied = Transfer::new(&cx.space, from).get(&mut cx.at, &cx.me, &Racy::of(to));
-        Ok(copied.map_err(|why| not_copied(cx, why))?)
+        copied.map_err(|why| not_copied(cx, why))?;
+        Ok(IsNamed::Yes)
     }
 }
 impl Argument<2> for AddressForNobody {
@@ -413,6 +420,95 @@ impl Argument<2> for AddressForNobody {
     fn read([at, len]: [Arg; 2]) -> AddressForNobody {
         AddressForNobody { at, len }
     }
+}
+/// Where a message's record is: sendmsg(2) and recvmsg(2).
+pub(crate) struct PlaceOfAMessage(Arg);
+impl Argument<1> for PlaceOfAMessage {
+    type Read = PlaceOfAMessage;
+    fn read([at]: [Arg; 1]) -> PlaceOfAMessage {
+        PlaceOfAMessage(at)
+    }
+}
+impl PlaceOfAMessage {
+    /// It's copied once, and whoever changes it after that changes nothing.
+    pub(crate) fn get<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+    ) -> Result<(AMessage, WhatAReceiverHears), Early> {
+        let hears = WhatAReceiverHears(Arg(self.0.0));
+        Ok((AMessage(self.0.place().get(cx)?), hears))
+    }
+}
+/// The same place, for a receiver once its bytes have come.
+pub(crate) struct WhatAReceiverHears(Arg);
+impl WhatAReceiverHears {
+    /// Its message has no address, so much is beside it, and what went wrong with that. Nothing else there changes.
+    pub(crate) fn puts<S: Sys>(
+        self,
+        cx: &mut Cx<'_, S>,
+        beside: Word,
+        says: MessageSays,
+    ) -> Result<(), Early> {
+        let at = |offset: usize| Arg(self.0.0.wrapping_add(offset as u64));
+        let named = at(offset_of!(MessageHeader, name_len));
+        named.place().put(cx, RoomSaid::NO_ADDRESS)?;
+        let len = at(offset_of!(MessageHeader, beside_len));
+        len.place().put(cx, beside)?;
+        Ok(at(offset_of!(MessageHeader, says)).place().put(cx, says)?)
+    }
+}
+/// What a program has written there.
+pub(crate) struct AMessage(MessageHeader);
+impl AMessage {
+    pub(crate) fn name(&self) -> AddressForNobody {
+        AddressForNobody {
+            at: left_in_memory(self.0.name),
+            len: Arg(u64::from(must(
+                Cursor::new(bytes_of(&self.0.name_len)).take::<u32>(),
+                "a length has 4 bytes",
+            ))),
+        }
+    }
+    /// Its pieces. More than 1,024 are EMSGSIZE.
+    pub(crate) fn pieces(&self) -> Result<UserRange, Errno> {
+        let all = left_in_memory(self.0.pieces).pieces(left_in_memory(self.0.count));
+        all.map_err(|why| match why {
+            Errno::EINVAL => Errno::EMSGSIZE,
+            _ => why,
+        })
+    }
+    /// What stands beside its bytes, or the room for that.
+    pub(crate) fn beside(&self) -> Result<UserRange, Errno> {
+        left_in_memory(self.0.beside).range(left_in_memory(self.0.beside_len).0)
+    }
+}
+/// So many of a list's records, from its beginning.
+pub(crate) fn records_of<S: Sys, T: Record>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<Array<T, S>, Early> {
+    let Copied { all, done } = as_far_as_it_goes(cx, range)?;
+    done?;
+    Ok(all)
+}
+/// The first record of a range, which is long enough.
+pub(crate) fn first_of<S: Sys, T: Record>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+) -> Result<T, Early> {
+    let mut from = Transfer::new(&cx.space, range);
+    let one = received(|to| from.get(&mut cx.at, &cx.me, to));
+    one.map_err(|why| not_copied(cx, why).into())
+}
+/// Puts a record at the beginning of a range, which is long enough.
+pub(crate) fn puts_first<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+    record: impl Record,
+) -> Result<(), Early> {
+    let mut to = Transfer::new(&cx.space, range);
+    let done = sent(record, |from| to.put(&mut cx.at, &cx.me, from));
+    done.map_err(|why| not_copied(cx, why).into())
 }
 /// Where a call puts an address or an option, and the place of a number that says how much room there is. Then the call says there how long it was.
 pub(crate) struct RoomThatIsSaid {
@@ -475,16 +571,16 @@ impl RoomLeft {
         self.puts(cx, value, RoomSaid::so_many)
     }
     /// An address says its whole length, also if only some of it has come: accept(2).
-    pub(crate) fn puts_address<S: Sys>(
+    pub(crate) fn puts_address<S: Sys, A: Record>(
         self,
         cx: &mut Cx<'_, S>,
-        address: SockaddrIn,
+        address: A,
     ) -> Result<(), Early> {
         let says = |n| {
             if wrong!(AnAddressSaysOnlyWhatCame) {
                 RoomSaid::so_many(n)
             } else {
-                RoomSaid::AN_ADDRESS
+                RoomSaid::so_many(size_of::<A>())
             }
         };
         self.puts(cx, address, says)

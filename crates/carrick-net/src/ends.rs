@@ -237,6 +237,7 @@ fn so_far(why: Why, over: SoFar) -> SoFar {
         Why::Stopped(StreamEnd::Fault | StreamEnd::Host(_)) => SoFar::Failed(Failed::Fault),
         // Only whoever may wait pauses, or is sent away.
         Why::Pause | Why::Closed => stop("a try that mustn't wait has waited"),
+        Why::Refused => stop("an operation has nothing beside its bytes"),
     }
 }
 /// The try of a receive of 0 bytes. It takes none, and is over once some are there. So several may end on the same byte.

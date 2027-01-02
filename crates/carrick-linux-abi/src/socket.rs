@@ -1,7 +1,9 @@
 //! What a program asks of a socket, and the records that go with it: an address, its length, the options, and the flags of a message.
 //!
 //! What Linux takes here is from `tcp_arguments`, where the man pages say nothing. Only IPv4 is here so far.
-use crate::{CloseOnExec, Errno, FromAnyArg, FromArg, TimeVal, call::only_here::OnlyHere};
+use crate::{
+    CloseOnExec, Errno, FdWord, FromAnyArg, FromArg, TimeVal, Word, call::only_here::OnlyHere,
+};
 use carrick_wire::{laid_out, low_half, record, wrong};
 use core::{
     mem::offset_of,
@@ -19,6 +21,8 @@ const NONBLOCKING: u32 = 0o4_000;
 /// A number that a family of sockets can have on Linux: address_families(7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketFamily {
+    /// `AF_UNIX`. There are only pairs of them so far.
+    Unix,
     /// `AF_INET`.
     Ipv4,
     /// Nobody has written this one.
@@ -26,6 +30,7 @@ pub enum SocketFamily {
 }
 impl SocketFamily {
     const UNSPEC: u16 = 0;
+    const UNIX: u16 = 1;
     const INET: u16 = 2;
 }
 impl OnlyHere for SocketFamily {}
@@ -39,6 +44,8 @@ impl FromArg for SocketFamily {
         }
         Some(if raw == u32::from(Self::INET) {
             SocketFamily::Ipv4
+        } else if raw == u32::from(Self::UNIX) {
+            SocketFamily::Unix
         } else {
             SocketFamily::Another
         })
@@ -105,11 +112,16 @@ impl FromArg for AcceptFlags {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protocol(u32);
 impl Protocol {
+    const ITS_OWN: u32 = 0;
     /// Any other is EPROTONOSUPPORT for a stream. 0 asks for the one that a type has of itself.
     pub fn is_for_a_stream(self) -> bool {
-        const ITS_OWN: u32 = 0;
         const TCP: u32 = 6;
-        matches!(self.0, ITS_OWN | TCP)
+        matches!(self.0, Self::ITS_OWN | TCP)
+    }
+    /// The same for a pair of Unix sockets: it can also be called by its family's number *(record: `unix_pair`)*.
+    pub fn is_for_a_pair(self) -> bool {
+        const UNIX: u32 = 1;
+        matches!(self.0, Self::ITS_OWN | UNIX) || wrong!(APairTakesAnyProtocol)
     }
 }
 impl OnlyHere for Protocol {}
@@ -174,6 +186,19 @@ const _: () = {
     laid_out(offset_of!(SockaddrIn, port) == 2);
     laid_out(offset_of!(SockaddrIn, ip) == 4);
 };
+record! {
+    /// The address of a Unix socket that has no name: its family, and nothing else. unix(7).
+    ///
+    /// Bare: `family` is the number of the page.
+    pub struct SockaddrUnnamed {
+        family: u16,
+    }
+}
+impl SockaddrUnnamed {
+    pub const IT: SockaddrUnnamed = SockaddrUnnamed {
+        family: SocketFamily::UNIX,
+    };
+}
 /// One end of a stream as a program names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EndIpv4 {
@@ -262,11 +287,9 @@ record! {
     pub struct RoomFor(u32);
 }
 impl RoomFor {
-    /// Of an address of IPv4. An address says its whole length, also if only some of it fitted: accept(2).
-    pub const AN_ADDRESS: RoomFor = RoomFor(16);
     /// Nobody's address came: a stream has said who is there long ago.
     pub const NO_ADDRESS: RoomFor = RoomFor(0);
-    /// A value of an option says how much of it has come: getsockopt(2).
+    /// A value of an option says how much of it has come: getsockopt(2). An address says its whole length, also if only some of it fitted: accept(2).
     ///
     /// Bare: a count of bytes.
     pub fn so_many(bytes: usize) -> RoomFor {
@@ -359,6 +382,7 @@ impl MessageFlags {
     const WAITALL: u32 = 0x100;
     const ERRQUEUE: u32 = 0x2000;
     const NOSIGNAL: u32 = 0x4000;
+    const CMSG_CLOEXEC: u32 = 0x4000_0000;
     /// `MSG_OOB`: urgent data. We have none.
     pub fn is_urgent(self) -> bool {
         self.0 & Self::OOB != 0
@@ -383,6 +407,10 @@ impl MessageFlags {
     pub fn wants_errors(self) -> bool {
         self.0 & Self::ERRQUEUE != 0
     }
+    /// `MSG_CMSG_CLOEXEC`: descriptors that come with a message close at an execve(2).
+    pub fn closes(self) -> CloseOnExec {
+        CloseOnExec(self.0 & Self::CMSG_CLOEXEC != 0)
+    }
     /// `MSG_NOSIGNAL`: no SIGPIPE.
     pub fn has_no_signal(self) -> bool {
         self.0 & Self::NOSIGNAL != 0
@@ -392,6 +420,112 @@ impl OnlyHere for MessageFlags {}
 impl FromAnyArg for MessageFlags {
     fn from_any_arg(raw: u64) -> MessageFlags {
         MessageFlags(low_half(raw))
+    }
+}
+
+// ---- sendmsg(2) and recvmsg(2) ----
+
+record! {
+    /// `struct msghdr`: where a message's bytes are, and what stands beside them. [`Word`]s are addresses and lengths, and a call reads them as if they
+    /// had come in registers.
+    ///
+    /// Bare: the gaps are nobody's.
+    pub struct MessageHeader {
+        pub name: Word,
+        pub name_len: RoomFor,
+        gap: u32,
+        pub pieces: Word,
+        pub count: Word,
+        pub beside: Word,
+        pub beside_len: Word,
+        pub says: MessageSays,
+        last_gap: u32,
+    }
+    /// `struct cmsghdr`, which is before each of the things beside a message's bytes: cmsg(3).
+    ///
+    /// Bare: `level` and `kind` are numbers of C, and [`what`](Self::what) says what they mean.
+    pub struct BesideHeader {
+        len: Word,
+        level: u32,
+        kind: u32,
+    }
+}
+record! {
+    /// `msg_flags`: what a receiver hears about its message.
+    pub struct MessageSays(u32);
+}
+/// Whether what stood beside the bytes of a message has all come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CameBeside {
+    All,
+    /// There was no room for some of it.
+    NotAll,
+}
+const _: () = laid_out(size_of::<MessageHeader>() == 56 && size_of::<BesideHeader>() == 16);
+impl MessageSays {
+    const CTRUNC: u32 = 8;
+    /// `closes` is what the program has asked for, and it hears that again *(record: `unix_rights`)*.
+    pub fn of(closes: CloseOnExec, came: CameBeside) -> MessageSays {
+        let closes = if closes.0 {
+            MessageFlags::CMSG_CLOEXEC
+        } else {
+            0
+        };
+        let cut = if came == CameBeside::NotAll && !wrong!(NobodyHearsOfLostFiles) {
+            Self::CTRUNC
+        } else {
+            0
+        };
+        MessageSays(closes | cut)
+    }
+}
+/// What stands beside the bytes of a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsBeside {
+    /// `SCM_RIGHTS`: so many descriptors.
+    ///
+    /// Bare: a count.
+    Files(usize),
+    /// Nobody has written it yet.
+    Another,
+}
+impl BesideHeader {
+    /// So many files go with one message at most, and one more is EINVAL *(record: `unix_rights`)*.
+    pub const MOST_FILES: usize = 253;
+    const SOCKET: u32 = 1;
+    const RIGHTS: u32 = 1;
+    /// For so many files.
+    ///
+    /// Bare: a count.
+    pub fn of_files(many: usize) -> BesideHeader {
+        let bytes = many.saturating_mul(size_of::<FdWord>());
+        BesideHeader {
+            len: Word(size_of::<BesideHeader>().saturating_add(bytes) as u64),
+            level: Self::SOCKET,
+            kind: Self::RIGHTS,
+        }
+    }
+    /// How long it is without its header. `None` is EINVAL: it says less than its header has, or more than there is.
+    ///
+    /// Bare: counts of bytes.
+    pub fn bytes(self, left: usize) -> Option<usize> {
+        let len = usize::try_from(self.len.0).ok()?;
+        len.checked_sub(size_of::<BesideHeader>())
+            .filter(|bytes| *bytes <= left)
+    }
+    /// Bare: a count of bytes, from [`bytes`](Self::bytes).
+    pub fn what(self, bytes: usize) -> IsBeside {
+        if (self.level, self.kind) == (Self::SOCKET, Self::RIGHTS) {
+            IsBeside::Files(bytes.checked_div(size_of::<FdWord>()).unwrap_or_default())
+        } else {
+            IsBeside::Another
+        }
+    }
+    /// The next one begins at a multiple of 8.
+    ///
+    /// Bare: counts of bytes.
+    pub fn with_its_gap(bytes: usize) -> usize {
+        bytes.next_multiple_of(size_of::<Word>())
     }
 }
 
@@ -523,8 +657,11 @@ impl OptionNumber {
     pub const A_STREAM: OptionNumber = OptionNumber(1);
     /// `IPPROTO_TCP`, for `SO_PROTOCOL`.
     pub const TCP: OptionNumber = OptionNumber(6);
-    /// `AF_INET`, for `SO_DOMAIN`.
+    /// Of a pair of Unix sockets, for `SO_PROTOCOL`.
+    pub const NO_PROTOCOL: OptionNumber = OptionNumber(0);
+    /// `AF_INET` and `AF_UNIX`, for `SO_DOMAIN`.
     pub const IPV4: OptionNumber = OptionNumber(SocketFamily::INET as u32);
+    pub const UNIX: OptionNumber = OptionNumber(SocketFamily::UNIX as u32);
     /// Any number but 0 switches an option on.
     pub fn is_on(self) -> bool {
         self.0 != 0

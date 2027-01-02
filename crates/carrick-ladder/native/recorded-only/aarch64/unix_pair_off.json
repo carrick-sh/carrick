@@ -1,0 +1,38 @@
+{
+  "program": "unix_pair_off",
+  "arch": "aarch64",
+  "program_sha256": "47046ad03781da4afec23330fa294351bbfce896a3e02caa0d690ca8923fd1ae",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 139,
+  "stdout_sha256": "f7f5181a1b850f5333ca37661c58a57aade3d51d467afe293e125b922031fb03",
+  "stdout": "how somebody ends who wants no more SIGIO:\n  FIOASYNC with 0 0\n  F_SETFL without O_ASYNC 0\n  F_SETOWN with nobody 0\n  it closes this end 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "69285df4586bd9ec437602e60fce341d7059c2673a4324559733d52161cca15c",
+    "noticed": [
+      25,
+      29,
+      57,
+      63,
+      64,
+      124,
+      134,
+      172,
+      173,
+      199,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

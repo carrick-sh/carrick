@@ -14,7 +14,7 @@ use carrick_ladder::{
     one_each::{Place, own_errands},
 };
 use carrick_mem::{Array, Pool, Purse, Ref, Space, TakeError, Tally, Transfer, UserRange};
-use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Unheard, Ways, Why};
+use carrick_net::{AClose, BeforeABreak, By, Connected, Moved, Shows, Unheard, Ways, Why};
 use carrick_sync::{Alerts, At, Current, StreamL, Top, Until};
 use carrick_wire::{Count, Racy};
 use std::{
@@ -91,7 +91,12 @@ impl<'a> Program<'a, '_> {
             bytes: &self.tallies[nth],
             itself: &self.purses[nth],
         });
-        let ends = WAYS.pair(self.at, Pages(room), [first, second]);
+        let ends = WAYS.pair(
+            self.at,
+            Pages(room),
+            [first, second],
+            AClose::EndsWhatItSends,
+        );
         self.goes_back();
         ends.ok()
     }
@@ -190,7 +195,7 @@ impl From<Why> for Said {
             Why::WouldWait => Said::WouldWait,
             Why::Ended => Said::Ended,
             Why::Broken => Said::Broken,
-            Why::Closed | Why::Done | Why::Pause | Why::NoPage | Why::Stopped(_) => {
+            Why::Refused | Why::Closed | Why::Done | Why::Pause | Why::NoPage | Why::Stopped(_) => {
                 panic!("{why:?}")
             }
         }

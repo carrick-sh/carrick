@@ -454,4 +454,8 @@ carrick_wire::mistakes! {
     AChownLeavesTheModeAlone => ["carrick-guest-linux change::tests::an_owner_goes_with_what_he_may" says "the rights, the user and the group"];
     /// A time with a whole second of nanoseconds is one for a file too, and it's the next second.
     AFilesTimeHasASecondOfNanoseconds => ["carrick-guest-linux change::tests::a_program_sets_the_times" says "no such nanosecond"];
+    /// A pair of Unix sockets speaks TCP, if its program says so.
+    APairTakesAnyProtocol => ["carrick-linux-abi a_protocol_is_for_one_family" says "TCP is none of a pair's"];
+    /// A program has no room for a file that came with a message. The file closes, and the program doesn't hear of it.
+    NobodyHearsOfLostFiles => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights: not as on Linux"];
 }

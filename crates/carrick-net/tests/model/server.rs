@@ -9,7 +9,7 @@ use super::{
         Stands, Stood, connects,
     },
     ports::{self, Lets, Network, NoPort, Pass, Wants, Which},
-    way::{By, Ways},
+    way::{AClose, By, Ways},
 };
 use carrick_arch::Pages;
 use carrick_kernel::{
@@ -246,7 +246,12 @@ impl<const SHIPS: bool> Here<SHIPS> {
     }
     /// Two ends that are connected, each with room for one page.
     pub fn pair(&self) -> [Ref<Connected<Lo<SHIPS>>>; 2] {
-        let ends = (self.pools.ways).pair(&mut top(), Pages(1), [self.by(), self.by()]);
+        let ends = (self.pools.ways).pair(
+            &mut top(),
+            Pages(1),
+            [self.by(), self.by()],
+            AClose::EndsWhatItSends,
+        );
         goes_back::<SHIPS>(());
         ends.expect("there is memory")
     }

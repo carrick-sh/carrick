@@ -804,22 +804,25 @@ impl<S: Sys> Ring<S> {
         }
         done
     }
-    /// Copies out as much as there is room for, up to the end of a [packet](Goes::AsPackets). Bytes leave the pipe only once the program has them.
+    /// Copies out as much as there is room for, no more than `most`, and up to the end of a [packet](Goes::AsPackets). Bytes leave the pipe only once the
+    /// program has them.
     ///
-    /// Bare: `done` counts bytes.
+    /// Bare: `most` and `done` count bytes.
     pub fn read(
         &mut self,
         at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        takes: Takes,
+        (takes, most): (Takes, usize),
         done: &mut usize,
     ) -> Result<(), Stops> {
         // How many it has only looked at.
         let mut nth = 0;
-        while to.left() > 0 {
+        let stays = to.left().saturating_sub(most);
+        while to.left() > stays {
             let packet = self.packet(nth);
-            let copied = self.gives((nth, takes), to.left(), |bytes| {
+            let left = to.left().saturating_sub(stays);
+            let copied = self.gives((nth, takes), left, |bytes| {
                 if takes.copies() {
                     return to.put(at, me, bytes);
                 }

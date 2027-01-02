@@ -11,7 +11,9 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
-    signalfd, streams, timers,
+    signalfd,
+    streams::{self, OwnerHears, Socket},
+    timers,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -19,7 +21,7 @@ use carrick_kernel::{Cx, Found, Stream, StreamEnd};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
     Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
-    OpenFlags,
+    OpenFlags, Whom,
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{At, Top};
@@ -247,7 +249,13 @@ fn take<S: Sys>(
         What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
         What::Socket(socket) => {
             let by = streams::bytes::By::ReadOrWrite;
-            socket.receives(cx, me, streams::bytes::Moves { file, by }, len, buffers)
+            socket.receives(
+                cx,
+                me,
+                streams::bytes::Moves { file, by },
+                (len, buffers),
+                &mut None,
+            )
         }
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
@@ -423,6 +431,8 @@ enum FcntlFileCommand {
     SetFlags,
     PipeSize,
     SetPipeSize,
+    Owner,
+    SetOwner,
     Lock,
     Another,
 }
@@ -499,6 +509,8 @@ fn fcntl_one<S: Sys>(
         Ok(FileCommand::SetFlags) => Ok(FcntlFileCommand::SetFlags),
         Ok(FileCommand::PipeSize) => Ok(FcntlFileCommand::PipeSize),
         Ok(FileCommand::SetPipeSize) => Ok(FcntlFileCommand::SetPipeSize),
+        Ok(FileCommand::Owner) => Ok(FcntlFileCommand::Owner),
+        Ok(FileCommand::SetOwner) => Ok(FcntlFileCommand::SetOwner),
         Ok(FileCommand::Lock) => Ok(FcntlFileCommand::Lock),
         Ok(FileCommand::Another) => Ok(FcntlFileCommand::Another),
         Err(why) => Err(why),
@@ -540,6 +552,11 @@ where
         }
         FcntlFileCommand::PipeSize => pipe::size(cx, &file)?.into(),
         FcntlFileCommand::SetPipeSize => pipe::set_size(cx, me, &file, with)?.into(),
+        FcntlFileCommand::Owner => socket_in(&file)?.owner(&mut cx.at)?.into(),
+        FcntlFileCommand::SetOwner => {
+            let whom = with.read::<Whom>(Errno::EINVAL).ok();
+            socket_in(&file)?.belongs_to(cx, me, whom)?.into()
+        }
         // Linux says that of any command that it doesn't know.
         FcntlFileCommand::Lock
             if !me.process.features.has(Feature::FileLocks) && !wrong!(LocksStayReachable) =>
@@ -548,6 +565,26 @@ where
         }
         FcntlFileCommand::Lock | FcntlFileCommand::Another => return Err(Early::Unwritten),
     })
+}
+/// Only a socket can have an owner so far.
+fn socket_in<S: Sys>(file: &OpenFile<S>) -> Result<&Socket<S>, Early> {
+    match file.what() {
+        What::Socket(socket) => Ok(socket),
+        What::Device(..)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Named(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_) => Err(Early::Unwritten),
+    }
 }
 /// `F_GETFL`
 fn flags_of<S: Sys>(cx: &mut Cx<'_, S>, file: &OpenFile<S>) -> OpenFlags<CpuOf<S>>
@@ -567,8 +604,11 @@ where
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
-        | What::Socket(_)
         | What::Signals(_) => (file.access(), None),
+        What::Socket(socket) => {
+            let signals = socket.has_signals(&mut cx.at);
+            (file.access(), signals.then_some(OpenFlag::ASYNC))
+        }
         What::Somebody(one) => (file.access(), one.flag()),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
@@ -616,14 +656,21 @@ fn set_flags<S: Sys, C: Cpu>(
         | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
-        | What::Socket(_)
         | What::Signals(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
+        What::Socket(_) => to.has(OpenFlag::NOATIME) || to.has(OpenFlag::DIRECT),
     };
     if unwritten {
         return Err(Early::Unwritten);
+    }
+    if let What::Socket(socket) = file.what() {
+        let signals = to.has(OpenFlag::ASYNC);
+        // Nothing of TCP has signals, so there it's as it is.
+        if signals != socket.has_signals(&mut cx.at) {
+            socket.signals_its_owner(&mut cx.at, OwnerHears(signals))?
+        }
     }
     file.change_flags(&mut cx.at, |flags| {
         *flags = FileFlags {
@@ -644,6 +691,7 @@ arguments! {
 }
 enum IoctlFile {
     Nonblocking,
+    Signals,
     Ready,
     SharesBlocks,
     Another,
@@ -651,6 +699,7 @@ enum IoctlFile {
 enum IoctlOne<S: Sys> {
     Done,
     Nonblocking(Ref<OpenFile<S>>),
+    Signals(Ref<OpenFile<S>>),
     Ready(Ref<OpenFile<S>>),
     SharesBlocks(Ref<OpenFile<S>>),
 }
@@ -671,6 +720,7 @@ fn ioctl_one<S: Sys>(
             return Ok(IoctlOne::Done);
         }
         Ok(Control::Nonblocking) => Ok(IoctlFile::Nonblocking),
+        Ok(Control::Signals) => Ok(IoctlFile::Signals),
         Ok(Control::Ready) => Ok(IoctlFile::Ready),
         Ok(Control::SharesBlocks) => Ok(IoctlFile::SharesBlocks),
         Ok(Control::Another) => Ok(IoctlFile::Another),
@@ -683,6 +733,7 @@ fn ioctl_one<S: Sys>(
     };
     match what? {
         IoctlFile::Nonblocking => Ok(IoctlOne::Nonblocking(file)),
+        IoctlFile::Signals => Ok(IoctlOne::Signals(file)),
         IoctlFile::Ready => Ok(IoctlOne::Ready(file)),
         IoctlFile::SharesBlocks => Ok(IoctlOne::SharesBlocks(file)),
         IoctlFile::Another => Err(Early::Unwritten),
@@ -706,6 +757,11 @@ pub(crate) fn ioctl<S: Sys>(
                 }
                 flags.nonblocking = on
             })
+        }
+        IoctlOne::Signals(file) => {
+            let socket = socket_in(&file)?;
+            let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
+            socket.signals_its_owner(&mut cx.at, OwnerHears(on))?
         }
         IoctlOne::Ready(file) => {
             let ready = match file.what() {

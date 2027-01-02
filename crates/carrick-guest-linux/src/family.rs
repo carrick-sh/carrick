@@ -1522,6 +1522,49 @@ impl<S: Sys> Timed for Member<S> {
         None
     }
     fn time_is_over(this: &Ref<Self>, at: &mut At<'_, Drain>, now: Ticks) {
+        Self::hears_if_it_lives(this, at, |member, at, process, budget| {
+            member.signals.rings(at, now, process, member, budget)
+        })
+    }
+}
+/// What is left of a signal for one process, and whether that goes on after a halt.
+type SoFar<S> = (Option<signal::Rest<S>>, Option<OfAHalt>);
+/// Signals that come from no call, at a drain point.
+impl<S: Sys> Member<S> {
+    /// SIGIO, because there is news at a file that this process owns. Nobody has sent it, as far as a handler hears *(record: `unix_pair_owner`)*. `still`
+    /// is asked in the hold of the family's lock in which the signal comes. If it says no, nothing comes.
+    pub(crate) fn hears_of_a_file(
+        this: &Ref<Self>,
+        at: &mut At<'_, Drain>,
+        still: impl FnOnce(&mut At<'_, FamilyL>) -> bool,
+    ) {
+        let message = Message {
+            signal: Signal::SIGIO,
+            to: signal::To::Process,
+            from: Sender::TheKernel.into(),
+        };
+        Self::hears_if_it_lives(this, at, |member, at, process, budget| {
+            if !still(at) {
+                return (None, None);
+            }
+            member.is_told(at, process, message, signal::Needs::NoRoom, budget)
+        })
+    }
+    /// Once this is back, every signal from before has come: each comes in a hold of the family's lock.
+    pub(crate) fn lets_others_finish<H: Level>(&self, at: &mut At<'_, H>) {
+        self.family.known.with(at, |_, _| {})
+    }
+    /// `tells` runs in the hold of the family's lock that has found it alive.
+    fn hears_if_it_lives(
+        this: &Ref<Self>,
+        at: &mut At<'_, Drain>,
+        tells: impl FnOnce(
+            &Ref<Self>,
+            &mut At<'_, FamilyL>,
+            Option<&Ref<Process<S>>>,
+            &mut signal::Budget<S>,
+        ) -> SoFar<S>,
+    ) {
         let mut heard = Heard::NOTHING;
         this.family.known.with(at, |known, at| {
             let found = known.knows(this).then(|| known.found_one(this.pid));
@@ -1529,7 +1572,7 @@ impl<S: Sys> Timed for Member<S> {
                 return;
             };
             let mut budget = signal::Budget::of_one_hold();
-            let sent = member.signals.rings(at, now, process, member, &mut budget);
+            let sent = tells(member, at, process, &mut budget);
             known.has_heard(at, member, sent, (&mut budget, &mut heard))
         });
         heard.finishes(
@@ -1537,6 +1580,13 @@ impl<S: Sys> Timed for Member<S> {
             &mut signal::Budget::of_one_hold(),
             signal::goes_on_at_once,
         )
+    }
+    /// Whoever has this number now, if that's a process that lives.
+    pub(crate) fn one(&self, at: &mut At<'_, Top>, pid: Pid) -> Option<Ref<Self>> {
+        (self.family.known).with(at, |known, _| known.living(pid).cloned())
+    }
+    pub(crate) fn lives(&self, at: &mut At<'_, Top>) -> bool {
+        self.family.known.with(at, |known, _| known.knows(self))
     }
 }
 impl<S: Sys> Member<S> {

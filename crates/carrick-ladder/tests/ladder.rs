@@ -815,8 +815,16 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Pause => true,
         Call::RtSigsuspend => args[1] == 8,
         // Nobody else is there who could come to one that listens, or make room in its queue.
-        Call::Accept | Call::Accept4 | Call::Connect | Call::Sendto | Call::Recvfrom => true,
+        Call::Accept
+        | Call::Accept4
+        | Call::Connect
+        | Call::Sendto
+        | Call::Recvfrom
+        | Call::Sendmsg
+        | Call::Recvmsg => true,
         Call::Socket | Call::Bind | Call::Listen | Call::Setsockopt | Call::Shutdown => false,
+        // It writes two numbers through its fourth argument, and that may be anywhere. It passes three.
+        Call::Socketpair => false,
         // There is nobody else in this memory who could wake it.
         Call::Futex => matches!(
             FutexOperation::from_any_arg(args[1]).what,

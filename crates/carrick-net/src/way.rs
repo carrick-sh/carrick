@@ -87,6 +87,14 @@ impl<S: Sys> Default for Ways<S> {
         }
     }
 }
+/// What the other end hears of a close, beside that nothing comes any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AClose {
+    /// It can still send. If it does, nobody reads that, and the connection breaks.
+    EndsWhatItSends,
+    /// It can't send any more, and that is no break. The same if this end only says that it [reads no more](Connected::ends_reading).
+    EndsBoth,
+}
 impl<S: Sys> Ways<S> {
     /// Two ends that are connected from the start. Each can have so much on its way.
     pub fn pair<H: MayAllocate>(
@@ -94,9 +102,10 @@ impl<S: Sys> Ways<S> {
         at: &mut At<'_, H>,
         room: Pages,
         by: [By<'_, S>; 2],
+        closes: AClose,
     ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
         let first = self.faces.connected(at)?;
-        self.connects(at, &first, room, by)
+        self.two_ends(at, (&first, closes), room, by)
     }
     /// The same for a socket that isn't connected yet, and for this connect of it alone. This one says nothing to it. The first end is the client's.
     pub fn connects<H: MayAllocate>(
@@ -106,7 +115,16 @@ impl<S: Sys> Ways<S> {
         room: Pages,
         by: [By<'_, S>; 2],
     ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
-        let way = self.a_way(at, client, room, by)?;
+        self.two_ends(at, (client, AClose::EndsWhatItSends), room, by)
+    }
+    fn two_ends<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        first: (&OneLife<S>, AClose),
+        room: Pages,
+        by: [By<'_, S>; 2],
+    ) -> Result<[Ref<Connected<S>>; 2], TakeError> {
+        let way = self.a_way(at, first, room, by)?;
         let end = |at: &mut At<'_, H>, nth| {
             let way = way.clone();
             Ref::new(at, &self.ends, Connected { way, nth })
@@ -118,18 +136,18 @@ impl<S: Sys> Ways<S> {
     fn a_way<H: MayAllocate>(
         &'static self,
         at: &mut At<'_, H>,
-        client: &OneLife<S>,
+        first: (&OneLife<S>, AClose),
         room: Pages,
         by: [By<'_, S>; 2],
     ) -> Result<Ref<Way<S>>, TakeError> {
-        let parts = self.parts(at, client, room, by)?;
+        let parts = self.parts(at, first, room, by)?;
         Ref::made(at, &self.ways, move || parts.way(), |_| {})
     }
     #[inline(never)]
     fn parts<H: MayAllocate>(
         &'static self,
         at: &mut At<'_, H>,
-        client: &OneLife<S>,
+        (client, closes): (&OneLife<S>, AClose),
         room: Pages,
         by: [By<'_, S>; 2],
     ) -> Result<Parts<S>, TakeError> {
@@ -141,6 +159,7 @@ impl<S: Sys> Ways<S> {
         lists(at, room, &by).map(|lists| Parts {
             lists,
             faces,
+            closes,
             unread,
             shares,
         })
@@ -160,6 +179,7 @@ fn lists<S: Sys, H: MayAllocate>(
 struct Parts<S: Sys> {
     lists: [ItsList<S>; 2],
     faces: Each<OneLife<S>>,
+    closes: AClose,
     unread: Ref<Portions<Unread<S>, S>>,
     shares: [Share<S>; 2],
 }
@@ -169,6 +189,7 @@ impl<S: Sys> Parts<S> {
         Way {
             halves: Each(first.half(), second.half()),
             faces: self.faces,
+            closes: self.closes,
             unread: self.unread,
             _shares: self.shares,
         }
@@ -179,6 +200,7 @@ struct Way<S: Sys> {
     /// What each end sends.
     halves: Each<Half<S>>,
     faces: Each<OneLife<S>>,
+    closes: AClose,
     /// For its end.
     unread: Ref<Portions<Unread<S>, S>>,
     _shares: [Share<S>; 2],
@@ -200,6 +222,9 @@ impl<S: Sys> Way<S> {
         .wrapping_add(size_of::<Portions<Unread<S>, S>>().div_ceil(2))
         .wrapping_add(size_of::<Board<Shows, S>>())
         .wrapping_add(size_of::<Connected<S>>());
+    fn ends_both(&self) -> bool {
+        self.closes == AClose::EndsBoth && !wrong!(APairSendsToNobody)
+    }
 }
 
 /// What a turn shows, in the direction that `writer` sends.
@@ -295,6 +320,8 @@ pub enum Why {
     /// For a reader: all bytes are read, and no more come. For a writer: its own end has ended that.
     Ended,
     Broken,
+    /// What stands [beside](Beside) its bytes mustn't go this way.
+    Refused,
     /// Its number has closed, and that [ends the waits](Connected::ends_waits). The connection breaks off for that.
     Closed,
     /// There is no memory for one more page of it.
@@ -369,11 +396,48 @@ impl<S: Sys> Pooled for Connected<S> {
                 if breaks {
                     face.breaks()
                 } else {
-                    face.hears_of_what_comes(Direction::Ended)
+                    face.hears_of_what_comes(Direction::Ended);
+                    if self.way.ends_both() {
+                        face.hears_of_what_goes(Direction::Ended)
+                    }
+                }
+                // It may have heard of both ends before. That the other one has gone is news all the same.
+                if self.way.ends_both() && !wrong!(ACloseAfterAnEndIsNoNews) {
+                    face.is_news()
                 }
             })
     }
 }
+/// What stands beside the bytes of one direction, such as the files that a program sends with them. Nobody here knows what that is. All of it is asked in
+/// the turn, so whoever reads finds the bytes and what came with them, or neither.
+///
+/// Whoever uses it does so for each read and each write of that direction. It may count them.
+pub trait Beside<S: Sys> {
+    /// A read takes no more than so many, and then goes back to its program.
+    ///
+    /// Bare: a count of bytes.
+    fn most(&mut self, _: &mut At<'_, StreamL>) -> usize {
+        usize::MAX
+    }
+    /// So many have been read, or only looked at. Never none.
+    ///
+    /// Bare: a count of bytes.
+    fn are_read(&mut self, _: &mut At<'_, StreamL>, _bytes: usize) {}
+    /// A writer is about to put bytes in. `Err` if it mustn't, and then nothing goes in.
+    fn goes_in(&mut self, _: &mut At<'_, StreamL>) -> Result<(), Refused> {
+        Ok(())
+    }
+    /// So many have gone in since, which may be none.
+    ///
+    /// Bare: a count of bytes.
+    fn has_gone_in(&mut self, _: &mut At<'_, StreamL>, _bytes: usize) {}
+}
+/// What stands [beside](Beside) the bytes mustn't go this way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
+/// Nothing stands beside them.
+pub struct Nothing;
+impl<S: Sys> Beside<S> for Nothing {}
 impl<S: Sys> Connected<S> {
     /// For whoever watches the socket.
     pub fn face(&self) -> &Face<S> {
@@ -418,6 +482,20 @@ impl<S: Sys> Connected<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        how: (Begins, BeforeABreak, Takes),
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
+        self.reads_both(at, me, (to, &mut Nothing), how, until)
+    }
+    /// The same, and what stands beside the bytes.
+    pub fn reads_both<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (to, beside): (
+            &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+            &mut impl Beside<S>,
+        ),
         (begins, before, takes): (Begins, BeforeABreak, Takes),
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
@@ -438,7 +516,12 @@ impl<S: Sys> Connected<S> {
             let is_lost = face.comes == Direction::Broken && before == BeforeABreak::AreLost;
             let is_hidden = face.comes != Direction::Open && wrong!(TheEndHidesTheBytes);
             if !is_lost && !is_hidden {
-                ring.read(at, me, to, takes, &mut bytes)?
+                let most = beside.most(at);
+                let read = ring.read(at, me, to, (takes, most), &mut bytes);
+                if bytes > 0 {
+                    beside.are_read(at, bytes)
+                }
+                read?
             }
             if bytes > 0 {
                 return Ok(Turn::Over(Why::Done));
@@ -466,6 +549,20 @@ impl<S: Sys> Connected<S> {
         begins: Begins,
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
+        self.writes_both(at, me, (from, &mut Nothing), begins, until)
+    }
+    /// The same, and what stands beside the bytes. That goes in with the first of them.
+    pub fn writes_both<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (from, beside): (
+            &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+            &mut impl Beside<S>,
+        ),
+        begins: Begins,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         let sends = self.sends(Also::Nothing);
         let half = self.way.halves.of(self.nth);
@@ -476,33 +573,39 @@ impl<S: Sys> Connected<S> {
                 Direction::Ended => return Ok(Turn::Over(Why::Ended)),
                 Direction::Broken => return Ok(Turn::Over(Why::Broken)),
             }
+            if beside.goes_in(at).is_err() {
+                return Ok(Turn::Over(Why::Refused));
+            }
             let before = bytes;
             let most = if wrong!(AWriterNeverPauses) {
                 usize::MAX
             } else {
                 UNTIL_A_PAUSE
             };
-            ring.write(at, me, from, (begins, Goes::AsBytes, most), &mut bytes)?;
-            if from.left() == 0 {
-                return Ok(Turn::Over(Why::Done));
-            }
+            let mut wrote = ring.write(at, me, from, (begins, Goes::AsBytes, most), &mut bytes);
             if bytes > before {
                 asked = None
             }
-            let until = *asked.get_or_insert_with(|| until(at));
-            if until.is_none() && !wrong!(WhoeverMustntWaitPausesToo) {
+            let may_wait = match &wrote {
+                Ok(()) if from.left() > 0 => Some(*asked.get_or_insert_with(|| until(at))),
+                Ok(()) | Err(_) => None,
+            };
+            if matches!(may_wait, Some(None)) && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
-                ring.write(
+                wrote = ring.write(
                     at,
                     me,
                     from,
                     (begins, Goes::AsBytes, usize::MAX),
                     &mut bytes,
-                )?;
-                if from.left() == 0 {
-                    return Ok(Turn::Over(Why::Done));
-                }
+                )
             }
+            beside.has_gone_in(at, bytes.saturating_sub(before));
+            wrote?;
+            let until = match may_wait {
+                Some(until) if from.left() > 0 => until,
+                Some(_) | None => return Ok(Turn::Over(Why::Done)),
+            };
             Ok(match until {
                 Some(_) if bytes >= UNTIL_A_PAUSE => Turn::Over(Why::Pause),
                 Some(_) if face.ends_waits => Turn::Over(Why::Closed),
@@ -520,6 +623,16 @@ impl<S: Sys> Connected<S> {
             self.breaks_off_when_it_goes(&mut at.lend())
         }
         Moved { bytes, why }
+    }
+    /// Sleeps until a read has something to say, or doesn't at all. It takes nothing.
+    pub fn waits_to_read<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<(), Ended> {
+        let waits = self.own().waits(Of::Readers);
+        self.face().sleeps(at, me, waits, until).map(|_| ())
     }
     /// This end sends no more. All that it has sent before can still be read, and nothing comes after it: this takes the turn of a writer, and so waits
     /// until none is in the middle of one.
@@ -540,9 +653,13 @@ impl<S: Sys> Connected<S> {
         let half = self.way.halves.of(self.nth);
         half.turn(at, me, &self.sends(Also::TheEnd), nothing)
     }
-    /// This end waits for no more bytes. The other one doesn't hear of it.
+    /// This end waits for no more bytes. The other one hears of it only if [a close](AClose) tells it too.
     pub fn ends_reading<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.own().says(at, |face| face.reads_no_more = true)
+        self.own().says(at, |face| face.reads_no_more = true);
+        if self.way.ends_both() {
+            let other = self.way.faces.of(self.nth.other());
+            other.says(at, |face| face.hears_of_what_goes(Direction::Ended))
+        }
     }
     /// Each call that waits here comes back, as [`Closed`](Why::Closed), and so does each that would have to wait from now on. If there is
     /// one, the connection breaks off. For a system where that

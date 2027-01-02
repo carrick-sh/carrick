@@ -962,6 +962,234 @@ fn a_socket_keeps_its_flag() {
         stop(host)
     })
 }
+/// No mistake: it guards against one that nobody has thought of. Each part of a pair gives back what it has by a rule with a mistake of its own.
+///
+/// Each program has a pair with bytes on their way in both directions. It owns the end that its own end closes, and hears there what
+/// comes. It closes the other one with some bytes unread.
+#[test]
+fn pairs_leave_nothing_behind() {
+    const ROUNDS: u32 = 1_000;
+    const FIOASYNC: u32 = 0x5452;
+    const F_SETOWN: u32 = 8;
+    // It's process 1, so a signal without a handler does nothing to it.
+    const ITSELF: u32 = 1;
+    alone("calls::pairs_leave_nothing_behind", || {
+        let mut host = boot();
+        let steps = [
+            call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, SOME_ROOM]),
+            call(SYS_FCNTL, [3, F_SETOWN, ITSELF]),
+            call(SYS_IOCTL, [3, FIOASYNC, DATA]),
+            call(SYS_WRITE, [3, DATA, 100]),
+            call(SYS_WRITE, [4, DATA, 100]),
+            call(SYS_READ, [4, SOME_ROOM, 1]),
+            call(SYS_CLOSE, [4]),
+        ];
+        let program = program_with(Features::default(), &steps, &[1]);
+        let mut next = 1..;
+        let has = [(); 2].map(|()| {
+            for id in next.by_ref().take(ROUNDS as usize) {
+                let (_, answers) = runs(&mut host, id, &program);
+                assert_eq!(answers, [0, 0, 0, 100, 100, 1, 0], "a pair of its own")
+            }
+            host.out()
+        });
+        assert_eq!(has[0], has[1], "after 1,000 pairs, and after 2,000");
+        stop(host)
+    })
+}
+/// A message of one byte with two files, whose numbers are `files`, as it lies at the beginning of a program's data. Each has 96 bytes there.
+fn message_with(nth: u32, files: [u32; 2]) -> Vec<u8> {
+    const SOCKET_AND_RIGHTS: u64 = 1 << 32 | 1;
+    let at = u64::from(DATA + nth * MESSAGE);
+    let [pieces, beside] = [at + 56, at + 72];
+    let header = [0, 0, pieces, 1, beside, 24, 0, u64::from(NO_MESSAGE), 1];
+    let [first, second] = files.map(u64::from);
+    let rights = [24, SOCKET_AND_RIGHTS, second << 32 | first];
+    [bytes_of(&header), bytes_of(&rights)].concat()
+}
+const MESSAGE: u32 = 96;
+/// Behind all messages: their byte, and room for whatever comes.
+const NO_MESSAGE: u32 = DATA + 2048;
+const UNIX: u32 = 1;
+/// The program sends its message of that number.
+fn sends_files(through: u32, nth: u32) -> Step {
+    call(SYS_SENDMSG, [through, DATA + nth * MESSAGE, NEVER_WAITS])
+}
+const NEVER_WAITS: u32 = 0x40;
+
+/// Each program sends both ends of a pipe through a pair, three times. It takes them out once with their numbers and once without, and its end closes the
+/// third ones on their way.
+///
+/// No mistake: it guards against one that nobody has thought of. Each rule about files on their way has a mistake of its own.
+#[test]
+fn files_through_a_pair_leave_nothing_behind() {
+    const ROUNDS: u32 = 1_000;
+    alone("calls::files_through_a_pair_leave_nothing_behind", || {
+        let mut host = boot();
+        let data = [message_with(0, [5, 6]), message_with(1, [0, 0])].concat();
+        let steps = [
+            call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]),
+            call(SYS_PIPE, [NO_MESSAGE]),
+            sends_files(3, 0),
+            sends_files(3, 0),
+            sends_files(3, 0),
+            call(SYS_RECVMSG, [4, DATA + MESSAGE, NEVER_WAITS]),
+            call(SYS_READ, [4, NO_MESSAGE, 100]),
+        ];
+        let program = program_with(Features::default(), &steps, &data);
+        let mut next = 1..;
+        let has = [(); 2].map(|()| {
+            for id in next.by_ref().take(ROUNDS as usize) {
+                let (_, answers) = runs(&mut host, id, &program);
+                assert_eq!(answers, [0, 0, 1, 1, 1, 1, 1], "three messages")
+            }
+            host.out()
+        });
+        assert_eq!(has[0], has[1], "after 1,000 programs, and after 2,000");
+        stop(host)
+    })
+}
+/// The reader's end goes while a message with files is on its way in: its sender stands at the byte, and has the turn. Nobody would ever read them, so they are
+/// closed at once, and not only once the sender's end goes too. The sender sees that: nobody else can write to the pipe then.
+#[test]
+fn files_for_an_end_that_has_gone_are_closed() {
+    alone("calls::files_for_an_end_that_has_gone_are_closed", || {
+        let (gate, byte) = (DATA + PAGE as u32, DATA + 2 * PAGE as u32);
+        let [sender, reader, from_the_pipe, to_the_pipe] = [3, 4, 5, 6];
+        let close = |which| call(SYS_CLOSE, [which]);
+        let pair_and_pipe = [
+            call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]),
+            call(SYS_PIPE, [NO_MESSAGE]),
+        ];
+        let child = [
+            close(reader),
+            sends_files(sender, 0),
+            close(to_the_pipe),
+            call(SYS_READ, [from_the_pipe, NO_MESSAGE, 1]),
+        ];
+        let parent = [
+            close(to_the_pipe),
+            Step::Load(gate.into()),
+            close(reader),
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+        ];
+        let steps = [&pair_and_pipe[..], &forks(&child, &parent)].concat();
+        let mut data = message_with(0, [to_the_pipe, to_the_pipe]);
+        // Its byte has a page of its own.
+        data.splice(56..64, bytes_of(&[u64::from(byte)]).iter().copied());
+        data.resize(3 * PAGE, 0);
+
+        let mut host = boot();
+        host.hold(gate.into());
+        host.hold(byte.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&steps, &data));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 2, "the sender is at its byte");
+        host.let_go(gate.into());
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, byte.into());
+        host.let_go(byte.into());
+        slow.serve(&mut host, |_, _| ());
+        let end = Some(&(1, ENDED));
+        assert_eq!(slow.news.last(), end, "the pipe has nobody who writes");
+        let mut answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
+        answers.sort_unstable();
+        // The fork says 0 and 2, and the parent waits for 2. The message has gone. All else is 0.
+        assert_eq!(answers, [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2]);
+        stop(host)
+    })
+}
+/// An end of a pair goes through another pair, and never more than one deep: `docs/linux.md`. Once it has arrived, or its message has gone, it's free again.
+#[test]
+fn no_ring_of_ends_comes_about() {
+    alone("calls::no_ring_of_ends_comes_about", || {
+        let mut host = boot();
+        // Three pairs. What goes into the second of each comes out of the first.
+        let [a, to_a, b, to_b, c, to_c] = [3, 4, 5, 6, 7, 8];
+        let [of_a, of_b, of_c] = [0, 1, 2];
+        let data = [
+            message_with(of_a, [a, a]),
+            message_with(of_b, [0, b]),
+            message_with(of_c, [c, c]),
+        ]
+        .concat();
+        let pairs = [call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]); 3];
+        let reads = |from| call(SYS_RECVFROM, [from, NO_MESSAGE, 100, NEVER_WAITS]);
+        let (refused, goes) = (no(Errno::ETOOMANYREFS), 1);
+        let cases: [(&str, &[(Step, i64)]); 4] = [
+            (
+                "an end through its own pair",
+                &[
+                    (sends_files(to_a, of_a), refused),
+                    // Nothing of that is left.
+                    (sends_files(to_a, of_b), goes),
+                    (reads(a), 1),
+                    (sends_files(to_b, of_a), goes),
+                ],
+            ),
+            (
+                "an end to one that is on its way",
+                &[
+                    (sends_files(to_a, of_b), goes),
+                    (sends_files(to_b, of_c), refused),
+                    // Not even one of its files has gone.
+                    (sends_files(to_a, of_c), goes),
+                    (reads(a), 1),
+                    (reads(a), 1),
+                    (sends_files(to_b, of_c), goes),
+                ],
+            ),
+            (
+                "an end that has another one on its way to it",
+                &[
+                    (sends_files(to_a, of_b), goes),
+                    (sends_files(to_c, of_a), refused),
+                    (sends_files(to_c, of_b), goes),
+                    (reads(a), 1),
+                    (sends_files(to_c, of_a), goes),
+                ],
+            ),
+            (
+                "the reader's end goes with a message in it",
+                &[
+                    (sends_files(to_a, of_b), goes),
+                    (call(SYS_CLOSE, [a]), 0),
+                    (sends_files(to_b, of_c), goes),
+                ],
+            ),
+        ];
+        for (nth, (what, steps)) in cases.into_iter().enumerate() {
+            let (calls, want): (Vec<_>, Vec<_>) = steps.iter().copied().unzip();
+            let steps = [&pairs[..], &calls].concat();
+            let program = program_with(Features::default(), &steps, &data);
+            let (_, answers) = runs(&mut host, nth as u32 + 1, &program);
+            assert_eq!(answers[3..], want, "{what}")
+        }
+        // The pair is full, and the message finds no room. So nobody is on his way, and both ends may do anything.
+        let steps = [
+            &pairs[..],
+            &[
+                call(SYS_SENDTO, [to_a, DATA, PAGE as u32, NEVER_WAITS]),
+                Step::Repeat {
+                    back: 1,
+                    times: 700,
+                },
+                sends_files(to_a, of_b),
+                sends_files(to_b, of_c),
+                reads(b),
+                sends_files(to_c, of_a),
+            ],
+        ]
+        .concat();
+        let program = program_with(Features::default(), &steps, &data);
+        let (_, answers) = runs(&mut host, 9, &program);
+        let last = &answers[answers.len() - 4..];
+        let want = [no(Errno::EAGAIN), goes, 1, goes];
+        assert_eq!(last, want, "there is no room for a message");
+        stop(host)
+    })
+}
 /// A connection without a byte. `MSG_DONTWAIT` counts for its one call, and whoever forgets it sleeps for ever.
 #[test]
 fn a_call_that_mustnt_wait_says_so() {

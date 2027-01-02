@@ -651,7 +651,7 @@ impl<S: Sys> Reader<S> {
                 if wrong!(EndBeforeTheBytes) && is_over {
                     return Ok(Turn::Over(End::NobodyWrites));
                 }
-                ring.read(at, me, to, Takes::Them, &mut bytes)?;
+                ring.read(at, me, to, (Takes::Them, usize::MAX), &mut bytes)?;
                 if bytes > 0 {
                     return Ok(Turn::Over(End::Done));
                 }

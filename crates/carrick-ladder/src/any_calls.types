@@ -63,6 +63,7 @@ PieceList = Record, Length
 PipeFlags = Choice
 Place = Record
 PlaceInTheChild = Record
+PlaceOfAMessage = Record
 PlaceOfCloneRecord = Record, Length
 PlaceOrNull = Record
 PollList = Record, Length

@@ -23,6 +23,7 @@ use crate::linux::Early;
 use crate::linux::LinuxThread;
 use crate::machine;
 use crate::memory;
+use crate::messages;
 use crate::moves;
 use crate::names;
 use crate::open;
@@ -330,10 +331,13 @@ door_dispatch! {
         Call::Getsockopt => passed.to(|args| sockets::getsockopt(cx, me, args)),
         Call::Listen => passed.to(|args| sockets::listen(cx, me, args)),
         Call::Recvfrom => passed.to(|args| sockets::recvfrom(cx, me, args)),
+        Call::Recvmsg => passed.to(|args| messages::recvmsg(cx, me, args)),
+        Call::Sendmsg => passed.to(|args| messages::sendmsg(cx, me, args)),
         Call::Sendto => passed.to(|args| sockets::sendto(cx, me, args)),
         Call::Setsockopt => passed.to(|args| sockets::setsockopt(cx, me, args)),
         Call::Shutdown => passed.to(|args| sockets::shutdown(cx, me, args)),
         Call::Socket => passed.to(|args| sockets::socket(cx, me, args)),
+        Call::Socketpair => passed.to(|args| sockets::socketpair(cx, me, args)),
     }
 
     /// The calls of `memory.rs`.

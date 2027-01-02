@@ -308,6 +308,12 @@ carrick_wire::mistakes! {
     /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
     AListenerEndsInOneGo => [
         "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];
+    /// The other end of a pair says that it reads no more, or closes. Nobody tells whoever waits for room.
+    APairSendsToNobody => [
+        "carrick-net ways::many::an_ended_reading_beside_a_full_write" says "a thread sleeps for ever",
+        "carrick-net ways::ships::an_ended_reading_beside_a_full_write" says "a thread sleeps for ever"];
+    /// An end of a pair has sent all that it will, and then it closes. Whoever waits for news at the other one never hears that it has gone.
+    ACloseAfterAnEndIsNoNews => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_owner: not as on Linux"];
     /// A connect is refused, and its socket connects anew. The first one takes what the face says of the second for its own.
     AnOldConnectGetsTheNextAnswer => [
         "carrick-net operations::many::refused_and_then_in" says "how it ended",

@@ -73,4 +73,61 @@ carrick_wire::mistakes! {
     ASleeperIsntToldWhatItAsksFor => [
         "carrick-guest-linux calls::a_process_sleeps_in_poll_until_a_client_comes" says "it waits, after",
         "carrick-guest-linux calls::a_process_sleeps_in_poll_until_it_is_connected" says "it waits, after"];
+    /// A Unix socket has room, and says so with one sign. Linux has two.
+    APairSaysOnlyOneSign => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// `recv` wants no bytes of a pair. There are none, and it goes on without waiting for one.
+    ATakeOfNothingNeverWaits => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// `MSG_TRUNC` throws the bytes of a pair away, as on TCP. The program gets a count, and no bytes.
+    APairThrowsBytesAway => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// The other end of a pair closes with something unread. A write hears of it, and the next read doesn't.
+    AWriteToAPairTellsTheError => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// The second `shutdown` of a pair is ENOTCONN, as on TCP.
+    APairEndsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// An end goes through its own pair. Once both are closed, each keeps the other one open.
+    ARingIsLetIn => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "an end through its own pair"];
+    /// A message is refused because of its second end. The first one still says that it's on its way, and nobody can ever send it.
+    ARefusedSendKeepsItsMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "an end through its own pair"];
+    /// A message waits for room, or gives up, and its ends say meanwhile that they are on their way.
+    NoRoomKeepsItsMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "there is no room for a message"];
+    /// The end of a pair goes with a message in it. An end in there says for ever that it's on its way.
+    AnEndThatGoesForgetsTheMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "the reader's end goes with a message in it"];
+    /// Files that come after the reader's end has gone stay in its list until the sender's goes too.
+    AListForgetsThatItIsOver => ["carrick-guest-linux calls::files_for_an_end_that_has_gone_are_closed" says "the pipe has nobody who writes"];
+    /// A read takes the bytes of two messages, and the files of the first one seem to belong to both.
+    AReadGoesPastItsFiles => ["carrick-guest-linux calls::files_through_a_pair_leave_nothing_behind" says "three messages"];
+    /// A program sends files and never reads them. They are as many as there is memory for.
+    AnyCountIsOnItsWay => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
+    /// Files have arrived, and count for ever. At some point nobody in the container can send any.
+    FilesAreOnTheirWayForEver => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
+    /// SIGIO comes to whoever has just ended the writing of its own end.
+    AnOwnerHearsOfItsOwnEnd => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_owner: not as on Linux"];
+    /// The first news brings SIGIO, and none after it does.
+    AnOwnerHearsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_signs: not as on Linux"];
+    /// A socket goes, and whatever tells its owner stays at its face. Each keeps the other one for ever.
+    AnEndStaysWithItsOwner => [
+        "carrick-guest-linux tells::many::two_kinds_of_news" says "what is out",
+        "carrick-guest-linux tells::ships::two_kinds_of_news" says "what is out"];
+    /// A program switches its signals off and on again. It hears of what had come before that.
+    OldNewsIsNews => [
+        "carrick-guest-linux tells::many::news_beside_an_off_and_on" says "it had seen that",
+        "carrick-guest-linux tells::ships::news_beside_an_off_and_on" says "it had seen that"];
+    /// Something comes just before an owner waits again. Nobody tells it.
+    WhatComesMeanwhileIsSeen => [
+        "carrick-guest-linux tells::many::two_kinds_of_news" says "how often it was told",
+        "carrick-guest-linux tells::ships::two_kinds_of_news" says "how often it was told"];
+    /// Somebody has switched their signals off, and the word that was on its way comes all the same. Nobody looks once more. If they have no handler any more,
+    /// it ends them.
+    ALateWordIsTaken => [
+        "carrick-guest-linux tells::many::news_beside_an_off" says "what comes after the switch",
+        "carrick-guest-linux tells::ships::news_beside_an_off" says "what comes after the switch"];
+    /// The same, because the switch is back while somebody is still about to take the word. With one lock for the whole kernel nobody can be in between.
+    NobodyWaitsForALateWord => ["carrick-guest-linux tells::many::news_beside_an_off" says "what comes after the switch"];
+    /// Off and on again, and then the word comes that was on its way before.
+    AnOldWordIsForTheNextTime => [
+        "carrick-guest-linux tells::many::news_before_an_off_and_on" says "a word from before it was off",
+        "carrick-guest-linux tells::ships::news_before_an_off_and_on" says "a word from before it was off"];
+    /// A socket goes while a grant from its face is on its way. That finds an owner, and waits there again. Nobody takes it away any more.
+    AGrantFindsAnOwnerThatHasGone => [
+        "carrick-guest-linux tells::many::news_beside_the_end" says "what comes after the end",
+        "carrick-guest-linux tells::ships::news_beside_the_end" says "what comes after the end"];
 }

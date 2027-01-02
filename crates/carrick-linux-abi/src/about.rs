@@ -120,12 +120,14 @@ pub enum Control {
     CloseOnExec(CloseOnExec),
     /// `FIONBIO`: `O_NONBLOCK` is set or not. A [`ControlNumber`] says which.
     Nonblocking,
+    /// `FIOASYNC`: `O_ASYNC` is set or not, as for [`Control::Nonblocking`].
+    Signals,
     /// `FIONREAD`: how many bytes there are to read.
     Ready,
     /// `FICLONE`: ioctl_ficlone(2). The file shall have another one's blocks, and not a copy of them.
     SharesBlocks,
     /// Linux knows it for some of these, and we don't yet: what blocks a file is made of, its attributes, whether two share them already,
-    /// whom to signal, which file system it is on.
+    /// which file system it is on.
     Another,
 }
 impl OnlyHere for Control {}
@@ -135,10 +137,11 @@ impl FromArg for Control {
             0x5451 => Control::CloseOnExec(CloseOnExec(true)),
             0x5450 => Control::CloseOnExec(CloseOnExec(false)),
             0x5421 => Control::Nonblocking,
+            0x5452 => Control::Signals,
             0x541b => Control::Ready,
             0x4004_9409 => Control::SharesBlocks,
-            // FIBMAP, FIGETBSZ, FIOASYNC, FIOQSIZE
-            1 | 2 | 0x5452 | 0x5460
+            // FIBMAP, FIGETBSZ, FIOQSIZE
+            1 | 2 | 0x5460
             // FS_IOC_GETFLAGS, FS_IOC_SETFLAGS: ioctl_iflags(2)
             | 0x8008_6601 | 0x4008_6602
             // FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR

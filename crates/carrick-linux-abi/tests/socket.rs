@@ -107,7 +107,7 @@ fn an_accept_takes_two_flags() {
 fn a_family_and_a_type_that_we_have() {
     for (raw, family) in [
         (2, SocketFamily::Ipv4),
-        (1, SocketFamily::Another),
+        (1, SocketFamily::Unix),
         (10, SocketFamily::Another),
     ] {
         assert_eq!(SocketFamily::from_arg(raw), Some(family), "family {raw}");
@@ -201,7 +201,7 @@ fn room_is_never_negative() {
     ] {
         assert_eq!(RoomFor::from(raw).of(16), fits, "room for {raw:#x}");
     }
-    assert_eq!(RoomFor::AN_ADDRESS, RoomFor::from(16));
+    assert_eq!(RoomFor::so_many(size_of::<SockaddrIn>()), RoomFor::from(16));
 }
 #[test]
 fn a_queue_has_room_for_one_more() {
@@ -458,4 +458,15 @@ fn the_numbers_are_those_of_the_headers() {
     ] {
         assert_eq!(Shutdown::from_arg(arg(raw)), Some(how));
     }
+}
+/// Each family has its own protocols, and 0 is what a type has of itself.
+#[test]
+fn a_protocol_is_for_one_family() {
+    let protocol = |raw| Protocol::from_arg(arg(raw)).expect("there is such a one");
+    for raw in [0, libc::AF_UNIX] {
+        assert!(protocol(raw).is_for_a_pair(), "{raw}")
+    }
+    let tcp = protocol(libc::IPPROTO_TCP);
+    assert!(!tcp.is_for_a_pair(), "TCP is none of a pair's");
+    assert!(!protocol(libc::AF_UNIX).is_for_a_stream())
 }

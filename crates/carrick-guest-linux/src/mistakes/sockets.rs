@@ -12,4 +12,8 @@ carrick_wire::mistakes! {
     AnAcceptedOneHasTheListenersFlags => ["carrick-ladder cases_that_run_already_t_z" says "tcp_echo: not as on Linux"];
     /// A program asks for an option that Linux has and nobody here has written, and nobody hears that it's missing.
     AnUnwrittenOptionIsNoGap => ["carrick-guest-linux calls::an_option_that_nobody_has_written_is_counted" says "gaps in carrick"];
+    /// A program's two numbers have no place, and it hears instead what is wrong with the rest.
+    NobodyHearsThatAPairHasNoPlace => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// A message takes more files than any on Linux.
+    AMessageTakesAnyCountOfFiles => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights: not as on Linux"];
 }
