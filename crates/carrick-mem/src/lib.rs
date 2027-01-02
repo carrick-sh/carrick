@@ -39,6 +39,7 @@ pub use owners::*;
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
+pub use tables::*;
 pub use tally::*;
 pub use transfer::*;
 

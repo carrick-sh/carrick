@@ -571,7 +571,7 @@ type OneBlocks<S> = [PageSlot<S>; Above::TABLES.len()];
 /// It lies in the frame of whoever makes it, and most of it is the places for pages. So each maker says how many it needs. Whoever gets
 /// one doesn't ask, and has the same code for all of them: `P` is a slice there.
 #[must_use = "every CPU has to flush: call `release`"]
-pub(crate) struct Shootdown<'s, S: Sys, P: AsMut<[PageSlot<S>]> + ?Sized = [PageSlot<S>]> {
+pub struct Shootdown<'s, S: Sys, P: AsMut<[PageSlot<S>]> + ?Sized = [PageSlot<S>]> {
     space: &'s Space<S>,
     range: Option<VaRange>,
     /// Bare: a count of frames.
@@ -704,7 +704,7 @@ impl<S: Sys, P: AsMut<[PageSlot<S>]> + ?Sized> Shootdown<'_, S, P> {
     }
     /// Flushes, waits for every CPU, and gives back the pages. After that it's empty, and can be used again.
     /// Nobody waits for a flush while holding a spinlock.
-    pub(crate) fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
+    pub fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
         self.flush()
     }
     /// For the mistakes: it says that every CPU has flushed, and none has. Its pages never come back.
