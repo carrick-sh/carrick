@@ -290,7 +290,8 @@ impl<S: Sys> Node<S> {
             In::Tree(tree, _) => In::Tree(tree.clone(), which),
         })
     }
-    fn is_beside(&self, other: &Node<S>) -> bool {
+    /// Whether both are in one tree. Nothing else has a file of both.
+    pub fn is_beside(&self, other: &Node<S>) -> bool {
         match (&self.0, &other.0) {
             (In::Image(one, _), In::Image(other, _)) => one.same::<S>(other),
             (In::Tree(one, _), In::Tree(other, _)) => {

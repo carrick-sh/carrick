@@ -9,19 +9,27 @@ use super::{
 };
 use carrick_arch::{CpuId, PAGE, Pages};
 use carrick_files::{
-    Asker, ChangeEnd, CopyEnd, FileEnd, Gives, Limits, NewTimes, Part, Piped, PipedEnd, WallTime,
-    WriteAt, WriteEnd, WriteTo,
+    Asker, ChangeEnd, CopyEnd, FileEnd, Gives, Limits, NewTimes, Part, Piped, PipedEnd, Waits,
+    WallTime, WriteAt, WriteEnd, WriteTo,
 };
-use carrick_kernel::pipe::{End, Pipe, Pipes, Reader, Untold, Writer};
+use carrick_kernel::{
+    lookout,
+    pipe::{Awaits, Counts, End, Pipe, Pipes, Reader, Seen, Untold, Writer},
+};
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, FakeCpu, Setup},
     one_each::{Place, own_errands},
 };
 use carrick_mem::{AccessError, Ref, Tally};
-use carrick_sync::{Alert, Alerts, At, Current, Drain, StreamL, Until};
+use carrick_sync::{
+    A_PORTION, Alert, Alerts, At, Current, Drain, ObjectL, StreamL, Until, Watch, WatchSet,
+    Watched, wait_any_of,
+};
 use carrick_wire::Racy;
 use std::{
+    iter,
+    pin::Pin,
     sync::{
         Barrier, LazyLock, Mutex,
         atomic::{
@@ -38,6 +46,11 @@ const WAITS: Option<Until> = Some(Until {
     accept: Alerts::NONE,
 });
 const MUSTNT: Option<Until> = None;
+/// For the pipe. No file here takes its time.
+fn waits(pipe: Option<Until>) -> Waits {
+    let file = Until::default();
+    Waits { pipe, file }
+}
 const OLD: WallTime = WallTime(3);
 const NEW: WallTime = WallTime(4);
 
@@ -101,7 +114,7 @@ impl Cx<'_, '_, '_> {
     ) -> Piped {
         let by = &Asker::nobody(self.me);
         let from = Part { file, at, len };
-        Node::goes_into(from, self.at, by, &pipe.writer, until)
+        Node::goes_into(from, self.at, by, &pipe.writer, waits(until))
     }
     fn out_of_it(
         &mut self,
@@ -116,7 +129,7 @@ impl Cx<'_, '_, '_> {
             times: &|| times_of(NEW),
         };
         let by = &Asker::nobody(self.me);
-        file.takes_from(self.at, by, to, (&pipe.reader, most), until)
+        file.takes_from(self.at, by, to, (&pipe.reader, most), waits(until))
     }
     /// The next bytes, if there are so many.
     fn reads(&mut self, pipe: &Ends, most: usize) -> Vec<u8> {
@@ -285,7 +298,7 @@ fn nobody_writes_yet() {
                 times: &NewTimes::default,
             };
             let by = &Asker::nobody(cx.me);
-            let done = file.takes_from(cx.at, by, to, (&reader, 9), WAITS);
+            let done = file.takes_from(cx.at, by, to, (&reader, 9), waits(WAITS));
             let is_over = matches!(done.end, PipedEnd::Done);
             assert!(done.bytes == 0 && is_over, "{who}: {done:?}");
             reader.close(&mut cx.at.lend::<Drain>())
@@ -689,6 +702,86 @@ fn one_page_of_two_goes_in() {
             }
             let waits = !IS_OVER.load(SeqCst);
             assert!(!waits, "it waits, and a page has gone in")
+        }
+    })
+}
+
+/// So many lines of one `poll`, all for the same pipe.
+struct Lines<'a>(Pin<Box<[Watch<'a, Seen, ObjectL, Fake>]>>);
+impl WatchSet<Fake> for Lines<'_> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<Fake>>> {
+        let one = self.0.as_ref().get_ref().get(n)?;
+        // SAFETY: the box is pinned, and so is each one in it.
+        Some(unsafe { Pin::new_unchecked(one) })
+    }
+}
+/// A pipe is full, somebody waits for room there with 1,000 lines, and a file takes the bytes. Whoever moves them looks at all the lines, a portion in each hold:
+/// 15 holds more than while nobody waits.
+#[test]
+fn all_who_watch_hear_of_the_room() {
+    static FILE: Mutex<Option<Node>> = Mutex::new(None);
+    on_two("piped::all_who_watch_hear_of_the_room", |cx, cpu| {
+        let pipe = first_makes(cx, cpu, 1);
+        if cpu.0 == 0 {
+            let root = cx.tree();
+            *FILE.lock().expect("nobody panics") = Some(cx.file(&root, "file"));
+        }
+        MEET.wait();
+        let file = FILE.lock().expect("nobody panics").clone();
+        let file = file.expect("the first one has made it");
+        // The pipe's page goes back at the first pause, and only a long list has one. So the errands count each time.
+        let moves = |cx: &mut Cx<'_, '_, '_>| {
+            own_errands(&mut cx.at.lend());
+            let (done, holds) = Fake::holds_of(|| {
+                let done = cx.out_of_it((pipe, 9), &file, WriteAt::Place(0), MUSTNT);
+                own_errands(&mut cx.at.lend());
+                done
+            });
+            went(&done, 1);
+            holds
+        };
+        let mut alone = 0;
+        if cpu.0 == 1 {
+            // The first time the file gets its page.
+            for _ in 0..2 {
+                cx.writes_pages(pipe, b"x");
+                alone = moves(cx)
+            }
+        }
+        for (lines, more) in [(A_PORTION, 0), (1_000, 15)] {
+            if cpu.0 == 1 {
+                cx.writes_pages(pipe, b"x");
+                MEET.wait();
+                MEET.wait();
+                let holds = moves(cx);
+                MEET.wait();
+                assert_eq!(holds, alone + more, "holds with {lines} lines");
+            } else {
+                MEET.wait();
+                let awaits = Awaits::new(Counts::All, lookout::Awaits::Something);
+                let one = || pipe.writer.watch(cx.me, awaits);
+                let all = Lines(Box::into_pin(iter::repeat_with(one).take(lines).collect()));
+                // It stands in all the queues until the file has the byte.
+                let stays = || {
+                    MEET.wait();
+                    MEET.wait();
+                };
+                let forever = WAITS.expect("it may wait");
+                let won = Fake::during(Place::FallsAsleep, stays, || {
+                    wait_any_of(cx.at, cx.me, &all, forever)
+                });
+                assert!(won.is_ok(), "one of them has heard")
+            }
+            MEET.wait();
+        }
+        if cpu.0 == 0 {
+            FILE.lock().expect("nobody panics").take();
+        }
+        drop(file);
+        MEET.wait();
+        if cpu.0 == 1 {
+            pipe.reader.close(&mut cx.at.lend::<Drain>());
+            pipe.writer.close(&mut cx.at.lend::<Drain>())
         }
     })
 }

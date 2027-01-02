@@ -138,6 +138,8 @@ carrick_wire::mistakes! {
     WhatTheFileDoesntTakeIsLost => ["carrick-ladder piped::a_pipe_goes_into_a_file" says "the tree is full"];
     /// Whoever puts a pipe's bytes into a file takes the file's turn before it has seen that there are any. So it waits for somebody's long write, although it mustn't wait.
     ASpliceAsksTheFileFirst => ["carrick-ladder piped::an_empty_pipe_is_seen_without_the_file" says "it waits for somebody's write to the file"];
+    /// A file takes a pipe's bytes, and there is room again. Whoever stands far behind in the list of those who watch for that never hears of it.
+    ASpliceTellsOnlyTheFirst => ["carrick-ladder piped::all_who_watch_hear_of_the_room" says "holds with 1000 lines"];
     /// Somebody has seen bytes in a pipe, and a reader takes them before it has the file's turn. It says 0, and a program takes that for the end of the pipe.
     WhoeverComesTooLateHearsOfAnEnd => ["carrick-ladder piped::a_reader_is_faster_than_the_files_turn" says "nothing went"];
     /// There was room for two pages of a file, and only one goes in. The call waits for a reader with the other one.

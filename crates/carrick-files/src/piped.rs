@@ -34,11 +34,21 @@ pub struct Piped {
     pub bytes: usize,
     pub end: PipedEnd,
 }
+/// How long somebody waits who moves bytes through a pipe.
+///
+/// The two are apart because "don't wait" is said of pipes only. A file whose bytes are still on their way is waited for all the same, and whoever waits
+/// there has to hear that its program ends.
+#[derive(Clone, Copy, Debug)]
+pub struct Waits {
+    /// For room or for bytes in the pipe. With `None` it mustn't.
+    pub pipe: Option<Until>,
+    pub file: Until,
+}
 /// So many bytes go in by one call. The largest pipe holds as many. Somebody may read as fast as they come, and then a call for a whole file would never pause.
 const IN_ONE_CALL: usize = 256 * PAGE;
 
 impl<S: Sys> Node<S> {
-    /// Bytes of a file go into a pipe, until it's full or the file ends. It waits for room only as long as nothing has gone in. With `None` it mustn't.
+    /// Bytes of a file go into a pipe, until it's full or the file ends. It waits for room only as long as nothing has gone in. [`Waits`] says how long.
     ///
     /// It looks for room first, as Linux does: at a full pipe it also waits if the file is at its end.
     pub fn goes_into(
@@ -46,10 +56,10 @@ impl<S: Sys> Node<S> {
         at: &mut At<'_, Top>,
         by: &Asker<'_, S>,
         to: &Writer<S>,
-        until: Option<Until>,
+        waits: Waits,
     ) -> Piped {
         let mut bytes = 0;
-        let end = fills(from, at, by, (to, until), &mut bytes);
+        let end = fills(from, at, by, (to, waits), &mut bytes);
         let (Ok(end) | Err(end)) = end.map(|()| PipedEnd::Done);
         // Some has gone, and nobody had to wait for more.
         let end = match end {
@@ -60,7 +70,7 @@ impl<S: Sys> Node<S> {
         };
         Piped { bytes, end }
     }
-    /// The bytes of a pipe go into this file, at most `most`. It waits for some only as long as there are none. With `None` it mustn't.
+    /// The bytes of a pipe go into this file, at most `most`. It waits for some only as long as there are none. [`Waits`] says how long.
     ///
     /// Nobody in the line waits for the file. So with a busy reader at the same pipe it may come too late each time, and then it sleeps again.
     ///
@@ -71,7 +81,7 @@ impl<S: Sys> Node<S> {
         by: &Asker<'_, S>,
         to: WriteTo<'_>,
         (pipe, most): (&Reader<S>, usize),
-        until: Option<Until>,
+        waits: Waits,
     ) -> Piped {
         let nothing = |end| Piped { bytes: 0, end };
         if most == 0 {
@@ -84,7 +94,7 @@ impl<S: Sys> Node<S> {
                 if seen.others != Others::There {
                     return nothing(PipedEnd::Done);
                 }
-                let Some(until) = until else {
+                let Some(until) = waits.pipe else {
                     return nothing(PipedEnd::Pipe(End::WouldWait));
                 };
                 let until = if wrong!(ASleepAtAPipeHearsNoSignal) {
@@ -103,15 +113,17 @@ impl<S: Sys> Node<S> {
                 was_empty: false,
                 rest: Untold::default(),
             };
-            let written = self.write_from(at, by, to, &mut from, until.unwrap_or_default());
+            let written = self.write_from(at, by, to, &mut from, waits.file);
             let FromAPipe {
                 was_empty, rest, ..
             } = from;
             // Without the file's turn too, because there may be many who watch.
-            pipe.tells(at, rest);
+            if !wrong!(ASpliceTellsOnlyTheFirst) {
+                pipe.tells(at, rest)
+            }
             match written {
                 Ok(written) if written.count == 0 && was_empty => {
-                    if wrong!(ASpliceAsksTheFileFirst) && until.is_none() {
+                    if wrong!(ASpliceAsksTheFileFirst) && waits.pipe.is_none() {
                         return nothing(PipedEnd::Pipe(End::WouldWait));
                     }
                 }
@@ -151,11 +163,10 @@ fn fills<S: Sys>(
     from: Part<'_, S>,
     at: &mut At<'_, Top>,
     by: &Asker<'_, S>,
-    (to, until): (&Writer<S>, Option<Until>),
+    (to, waits): (&Writer<S>, Waits),
     done: &mut usize,
 ) -> Result<(), PipedEnd> {
-    let waits_for_the_file = until.unwrap_or_default();
-    let size = from.file.size_to_copy(at, by, waits_for_the_file);
+    let size = from.file.size_to_copy(at, by, waits.file);
     let size = size.map_err(|why| PipedEnd::File(CopyEnd::Source(why)))?;
     let mut left = Part {
         len: if wrong!(ALongFileNeverPauses) {
@@ -171,7 +182,9 @@ fn fills<S: Sys>(
     let mut hand = to.hand();
     loop {
         // Once something has gone in, it waits for nobody.
-        let until = until.filter(|_| *done == 0 || wrong!(ItWaitsWithItsSecondPage));
+        let until = waits
+            .pipe
+            .filter(|_| *done == 0 || wrong!(ItWaitsWithItsSecondPage));
         let taken = to.takes(at, by.me, &mut hand, until);
         let taken = taken.map_err(PipedEnd::Pipe)?;
         if !wrong!(WhatWasReadCounts) {
@@ -181,7 +194,7 @@ fn fills<S: Sys>(
             continue;
         }
         for _ in 0..taken.room.0.min(hand.room().0) {
-            match fills_a_page(&mut left, at, by, &mut hand, waits_for_the_file) {
+            match fills_a_page(&mut left, at, by, &mut hand, waits.file) {
                 Ok(0) => break,
                 Ok(filled) => {
                     if wrong!(WhatWasReadCounts) {
