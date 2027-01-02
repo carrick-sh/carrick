@@ -4,7 +4,7 @@ carrick_wire::mistakes! {
     AChildHasTheUsualMask => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
         says "how the parent ended"];
     /// `CLONE_FS` does nothing: the child has its own folder and umask.
-    CloneFsIsForgotten => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
+    CloneFsIsForgotten => ["carrick-ladder cases_that_run_already_a_e" says "clone-folder: not as on Linux"];
     /// A process that is refused before it begins is counted in its parent's folder for ever. So the parent's own end isn't the last one there.
     ARefusedChildKeepsItsFolder => [
         "carrick-guest-linux paths::tests::stands::a_refused_child_stands_nowhere" says "REST: something ends in parts, and no thread is behind it",
@@ -27,9 +27,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux paths::tests::stands::a_child_that_ends_takes_nobody_with_it" says "a process is somewhere until it ends",
     ];
     /// `CLONE_FS` does nothing for a child in its parent's memory.
-    ItsMemoryIsAllThatItLends => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
+    ItsMemoryIsAllThatItLends => ["carrick-ladder cases_that_run_already_a_e" says "clone-folder: not as on Linux"];
     /// Each child has its parent's folder and umask, and moves it.
-    EveryChildStandsWithItsParent => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
+    EveryChildStandsWithItsParent => ["carrick-ladder cases_that_run_already_a_e" says "clone-folder: not as on Linux"];
     /// `/..` leads out of a program's root, if that isn't the image's.
     DotsLeaveTheRoot => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should" says "from /"];
     /// A link that begins with a slash leads to the image's root, and not to the program's.
