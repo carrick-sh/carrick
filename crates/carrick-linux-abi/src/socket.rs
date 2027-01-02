@@ -573,32 +573,45 @@ impl Linger {
         self.is_on != 0 && (self.seconds == 0 || wrong!(AnyLingerBreaksOff))
     }
 }
-/// How long a call of a socket may wait: `SO_RCVTIMEO` and `SO_SNDTIMEO` of socket(7). `None` is for ever.
+/// How long a call of a socket may wait: `SO_RCVTIMEO` and `SO_SNDTIMEO` of socket(7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WaitLimit(Option<Duration>);
+pub enum WaitLimit {
+    /// There is no limit, as for a new socket. A program says so with nothing but zeros.
+    ForEver,
+    /// A program has said less than no time. Its calls are as with `O_NONBLOCK`.
+    NotAtAll,
+    Until(Duration),
+}
 impl WaitLimit {
-    /// Of a new socket.
-    pub const NONE: WaitLimit = WaitLimit(None);
-    /// `None` if the microseconds are less than none or a whole second: EDOM. No time at all is no limit, and neither is less than that, nor as many
-    /// seconds as a program can say *(record: `tcp_time_limits`)*. Nobody has asked Linux where such a long time begins. Here it's what doesn't fit into
-    /// 63 bits of nanoseconds, and no program waits for 292 years.
+    /// `None` if the microseconds are less than none or a whole second: EDOM. As many seconds as a program can say are no limit *(record:
+    /// `tcp_time_limits`)*. Nobody has asked Linux where such a long time begins. Here it's what doesn't fit into 63 bits of nanoseconds, and no program
+    /// waits for 292 years.
     pub fn new(asked: TimeVal) -> Option<WaitLimit> {
         const TOO_LONG: Duration = Duration::from_nanos(1 << 63);
         let has_no_second = asked.micros < 1_000_000 || wrong!(ALimitHasAnyMicroseconds);
         let micros = Some(asked.micros).filter(|_| has_no_second)?;
         let Ok(secs) = i64::try_from(asked.secs) else {
-            return Some(WaitLimit::NONE);
+            return Some(if wrong!(LessThanNoTimeIsForEver) {
+                WaitLimit::ForEver
+            } else {
+                WaitLimit::NotAtAll
+            });
         };
         let secs = Duration::from_secs(secs.unsigned_abs());
         let all = secs.saturating_add(Duration::from_micros(micros));
         let is_one = all < TOO_LONG && (!all.is_zero() || wrong!(NoTimeIsALimit));
-        Some(WaitLimit(Some(all).filter(|_| is_one)))
+        Some(if is_one {
+            WaitLimit::Until(all)
+        } else {
+            WaitLimit::ForEver
+        })
     }
-    pub fn how_long(self) -> Option<Duration> {
-        self.0
-    }
-    /// 0 is none.
+    /// 0 is no limit, and no time at all too. So a program can't ask which of them it is.
     pub fn shown(self) -> TimeVal {
-        self.0.unwrap_or_default().into()
+        match self {
+            WaitLimit::ForEver | WaitLimit::NotAtAll => Duration::ZERO,
+            WaitLimit::Until(all) => all,
+        }
+        .into()
     }
 }

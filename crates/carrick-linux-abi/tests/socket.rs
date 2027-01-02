@@ -5,7 +5,7 @@ use carrick_linux_abi::{
     SockaddrIn, SocketFamily, SocketKind, SocketOption, TimeVal, WaitLimit,
 };
 use carrick_wire::{Cursor, Record, Writer, bytes_of};
-use core::{net::Ipv4Addr, num::NonZeroU16};
+use core::{net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 /// The type is in the lowest four bits, and `SOCK_NONBLOCK` and `SOCK_CLOEXEC` stand beside it.
 #[test]
@@ -344,25 +344,38 @@ fn a_limit_is_what_linux_makes_of_it() {
         }
         read::<TimeVal>(&bytes)
     };
-    for (what, asked, is) in [
-        ("two seconds and a half", (2, 500_000), Some((2, 500_000))),
-        ("a million microseconds", (0, 1_000_000), None),
-        ("-1 microsecond", (1, -1), None),
-        ("-1 second", (-1, 0), Some((0, 0))),
-        ("-1 second and a half", (-1, 500_000), Some((0, 0))),
-        ("as much as there is", (i64::MAX, 0), Some((0, 0))),
+    let until = |secs: i64, micros| {
+        let secs = Duration::from_secs(secs.unsigned_abs());
+        WaitLimit::Until(secs + Duration::from_micros(micros))
+    };
+    let (for_ever, not_at_all) = (WaitLimit::ForEver, WaitLimit::NotAtAll);
+    for (what, asked, is, shown) in [
+        (
+            "two seconds and a half",
+            (2, 500_000),
+            until(2, 500_000),
+            (2, 500_000),
+        ),
+        ("-1 second", (-1, 0), not_at_all, (0, 0)),
+        ("-1 second and a half", (-1, 500_000), not_at_all, (0, 0)),
+        ("as much as there is", (i64::MAX, 0), for_ever, (0, 0)),
         (
             "a hundred years",
             (A_HUNDRED_YEARS, 0),
-            Some((A_HUNDRED_YEARS, 0)),
+            until(A_HUNDRED_YEARS, 0),
+            (A_HUNDRED_YEARS, 0),
         ),
-        ("no time", (0, 0), Some((0, 0))),
+        ("no time", (0, 0), for_ever, (0, 0)),
     ] {
         let limit = WaitLimit::new(time(asked.0, asked.1));
-        let is = is.map(|(secs, micros)| time(secs, micros));
-        assert_eq!(limit.map(WaitLimit::shown), is, "{what}");
-        let is_none = is == Some(time(0, 0));
-        assert_eq!(limit == Some(WaitLimit::NONE), is_none, "{what}");
+        assert_eq!(limit, Some(is), "{what}");
+        assert_eq!(is.shown(), time(shown.0, shown.1), "{what}, as it's shown");
+    }
+    for (what, asked) in [
+        ("a million microseconds", (0, 1_000_000)),
+        ("-1 microsecond", (1, -1)),
+    ] {
+        assert_eq!(WaitLimit::new(time(asked.0, asked.1)), None, "{what}");
     }
 }
 #[test]

@@ -181,8 +181,8 @@ impl Options {
         keeps_alive: false,
         has_no_delay: false,
         linger: Linger::OFF,
-        reads: WaitLimit::NONE,
-        writes: WaitLimit::NONE,
+        reads: WaitLimit::ForEver,
+        writes: WaitLimit::ForEver,
     };
     /// Whom it lets have the same address, as long as it doesn't listen: whoever has the option too *(record: `tcp_binds`)*.
     fn lets(self) -> Lets {
@@ -562,6 +562,7 @@ impl<S: Sys> Socket<S> {
         if_long: IfItTakesLong,
     ) -> Result<(Ref<Self>, EndIpv4), Early> {
         let time = self.its_time(cx, LimitOf::Reads);
+        let if_long = time.or_says_so(if_long);
         let listening = self.in_turn(cx, me, |is, _| match is {
             Is::Listens { its, .. } => Ok(its.clone()),
             Is::Free(_) | Is::Connects { .. } | Is::Refused(_) | Is::Connected { .. } => {
@@ -660,6 +661,7 @@ impl<S: Sys> Socket<S> {
         if_long: IfItTakesLong,
     ) -> Result<(), Early> {
         let time = self.its_time(cx, LimitOf::Writes);
+        let if_long = time.or_says_so(if_long);
         let (step, its) = self.in_turn(cx, me, |is, at| {
             let step = self.begins(at, is, to, if_long)?;
             Ok::<_, Early>((step, self.face.now(at)))

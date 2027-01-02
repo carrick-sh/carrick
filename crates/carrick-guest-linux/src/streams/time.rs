@@ -3,8 +3,11 @@
 //! **A limit is for the whole call, and counts from its beginning,** however often bytes come in between. If it's over, the call answers with the part that
 //! it has done, or with its error. Whoever sleeps already doesn't hear of a new one *(record: `tcp_time_limits`)*.
 //!
+//! **Less than no time is not at all,** and then a call is as with `O_NONBLOCK`. Linux shows such a limit as if there were none *(record:
+//! `tcp_time_limits`)*.
+//!
 //! **With a limit no call is made again,** whatever a handler's flags say, and neither after a stop: signal(7). It's EINTR, or the part.
-use super::Socket;
+use super::{IfItTakesLong, Socket};
 use crate::{
     linux::{Early, LinuxThread},
     signal::{BehindAStop, Cut, NotYet, OrStood, until_a_signal, waits_unless_it_stands},
@@ -14,6 +17,7 @@ use carrick_linux_abi::{Errno, WaitLimit};
 use carrick_mem::Sys;
 use carrick_sync::{At, Ended, Level, Until};
 use carrick_wire::{Ticks, wrong};
+use core::time::Duration;
 
 /// Which of the two limits counts for a call.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,18 +30,29 @@ pub(crate) enum LimitOf {
 /// The limit of one call, which has begun.
 #[derive(Clone, Copy)]
 pub(super) struct ItsTime {
+    if_long: IfItTakesLong,
     /// `None` is for ever.
     deadline: Option<Ticks>,
     how: (Cut, BehindAStop),
 }
 impl ItsTime {
     fn begins<S: Sys>(cx: &Cx<'_, S>, limit: WaitLimit) -> ItsTime {
-        let Some(how_long) = limit.how_long() else {
-            return ItsTime {
-                deadline: None,
-                how: (Cut::Restarts, BehindAStop::GoesOn),
-            };
+        let for_ever = ItsTime {
+            if_long: IfItTakesLong::Sleeps,
+            deadline: None,
+            how: (Cut::Restarts, BehindAStop::GoesOn),
         };
+        match limit {
+            WaitLimit::ForEver => for_ever,
+            // It sleeps for nobody, so nothing can cut it short.
+            WaitLimit::NotAtAll => ItsTime {
+                if_long: IfItTakesLong::SaysSo,
+                ..for_ever
+            },
+            WaitLimit::Until(how_long) => Self::ends_after(cx, how_long),
+        }
+    }
+    fn ends_after<S: Sys>(cx: &Cx<'_, S>, how_long: Duration) -> ItsTime {
         let cut = if wrong!(ACallWithALimitIsMadeAgain) {
             Cut::Restarts
         } else {
@@ -50,8 +65,16 @@ impl ItsTime {
         };
         let deadline = cx.kernel().deadline(cx.moment_after(how_long));
         ItsTime {
+            if_long: IfItTakesLong::Sleeps,
             deadline: deadline.filter(|_| !wrong!(ALimitIsForgotten)),
             how: (cut, behind),
+        }
+    }
+    /// The same for a call that has its own word about that, such as `O_NONBLOCK`.
+    pub(super) fn or_says_so(self, if_long: IfItTakesLong) -> IfItTakesLong {
+        match self.if_long {
+            IfItTakesLong::SaysSo => self.if_long,
+            IfItTakesLong::Sleeps => if_long,
         }
     }
     /// The end of a wait, which something else may end before.
