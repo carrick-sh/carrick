@@ -803,6 +803,8 @@ carrick_wire::mistakes! {
     TaskListLosesTail => ["carrick-guest-linux family::tests::proc_task_list_across_portions_keeps_all" says "all threads"];
     /// `/proc/self` always points to process 1 instead of the caller's own PID.
     ProcSelfAlwaysLeadsToOne => ["carrick-guest-linux read::tests::proc_child_sees_own_self" says "child pid"];
+    /// `/proc/filesystems` leaves `proc` out even though `/proc/self/mounts` names it.
+    ProcMissingFromFilesystems => ["carrick-ladder cases_that_run_already_f_m" says "filesystems: not as on Linux"];
     /// `/proc/.../syscall` reports "running" even when another thread is sleeping in a call.
     ProcSyscallAlwaysRunning => ["carrick-ladder cuts::a_woken_thread_says_running_in_proc_syscall"
         says "sleeping child must report its exact 65-byte syscall line"];

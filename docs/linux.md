@@ -1270,6 +1270,9 @@ Nobody has chosen these for good. Don't rely on them.
   - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
   - `/proc` is `rw` and nothing else, as `statfs` has it. No program runs from there all the same. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
   - A mount inside a tree in memory keeps the path that it had at the container's start, also if a folder on the way has another name now.
+
+- **`/proc/filesystems`.**
+  Lists the file system kinds that this kernel has (`carrick`, `pipefs`, `proc`, `tmpfs`, each once with `nodev\t`), with mode `0o100444` *(record: `filesystems`)*. The list is shorter than Linux's because carrick implements only these file systems and has no SELinux or block-device file systems.
   - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
 
   `poll` says nothing of a change, because none can happen yet: there is no `mount`.
@@ -1284,7 +1287,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
   make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
-  Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
+  Only `/proc/self`, `/proc/mounts`, `/proc/filesystems`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
   `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`

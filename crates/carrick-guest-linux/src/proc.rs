@@ -21,7 +21,9 @@ use carrick_files::{
     NameBuf, Named, Node, OwnerBytes, Portion, RowNr, Times, Tree, TreeId, WallTime,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Device, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid};
+use carrick_linux_abi::{
+    Device, FileSystemKind, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid,
+};
 use carrick_mem::{Array, Bytes, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{At, ChangeL, Drain, Level, Locked, ObjectL};
 use carrick_wire::{check, must, wrong};
@@ -51,6 +53,7 @@ const ROW_PID_MOUNTS: RowNr = RowNr::new(15);
 const ROW_TID_MOUNTS: RowNr = RowNr::new(16);
 const ROW_PID_MOUNTINFO: RowNr = RowNr::new(17);
 const ROW_TID_MOUNTINFO: RowNr = RowNr::new(18);
+const ROW_FILESYSTEMS: RowNr = RowNr::new(19);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcRow {
@@ -73,6 +76,7 @@ enum ProcRow {
     TidMounts,
     PidMountinfo,
     TidMountinfo,
+    Filesystems,
 }
 impl ProcRow {
     fn from_nr(nr: RowNr) -> Option<ProcRow> {
@@ -96,6 +100,7 @@ impl ProcRow {
             ROW_TID_MOUNTS => Some(ProcRow::TidMounts),
             ROW_PID_MOUNTINFO => Some(ProcRow::PidMountinfo),
             ROW_TID_MOUNTINFO => Some(ProcRow::TidMountinfo),
+            ROW_FILESYSTEMS => Some(ProcRow::Filesystems),
             _ => None,
         }
     }
@@ -248,6 +253,12 @@ impl<S: Sys> Table<S> {
             rights: Mode(0o100_444),
             is: Is::File(write_mountinfo_row),
         },
+        Row {
+            name: c"filesystems",
+            above: Some(ROW_ROOT),
+            rights: Mode(0o100_444),
+            is: Is::File(write_filesystems_row),
+        },
     ];
 }
 fn rows<S: Sys>() -> &'static [Row<S>] {
@@ -340,7 +351,7 @@ impl<S: Sys> Proc<S> {
         let row = ProcRow::from_nr(key.row).ok_or(FileEnd::Gone)?;
         match (row, asks) {
             (
-                ProcRow::Root | ProcRow::SelfLink | ProcRow::Mounts,
+                ProcRow::Root | ProcRow::SelfLink | ProcRow::Mounts | ProcRow::Filesystems,
                 Asks::Stands | Asks::Named | Asks::Used,
             ) => Ok(()),
             (
@@ -727,6 +738,8 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         let row = ProcRow::from_nr(key.row)?;
         match row {
             ProcRow::PidComm | ProcRow::TidComm => Some(ThreadName::LONGEST),
+            // Real Linux returns EIO (not EINVAL) when writing to `/proc/filesystems` (record: `filesystems`).
+            ProcRow::Filesystems => Some(0),
             ProcRow::Root
             | ProcRow::SelfLink
             | ProcRow::Mounts
@@ -775,6 +788,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
                     Err(ProcCommError::Gone) => Err(FileEnd::Gone),
                 }
             }
+            ProcRow::Filesystems => Err(FileEnd::Damaged),
             ProcRow::Root
             | ProcRow::SelfLink
             | ProcRow::Mounts
@@ -820,6 +834,37 @@ fn write_self_link<S: Sys>(
     push_bytes(at, to, s)
 }
 
+/// Bare: generated `/proc/filesystems` bytes (`proc_filesystems(5)`).
+fn write_filesystems_row<S: Sys>(
+    _proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    _by: &Asker<'_, S>,
+    _key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let mut seen: [&[u8]; FileSystemKind::ALL.len()] = [&[]; FileSystemKind::ALL.len()];
+    let mut count = 0usize;
+    for kind in FileSystemKind::ALL {
+        if matches!(kind, FileSystemKind::Proc) && wrong!(ProcMissingFromFilesystems) {
+            continue;
+        }
+        let name = kind.name().to_bytes();
+        if seen.get(..count).is_some_and(|s| s.contains(&name)) {
+            continue;
+        }
+        if let Some(slot) = seen.get_mut(count) {
+            *slot = name;
+            count = count.saturating_add(1);
+        }
+        if !kind.needs_device() {
+            push_bytes(at, to, b"nodev")?;
+        }
+        push_bytes(at, to, b"\t")?;
+        push_bytes(at, to, name)?;
+        push_bytes(at, to, b"\n")?;
+    }
+    Ok(())
+}
 /// Bare: generated symlink target bytes.
 fn write_mounts_link<S: Sys>(
     _proc: &Proc<S>,

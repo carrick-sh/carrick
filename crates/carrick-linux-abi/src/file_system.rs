@@ -33,6 +33,24 @@ pub enum FileSystemKind {
     Memory,
 }
 impl FileSystemKind {
+    /// Every kind of file system this kernel has, for `/proc/filesystems`.
+    pub const ALL: [FileSystemKind; 5] = [
+        FileSystemKind::Image,
+        FileSystemKind::Pipes,
+        FileSystemKind::Devices,
+        FileSystemKind::Proc,
+        FileSystemKind::Memory,
+    ];
+    /// Whether this kind needs a block device (`proc_filesystems(5)` omits `nodev` for those).
+    pub const fn needs_device(self) -> bool {
+        match self {
+            FileSystemKind::Image
+            | FileSystemKind::Pipes
+            | FileSystemKind::Devices
+            | FileSystemKind::Proc
+            | FileSystemKind::Memory => false,
+        }
+    }
     /// `f_type`. There is a name for each in statfs(2), but not for the first. That is no file system of Linux's, so it says a number that is
     /// nobody's. Programs that go by the kind take one that they don't know for one of which they know nothing. `tail -f` of Debian looks again
     /// and again whether such a file has grown, as it does on Docker's overlayfs. With the number of another file system it could rely on
