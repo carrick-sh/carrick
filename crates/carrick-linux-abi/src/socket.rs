@@ -403,6 +403,8 @@ pub enum OptionLevel {
     Socket,
     /// `IPPROTO_TCP`.
     Stream,
+    /// `IPPROTO_IP`. Nobody has written any of its options, and the answers are those of a level that there isn't.
+    Address,
     /// Nobody here knows it. Setting one there is ENOPROTOOPT, and asking for one EOPNOTSUPP *(record of `tcp_arguments`)*.
     Another,
 }
@@ -410,6 +412,7 @@ impl OnlyHere for OptionLevel {}
 impl FromAnyArg for OptionLevel {
     fn from_any_arg(raw: u64) -> OptionLevel {
         match low_half(raw) {
+            0 => OptionLevel::Address,
             1 => OptionLevel::Socket,
             6 => OptionLevel::Stream,
             _ => OptionLevel::Another,
@@ -456,6 +459,33 @@ impl FromArg for SocketOption {
             39 => SocketOption::Family,
             _ => return None,
         })
+    }
+}
+/// The options of `IPPROTO_IP` that we have: none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressOption {}
+impl OnlyHere for AddressOption {}
+impl FromArg for AddressOption {
+    fn from_arg(_: u64) -> Option<AddressOption> {
+        None
+    }
+}
+/// The number of an option of one level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnOption<T> {
+    Ours(T),
+    /// Linux may know it. It gives out its numbers one by one, so it won't come to 1000 for a long time.
+    Unwritten,
+    Nobodys,
+}
+impl<T> OnlyHere for AnOption<T> {}
+impl<T: FromArg> FromAnyArg for AnOption<T> {
+    fn from_any_arg(raw: u64) -> AnOption<T> {
+        match T::from_arg(raw) {
+            Some(option) => AnOption::Ours(option),
+            None if (1..1000).contains(&low_half(raw)) => AnOption::Unwritten,
+            None => AnOption::Nobodys,
+        }
     }
 }
 /// How long the value is that a program passes to setsockopt(2).

@@ -17,12 +17,12 @@ use crate::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AcceptFlags, Access, AnotherFamily, Backlog, ByteCount, Errno, Fd, Feature, MessageFlags,
-    OptionLevel, OptionNumber, Peer, Protocol, Shutdown, SockaddrIn, SocketFamily, SocketKind,
-    SocketOption, StreamOption,
+    AcceptFlags, Access, AddressOption, AnOption, AnotherFamily, Backlog, ByteCount, Errno, Fd,
+    Feature, FromArg, MessageFlags, OptionLevel, OptionNumber, Peer, Protocol, Shutdown,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption,
 };
 use carrick_mem::{Ref, Sys};
-use carrick_wire::wrong;
+use carrick_wire::{Count, wrong};
 use core::iter;
 
 arguments! {
@@ -299,6 +299,9 @@ pub(crate) fn setsockopt<S: Sys>(
     let file = open_at(cx, me, args.fd.read())?;
     let socket = socket_of(&file)?;
     let level = args.level.read();
+    if level == OptionLevel::Address {
+        match ours::<S, AddressOption>(args.option.read(), Errno::ENOPROTOOPT)? {}
+    }
     if level == OptionLevel::Another {
         return Err(Errno::ENOPROTOOPT.into());
     }
@@ -306,11 +309,11 @@ pub(crate) fn setsockopt<S: Sys>(
     let number = value.number(cx)?;
     let option = args.option.read();
     if level == OptionLevel::Stream {
-        let StreamOption::NoDelay = option.read(Errno::ENOPROTOOPT)?;
+        let StreamOption::NoDelay = ours::<S, _>(option, Errno::ENOPROTOOPT)?;
         socket.sets_no_delay(&mut cx.at, number);
         return Ok(());
     }
-    let option: SocketOption = option.read(Errno::ENOPROTOOPT)?;
+    let option: SocketOption = ours::<S, _>(option, Errno::ENOPROTOOPT)?;
     if option == SocketOption::Linger {
         let linger = value.whole(cx)?;
         socket.sets_linger(&mut cx.at, linger);
@@ -328,17 +331,20 @@ pub(crate) fn getsockopt<S: Sys>(
     let file = open_at(cx, me, args.fd.read())?;
     let socket = socket_of(&file)?;
     let level = args.level.read();
+    if level == OptionLevel::Address {
+        match ours::<S, AddressOption>(args.option.read(), Errno::EOPNOTSUPP)? {}
+    }
     if level == OptionLevel::Another {
         return Err(Errno::EOPNOTSUPP.into());
     }
     let to = args.to.read().looks(cx)?;
     let option = args.option.read();
     if level == OptionLevel::Stream {
-        let StreamOption::NoDelay = option.read(Errno::ENOPROTOOPT)?;
+        let StreamOption::NoDelay = ours::<S, _>(option, Errno::ENOPROTOOPT)?;
         let is_on: OptionNumber = socket.has_no_delay(&mut cx.at).into();
         return to.puts_option(cx, is_on);
     }
-    let is_on: OptionNumber = match option.read(Errno::ENOPROTOOPT)? {
+    let is_on: OptionNumber = match ours::<S, _>(option, Errno::ENOPROTOOPT)? {
         SocketOption::Linger => {
             let linger = socket.linger(&mut cx.at);
             return to.puts_option(cx, linger);
@@ -352,6 +358,15 @@ pub(crate) fn getsockopt<S: Sys>(
         SocketOption::Family => OptionNumber::IPV4,
     };
     to.puts_option(cx, is_on)
+}
+/// The program goes on as on a Linux that doesn't know the option. But if Linux may know it, that is a gap in carrick, and it's counted.
+fn ours<S: Sys, T: FromArg>(option: Arg, or: Errno) -> Result<T, Errno> {
+    match option.any() {
+        AnOption::Ours(option) => return Ok(option),
+        AnOption::Unwritten if !wrong!(AnUnwrittenOptionIsNoGap) => S::count(Count::UnknownCall),
+        AnOption::Unwritten | AnOption::Nobodys => {}
+    }
+    Err(or)
 }
 
 arguments! {

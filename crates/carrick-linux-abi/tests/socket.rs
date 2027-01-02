@@ -1,8 +1,8 @@
 //! What a program asks for with socket(2) and the calls that take a socket.
 use carrick_linux_abi::{
-    AcceptFlags, AddressLen, AnotherFamily, Backlog, CloseOnExec, EndIpv4, FromAnyArg, FromArg,
-    Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption,
+    AcceptFlags, AddressLen, AddressOption, AnOption, AnotherFamily, Backlog, CloseOnExec, EndIpv4,
+    FromAnyArg, FromArg, Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer,
+    Protocol, RoomFor, Shutdown, SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption,
 };
 use carrick_wire::{Cursor, Record, Writer, bytes_of};
 use core::{net::Ipv4Addr, num::NonZeroU16};
@@ -261,7 +261,7 @@ fn an_option_has_a_level_and_a_number() {
     for (raw, level) in [
         (1, OptionLevel::Socket),
         (1 << 32 | 1, OptionLevel::Socket),
-        (0, OptionLevel::Another),
+        (0, OptionLevel::Address),
         (6, OptionLevel::Stream),
         (7, OptionLevel::Another),
         (u64::MAX, OptionLevel::Another),
@@ -378,6 +378,21 @@ fn the_numbers_are_those_of_the_headers() {
     assert_eq!(level, OptionLevel::Socket);
     let level = OptionLevel::from_any_arg(arg(libc::IPPROTO_TCP));
     assert_eq!(level, OptionLevel::Stream);
+    let level = OptionLevel::from_any_arg(arg(libc::IPPROTO_IP));
+    assert_eq!(level, OptionLevel::Address);
+    for (raw, option) in [
+        (0, AnOption::Nobodys),
+        (1, AnOption::Ours(StreamOption::NoDelay)),
+        (2, AnOption::Unwritten),
+        (999, AnOption::Unwritten),
+        (1 << 32 | 999, AnOption::Unwritten),
+        (1000, AnOption::Nobodys),
+        (u64::MAX, AnOption::Nobodys),
+    ] {
+        assert_eq!(AnOption::from_any_arg(raw), option, "option {raw:#x}");
+    }
+    let option = AnOption::<AddressOption>::from_any_arg(arg(libc::IP_TOS));
+    assert_eq!(option, AnOption::Unwritten);
     let option = StreamOption::from_arg(arg(libc::TCP_NODELAY));
     assert_eq!(option, Some(StreamOption::NoDelay));
     assert_eq!(StreamOption::from_arg(arg(libc::TCP_MAXSEG)), None);

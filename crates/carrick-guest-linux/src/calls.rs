@@ -67,7 +67,9 @@ impl LinuxRegs for FakeRegs {
         let half = |n: u64| n & 0xffff_ffff;
         let above = |shift: u32| (n >> shift & 0x7fff) << 32;
         let mut args = match low_half(n) {
-            SYS_STATX | 25 => [half(one), one >> 32, half(two), two >> 32, n >> 32, 0],
+            SYS_STATX | SYS_GETSOCKOPT | 25 => {
+                [half(one), one >> 32, half(two), two >> 32, n >> 32, 0]
+            }
             SYS_FADVISE64 if n >> 32 == WHOLE => [half(one), 0, two, one >> 32, 0, 0],
             _ => {
                 let (first, second) = (above(32) | half(one), above(47) | one >> 32);
@@ -247,7 +249,8 @@ pub(crate) fn advise(fd: u32, len: i64, advice: u32) -> Step {
 pub(crate) fn call<const N: usize>(n: u32, args: [u32; N]) -> Step {
     let arg = |which: usize| args.get(which).copied().map_or(0, u64::from);
     let two = |low: usize| arg(low) | arg(low + 1) << 32;
-    assert!(N < 5 || n == SYS_STATX, "only `statx` has a fifth here");
+    let has_a_fifth = n == SYS_STATX || n == SYS_GETSOCKOPT;
+    assert!(N < 5 || has_a_fifth, "only these two have a fifth here");
     Step::Call([u64::from(n) | arg(4) << 32, two(0), two(2)])
 }
 /// `mmap` of a file, from this page of it on. Linux doesn't look at the upper bits of the rights, so they have the last two.
@@ -1039,6 +1042,33 @@ fn a_read_that_wants_all_waits_for_the_rest() {
         let want = [0, 2, 1, 1, 5, 8, 2];
         assert_eq!(answers, want, "three are there, and five come later")
     })
+}
+/// `SO_RCVBUF`, `TCP_KEEPIDLE` and `IP_TOS` are some that Linux knows: socket(7), tcp(7), ip(7). Nobody here does, and that is counted.
+#[test]
+fn an_option_that_nobody_has_written_is_counted() {
+    alone(
+        "calls::an_option_that_nobody_has_written_is_counted",
+        || {
+            let mut host = boot();
+            const MISSING: [[u32; 2]; 3] = [[1, 8], [6, 4], [0, 1]];
+            const NO_OPTION: [u32; 2] = [1, 9999];
+            const NO_LEVEL: [u32; 2] = [255, 1];
+            const NO_DELAY: [u32; 2] = [6, 1];
+            let all = [&MISSING[..], &[NO_OPTION, NO_LEVEL, NO_DELAY]].concat();
+            let asks = |[level, option]: [u32; 2]| {
+                call(SYS_GETSOCKOPT, [3, level, option, DATA, DATA + 4])
+            };
+            let socket = [call(SYS_SOCKET, [INET, STREAM, 0])];
+            let steps = [socket.into(), all.into_iter().map(asks).collect::<Vec<_>>()].concat();
+            let (_, answers) = runs(&mut host, 1, &program(&steps, &[0, 0, 0, 0, 4]));
+            let [no_option, no_level] = [no(Errno::ENOPROTOOPT), no(Errno::EOPNOTSUPP)];
+            let want = [3, no_option, no_option, no_level, no_option, no_level, 0];
+            assert_eq!(answers, want);
+            let counted = host.counts()[Count::UnknownCall as usize];
+            assert_eq!(counted, MISSING.len() as u64, "gaps in carrick");
+            stop(host)
+        },
+    )
 }
 /// `MSG_NOSIGNAL` of send(2). It's a child, because SIGPIPE doesn't end process 1. That one ends without the flag is in the record of `tcp_told`.
 #[test]
