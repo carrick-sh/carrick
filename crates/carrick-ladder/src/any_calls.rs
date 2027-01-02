@@ -203,8 +203,8 @@ impl Takes {
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
             | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
-            | "PlaceOfCloneRecord" | "NamedAddress" | "RoomThatIsSaid" | "ValueOfAnOption"
-            | "RoomForAttributes" | "ValueOfAnAttribute" => &[Record, Length],
+            | "PlaceOfCloneRecord" | "NamedAddress" | "AddressForNobody" | "RoomThatIsSaid"
+            | "ValueOfAnOption" | "RoomForAttributes" | "ValueOfAnAttribute" => &[Record, Length],
             "MaskBytes" => &[Length, Record],
             "Dup3Fds" | "FdRange" => &[Descriptor, Descriptor],
             "WaitsFor" => &[Choice, Whom],
@@ -216,11 +216,12 @@ impl Takes {
             | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource" | "RseqAsks"
             | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily" | "SocketKind"
             | "Protocol" | "AcceptFlags" | "Backlog" | "OptionLevel" | "SocketOption"
-            | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions"
-            | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
-            | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
-            | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "LinkFlags"
-            | "MayReplace" | "NewUser" | "NewGroup" | "PutAttribute" => &[Choice],
+            | "MessageFlags" | "Shutdown" | "StatxFlags" | "StatxMask" | "Umask"
+            | "WaitOptions" | "WaitidOptions" | "EpollFlags" | "EpollChange" | "EventFdFlags"
+            | "PidfdFlags" | "PidfdSignalFlags" | "SignalFdFlags" | "IntervalTimer"
+            | "TimerFdFlags" | "TimerFdTime" | "Rights" | "Removes" | "KindAndRights"
+            | "NewDevice" | "ChangeFlags" | "LinkFlags" | "MayReplace" | "NewUser" | "NewGroup"
+            | "PutAttribute" => &[Choice],
             _ => return None,
         })
     }

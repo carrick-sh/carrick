@@ -3,13 +3,13 @@
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
 use super::{
-    Direction, Question, Shows, Waits,
+    Direction, Phase, Question, Shows, Unheard, Waits,
     way::{BeforeABreak, By, Connected, Moved, Ways, Why},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
     drain_here, finishes,
-    half::Begins,
+    half::{Begins, Of, Takes},
     model::{
         machine::{beside, have_pages, join_all, nothing_is_left, runs, start_with},
         platform::{Loom, World, top, whole},
@@ -31,15 +31,18 @@ carrick_kernel::scenarios! {
     a_reader_beside_the_last_byte = a_reader_beside_the_last_byte::<SHIPS>, Some(3), Some(3);
     one_watches_for_an_end_alone = || watches_for_one::<SHIPS>(Sign::NoMoreBytes), Some(2), Some(2);
     one_watches_for_nothing_beside_a_break = || watches_for_one::<SHIPS>(Sign::None), Some(3), Some(3);
-    two_watch_for_bytes = || two_watch::<SHIPS>(Waits::ToRead), Some(2), Some(2);
-    two_watch_for_room = || two_watch::<SHIPS>(Waits::ToWrite), Some(2), Some(2);
+    two_watch_for_bytes = || two_watch::<SHIPS>(Of::Readers), Some(2), Some(2);
+    two_watch_for_room = || two_watch::<SHIPS>(Of::Writers), Some(2), Some(2);
     an_ended_reading_beside_a_reader = an_ended_reading::<SHIPS>, None, None;
     a_close_that_ends_a_full_write = a_close_that_ends_a_full_write::<SHIPS>, Some(3), Some(3);
     a_break_beside_an_end = a_break_beside_an_end::<SHIPS>, None, None;
     a_close_beside_a_reader = || a_close_beside_a_reader::<SHIPS>(Close::Alone), Some(3), Some(3);
     a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaitsInSilence), None, None;
     a_byte_beside_a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaits), Some(3), Some(3);
+    two_ask_what_went_wrong = two_ask_what_went_wrong::<SHIPS>, None, None;
     a_writer_sleeps_beside_a_close = a_writer_sleeps_beside_a_close::<SHIPS>, Some(2), Some(2);
+    a_reader_beside_the_next_connect = || a_call_beside_the_next_connect::<SHIPS>(Of::Readers), Some(3), Some(3);
+    a_writer_beside_the_next_connect = || a_call_beside_the_next_connect::<SHIPS>(Of::Writers), Some(3), Some(3);
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
 type End<const SHIPS: bool> = Ref<Connected<S<SHIPS>>>;
@@ -92,7 +95,7 @@ impl<const SHIPS: bool> Program<SHIPS> {
     }
     fn reads(&self, end: &End<SHIPS>) -> Moved {
         let to = &mut self.memory(0, PAGE);
-        let how = (Begins::New, BeforeABreak::CanBeRead);
+        let how = (Begins::New, BeforeABreak::CanBeRead, Takes::Them);
         end.reads(&mut top(), &self.me, to, how, forever)
     }
     /// All of it, with as many pauses as it takes. Or why not.
@@ -228,7 +231,7 @@ fn a_reader_beside_the_last_byte<const SHIPS: bool>() {
             goes_back::<SHIPS>((second, other))
         });
         let to = &mut first.memory(0, PAGE);
-        let how = (Begins::New, BeforeABreak::CanBeRead);
+        let how = (Begins::New, BeforeABreak::CanBeRead, Takes::Them);
         let Moved { bytes, why } = one.reads(&mut top(), &first.me, to, how, |_| None);
         match (bytes, why) {
             (1, Why::Done) | (0, Why::WouldWait) => {}
@@ -240,9 +243,9 @@ fn a_reader_beside_the_last_byte<const SHIPS: bool>() {
     nothing_is_left::<SHIPS>()
 }
 /// Two threads watch one end, and each hold looks at one of them. One byte comes, or a full connection is read. Both hear of it.
-fn two_watch<const SHIPS: bool>(waits: Waits) {
+fn two_watch<const SHIPS: bool>(of: Of) {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
-        if matches!(waits, Waits::ToWrite) {
+        if matches!(of, Of::Writers) {
             let why = first.writes(&one, PAGE);
             assert!(matches!(why, Why::Done), "{why:?}")
         }
@@ -252,7 +255,7 @@ fn two_watch<const SHIPS: bool>(waits: Waits) {
                 let me = world.me(who);
                 runs(world.me(who));
                 {
-                    let watch = pin!(its.face().watched(&me, waits));
+                    let watch = pin!(its.face().watched(&me, its.own().waits(of)));
                     let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                     let came = wait_any(&mut top(), &me, &set, Until::default());
                     assert_eq!(came.expect("nobody is killed"), 0)
@@ -260,7 +263,7 @@ fn two_watch<const SHIPS: bool>(waits: Waits) {
                 goes_back::<SHIPS>(its)
             })
         }
-        if matches!(waits, Waits::ToWrite) {
+        if matches!(of, Of::Writers) {
             assert_eq!(first.reads(&other).bytes, PAGE)
         } else {
             let why = first.writes(&other, 1);
@@ -299,7 +302,7 @@ fn a_close_that_ends_a_full_write<const SHIPS: bool>() {
             assert!(matches!(why, Why::Closed), "{why:?}");
             goes_back::<SHIPS>((second, its))
         });
-        one.ends_waits(&mut top());
+        one.ends_waits(&mut top().lend());
         goes_back::<SHIPS>(one);
         join_all::<SHIPS>();
         let comes = looks(&other).comes;
@@ -346,7 +349,7 @@ fn watches_for_one<const SHIPS: bool>(sign: Sign) {
                 let done = one.ends_sending(&mut top(), &first.me);
                 done.expect("nobody is killed")
             }
-            Sign::None => one.breaks_off_when_it_goes(&mut top()),
+            Sign::None => one.breaks_off_when_it_goes(&mut top().lend()),
         }
         goes_back::<SHIPS>((first, third, one));
         join_all::<SHIPS>()
@@ -360,13 +363,14 @@ fn a_break_beside_an_end<const SHIPS: bool>() {
             runs(world.me(1));
             // It only watches. A read would wait for the turn, and that is over once both faces say it.
             {
-                let watch = pin!(other.face().watched(&second.me, Waits::ToRead));
+                let waits = other.own().waits(Of::Readers);
+                let watch = pin!(other.face().watched(&second.me, waits));
                 let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                 let came = wait_any(&mut top(), &second.me, &set, Until::default());
                 assert_eq!(came.expect("nobody is killed"), 0)
             }
             assert_eq!(looks(&other).comes, Direction::Ended);
-            other.breaks_off_when_it_goes(&mut top());
+            other.breaks_off_when_it_goes(&mut top().lend());
             goes_back::<SHIPS>((second, other))
         });
         let done = one.ends_sending(&mut top(), &first.me);
@@ -414,7 +418,7 @@ fn reads<const SHIPS: bool>(
         goes_back::<SHIPS>((second, its))
     });
     if close != Close::Alone {
-        one.ends_waits(&mut top())
+        one.ends_waits(&mut top().lend())
     }
     goes_back::<SHIPS>(one);
     if close != Close::EndsWaitsInSilence {
@@ -439,6 +443,30 @@ fn reads<const SHIPS: bool>(
     }
     goes_back::<SHIPS>((first, third, other))
 }
+/// The connection breaks, and two threads ask why. One of them hears it.
+fn two_ask_what_went_wrong<const SHIPS: bool>() {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        other.breaks_off_when_it_goes(&mut top().lend());
+        goes_back::<SHIPS>(other);
+        let (its, heard) = (one.clone(), Arc::new(Mutex::new(Unheard::Nothing)));
+        let theirs = heard.clone();
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            *theirs.lock().unwrap() = its.face().hears_what_went_wrong(&mut top());
+            goes_back::<SHIPS>((second, its))
+        });
+        let here = one.face().hears_what_went_wrong(&mut top());
+        join_all::<SHIPS>();
+        let both = [here, *heard.lock().unwrap()];
+        let one_has_it = matches!(
+            both,
+            [Unheard::Broke, Unheard::Nothing] | [Unheard::Nothing, Unheard::Broke]
+        );
+        assert!(one_has_it, "one error, and two ask: {both:?}");
+        goes_back::<SHIPS>((first, third, one))
+    });
+    nothing_is_left::<SHIPS>()
+}
 /// The connection is full, and somebody writes more, as the other end closes. What was there is unread, so it's broken.
 fn a_writer_sleeps_beside_a_close<const SHIPS: bool>() {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
@@ -452,6 +480,50 @@ fn a_writer_sleeps_beside_a_close<const SHIPS: bool>() {
         assert!(matches!(why, Why::Broken), "{why:?}");
         assert_eq!(looks(&one).comes, Direction::Broken, "one gate has both");
         goes_back::<SHIPS>((first, third, one))
+    });
+    nothing_is_left::<SHIPS>()
+}
+/// A thread reads or writes at a connection. It breaks, and another thread hears that, so the socket is as good as new, and connects anew. The first one
+/// was at the older connection, and that is broken for it, wherever it was. What the next connect shows is nothing to it.
+fn a_call_beside_the_next_connect<const SHIPS: bool>(of: Of) {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        if matches!(of, Of::Writers) {
+            let why = first.writes(&one, PAGE);
+            assert!(matches!(why, Why::Done), "{why:?}")
+        }
+        let its = one.clone();
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            let why = match of {
+                Of::Readers => second.reads(&its).why,
+                Of::Writers => second.writes(&its, 1),
+            };
+            assert!(matches!(why, Why::Broken), "a call from before: {why:?}");
+            goes_back::<SHIPS>((second, its))
+        });
+        other.breaks_off_when_it_goes(&mut top().lend());
+        goes_back::<SHIPS>(other);
+        let face = one.face();
+        assert_eq!(face.hears_what_went_wrong(&mut top()), Unheard::Broke);
+        face.is_new_again(&mut top());
+        let begun = face.begins(&mut top(), Phase::Connecting);
+        let next = face.since(begun.expect("it's as good as new").change);
+        let Shows { comes, goes, .. } = looks(&one);
+        let both = [comes, goes];
+        assert_eq!(
+            both,
+            [Direction::Broken; 2],
+            "an old end looks at the next connect"
+        );
+        join_all::<SHIPS>();
+        // Somebody will want to hear this, and nobody from before.
+        next.says(&mut top(), |face| {
+            face.isnt_in(Phase::Refused, Unheard::NobodyListened)
+        });
+        assert_eq!(one.hears_what_went_wrong(&mut top()), Unheard::Nothing);
+        let refused = face.hears_what_went_wrong(&mut top());
+        assert_eq!(refused, Unheard::NobodyListened);
+        goes_back::<SHIPS>((first, third, next, one))
     });
     nothing_is_left::<SHIPS>()
 }

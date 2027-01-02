@@ -460,6 +460,31 @@ impl Argument<2> for NamedAddress {
         Ok(NamedAddress { at, len })
     }
 }
+/// An address that a call takes and then does nothing with: a stream goes only to its other end, sendto(2). A null pointer is none. All of it has to be
+/// there *(record: `tcp_messages`)*.
+pub(crate) struct AddressForNobody {
+    at: Arg,
+    len: Arg,
+}
+impl AddressForNobody {
+    pub(crate) fn has_to_be_there<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+        if self.at.0 == 0 || wrong!(NobodyLooksWhetherAnAddressIsThere) {
+            return Ok(());
+        }
+        let len: AddressLen = self.len.read(Errno::EINVAL)?;
+        let mut all = [0u8; AddressLen::MOST];
+        let to = must(all.get_mut(..len.bytes()), "no address is longer");
+        let from = self.at.range(to.len() as u64)?;
+        let copied = Transfer::new(&cx.space, from).get(&mut cx.at, &cx.me, &Racy::of(to));
+        Ok(copied.map_err(|why| not_copied(cx, why))?)
+    }
+}
+impl Argument<2> for AddressForNobody {
+    type Read = AddressForNobody;
+    fn read([at, len]: [Arg; 2]) -> AddressForNobody {
+        AddressForNobody { at, len }
+    }
+}
 /// Where a call puts an address or an option, and the place of a number that says how much room there is. Then the call says there how long it was.
 pub(crate) struct RoomThatIsSaid {
     at: Arg,
@@ -507,6 +532,10 @@ impl RoomLeft {
         });
         done.map_err(|why| not_copied(cx, why))?;
         Ok(self.len.put(cx, says(n))?)
+    }
+    /// There is no address for it, and it hears that.
+    pub(crate) fn puts_no_address<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+        Ok(self.len.put(cx, RoomSaid::NO_ADDRESS)?)
     }
     /// As much of an option as there is room for, and how much that was: getsockopt(2).
     pub(crate) fn puts_option<S: Sys>(

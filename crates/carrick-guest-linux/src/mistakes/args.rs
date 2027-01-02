@@ -62,4 +62,6 @@ carrick_wire::mistakes! {
     AnAttributeGoesPastItsRoom => ["carrick-ladder cases_that_run_already_a_m" says "file_attributes: not as on Linux"];
     /// A value is longer than any may be, and the file gets it.
     AnAttributeMayBeLonger => ["carrick-ladder cases_that_run_already_a_m" says "file_attributes: not as on Linux"];
+    /// `sendto` with an address that isn't there sends all the same.
+    NobodyLooksWhetherAnAddressIsThere => ["carrick-ladder cases_that_run_already_t_z" says "tcp_messages: not as on Linux"];
 }

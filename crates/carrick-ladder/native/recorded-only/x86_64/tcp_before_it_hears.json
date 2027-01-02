@@ -1,0 +1,44 @@
+{
+  "program": "tcp_before_it_hears",
+  "arch": "x86_64",
+  "program_sha256": "f62aeb752c3f56287f931bd8241236d9b6f94550dfe68e11638daa98b53bced2",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 4467,
+  "stdout_sha256": "fd705ee389d08569f04eedea22b1e8c2e9c7f55b23fe14604e69ce0838cee783",
+  "stdout": "the other end is there:\n  a connect has begun:\n    poll 4\n    connect 0\n      poll 4\n    read -11\n      poll 4\n    read -11\n      poll 4\n    connect -106\n      poll 4\n  a connect has begun:\n    poll 4\n    connect 0\n      poll 4\n    SO_ERROR 0\n      poll 4\n    write 1\n      poll 4\n    connect -106\n      poll 4\n  a connect has begun:\n    poll 4\n    connect 0\n      poll 4\n    connect -106\n      poll 4\n    write 1\n      poll 4\n    read -11\n      poll 4\n  a connect has begun:\n    poll 4\n    SO_ERROR 0\n      poll 4\n    connect 0\n      poll 4\n    connect -106\n      poll 4\n  a connect has begun:\n    poll 4\n    read -11\n      poll 4\n    connect 0\n      poll 4\n    connect -106\n      poll 4\nthe other end has closed:\n  a connect has begun:\n    poll 8197\n    connect 0\n      poll 8197\n    read 0\n      poll 8197\n    read 0\n      poll 8197\n    connect -106\n      poll 8197\n  a connect has begun:\n    poll 8197\n    connect 0\n      poll 8197\n    SO_ERROR 0\n      poll 8197\n    write 1\n      poll 8221\n    connect -106\n      poll 8221\n  a connect has begun:\n    poll 8197\n    connect 0\n      poll 8197\n    connect -106\n      poll 8197\n    write 1\n      poll 8221\n    read 0\n      poll 8221\n  a connect has begun:\n    poll 8197\n    SO_ERROR 0\n      poll 8197\n    connect 0\n      poll 8197\n    connect -106\n      poll 8197\n  a connect has begun:\n    poll 8197\n    read 0\n      poll 8197\n    connect 0\n      poll 8197\n    connect -106\n      poll 8197\nthe other end has broken off:\n  a connect has begun:\n    poll 8221\n    connect -104\n      poll 20\n    read -107\n      poll 20\n    read -107\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    connect -104\n      poll 20\n    SO_ERROR 0\n      poll 20\n    write -32\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    connect -104\n      poll 20\n    connect -115\n      poll 4\n    write 1\n      poll 4\n    read -11\n      poll 4\n  a connect has begun:\n    poll 8221\n    SO_ERROR 104\n      poll 8213\n    connect -103\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    read -104\n      poll 8213\n    connect -103\n      poll 20\n    connect -115\n      poll 4\nit has sent something and broken off:\n  a connect has begun:\n    poll 8221\n    connect -104\n      poll 20\n    read -107\n      poll 20\n    read -107\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    connect -104\n      poll 20\n    SO_ERROR 0\n      poll 20\n    write -32\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    connect -104\n      poll 20\n    connect -115\n      poll 4\n    write 1\n      poll 4\n    read -11\n      poll 4\n  a connect has begun:\n    poll 8221\n    SO_ERROR 104\n      poll 8213\n    connect -103\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    read 3\n      poll 8221\n    connect -104\n      poll 20\n    connect -115\n      poll 4\nit has closed, and then a byte came back:\n  a connect has begun:\n    poll 8221\n    connect -32\n      poll 20\n    read -107\n      poll 20\n    read -107\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    connect -32\n      poll 20\n    SO_ERROR 0\n      poll 20\n    write -32\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    connect -32\n      poll 20\n    connect -115\n      poll 4\n    write 1\n      poll 4\n    read -11\n      poll 4\n  a connect has begun:\n    poll 8221\n    SO_ERROR 32\n      poll 8213\n    connect -103\n      poll 20\n    connect -115\n      poll 4\n  a connect has begun:\n    poll 8221\n    read 0\n      poll 8221\n    connect -32\n      poll 20\n    connect -115\n      poll 4\nboth have ended their sending:\n  a connect has begun:\n    poll 8213\n    connect -106\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n    connect -106\n      poll 8213\n  a connect has begun:\n    poll 8213\n    connect -106\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    write -32\n      poll 8213\n    connect -106\n      poll 8213\n  a connect has begun:\n    poll 8213\n    connect -106\n      poll 8213\n    connect -106\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n  a connect has begun:\n    poll 8213\n    SO_ERROR 0\n      poll 8213\n    connect -106\n      poll 8213\n    connect -106\n      poll 8213\n  a connect has begun:\n    poll 8213\n    read 0\n      poll 8213\n    connect -106\n      poll 8213\n    connect -106\n      poll 8213\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2d767827dba601a1e7df9710ccdb9520fa2c37b8319b483764f44f5c254b111e",
+    "noticed": [
+      1,
+      3,
+      16,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      54,
+      55,
+      203,
+      204,
+      271,
+      288,
+      309
+    ],
+    "unnoticed": []
+  }
+}
