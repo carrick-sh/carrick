@@ -1,26 +1,15 @@
 use crate::facts::*;
 
-const AFTER: Option<After> = After::ends(
-    &[exits(0), exits(1)],
-    "it says what each call has answered, and goes on",
-);
 pub const PROGRAM: Program = Program::manual(
     "unix_rights_many",
-    &[
-        Facts {
-            due: Due::AlreadyIn(Slice(6)),
-            after: AFTER,
-            ..Facts::of(Case::plain("unix_rights_many"))
-        },
-        // It becomes another user, and there is none in carrick yet.
-        Facts {
-            due: Due::With(Slice(7)),
-            after: AFTER,
-            ..Facts::of(Case {
-                name: "unix_rights_many-one-by-one",
-                args: &["one-by-one"],
-                ..Case::plain("unix_rights_many")
-            })
-        },
-    ],
+    &[Facts {
+        // It becomes another user, or the files of others on the machine would count too, and there is none in carrick yet. Until then
+        // `a_container_has_only_so_many_files_on_their_way` in `carrick-guest-linux` holds what carrick says.
+        due: Due::With(Slice(7)),
+        after: After::ends(
+            &[exits(0), exits(1)],
+            "it says what each call has answered, and goes on",
+        ),
+        ..Facts::of(Case::plain("unix_rights_many"))
+    }],
 );

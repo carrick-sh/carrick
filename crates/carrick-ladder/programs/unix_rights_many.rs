@@ -27,8 +27,8 @@ struct Rights {
     kind: i32,
     fds: [i32; 12],
 }
-/// Linux counts together what all programs of a user have on their way, and root has others on a machine *(one of them made it 20 and not 21 once)*. So this becomes
-/// a user that nobody else is.
+/// Linux counts together what all programs of a user have on their way, in all containers of a machine, and root has others there. So this becomes a user that
+/// nobody else is.
 fn is_a_user_of_its_own() {
     let mut some = [0u8; 4];
     must(call(GETRANDOM, [some.as_mut_ptr() as u64, 4, 0]));
@@ -99,19 +99,12 @@ fn fills(title_of: &[u8], many: usize) {
 }
 
 fn main(start: Start) {
-    match start.part {
-        // A few files that somebody else has on their way change nothing here.
-        b"" => {
-            limit(RLIMIT_NOFILE, MOST);
-            fills(b"seven in each message:", 7);
-            fills(b"eleven in each message:", 11)
-        }
-        // Here a single one would.
-        b"one-by-one" => {
-            is_a_user_of_its_own();
-            limit(RLIMIT_NOFILE, MOST);
-            fills(b"one in each message:", 1)
-        }
-        _ => no_such_part(),
+    if !start.part.is_empty() {
+        no_such_part()
     }
+    is_a_user_of_its_own();
+    limit(RLIMIT_NOFILE, MOST);
+    fills(b"one in each message:", 1);
+    fills(b"seven in each message:", 7);
+    fills(b"eleven in each message:", 11)
 }
