@@ -102,7 +102,7 @@ fn a_call_is_its_features_on_both_cpus() {
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4. The fourth row is
 /// #4698's.
-const SLICE: [&str; 20] = [
+const SLICE: [&str; 21] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
@@ -143,6 +143,8 @@ const SLICE: [&str; 20] = [
     "pwrite64 truncate ftruncate fsync fdatasync memfd_create",
     // Slice 6: links, and more than one name (#5819, 6.5).
     "symlink symlinkat link linkat rename renameat renameat2",
+    // Slice 6: shared mappings of a file that write (#5819, 6.4).
+    "msync",
     // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
     "bind listen accept accept4 connect getsockname setsockopt getsockopt sendto recvfrom shutdown",
 ];
