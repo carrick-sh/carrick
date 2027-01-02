@@ -20,9 +20,10 @@ fn main() -> ExitCode {
         LONGER, Machines, OwnFiles, PrebuiltMode, PrebuiltScope, Ran, Report, SLOW, Schedule,
         Signer, Told, Took, UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check,
         check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
-        git_head, left_to_nobody, limit_of, listed, load_manifests, long_no_more, parts_missing,
-        read_own_files, required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest,
-        share, slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
+        git_head, left_to_nobody, limit_of, listed, load_manifests, long_no_more,
+        missing_from_compiled, parts_missing, read_own_files, required_prebuilt_extras,
+        resolve_prebuilt_mode, run_built, save_manifest, share, slow_no_more, test_uses_vm,
+        undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
@@ -63,7 +64,8 @@ fn main() -> ExitCode {
     let all = every_mistake();
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let need_tree = since.is_some() || asked.as_deref() == Some("list");
+    let check_only = asked.as_deref() == Some("check");
+    let need_tree = since.is_some() || matches!(asked.as_deref(), Some("list" | "check"));
     let OwnFiles {
         have_a_list,
         steps,
@@ -167,7 +169,7 @@ fn main() -> ExitCode {
     let part = asked.as_deref().and_then(Part::named);
     let part = part.filter(|part| matches!(part, Part::OneOf { .. }));
     match asked.as_deref() {
-        None => {}
+        None | Some("check") => {}
         // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
         Some("list") if since.is_some() => {
             for (name, why) in &reached {
@@ -435,6 +437,33 @@ fn main() -> ExitCode {
         }
         (binaries, prep.build + prep.sign + prep.list)
     };
+
+    let new_test_names: Vec<&str> = new_ones.iter().map(|n| n.test).collect();
+    let missing = missing_from_compiled(&binaries, &all, &alone, &new_test_names, cpu);
+    if !missing.is_empty() {
+        for err in &missing {
+            eprintln!("mistakes.sh: {err}");
+        }
+        return ExitCode::FAILURE;
+    }
+    if check_only {
+        for err in &wrong {
+            eprintln!("mistakes.sh: {err}");
+        }
+        if !wrong.is_empty() {
+            return ExitCode::FAILURE;
+        }
+        let checked = all
+            .iter()
+            .filter(|m| m.only_on.is_none_or(|only| only == cpu))
+            .flat_map(|m| m.tests)
+            .filter(|w| w.only_on.is_none_or(|only| only == cpu))
+            .count()
+            + alone.len()
+            + new_test_names.len();
+        println!("mistakes.sh check: all {checked} witness test(s) exist in the compiled list.");
+        return ExitCode::SUCCESS;
+    }
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let machines = Machines::on(env::consts::OS);

@@ -103,7 +103,10 @@ fn list_test_failure_stops_before_mistakes() {
     );
     assert!(!ok, "{said}");
     assert!(calls.contains("cargo test "), "{calls}");
-    assert!(!calls.contains("--bin mistakes"), "{calls}");
+    assert!(!calls.contains("--bin mistakes -- check"), "{calls}");
+    assert!(!calls.contains("--bin mistakes -- --since"), "{calls}");
+    assert!(!calls.contains("cargo clippy "), "{calls}");
+    assert!(said.contains("FAILED at step [3/6 list tests]"), "{said}");
 }
 
 #[test]
@@ -120,7 +123,13 @@ fn records_check_failure_stops_before_mistakes() {
         calls.contains("--bin take_records -- --records "),
         "{calls}"
     );
-    assert!(!calls.contains("--bin mistakes"), "{calls}");
+    assert!(!calls.contains("--bin mistakes -- check"), "{calls}");
+    assert!(!calls.contains("--bin mistakes -- --since"), "{calls}");
+    assert!(!calls.contains("cargo clippy "), "{calls}");
+    assert!(
+        said.contains("FAILED at step [3/6 records check]"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -136,6 +145,51 @@ fn mistakes_list_failure_is_not_swallowed() {
     assert!(
         calls.contains("--bin mistakes -- list --since origin/main --near"),
         "{calls}"
+    );
+    assert!(
+        !calls.contains("cargo test "),
+        "mistakes list failure must stop before list tests: {calls}"
+    );
+    assert!(
+        !calls.contains("cargo clippy "),
+        "mistakes list failure must stop before clippy: {calls}"
+    );
+    assert!(
+        said.contains("FAILED at step [2/6 mistakes list]"),
+        "must name failing step: {said}"
+    );
+}
+
+#[test]
+fn witness_check_failure_stops_before_clippy_and_mistakes() {
+    let (ok, said, calls, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tcrates/carrick-kernel/src/lib.rs"),
+            (
+                "FAKE_MISTAKES_LIST",
+                "try     carrick_kernel::Example: touched",
+            ),
+            ("FAKE_MISTAKES_CHECK_FAIL", "1"),
+        ],
+        &[],
+    );
+    assert!(!ok, "{said}");
+    assert!(
+        calls.contains("--bin mistakes -- check --since origin/main --near"),
+        "{calls}"
+    );
+    assert!(
+        !calls.contains("cargo clippy "),
+        "witness check failure must stop before clippy: {calls}"
+    );
+    assert!(
+        !calls.contains("--bin mistakes -- --since"),
+        "witness check failure must stop before running mistakes: {calls}"
+    );
+    assert!(receipt.is_empty(), "{receipt}");
+    assert!(
+        said.contains("FAILED at step [4/6 witness check]"),
+        "must name failing step: {said}"
     );
 }
 
@@ -171,7 +225,10 @@ fn new_case_also_triggers_mistakes_run() {
                 "FAKE_DIFF",
                 "M\tcrates/carrick-ladder/programs/facts/foo.rs",
             ),
-            ("FAKE_MISTAKES_LIST", "new     slice3, foo"),
+            (
+                "FAKE_MISTAKES_LIST",
+                "new     carrick-ladder memory_may_run_out_anywhere_since_slice_5, foo",
+            ),
         ],
         &[],
     );
@@ -180,10 +237,18 @@ fn new_case_also_triggers_mistakes_run() {
         calls.contains("--bin mistakes -- --since origin/main --near"),
         "{calls}"
     );
-    assert!(
-        said.contains("CARRICK_CASE=foo cargo test --locked -p carrick-ladder --test stumble"),
-        "expected fast stumble hint for new program: {said}"
-    );
+    for part in [
+        "CARGO_TARGET_DIR=target/planted",
+        "--cfg carrick_planted",
+        "CARRICK_CASE=foo",
+        "CARRICK_ALONE=1",
+        "cargo test --locked -p carrick-ladder --test stumble -- --exact memory_may_run_out_anywhere_since_slice_5",
+    ] {
+        assert!(
+            said.contains(part),
+            "expected `{part}` in fast stumble hint: {said}"
+        );
+    }
 }
 
 #[test]
@@ -525,8 +590,8 @@ fn clippy_runs_plain_and_planted_for_touched_crate() {
         "expected plain clippy for carrick-ladder: {calls}"
     );
     assert!(
-        calls.contains("cargo [planted] clippy --locked --no-deps -p carrick-ladder --all-targets"),
-        "expected planted clippy for carrick-ladder: {calls}"
+        calls.contains("cargo [planted,dir=target/planted] clippy --locked --no-deps -p carrick-ladder --all-targets"),
+        "expected planted clippy in target/planted for carrick-ladder: {calls}"
     );
     assert!(
         !calls.contains("-p carrick-kernel "),
@@ -535,7 +600,7 @@ fn clippy_runs_plain_and_planted_for_touched_crate() {
 }
 
 #[test]
-fn clippy_runs_bare_metal_kernel_targets_for_personality_crate() {
+fn clippy_runs_bare_metal_kernel_targets_and_lse_for_personality_crate() {
     let (ok, said, calls) = ran(
         &[("FAKE_DIFF", "M\tcrates/carrick-guest-linux/src/paths.rs")],
         &[],
@@ -543,14 +608,13 @@ fn clippy_runs_bare_metal_kernel_targets_for_personality_crate() {
     assert!(ok, "{said}");
     for expected in [
         "cargo clippy --locked --no-deps -p carrick-guest-linux --all-targets",
-        "cargo [planted] clippy --locked --no-deps -p carrick-guest-linux --all-targets",
-        "cargo clippy --locked --no-deps --lib --bins -p carrick-guest-linux",
-        "cargo [planted] clippy --locked --no-deps --lib --bins -p carrick-guest-linux",
-        "cargo clippy --locked --no-deps -p carrick-guest-linux --target x86_64-unknown-none -- -D warnings",
-        "cargo [planted] clippy --locked --no-deps -p carrick-guest-linux --target x86_64-unknown-none -- -D warnings",
-        "cargo clippy --locked --no-deps -p carrick-guest-linux --target aarch64-unknown-none-softfloat -- -D warnings",
-        "cargo [planted] clippy --locked --no-deps -p carrick-guest-linux --target aarch64-unknown-none-softfloat -- -D warnings",
-        "-W clippy::arithmetic_side_effects -W clippy::disallowed_types",
+        "cargo [planted,dir=target/planted] clippy --locked --no-deps -p carrick-guest-linux --all-targets",
+        "cargo clippy --locked --no-deps --lib --bins --target ",
+        "cargo clippy --locked --no-deps --target x86_64-unknown-none -p carrick-guest-linux -- -D warnings",
+        "cargo [planted,dir=target/planted] clippy --locked --no-deps --target x86_64-unknown-none -p carrick-guest-linux -- -D warnings",
+        "cargo clippy --locked --no-deps --target aarch64-unknown-none-softfloat -p carrick-guest-linux -- -D warnings",
+        "cargo [planted,+lse,dir=target/planted] clippy --locked --no-deps --target aarch64-unknown-none-softfloat -p carrick-guest-linux -- -D warnings",
+        "-W clippy::large_stack_frames -W clippy::arithmetic_side_effects -W clippy::disallowed_types",
     ] {
         assert!(
             calls.contains(expected),
@@ -560,22 +624,87 @@ fn clippy_runs_bare_metal_kernel_targets_for_personality_crate() {
 }
 
 #[test]
-fn clippy_failure_stops_before_list_tests_and_writes_no_receipt() {
+fn clippy_batches_multiple_touched_crates_and_covers_all_roles() {
+    let (ok, said, calls) = ran(
+        &[(
+            "FAKE_DIFF",
+            "M\tcrates/carrick-kernel/src/lib.rs\nM\tcrates/carrick-wire/src/lib.rs\nM\tcrates/carrick-cpu-x86/src/lib.rs\nM\tcrates/carrick/src/lib.rs\nM\tcrates/carrick-oci/src/lib.rs",
+        )],
+        &[],
+    );
+    assert!(ok, "{said}");
+    // All touched crates batched into one host --all-targets call.
+    assert!(
+        calls.contains(
+            "-p carrick-kernel -p carrick-wire -p carrick-cpu-x86 -p carrick -p carrick-oci --all-targets"
+        ),
+        "expected batched host clippy call: {calls}"
+    );
+    // kernel role (carrick-kernel)
+    assert!(
+        calls.contains("--target x86_64-unknown-none -p carrick-kernel -- -D warnings"),
+        "missing kernel role: {calls}"
+    );
+    // guest role (carrick-wire)
+    assert!(
+        calls.contains("--target x86_64-unknown-none -p carrick-wire -- -D warnings"),
+        "missing guest role: {calls}"
+    );
+    // leaf role (carrick-cpu-x86)
+    assert!(
+        calls.contains("--target x86_64-unknown-none -p carrick-cpu-x86 -- -D warnings")
+            && calls.contains("-A clippy::indexing_slicing"),
+        "missing leaf role: {calls}"
+    );
+    // embedder role (carrick-wire) and batched library role (carrick-oci, carrick)
+    assert!(
+        calls.contains(
+            "-p carrick-wire -- -D warnings -A clippy::todo -W clippy::arithmetic_side_effects"
+        ),
+        "missing embedder role: {calls}"
+    );
+    assert!(
+        calls.contains("-p carrick-oci -p carrick -- -D warnings -A clippy::todo -W clippy::arithmetic_side_effects -W clippy::expect_used"),
+        "missing batched library role: {calls}"
+    );
+}
+
+#[test]
+fn clippy_plain_failure_stops_before_mistakes_and_writes_no_receipt() {
     let (ok, said, calls, receipt) = ran_full(
         &[
             ("FAKE_DIFF", "M\tcrates/carrick-ladder/tests/fake_names.rs"),
-            ("FAKE_CLIPPY_FAIL", "1"),
+            (
+                "FAKE_MISTAKES_LIST",
+                "try     carrick_ladder::Example: touched",
+            ),
+            ("FAKE_CLIPPY_PLAIN_FAIL", "1"),
         ],
         &[],
     );
     assert!(!ok, "{said}");
     assert!(calls.contains("cargo clippy "), "{calls}");
     assert!(
-        !calls.contains("cargo test "),
-        "should stop before list tests: {calls}"
+        !calls.contains("--bin mistakes -- --since"),
+        "should stop before running mistakes: {calls}"
     );
     assert!(
         receipt.is_empty(),
         "must not write receipt when clippy fails: {receipt}"
+    );
+    assert!(
+        said.contains("FAILED at step [5/6 clippy]"),
+        "must name failing step: {said}"
+    );
+}
+
+#[test]
+fn top_level_clippy_toml_change_warns_without_crate_edit() {
+    let (ok, said, calls) = ran(&[("FAKE_DIFF", "M\tclippy.toml")], &[]);
+    assert!(ok, "{said}");
+    assert!(!calls.contains("cargo clippy "), "{calls}");
+    assert!(
+        said.contains("top-level workspace/lint config changed (clippy.toml)"),
+        "expected warning for top-level clippy.toml: {said}"
     );
 }

@@ -1062,7 +1062,7 @@ impl Asked {
             let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
             let (apart, lanes) = (APART.join("`, `"), lanes.join(", "));
             return Err(format!(
-                "it knows `list`, `{apart}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {what:?}"
+                "it knows `list`, `check`, `{apart}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {what:?}"
             ));
         }
         if asked.what.as_deref() == Some("miri") && asked.since.is_some() {
@@ -1076,7 +1076,7 @@ impl Asked {
 fn is_known(what: &str) -> bool {
     let is_a_part = matches!(Part::named(what), Some(Part::OneOf { .. }));
     let is_a_lane = LANES.iter().any(|lane| lane.name == what);
-    is_a_part || is_a_lane || what == "list" || APART.contains(&what)
+    is_a_part || is_a_lane || matches!(what, "list" | "check") || APART.contains(&what)
 }
 /// How a workflow calls the script.
 const CALL: &str = "scripts/mistakes.sh";
