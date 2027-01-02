@@ -2519,7 +2519,8 @@ fn the_first_program_does_not_speak_for_all() {
     says(FIRST, 0).expect_err("nobody has got to any place by now");
 }
 /// Without a planted mistake, one failing program doesn't stop the rest of the test from running,
-/// unless the test's time budget is already over (so a hanging kernel doesn't blow the limit).
+/// so two failing programs are both named; unless the test's time budget is already over (so a
+/// hanging kernel doesn't blow the limit).
 #[test]
 fn a_failing_program_does_not_stop_the_others() {
     let together = Together {
@@ -2527,10 +2528,21 @@ fn a_failing_program_does_not_stop_the_others() {
         until: Some(Instant::now() + Duration::from_secs(60)),
         ..Together::default()
     };
-    together.any_wrong.store(true, Relaxed);
+    let mut wrong = Vec::new();
+    for (name, why) in [
+        ("first", "first failure\ndetail"),
+        ("second", "second failure"),
+    ] {
+        if together.stops() {
+            break;
+        }
+        wrong.push((name, why));
+        together.any_wrong.store(true, Relaxed);
+    }
+    let summary = named::wrong_cases(&wrong).expect("both failures are reported");
     assert!(
-        !together.stops(),
-        "after one program fails, the others still run"
+        summary.contains("first") && summary.contains("second"),
+        "after one program fails, the others still run: {summary}"
     );
 
     // With a planted mistake, `is_wrong` is set and the test stops immediately.

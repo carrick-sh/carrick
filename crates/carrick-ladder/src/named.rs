@@ -553,6 +553,7 @@ pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<Str
         return None;
     }
     let total = by_case.len();
+    let names: Vec<&str> = by_case.keys().copied().take(MOST_WRONG).collect();
     let mut lines: Vec<String> = by_case
         .into_iter()
         .take(MOST_WRONG)
@@ -568,7 +569,16 @@ pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<Str
         lines.push(format!("... and {} more", total - MOST_WRONG));
     }
     let noun = if total == 1 { "case" } else { "cases" };
-    Some(format!("{total} {noun} failed:\n{}", lines.join("\n")))
+    let rest = if total > MOST_WRONG {
+        format!(", +{} more", total - MOST_WRONG)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{total} {noun} failed ({}{rest}):\n{}",
+        names.join(", "),
+        lines.join("\n")
+    ))
 }
 fn chosen(
     all: Vec<&'static Case>,
@@ -1106,14 +1116,20 @@ mod tests {
         ];
         assert_eq!(
             wrong_cases(&two).as_deref(),
-            Some("2 cases failed:\nfirst: not as on Linux: status\nsecond on 1 CPUs: first line")
+            Some(
+                "2 cases failed (first, second):\nfirst: not as on Linux: status\nsecond on 1 CPUs: first line"
+            )
         );
 
         let twelve: Vec<(String, String)> = (0..12)
             .map(|i| (format!("case_{i:02}"), format!("reason {i}\nmore")))
             .collect();
         let summary = wrong_cases(&twelve).expect("twelve failures");
-        assert!(summary.starts_with("12 cases failed:\n"), "{summary}");
+        assert!(
+            summary.starts_with("12 cases failed (case_00, "),
+            "{summary}"
+        );
+        assert!(summary.contains("+2 more):"), "{summary}");
         assert!(summary.contains("case_00: reason 0"), "{summary}");
         assert!(summary.contains("case_09: reason 9"), "{summary}");
         assert!(!summary.contains("case_10"), "{summary}");
