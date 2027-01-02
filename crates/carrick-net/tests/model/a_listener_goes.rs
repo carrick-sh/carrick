@@ -2,7 +2,7 @@
 //!
 //! Whoever is in a call there keeps the listener. So where somebody else should meet its end, a shutdown ends it, or a close that ends the waits.
 use super::{
-    Direction, Face, Phase, Shows,
+    Direction, Face, Gone, Phase, Shows,
     listener::{IfFull, No, Stands, Stood},
     server::{Close, Fate, Here, Server, all, closes, fate, goes_back, is, looks, most, this},
 };
@@ -397,7 +397,7 @@ pub fn is_whole(shows: Shows) {
     assert_eq!(now, (Phase::Connected, There::Nothing), "it is as new");
     let both = (shows.comes, shows.goes);
     assert!(
-        both == (Direction::Open, Direction::Open) && !shows.has_gone,
+        both == (Direction::Open, Direction::Open) && shows.has_gone == Gone::NotYet,
         "an old end speaks at the face of the next connect"
     )
 }

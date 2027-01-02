@@ -394,7 +394,7 @@ impl<R: Rule<S>, S: Sys> Law for Table<R, S> {
     fn settle<K: Level>(&mut self, _: &mut At<'_, K>) {}
 }
 /// What has left the table. Whoever took it out drops it after the hold.
-pub(crate) struct Gone<R: Rule<S>, S: Sys> {
+pub(crate) struct TakenOut<R: Rule<S>, S: Sys> {
     _host: Option<HostOut<R, S>>,
     _port: Option<PortOut<R, S>>,
 }
@@ -455,10 +455,10 @@ impl<R: Rule<S>, S: Sys> Table<R, S> {
         self.ports.get(&port).map(|its| &its.rule)
     }
     /// A claim goes, and with the last one its address and its port. What the rule has had for it is out already.
-    pub(crate) fn removes(&mut self, (host, port): (Host, Port), lets: &Lets) -> Gone<R, S> {
+    pub(crate) fn removes(&mut self, (host, port): (Host, Port), lets: &Lets) -> TakenOut<R, S> {
         let its = self.of(port);
         its.counts(host, Asks::Everybody, lets, Change::OneLess);
-        let mut gone = Gone {
+        let mut gone = TakenOut {
             _host: None,
             _port: None,
         };

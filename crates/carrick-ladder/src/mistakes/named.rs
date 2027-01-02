@@ -41,4 +41,12 @@ carrick_wire::mistakes! {
     AProgramIsInNoShare => ["carrick-ladder named::tests::each_program_is_in_one_share" says "a program is in no share, or in two"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
+    /// A single failing case (such as the last one, or one that ends by its time limit) is dropped and the test passes.
+    ASingleFailureIsLost => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "a single failing case still fails the test"];
+    /// When the time budget runs out after a failure, the summary does not say how many cases were not tried.
+    UntriedCasesGoUnmentioned => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "untried cases are counted in the summary"];
+    /// Without a planted mistake, `run_cases` stops at the first failing case instead of naming all of them.
+    RunCasesStopsAtFirst => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "run_cases runs past the first failure"];
+    /// Putting the CPU count between the case name and its reason breaks witnesses matching `NAME: not as on Linux`.
+    CpusBeforeReason => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "nothing stands between the case name and its reason"];
 }

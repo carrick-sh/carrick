@@ -45,6 +45,42 @@ pub enum Unheard {
     /// This end wanted no connection any more, and somebody may wait for it.
     CalledOff,
 }
+/// What has broken a connection. The first of them stays, and only what was still open can break.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokenBy {
+    /// It isn't broken. Or its socket is something else by now, and nobody remembers.
+    Nothing,
+    /// The other end has gone with bytes that it hadn't read, or it wanted to break off.
+    TheOtherEnd,
+    /// The other end had gone, and then this end sent something.
+    ASendToNobody,
+}
+/// Whether nobody is at an end any more, and how it has gone. The hold in which it goes decides that, and both ends go by it: the one that goes says it to the other, and a write of
+/// the other may find it here first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gone {
+    NotYet,
+    /// It had read all that had come.
+    Cleanly,
+    /// It has left bytes unread, or wanted to break off.
+    WithABreak,
+}
+impl Gone {
+    /// Bytes are there. Whether that has broken the connection, and who has.
+    pub(crate) fn breaks_with_bytes(self, left: Left) -> Option<BrokenBy> {
+        match self {
+            Gone::NotYet => None,
+            Gone::Cleanly if wrong!(ALostSendIsLikeAnyBreak) => Some(BrokenBy::TheOtherEnd),
+            // All that had come before was read, so these have come since.
+            Gone::Cleanly => Some(BrokenBy::ASendToNobody),
+            Gone::WithABreak if wrong!(UnreadBytesAreALostSend) => Some(BrokenBy::ASendToNobody),
+            Gone::WithABreak if left.has_come && wrong!(AByteMoreIsALostSend) => {
+                Some(BrokenBy::ASendToNobody)
+            }
+            Gone::WithABreak => Some(BrokenBy::TheOtherEnd),
+        }
+    }
+}
 /// What a socket is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -97,6 +133,8 @@ pub struct Shows {
     pub reads_no_more: bool,
     /// Whoever wants it [takes it](Face::hears_what_went_wrong).
     pub unheard: Unheard,
+    /// It's said in the same hold as the break.
+    pub broken_by: BrokenBy,
     /// How often there was news for whoever wants to read or to accept. An end is some, too.
     pub came: Times,
     /// The same for whoever wants to send.
@@ -107,8 +145,7 @@ pub struct Shows {
     began: Change,
     /// Whoever waits here goes.
     pub(crate) ends_waits: bool,
-    /// Nobody is at this end any more.
-    pub(crate) has_gone: bool,
+    pub(crate) has_gone: Gone,
     /// Its end is a break, whether anything is unread or not.
     pub(crate) breaks_off: bool,
 }
@@ -121,12 +158,13 @@ impl Shows {
         goes: Direction::Open,
         reads_no_more: false,
         unheard: Unheard::Nothing,
+        broken_by: BrokenBy::Nothing,
         came: Times::NEVER,
         room_came: Times::NEVER,
         as_of: Change(0),
         began: Change(0),
         ends_waits: false,
-        has_gone: false,
+        has_gone: Gone::NotYet,
         breaks_off: false,
     };
     const IN_BOTH_DIRECTIONS: Shows = Shows {
@@ -235,8 +273,12 @@ impl Shows {
         }
     }
     /// Everything that isn't over is broken.
-    pub(crate) fn breaks(&mut self) {
+    pub(crate) fn breaks(&mut self, by: BrokenBy) {
         // What is over already can't break, so nobody hears of that.
+        let is_open = self.comes == Direction::Open || self.goes == Direction::Open;
+        if is_open {
+            self.broken_by = by
+        }
         match (self.comes, self.goes) {
             (Direction::Open, _) => self.unheard = Unheard::Broke,
             (Direction::Ended, Direction::Open) => self.unheard = Unheard::BrokeAfterItsEnd,

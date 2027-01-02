@@ -3,6 +3,8 @@ carrick_wire::mistakes! {
     /// A container's launch doesn't say which image it is for.
     TheImageStaysAtHome => ["carrick-linux container::tests::a_container_takes_its_image_along"
         says "the program's image goes along"];
+    /// Whoever starts a container says that nobody can change its root, and its launch doesn't.
+    WhatItSaysOfItsRootStaysAtHome => ["carrick-linux container::tests::a_launch_says_whether_its_root_stays" says "what may happen to its root"];
     /// A container's launch doesn't say how many threads and processes it may have.
     TheLimitStaysAtHome => ["carrick-linux container::tests::a_launch_takes_its_limit_along" says "the limit goes along"];
     /// `echo hello` in a container writes an empty line.

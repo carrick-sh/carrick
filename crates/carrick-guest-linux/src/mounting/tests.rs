@@ -13,8 +13,8 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Packer, TreePath};
 use carrick_linux_abi::{
-    Errno, Features, First, Gid, Mode, MountAt, MountList, Programs, StatX86, Statfs, TreeLimit,
-    Uid, x86_64::*,
+    Errno, Features, First, Gid, Mode, MountAt, MountList, Programs, RootIs, StatX86, Statfs,
+    TreeLimit, Uid, x86_64::*,
 };
 use carrick_wire::{Cursor, StartError, WallTime};
 use core::{ffi::CStr, num::NonZeroU64};
@@ -50,11 +50,21 @@ pub(crate) fn mounted(
     steps: &[Step],
     texts: &Texts,
 ) -> LinuxLaunch {
+    with_a_root((RootIs::ReadOnly, mounts), folder, steps, texts)
+}
+/// The same, and programs may write to its root, or not.
+pub(crate) fn with_a_root(
+    (root, mounts): (RootIs, &[MountAt<'_>]),
+    folder: &CStr,
+    steps: &[Step],
+    texts: &Texts,
+) -> LinuxLaunch {
     let mut bytes = vec![0; MountList::len(mounts).expect("a few")];
     let first = First {
         path: c"/tmp/it",
         folder,
         features: Features::default(),
+        root,
         mounts: MountList::write(mounts, &mut bytes).expect("there is room"),
     };
     let program = file_with(steps, &texts.0, texts.0.len().max(2 * PAGE));
@@ -406,3 +416,5 @@ fn a_mount_says_whether_programs_run() {
         stop(host)
     })
 }
+
+mod root;

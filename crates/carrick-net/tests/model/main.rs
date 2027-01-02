@@ -29,8 +29,8 @@ mod instead {
     pub(crate) use wrong;
 }
 use face::{
-    Already, Change, CountsFrom, Direction, Face, Faces, MailSays, OneLife, Phase, Question,
-    QueueSays, Reading, Shows, Unheard, Waits, Wish,
+    Already, BrokenBy, Change, CountsFrom, Direction, Face, Faces, Gone, MailSays, OneLife, Phase,
+    Question, QueueSays, Reading, Shows, Unheard, Waits, Wish,
 };
 use instead::wrong;
 use listener::{Accepted, Its, ItsClaim, Listening, Net, No, Stands, Who};
