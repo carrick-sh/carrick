@@ -12,13 +12,13 @@ pub const PROGRAM: Program = Program::manual(
     "renames",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: MOUNTS,
             after: AFTER,
             ..Facts::of(Case::plain("renames"))
         },
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: Some(Container::WithARootToWrite(
                 "it renames in its own folder on the container's root",
             )),

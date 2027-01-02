@@ -7,8 +7,8 @@ use super::{
     MANY_NAMES, files_in, is_gone, layer, links, may, name, over, pieces,
 };
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, IfThere, Keeps, Kind, NewTimes, Note, Refused, SeenMove, SeenThere,
-    Stamps, Target, WallTime, Whose,
+    Asker, ChangeEnd, FileEnd, IfThere, Keeps, Kind, NewTimes, NoLayer, Note, Refused, SeenMove,
+    SeenThere, Stamps, Target, WallTime, Whose,
 };
 use carrick_ladder::fake_cpu::{Fake, Refuse};
 use carrick_mem::{Ref, Tally, as_dyn};
@@ -328,7 +328,7 @@ fn a_look_decides_on_a_move() {
 #[test]
 fn a_moved_name_goes_without_memory() {
     in_the_kernel("layer::moves::a_moved_name_goes_without_memory", |cx| {
-        for called in ["one", "link", "d", "e"] {
+        for called in ["one", "link", "d", "e", "first"] {
             for back in [false, true] {
                 let root = over(cx, &image());
                 let (by, until) = (&Asker::nobody(cx.me), Until::default());
@@ -340,6 +340,10 @@ fn a_moved_name_goes_without_memory() {
                 }
                 cx.renames((&root, called), (&root, "x"), REPLACE)
                     .expect("free");
+                if called == "first" {
+                    // The image has another name for it. That one brings its own room, and goes while the file stays.
+                    cx.removes(&root, Some("second")).expect("it's there")
+                }
                 let keeps = Keeps::FileAndName;
                 let kept = root.ask(cx.at, by, Some(name(b"x")), keeps, until, &mut may);
                 let kept = kept.expect("it's there");
@@ -380,6 +384,98 @@ fn a_moved_name_goes_without_memory() {
                 drop(kept);
                 cx.settles()
             }
+        }
+    })
+}
+/// Each request for memory finds none, one after the other. Then a name has moved, or nothing has changed: no folder has lost one, got one, or counts another.
+#[test]
+fn without_memory_nothing_moves() {
+    in_the_kernel("layer::moves::without_memory_nothing_moves", |cx| {
+        const STEPS: [(&str, &str); 5] = [
+            ("one", "x"),
+            ("two", "x"),
+            ("d", "y"),
+            ("e", "y/in/deep"),
+            ("first", "link"),
+        ];
+        let image = image();
+        let shows = |cx: &mut Cx<'_, '_, '_>, root: &Node| {
+            let mut all = vec![(names_in(cx, root), links(cx, root))];
+            for folder in ["d", "e", "y"] {
+                if let Some(it) = cx.lookup(root, folder.as_bytes()).expect("a folder") {
+                    all.push((names_in(cx, &it), links(cx, &it)))
+                }
+            }
+            all
+        };
+        let wants: Vec<_> = {
+            let root = over(cx, &image);
+            let mut wants = vec![shows(cx, &root)];
+            for (from, to) in STEPS {
+                let (folder, to) = to.rsplit_once('/').unwrap_or(("", to));
+                let folder = if folder.is_empty() {
+                    root.clone()
+                } else {
+                    cx.go(&root, folder)
+                };
+                cx.renames((&root, from), (&folder, to), REPLACE)
+                    .expect("there is memory");
+                wants.push(shows(cx, &root))
+            }
+            wants
+        };
+        cx.settles();
+        let before = pieces();
+        // Many of each, because a page that has pieces to spare serves a few without a request.
+        let round = |cx: &mut Cx<'_, '_, '_>, all: &mut Vec<(Node, usize)>| {
+            for _ in 0..40 {
+                let by = Tally::<Fake>::new(cx.at).map_err(FileEnd::from)?;
+                let root = layer(cx, &image, by).map_err(|why| match why {
+                    NoLayer::Memory(why) => ChangeEnd::from(FileEnd::from(why)),
+                    NoLayer::NotFrozen => panic!("nobody changes an image"),
+                })?;
+                all.push((root.clone(), 0));
+                for (from, to) in STEPS {
+                    let mut folder = root.clone();
+                    let mut way = to.split('/').peekable();
+                    while let Some(called) = way.next() {
+                        if way.peek().is_none() {
+                            cx.renames((&root, from), (&folder, called), REPLACE)?
+                        } else {
+                            let found = cx.lookup(&folder, called.as_bytes())?;
+                            folder = found.expect("it's there")
+                        }
+                    }
+                    all.last_mut().expect("this one").1 += 1
+                }
+            }
+            Ok::<_, ChangeEnd>(())
+        };
+        let mut all = Vec::new();
+        let (done, asked) = Refuse::nothing(|| round(cx, &mut all));
+        done.expect("there is memory");
+        all.clear();
+        cx.settles();
+        assert!(asked > 5, "only {asked} requests for memory");
+        for which in 0..asked {
+            let (done, refused) = Refuse::From(which).during(|| round(cx, &mut all));
+            if refused {
+                let is_none = matches!(done, Err(ChangeEnd::File(FileEnd::NoMemory)));
+                assert!(is_none, "without request {which}: {done:?}")
+            }
+            for (root, moves) in all.drain(..) {
+                assert_eq!(
+                    shows(cx, &root),
+                    wants[moves],
+                    "half a move, without request {which}"
+                )
+            }
+            cx.settles();
+            assert_eq!(
+                pieces(),
+                before,
+                "pieces stayed behind, without request {which}"
+            )
         }
     })
 }

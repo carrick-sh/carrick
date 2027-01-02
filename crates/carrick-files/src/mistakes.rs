@@ -569,6 +569,8 @@ carrick_wire::mistakes! {
     AWalkFindsOnlyANumber => ["carrick-ladder layer::what_was_found_can_be_opened" says "was found, and nobody can ask about it"];
     /// A folder moves deep down in a container's root, and somebody kills the program. It climbs to the top all the same.
     AClimbInALayerIsDeaf => ["carrick-ladder layer::moves::a_climb_in_a_layer_hears_a_kill" says "a climb goes on after a kill"];
+    /// There is no memory for a move, and the folder where it should go has counted one more already.
+    AMoveCountsBeforeItHasRoom => ["carrick-ladder layer::moves::without_memory_nothing_moves" says "half a move"];
     /// A name of the image goes, comes again and goes once more, and its folder counts that it has gone twice. So a folder that is empty says it isn't, or the other way round.
     AGoneNameCountsTwice => ["carrick-ladder layer::moves::a_name_that_goes_twice_counts_once" says "a folder goes with a name in it"];
     /// A file gets another name, and whoever has it open by the old one can't remove it any more.

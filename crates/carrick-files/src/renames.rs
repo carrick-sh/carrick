@@ -75,7 +75,13 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         until: Until,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
+        if wrong!(AMoveCountsBeforeItHasRoom) {
+            this.counts_a_folder(at, what.to.folder, |links| links.saturating_add(1))
+        }
         let mut rooms = Self::room_to_move(this, at, what, (old, name))?;
+        if wrong!(AMoveCountsBeforeItHasRoom) {
+            this.counts_a_folder(at, what.to.folder, |links| links.saturating_sub(1))
+        }
         // Most often it's a file, and needs nobody's turn.
         if this.moves_once(at, what, &mut rooms, WhoseTurn::Nobodys, look)? == Done::Yes {
             return Ok(());
@@ -90,6 +96,19 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             }
         });
         moved.map_err(FileEnd::Ended)?
+    }
+    /// Only for a planted mistake.
+    fn counts_a_folder<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        folder: FileNr,
+        links: impl FnOnce(u32) -> u32,
+    ) {
+        self.all.with(at, |all, _| {
+            if let Some(own) = all.own.get_mut(&folder) {
+                own.links = links(own.links)
+            }
+        })
     }
     #[inline(never)]
     fn room_to_move<H: MayWaitForever>(
