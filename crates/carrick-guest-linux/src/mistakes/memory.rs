@@ -121,6 +121,8 @@ carrick_wire::mistakes! {
     /// What is only open for writing can be mapped, and then read.
     AWriterMapsAFile => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs"
         says "(0, 4096, 1, 2, 7, 0, Errno(13))"];
+    /// A mapping doesn't keep the open file that it comes from. So two pages of a file that is open twice become one mapping.
+    AMappingKeepsNoFile => ["carrick-guest-linux memory::tests::a_mapping_keeps_its_open_file" says "step 8: "];
     /// Large pages without a file may begin near the end of all numbers, as small ones may.
     LargePagesGoOnForEver => ["carrick-guest-linux memory::tests::a_mistake_with_a_file_is_linuxs" says "Errno(75)"];
     /// A program asks for large pages that have to be low, and hears that nobody has written that. There are none at all.
