@@ -70,6 +70,7 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounting;
+mod moves;
 mod names;
 mod news;
 mod node;
