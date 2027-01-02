@@ -29,7 +29,7 @@ use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
     Owner, Position, RelativeTo, Rights,
 };
-use carrick_mem::{Sys, Transfer, UserRange};
+use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::Mutex;
 use carrick_wire::{Count, must, wrong};
 
@@ -111,7 +111,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
-    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
+    let numbers = files::from(cx, me, Fd::STDIN);
     let open = &me.process.files.open;
     if wrong!(ANumberComesFirst) {
         let none = open.open_new(
@@ -133,26 +133,7 @@ where
         numbers,
         |cx, [fd]| {
             number = Some(fd);
-            let (file, made, writes) =
-                finds_or_makes(cx, me, (folder, &path), how, (flags, rights))?;
-            if wrong!(TheRecordComesLast) {
-                may_write(cx, me, (&file, made), how)?
-            }
-            if wrong!(ATextIsMadeAtOpen)
-                && let What::File(place, Reads::Text(state)) = file.what()
-            {
-                let call = cx.current_call();
-                crate::folders::in_turn(cx, me, state, |state, mut cx| {
-                    place
-                        .fill(&mut cx, me, call, &mut state.shown)
-                        .map_err(|why| why.into_early(Errno::EINVAL))
-                })??;
-            }
-            let file = file.has_a_place(&mut cx.at, &linux.files)?;
-            if !wrong!(TheRecordComesLast) {
-                may_write(cx, me, (&file, made), how)?
-            }
-            drop(writes);
+            let file = finds_or_makes(cx, me, (folder, &path), how, (flags, rights))?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
     );
@@ -162,7 +143,8 @@ where
     got?;
     Ok(must(number, "it has a number, or it isn't open"))
 }
-/// The file that the path leads to, or a new one.
+/// The file that the path leads to, or a new one. The walk and the making have the deepest stack of an open, so nothing of the open file is on it
+/// yet: all of that is [`opens`]'s.
 #[inline(never)]
 fn finds_or_makes<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
@@ -170,16 +152,46 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     (folder, path): (RelativeTo, &Path<S>),
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
-) -> Result<Opens<S>, Early> {
-    let (mut file, came) = found_or_new(cx, me, (folder, path), how, (flags, rights))?;
+) -> Result<Ref<OpenFile<S>>, Early> {
+    let mut found = find(cx, me, folder, path, last(how))?;
+    let is_new = makes(cx, me, &mut found, how, rights)?;
+    let came = if is_new { Came::New } else { Came::WasThere };
+    opens(cx, me, (found, came), how, flags)
+}
+/// What is left of an open once its file is there. Whoever empties the file and then only reads writes until it's empty, and no longer.
+#[inline(never)]
+fn opens<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (found, made): (Found<S>, Came),
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<Ref<OpenFile<S>>, Early> {
+    let mut file = its_file(cx, me, (found, made), how, flags)?;
     let mut writes = is_written(cx, me, &file, how)?;
     if file.access().writes() {
         file.writes_to(writes.take())
     }
-    Ok((file, came, writes))
+    if wrong!(TheRecordComesLast) {
+        may_write(cx, me, (&file, made), how)?
+    }
+    if wrong!(ATextIsMadeAtOpen)
+        && let What::File(place, Reads::Text(state)) = file.what()
+    {
+        let call = cx.current_call();
+        crate::folders::in_turn(cx, me, state, |state, mut cx| {
+            place
+                .fill(&mut cx, me, call, &mut state.shown)
+                .map_err(|why| why.into_early(Errno::EINVAL))
+        })??;
+    }
+    let file = file.has_a_place(&mut cx.at, &me.process.linux.files)?;
+    if !wrong!(TheRecordComesLast) {
+        may_write(cx, me, (&file, made), how)?
+    }
+    drop(writes);
+    Ok(file)
 }
-/// What an open has until its last step. Whoever empties the file and then only reads writes until it's empty, and no longer.
-type Opens<S> = (OpenFile<S>, Came, Option<Writes<S>>);
 /// Whether open(2) has made the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Came {
@@ -187,23 +199,22 @@ enum Came {
     WasThere,
 }
 #[inline(never)]
-fn found_or_new<S: Sys, C: Cpu>(
+fn its_file<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (folder, path): (RelativeTo, &Path<S>),
+    (found, came): (Found<S>, Came),
     how: How,
-    (flags, rights): (OpenFlags<C>, Rights),
-) -> Result<(OpenFile<S>, Came), Early> {
-    let mut found = find(cx, me, folder, path, last(how))?;
-    if makes(cx, me, &mut found, how, rights)? {
-        return Ok((new_file(found.there()?, how, flags), Came::New));
+    flags: OpenFlags<C>,
+) -> Result<OpenFile<S>, Early> {
+    if came == Came::New {
+        return Ok(new_file(found.there()?, how, flags));
     }
     let changes = found.makes_files;
     let mut file = what_is_there(cx, me, found, how, flags)?;
     if changes {
         keeps(cx, me, &mut file)?
     }
-    Ok((file, Came::WasThere))
+    Ok(file)
 }
 /// From here on the file can't end before its descriptor does. That comes after all checks, and only once for each open: whoever has to ask the tree something else
 /// about a file that it opens asks it here.
