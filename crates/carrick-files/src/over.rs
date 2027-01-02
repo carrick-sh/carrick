@@ -1545,7 +1545,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         this: &Names<N, B, S>,
         at: &mut At<'_, H>,
         (folder, its): (FileNr, Option<&Attr>),
-        (new, later, whose): ((Begins, Option<B::Bytes>), MayGetAName, Whose),
+        (new, later, whose): ((&Begins, Option<B::Bytes>), MayGetAName, Whose),
         look: &mut Look<'_>,
     ) -> Result<Kept<N, B, S>, ChangeEnd> {
         let keeper = Self::keeper(this, at, None)?;
@@ -1566,7 +1566,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             let file = all.next.file;
             all.next.file = file.next();
             let share = all.share::<FileNr, Own<B, S>>();
-            let mut own = Own::new((&begins, bytes.take()), whose, share);
+            let mut own = Own::new((begins, bytes.take()), whose, share);
             own.links = 0;
             own.later = if wrong!(AnyNamelessFileOfALayerGetsAName) {
                 MayGetAName::Yes

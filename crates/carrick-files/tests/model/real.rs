@@ -365,7 +365,7 @@ impl<const SHIPS: bool> Real<SHIPS> {
         };
         let root = self.below(FileNr::ROOT);
         let its = (FileNr::ROOT, Some(&root));
-        let new = ((new, None), MayGetAName::Yes, WE);
+        let new = ((&new, None), MayGetAName::Yes, WE);
         let made = Over::make_nameless(&self.0, &mut top(), its, new, &mut may);
         made.expect("there is memory").1
     }

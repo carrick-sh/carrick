@@ -10,9 +10,10 @@
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
     Frozen, Held, Keeps, Key, Kind, Lasts, Link, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
-    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewNameless,
-    NewTimes, Node, ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Source, Stamps, Takes,
-    TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Name, Named, New, NewKind,
+    NewNameless, NewTimes, Node, ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Source,
+    Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo,
+    Written,
     memory::{
         FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
@@ -382,6 +383,20 @@ impl<S: Sys> Layer<S> {
             return Ok(None);
         };
         Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)))
+    }
+    /// What the tree below says of the folder is there by now.
+    #[inline(never)]
+    fn makes_nameless(
+        &self,
+        at: &mut At<'_, PositionL>,
+        folder: (FileNr, Option<&Attr>),
+        (begins, later, whose): (&Begins, MayGetAName, Whose),
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        let bytes = self.inside(at, NewKind::File)?;
+        let new = ((begins, bytes), later, whose);
+        let (entry, keeper) = Over::make_nameless(&self.names, at, folder, new, look)?;
+        Ok(which(entry, keeper))
     }
     #[inline(never)]
     fn above_a_folder(
@@ -1207,11 +1222,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
                 node: new.times,
             },
         };
-        let bytes = self.inside(at, NewKind::File)?;
-        let new = ((begins, bytes), new.later, by.whose);
-        let its = (folder, below.as_ref());
-        let (entry, keeper) = Over::make_nameless(&self.names, at, its, new, look)?;
-        Ok(which(entry, keeper))
+        let new = (&begins, new.later, by.whose);
+        self.makes_nameless(at, (folder, below.as_ref()), new, look)
     }
     fn remove(
         &self,
