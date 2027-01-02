@@ -848,7 +848,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         let file = ((of.held().0, file(of)), by.whose);
-        let new = (new.name, new.value, new.when);
+        let value = must(new.value.take(), "whoever asks has a value");
+        let new = (new.name, value, new.when);
         (self.names).puts_attribute(at, file, new, &self.counts(), look)
     }
     fn take_attribute(

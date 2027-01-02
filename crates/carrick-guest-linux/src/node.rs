@@ -260,9 +260,16 @@ impl<S: Sys> Place<S> {
         also: Change,
     ) -> Result<ItsAttribute, NodeStays> {
         let kept = self.kept(at, me)?;
-        let (name, when, mut value) = (new.name, new.when, Some(new.value));
+        let NewAttribute { name, value, when } = new;
         wait_to_change(at, me, |tok, asker, until| {
-            let value = must(value.take(), "a tree waits for nobody once it has a value");
+            // It's asked again after a signal with a handler, so the value stays here until the tree takes it.
+            let mut early;
+            let value = if wrong!(AValueGoesWithTheFirstAsking) {
+                early = value.take();
+                &mut early
+            } else {
+                &mut *value
+            };
             let new = NewAttribute { name, value, when };
             ItsAttribute::of(kept.put_attribute(tok, asker, new, until, &mut |_, _| Ok(also)))
         })

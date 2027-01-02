@@ -38,7 +38,7 @@ impl Cx<'_, '_, '_> {
     ) -> Result<(), ChangeEnd> {
         let new = NewAttribute {
             name: name(called),
-            value: Bytes::new(self.at, value).expect("there is memory"),
+            value: &mut Some(Bytes::new(self.at, value).expect("there is memory")),
             when,
         };
         let by = Asker {
@@ -54,7 +54,7 @@ impl Cx<'_, '_, '_> {
     /// Without memory there is none of it.
     pub fn has_an_attribute_or_none(&mut self, of: &Node) -> Result<(), ChangeEnd> {
         let by = Asker::nobody(self.me);
-        let value = Bytes::new(self.at, b"1").map_err(FileEnd::from)?;
+        let value = &mut Some(Bytes::new(self.at, b"1").map_err(FileEnd::from)?);
         let new = NewAttribute {
             name: name(b"a"),
             value,
@@ -458,7 +458,7 @@ fn a_list_goes_on_beside_changes() {
                 let called = [b'+', n];
                 let new = NewAttribute {
                     name: name(&called),
-                    value: Bytes::new(at, b"2").expect("there is memory"),
+                    value: &mut Some(Bytes::new(at, b"2").expect("there is memory")),
                     when: PutIf::Free,
                 };
                 if n < 40 {

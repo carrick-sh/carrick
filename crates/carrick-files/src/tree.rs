@@ -129,8 +129,11 @@ pub enum PutIf {
 /// What becomes of an attribute.
 pub struct NewAttribute<'a, S: Sys> {
     pub name: AttributeName<'a>,
-    /// Bare: only programs know what it means. It has been copied from there already, and the tree keeps this very copy.
-    pub value: Bytes<S>,
+    /// It has been copied from the program already, and the tree keeps this very copy. Whoever asks has one here, and it stays theirs until the tree takes it
+    /// out. No tree does that before its last wait, because whoever hears of a signal there asks again with the same one.
+    ///
+    /// Bare: only programs know what it means.
+    pub value: &'a mut Option<Bytes<S>>,
     pub when: PutIf,
 }
 /// Whether a tree finds a name that is there in other letters, such as `A` for `a`. It's for a personality whose programs expect that. In a tree that

@@ -75,9 +75,8 @@ impl ItsName {
 
 /// Whose attributes a call is about.
 struct File<S: Sys> {
-    /// `None` is a pipe or anything else that no tree has.
-    place: Option<Place<S>>,
-    kind: FileKind,
+    /// Where it is, and what it is there. `None` is nothing of a tree: a pipe, a socket, or an `epoll`.
+    in_a_tree: Option<(Place<S>, FileKind)>,
 }
 impl<S: Sys> File<S> {
     fn at(
@@ -104,8 +103,7 @@ impl<S: Sys> File<S> {
             place_of(&file)
         };
         let Some(place) = place else {
-            let (place, kind) = (None, FileKind::Pipe);
-            return Ok(File { place, kind });
+            return Ok(File { in_a_tree: None });
         };
         let attr = place.attr(cx, me);
         let attr = attr.map_err(|why| why.into_early(Errno::ENOTDIR))?;
@@ -113,19 +111,20 @@ impl<S: Sys> File<S> {
     }
     fn in_a_tree(place: Place<S>, attr: &Attr) -> Result<File<S>, Early> {
         let kind = kind_of(attr.kind, &attr.owner).ok_or(Errno::EIO)?;
-        let place = Some(place);
-        Ok(File { place, kind })
+        let in_a_tree = Some((place, kind));
+        Ok(File { in_a_tree })
     }
     /// Where its attributes are, if its tree has any. One that is made up has none, such as `/proc`.
-    fn keeps(&self) -> Result<&Place<S>, Errno> {
-        let place = self.place.as_ref();
-        place
-            .filter(|place| place.can().attributes == HasAttributes::Yes)
+    fn keeps(&self) -> Result<(&Place<S>, FileKind), Errno> {
+        let there = self.in_a_tree.as_ref().map(|(place, kind)| (place, *kind));
+        there
+            .filter(|(place, _)| place.can().attributes == HasAttributes::Yes)
             .ok_or(Errno::EOPNOTSUPP)
     }
     /// A file and a folder have those of `user.`. For anything else everybody may read and write, and Linux wants nobody to fill it: xattr(7).
     fn has_those_of_users(&self) -> bool {
-        [FileKind::File, FileKind::Folder].contains(&self.kind) || wrong!(APipeHasAttributesOfUsers)
+        matches!(self.in_a_tree, Some((_, FileKind::File | FileKind::Folder)))
+            || wrong!(APipeHasAttributesOfUsers)
     }
     /// Whether anybody may read one of these here at all.
     fn may_give(&self, space: AttributeSpace) -> Result<&Place<S>, Errno> {
@@ -133,15 +132,15 @@ impl<S: Sys> File<S> {
             AttributeSpace::Trusted => Err(Errno::ENODATA),
             AttributeSpace::User(_) if !self.has_those_of_users() => Err(Errno::ENODATA),
             AttributeSpace::User(called) => match (self.keeps()?, called) {
-                (place, Called::Something) => Ok(place),
+                ((place, _), Called::Something) => Ok(place),
                 (_, Called::Nothing) => Err(Errno::EINVAL),
             },
             AttributeSpace::Security(called) => match (self.keeps()?, called) {
                 (_, Called::Something) => Err(Errno::ENODATA),
                 (_, Called::Nothing) => Err(Errno::EINVAL),
             },
-            AttributeSpace::Capability => self.keeps(),
-            AttributeSpace::Acl => match (self.keeps()?, self.kind) {
+            AttributeSpace::Capability => self.keeps().map(|(place, _)| place),
+            AttributeSpace::Acl => match self.keeps()? {
                 (_, FileKind::Link) => Err(Errno::EOPNOTSUPP),
                 _ => Err(Errno::ENODATA),
             },
@@ -150,7 +149,7 @@ impl<S: Sys> File<S> {
     }
     /// Where nobody may write, nobody changes an attribute either: EROFS.
     fn may_be_written(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Errno> {
-        if let Some(place) = &self.place
+        if let Some((place, _)) = &self.in_a_tree
             && me.process.paths.mounts(&mut cx.at).writable(place) == Writable::No
             && !wrong!(AReadOnlyFileGetsAttributes)
         {
@@ -164,10 +163,10 @@ impl<S: Sys> File<S> {
             AttributeSpace::Trusted | AttributeSpace::Security(_) => Err(Errno::EPERM),
             AttributeSpace::User(_) if !self.has_those_of_users() => Err(Errno::EPERM),
             AttributeSpace::User(called) => match (self.keeps()?, called) {
-                (place, Called::Something) => Ok(place),
+                ((place, _), Called::Something) => Ok(place),
                 (_, Called::Nothing) => Err(Errno::EINVAL),
             },
-            AttributeSpace::Capability => self.keeps(),
+            AttributeSpace::Capability => self.keeps().map(|(place, _)| place),
             AttributeSpace::Acl | AttributeSpace::Unknown => Err(Errno::EOPNOTSUPP),
         }
     }
@@ -277,6 +276,7 @@ fn puts<S: Sys>(
         }
     };
     let now = changed(cx);
+    let value = &mut Some(value);
     let new = NewAttribute { name, value, when };
     match place.put_attribute(cx, me, new, now).map_err(stays)? {
         ItsAttribute::Changed => Ok(()),
@@ -423,7 +423,7 @@ fn names<S: Sys>(
     file: &File<S>,
     to: &RoomForAttributes,
 ) -> Result<ByteCount, Early> {
-    let Ok(place) = file.keeps() else {
+    let Ok((place, _)) = file.keeps() else {
         return Ok(ByteCount::capped(0));
     };
     let all = place.attribute_names(cx, me);
