@@ -47,4 +47,6 @@ carrick_wire::mistakes! {
     UntriedCasesGoUnmentioned => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "untried cases are counted in the summary"];
     /// Without a planted mistake, `run_cases` stops at the first failing case instead of naming all of them.
     RunCasesStopsAtFirst => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "run_cases runs past the first failure"];
+    /// Putting the CPU count between the case name and its reason breaks witnesses matching `NAME: not as on Linux`.
+    CpusBeforeReason => ["carrick-ladder named::tests::run_cases_reports_all_failures_and_untried" says "nothing stands between the case name and its reason"];
 }

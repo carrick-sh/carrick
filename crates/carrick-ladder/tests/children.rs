@@ -441,7 +441,7 @@ fn programs_that_only_need_children() {
         named::run_cases(cases, until, |_, case| {
             for cpus in [1, 2] {
                 try_as_on_linux_with(cpus, 64 << 20, case)
-                    .map_err(|why| format!("on {cpus} CPUs: {why}"))?;
+                    .map_err(|why| named::with_cpus(cpus, why))?;
             }
             Ok(())
         });
@@ -957,12 +957,13 @@ fn programs_from_the_manuals() {
             };
             for &cpus in counts_of_cpus {
                 let counts = try_as_on_linux_with(cpus, 128 << 20, case)
-                    .map_err(|why| format!("on {cpus} CPUs: {why}"))?;
+                    .map_err(|why| named::with_cpus(cpus, why))?;
                 let (name, without) = (case.name, programs::does_without(case, host()));
                 let got = gaps(&counts);
                 if got != without {
-                    return Err(format!(
-                        "on {cpus} CPUs: what {name} does without: got {got:?}, want {without:?}"
+                    return Err(named::with_cpus(
+                        cpus,
+                        format!("what {name} does without: got {got:?}, want {without:?}"),
                     ));
                 }
             }

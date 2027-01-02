@@ -603,6 +603,18 @@ pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(
     ))
 }
 
+/// Appends `(on {cpus} CPUs)` to the end of the first line of `why`, keeping the rest below it
+/// so witnesses matching `NAME: not as on Linux` on one line are never split.
+pub fn with_cpus(cpus: u32, why: String) -> String {
+    if wrong!(CpusBeforeReason) {
+        return format!("on {cpus} CPUs: {why}");
+    }
+    match why.split_once('\n') {
+        Some((first, rest)) => format!("{first} (on {cpus} CPUs)\n{rest}"),
+        None => format!("{why} (on {cpus} CPUs)"),
+    }
+}
+
 /// Runs `each` for every case in `cases`. When no mistake is planted (`!plants_one()`), continues
 /// past failing cases until `until` is reached (after at least one failure), then panics with a
 /// summary of all failing cases and any untried count. When a mistake is planted, stops at the
@@ -1198,6 +1210,22 @@ mod tests {
             Ok(())
         );
 
+        // The CPU count goes after the reason on the first line, never between the name and reason.
+        let witness = try_run_cases([("file_attributes", ())], true, future, |_, _| {
+            Err(with_cpus(2, "not as on Linux: status\ndetails".into()))
+        })
+        .expect_err("witness line fails");
+        let first_line = witness.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("file_attributes: not as on Linux"),
+            "nothing stands between the case name and its reason: {first_line}"
+        );
+        assert!(
+            first_line.ends_with(" (on 2 CPUs)"),
+            "CPU count goes at end of first line: {first_line}"
+        );
+        assert_eq!(witness.lines().nth(1), Some("details"));
+
         // Single failing case (the last one) still fails the test.
         let single = try_run_cases(
             [("first", true), ("last", false)],
@@ -1207,14 +1235,14 @@ mod tests {
                 if ok {
                     Ok(())
                 } else {
-                    Err("on 1 CPUs: last hasn't ended after 60s\nstack".into())
+                    Err(with_cpus(1, "last hasn't ended after 60s\nstack".into()))
                 }
             },
         )
         .expect_err("a single failing case still fails the test");
         assert_eq!(
             single,
-            "1 case failed (last):\nlast: on 1 CPUs: last hasn't ended after 60s"
+            "1 case failed (last):\nlast hasn't ended after 60s (on 1 CPUs)"
         );
 
         // Without a planted mistake, continues past the first failing case and names both.

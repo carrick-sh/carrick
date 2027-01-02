@@ -86,7 +86,8 @@ fn alone_in_a_machine(
         output.stdout.bytes = talk.join().expect("it listens").expect("a pipe");
     }
     let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
-    Ok((output, counts.expect("every CPU halts")))
+    let counts = counts.map_err(|why| format!("every CPU halts: {why:?}"))?;
+    Ok((output, counts))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
 fn left(counts: &Counts) -> [u64; 3] {
@@ -159,7 +160,7 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
             };
             for &cpus in cpus {
                 looks_at(cpus, image, case, &linux, clock)
-                    .map_err(|why| format!("on {cpus} CPUs: {why}"))?;
+                    .map_err(|why| named::with_cpus(cpus, why))?;
             }
             Ok(())
         });
