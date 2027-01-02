@@ -361,7 +361,8 @@ fn a_lost_call_is_seen() {
 
 /// Once carrick has written every call that a slice's programs make, nothing keeps them from running, and they have to pass. So has a case
 /// that has waited for this slice, or only for its calls. This says which ones: `ours` are carrick's calls, and `calls_of` a case's.
-/// A slice in `tried` has a test that runs its cases, and that knows better. `needs_more` is a case that calls alone don't help.
+/// A slice in `tried` has a test that runs its cases, and that knows better. `needs_more` is a case that calls alone don't help. It's left
+/// out, and the others of its slice have to pass all the same.
 fn have_to_pass_now(
     all: &[Early],
     tried: &[u8],
@@ -371,21 +372,19 @@ fn have_to_pass_now(
     needs_more: impl Fn(&Case) -> bool,
 ) -> Vec<String> {
     let all_are_here = |cases: &[&Case]| {
-        if cases.iter().any(|case| needs_more(case)) {
-            return false;
-        }
         let mut calls = cases.iter().flat_map(|case| calls_of(case));
         calls.all(|call| ours.contains(&call))
     };
     let mut now = Vec::new();
     for early in all {
-        let cases = early.has_to_pass(all, arch);
-        if !tried.contains(&early.slice) && all_are_here(&cases) {
+        let mut cases = early.has_to_pass(all, arch);
+        cases.retain(|case| !needs_more(case));
+        if !tried.contains(&early.slice) && !cases.is_empty() && all_are_here(&cases) {
             let names: Vec<_> = cases.iter().map(|case| case.name).collect();
             now.push(format!("slice {}: {}", early.slice, names.join(" ")))
         }
         let waiting = early.waits_for_calls(arch);
-        let here = waiting.filter(|case| all_are_here(&[*case]));
+        let here = waiting.filter(|case| !needs_more(case) && all_are_here(&[*case]));
         now.extend(here.map(|case| case.name.to_owned()))
     }
     now
@@ -395,6 +394,29 @@ fn have_to_pass_now(
 fn writes_into_its_root(case: &Case) -> bool {
     let its = facts::cases().find(|its| its.case.name == case.name);
     its.is_some_and(|its| matches!(its.container, Some(facts::Container::WithARootToWrite(_))))
+}
+/// These need more than calls too, and why. A case goes from here once it runs.
+const NEED_MORE: [(&str, &str); 2] = [
+    (
+        "readonly-running",
+        "who runs a program of an image isn't written down. `docs/linux.md` has it under \"Writing to a program that runs\"",
+    ),
+    (
+        "futex_pages-files",
+        "two mappings of a file through which one may write to it",
+    ),
+];
+/// Nobody stays on that list who runs, or whom nobody knows.
+#[test]
+fn whoever_needs_more_waits_for_it() {
+    for (name, why) in NEED_MORE {
+        let its = facts::cases().find(|its| its.case.name == name);
+        let its = its.unwrap_or_else(|| panic!("{name} is no case"));
+        assert!(
+            matches!(its.due, facts::Due::Later { .. }),
+            "{name} has to run: {why}"
+        );
+    }
 }
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
@@ -426,14 +448,9 @@ fn a_slice_whose_calls_are_here_isnt_early() {
                 false => refused.noticed,
             })
         };
-        let have_to = have_to_pass_now(
-            &SLICES[..],
-            TRIED,
-            arch,
-            &ours,
-            calls_of,
-            writes_into_its_root,
-        );
+        let have_to = have_to_pass_now(&SLICES[..], TRIED, arch, &ours, calls_of, |case| {
+            writes_into_its_root(case) || NEED_MORE.iter().any(|(name, _)| *name == case.name)
+        });
         assert!(
             have_to.is_empty(),
             "carrick has every call of these on {}. They have to pass now: move them to `programs::SLICE_N`: {have_to:#?}",
@@ -504,11 +521,22 @@ fn whoever_has_all_its_calls_has_to_pass() {
         let rest: Vec<_> = want.iter().filter(|name| **name != THREE).collect();
         assert_eq!(now.iter().collect::<Vec<_>>(), rest, "carrick has {ours:?}");
     }
-    // Calls alone don't help this one, and its slice waits for it.
+    // Calls alone don't help these. The others of their slice have to pass all the same, if there are any.
     let has = BTreeSet::from([1, 2, 3]);
-    let more = |case: &Case| case.name == "hugepage";
-    let now = have_to_pass_now(TWO, &[], TargetArch::X86_64, &has, calls_of, more);
-    assert_eq!(now, [THREE, "mapfixed"], "one needs more than calls");
+    let now = |needs_more: &[&str]| {
+        let more = |case: &Case| needs_more.contains(&case.name);
+        have_to_pass_now(TWO, &[], TargetArch::X86_64, &has, calls_of, more)
+    };
+    let others = [THREE, "mapfixed", "slice 4: openempty"];
+    assert_eq!(now(&["hugepage"]), others, "one needs more than calls");
+    let both = now(&["hugepage", "openempty"]);
+    assert_eq!(both, [THREE, "mapfixed"], "all of a slice need more");
+    let waits = now(&["mapfixed"]);
+    assert_eq!(
+        waits,
+        [THREE, FOUR],
+        "one that waits for its calls needs more"
+    );
 }
 
 /// The check above looks at the calls of a slice's own cases, and at those of a case that waits only in the slice that it waits for.
