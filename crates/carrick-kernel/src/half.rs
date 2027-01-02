@@ -5,17 +5,23 @@
 //! can show both at one gate, and the rules of the turn and of the lines stand here only once.
 use crate::{
     StreamEnd,
-    lookout::{There, Times},
+    lookout::{A_FEW, There, Times},
+    parts::{Ends, Portions},
 };
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{
     AccessError, Array, Counted, Held, Ref, Sys, TakeError, Tally, Transfer, UserRange,
 };
 use carrick_sync::{
-    At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, StreamL, Until,
+    At, Current, Drain, Ended, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, PositionL,
+    Round, StreamL, Until, WatchL,
 };
 use carrick_wire::{Racy, check, must, wrong};
-use core::{convert::Infallible, mem::take, ops::Range};
+use core::{
+    convert::Infallible,
+    mem::{replace, take},
+    ops::Range,
+};
 
 /// Why a call is over.
 #[derive(Debug)]
@@ -330,11 +336,48 @@ impl<S: Sys> Half<S> {
     ) -> Result<(), Ended> {
         (self.line(of)).with(at, me, until, |(), at| shows.sleeps(at, me, of, until))?
     }
+    /// For the end of whatever has this half: what nobody has read, and the list of it. By this nothing is in here.
+    fn leaves(&mut self) -> Ring<S> {
+        self.ring.last_look(Ring::goes)
+    }
     fn line(&self, of: Of) -> &Mutex<(), PositionL, S> {
         match of {
             Of::Readers => &self.readers,
             Of::Writers => &self.writers,
         }
+    }
+}
+
+/// Where the pages of two halves go that nobody has read, once nobody can any more. Whoever has the halves has this from the start, because there is no
+/// memory to be had at a drain point.
+pub struct Unread<S: Sys>(Locked<Rings<S>, WatchL, S>);
+struct Rings<S: Sys>([Option<Ring<S>>; 2]);
+impl<S: Sys> Law for Rings<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Rings<S> {
+    fn next(&mut self) -> Option<Page<S>> {
+        let mut rings = self.0.iter_mut().flatten();
+        rings.find_map(|ring| if ring.len() > 0 { ring.pop() } else { None })
+    }
+}
+impl<S: Sys> Default for Unread<S> {
+    fn default() -> Self {
+        Unread(Locked::new(Rings([const { None }; 2])))
+    }
+}
+impl<S: Sys> Unread<S> {
+    /// All that is in these halves. A few go back now, and the others as the running thread [finishes](crate::finishes) that.
+    pub fn goes(this: Ref<Portions<Self, S>>, at: &mut At<'_, Drain>, halves: [&mut Half<S>; 2]) {
+        let rings = halves.map(|half| Some(half.leaves()));
+        this.0.with(at, |unread, _| unread.0 = rings);
+        Portions::ends(this, at)
+    }
+}
+impl<S: Sys> Ends<S> for Unread<S> {
+    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
+        // Each goes back behind the hold.
+        (0..A_FEW).all(|_| self.0.with(at, |unread, _| unread.next()).is_some())
     }
 }
 
@@ -591,6 +634,22 @@ impl<S: Sys> Ring<S> {
             return self.len() < self.first_room.0;
         }
         self.len() < self.slots.len()
+    }
+    /// All of it. What stays is a ring without a place.
+    fn goes(&mut self) -> Ring<S> {
+        let nothing = Ring {
+            slots: Array::new(),
+            first: 0,
+            pieces: self.pieces,
+            most: Pages(0),
+            list: None,
+            held: Held::nothing(self.held.by().clone()),
+            came: self.came,
+            sizes: self.sizes,
+            #[cfg(carrick_planted)]
+            first_room: Pages(0),
+        };
+        replace(self, nothing)
     }
     /// All pages go into an empty ring with other room, which takes the place of this one, if they fit.
     pub(crate) fn moves_into(&mut self, mut other: Ring<S>) -> Result<(), NoRoom> {

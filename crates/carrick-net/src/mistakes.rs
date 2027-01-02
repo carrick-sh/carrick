@@ -251,6 +251,8 @@ carrick_wire::mistakes! {
     ASleepAsksForWhateverLifeIsThere => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
         "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];
+    /// All that nobody has read goes in one go with a connection, however much that is.
+    AConnectionEndsInOnePart => ["carrick-ladder a_connection_ends_in_parts" says "the end goes in parts, and not"];
     /// A connect comes to nothing, and its socket connects anew. The end of the first try goes only now, and says that nobody has the socket any more. So the
     /// new connection breaks at its first byte.
     AnOldEndSpeaksInTheNextLife => [
