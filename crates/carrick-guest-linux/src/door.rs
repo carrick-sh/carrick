@@ -44,7 +44,9 @@ use crate::turns;
 use crate::usage;
 use crate::users;
 use crate::write;
+use crate::write_file;
 use carrick_arch::Arch;
+use carrick_files::SyncLevel;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
@@ -107,12 +109,12 @@ where
 macro_rules! door_dispatch {
     (
         direct($cx:ident, $me:ident, $passed:ident) {
-            $(Call::$direct_call:ident => $direct_body:expr,)+
+            $(Call::$direct_call:ident => $direct_body:expr $(,)?)+
         }
         $(
             $(#[$doc:meta])*
             group $group:ident($gcx:ident, $gme:ident, $gpassed:ident) {
-                $(Call::$gcall:ident => $gbody:expr,)+
+                $(Call::$gcall:ident => $gbody:expr $(,)?)+
             }
         )+
     ) => {
@@ -272,7 +274,12 @@ door_dispatch! {
         Call::Fchmodat2 => passed.to(|args| change::fchmodat2(cx, me, args)),
         Call::Fchown => passed.to(|args| change::fchown(cx, me, args)),
         Call::Fchownat => passed.to(|args| change::fchownat(cx, me, args)),
+        Call::Fdatasync => passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::Data)),
         Call::Flistxattr => passed.to(|args| attributes::flistxattr(cx, me, args)),
+        Call::Fsync => {
+            passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
+        }
+        Call::Ftruncate => passed.to(|args| write_file::ftruncate(cx, me, args)),
         Call::Futimesat => passed.to(|args| change::futimesat(cx, me, args)),
         Call::Lchown => passed.to(|args| change::lchown(cx, me, args)),
         Call::Link => passed.to(|args| links::link(cx, me, args)),
@@ -283,6 +290,7 @@ door_dispatch! {
         Call::Mkdirat => passed.to(|args| names::mkdirat(cx, me, args)),
         Call::Mknod => passed.to(|args| names::mknod(cx, me, args)),
         Call::Mknodat => passed.to(|args| names::mknodat(cx, me, args)),
+        Call::Pwrite64 => passed.to(|args| write_file::pwrite64(cx, me, args)),
         Call::Rename => passed.to(|args| moves::rename(cx, me, args)),
         Call::Renameat => passed.to(|args| moves::renameat(cx, me, args)),
         Call::Renameat2 => passed.to(|args| moves::renameat2(cx, me, args)),
@@ -290,6 +298,7 @@ door_dispatch! {
         Call::Symlink => passed.to(|args| links::symlink(cx, me, args)),
         Call::Symlinkat => passed.to(|args| links::symlinkat(cx, me, args)),
         Call::Sync => answer(change::sync()),
+        Call::Truncate => passed.to(|args| write_file::truncate(cx, me, args)),
         Call::Unlink => passed.to(|args| names::unlink(cx, me, args)),
         Call::Unlinkat => passed.to(|args| names::unlinkat(cx, me, args)),
         Call::Utime => passed.to(|args| change::utime(cx, me, args)),

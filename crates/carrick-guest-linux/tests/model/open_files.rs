@@ -121,11 +121,31 @@ mod around {
             pub(in super::super) usize,
             pub(in super::super) PhantomData<fn() -> S>,
         );
-        /// Nobody opens one here.
+        /// Nobody opens one here, and none with a name.
         pub(in super::super) struct Writing<S: Sys>(Reading<S>);
+        pub(in super::super) struct Named<S: Sys>(Reading<S>, super::node::Place<S>);
+        impl<S: Sys> Named<S> {
+            pub(in super::super) fn place(&self) -> &super::node::Place<S> {
+                &self.1
+            }
+            pub(in super::super) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
+                self.0.look(at)
+            }
+            pub(in super::super) fn close(&self, at: &mut At<'_, Drain>) {
+                self.0.close(at)
+            }
+        }
+        impl<S: Sys> Writing<S> {
+            pub(in super::super) fn puts(&self) -> &Reading<S> {
+                &self.0
+            }
+        }
         impl<S: Sys> Reading<S> {
             pub(in super::super) fn id(&self) -> PipeId {
                 PipeId(self.0 as u64)
+            }
+            pub(in super::super) fn takes(&self) -> &Self {
+                self
             }
             pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvent::IN.into()

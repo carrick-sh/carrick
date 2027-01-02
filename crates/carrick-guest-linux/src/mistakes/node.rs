@@ -4,4 +4,7 @@ carrick_wire::mistakes! {
     /// leaves a thread stuck in a host wait.
     AFileWaitIsDeafToSignals => ["carrick-guest-linux paths::tests::a_fatal_signal_ends_every_file_wait"
         says "SIGQUIT did not end the wait"];
+    /// A write finds no memory for a page of the program after some bytes are in. It only says how many, and the program lives on without its page.
+    AWriteForgetsWhyItEnded => ["carrick-ladder memory_may_run_out_anywhere_since_slice_5"
+        says "writes_files at Write: nobody has said that this may come of it"];
 }

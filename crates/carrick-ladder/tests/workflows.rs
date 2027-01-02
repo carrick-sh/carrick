@@ -345,3 +345,311 @@ fn workflow_values_avoid_plain_traps() {
         .is_empty()
     );
 }
+
+/// Steps in jobs that `limits` needs that may carry `continue-on-error:`, with why.
+/// Any other `continue-on-error:` (at job or step level) would let a check fail silently.
+const ALLOWED_CONTINUE_ON_ERROR: &[(&str, &str, &str)] = &[(
+    "mistakes",
+    "Download prebuilt planted binaries",
+    "first attempt has a 3-minute timeout and is retried by the next step, which has no continue-on-error (#5646)",
+)];
+
+/// Step-level `if:` conditions in jobs that `limits` needs, tied to each step's `name:` (or the
+/// first command line of `run:` when unnamed), with why. Any other step-level `if:` — including an
+/// otherwise-allowed condition placed on a check step such as `scripts/checks.sh` — is refused.
+const ALLOWED_STEP_IFS: &[(&str, &str, &str, &str)] = &[
+    (
+        "what",
+        "rustup toolchain install --no-self-update",
+        "steps.tier.outputs.records == 'true'",
+        "only non-batch PRs touching crates/carrick-ladder/ install rustup for take_records",
+    ),
+    (
+        "what",
+        "cargo run --locked -p carrick-ladder --bin take_records -- --records \"$BRANCH\"",
+        "steps.tier.outputs.records == 'true'",
+        "only non-batch PRs touching crates/carrick-ladder/ check missing records",
+    ),
+    (
+        "lint",
+        "cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
+        "matrix.part == 'normal'",
+        "bare-metal x86-64 cross-target check runs once in the `normal` matrix part",
+    ),
+    (
+        "lint",
+        "cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64",
+        "matrix.part == 'normal'",
+        "bare-metal aarch64 cross-target check runs once in the `normal` matrix part",
+    ),
+    (
+        "lint",
+        "cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
+        "matrix.part == 'normal'",
+        "bare-metal aarch64 release link check runs once in the `normal` matrix part",
+    ),
+    (
+        "checks",
+        "uname -a",
+        "failure()",
+        "prints host diagnostics (uname, lscpu, dmesg) only after a check failed",
+    ),
+    (
+        "mistakes",
+        "Download prebuilt planted binaries",
+        "needs.what.outputs.full == 'true'",
+        "downloads the prebuilt planted pack, which only the full set builds",
+    ),
+    (
+        "mistakes",
+        "Retry download prebuilt planted binaries",
+        "needs.what.outputs.full == 'true' && steps.download-pack.outcome != 'success'",
+        "retries downloading the prebuilt planted pack if the first attempt timed out (#5646)",
+    ),
+    (
+        "mistakes",
+        "Unpack prebuilt planted binaries",
+        "needs.what.outputs.full == 'true'",
+        "unpacks the prebuilt planted pack, which only the full set builds",
+    ),
+    (
+        "ships",
+        "cargo test --locked --release -p carrick-ladder --test fake_memory --",
+        "matrix.part == '2/2'",
+        "product release fake_memory tests run once in part 2/2",
+    ),
+    (
+        "ships",
+        "cargo test --locked --release -p carrick-ladder --test fake_linux -- --exact",
+        "matrix.part == '2/2'",
+        "product release fake_linux tests run once in part 2/2",
+    ),
+    (
+        "ships",
+        "uname -a",
+        "failure()",
+        "prints host diagnostics (uname, lscpu, dmesg) only after a check failed",
+    ),
+];
+
+#[derive(Default)]
+struct WorkflowStep {
+    name: Option<String>,
+    run_line: Option<String>,
+    uses: Option<String>,
+    continue_on_error: Option<(usize, String)>,
+    step_if: Option<(usize, String)>,
+}
+
+impl WorkflowStep {
+    fn label(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.run_line.as_deref())
+            .or(self.uses.as_deref())
+            .unwrap_or("")
+    }
+
+    fn check(&self, job: &str, bad: &mut Vec<String>) {
+        let label = self.label();
+        if let Some((no, val)) = &self.continue_on_error {
+            let allowed = ALLOWED_CONTINUE_ON_ERROR
+                .iter()
+                .any(|&(j, s, _)| j == job && s == label);
+            if !allowed {
+                bad.push(format!(
+                    "job `{job}` step `{label}` (jobs line {no}): unallowed `continue-on-error:{val}`"
+                ));
+            }
+        }
+        if let Some((no, cond)) = &self.step_if {
+            let allowed = ALLOWED_STEP_IFS
+                .iter()
+                .any(|&(j, s, c, _)| j == job && s == label && c == cond);
+            if !allowed {
+                bad.push(format!(
+                    "job `{job}` step `{label}` (jobs line {no}): unallowed step-level `if: {cond}`"
+                ));
+            }
+        }
+    }
+}
+
+/// Returns every job-level or step-level `continue-on-error:` and every step-level `if:` in jobs
+/// listed in `limits`'s `needs:` that is not explicitly allowed above.
+fn silenced_checks(workflow: &str) -> Vec<String> {
+    let Some((_, jobs)) = workflow.split_once("\njobs:\n") else {
+        return vec!["workflow has no `jobs:` section".to_owned()];
+    };
+    let mut limits_needs: Vec<&str> = Vec::new();
+    let mut cur_job = "";
+    for line in jobs.lines() {
+        if let Some(name) = line.strip_prefix("  ").and_then(|it| it.strip_suffix(':'))
+            && !name.starts_with([' ', '#'])
+        {
+            cur_job = name;
+        } else if cur_job == "limits"
+            && let Some(raw) = line.strip_prefix("    needs: ")
+        {
+            let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+            limits_needs.extend(inner.split(',').map(str::trim).filter(|s| !s.is_empty()));
+        }
+    }
+    if limits_needs.is_empty() {
+        return vec!["`limits` job has no `needs:` list".to_owned()];
+    }
+
+    let mut bad = Vec::new();
+    let mut job = "";
+    let mut in_steps = false;
+    let mut step: Option<WorkflowStep> = None;
+    let mut block: Option<(usize, bool)> = None;
+    let flush = |job: &str, step: &mut Option<WorkflowStep>, bad: &mut Vec<String>| {
+        if let Some(prev) = step.take() {
+            prev.check(job, bad);
+        }
+    };
+    for (idx, line) in jobs.lines().enumerate() {
+        let no = idx + 1;
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((b, wants_run_line)) = block {
+            if indent > b {
+                if wants_run_line
+                    && let Some(cur) = step.as_mut()
+                    && cur.run_line.is_none()
+                {
+                    cur.run_line = Some(trimmed.to_owned());
+                }
+                continue;
+            }
+            block = None;
+        }
+
+        if indent == 2
+            && let Some(name) = trimmed.strip_suffix(':')
+        {
+            flush(job, &mut step, &mut bad);
+            job = name;
+            in_steps = false;
+            continue;
+        }
+        if !limits_needs.contains(&job) {
+            continue;
+        }
+        if indent == 4 {
+            flush(job, &mut step, &mut bad);
+            if trimmed == "steps:" {
+                in_steps = true;
+            } else if trimmed.starts_with("continue-on-error:") {
+                bad.push(format!(
+                    "job `{job}` (jobs line {no}): job-level `continue-on-error` is forbidden"
+                ));
+            }
+            continue;
+        }
+        if !in_steps {
+            continue;
+        }
+        let field = if let Some(rest) = line.strip_prefix("      - ") {
+            flush(job, &mut step, &mut bad);
+            step = Some(WorkflowStep::default());
+            Some(rest)
+        } else {
+            line.strip_prefix("        ")
+                .filter(|rest| !rest.starts_with(' '))
+        };
+        let (Some(rest), Some(cur)) = (field, step.as_mut()) else {
+            continue;
+        };
+        let is_block = |val: &str| {
+            let v = val.trim();
+            matches!(v, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+        };
+        if let Some(name) = rest.strip_prefix("name: ") {
+            cur.name = Some(name.trim().to_owned());
+        } else if let Some(uses) = rest.strip_prefix("uses: ") {
+            cur.uses = Some(uses.trim().to_owned());
+        } else if let Some(run) = rest.strip_prefix("run: ") {
+            if is_block(run) {
+                block = Some((8, true));
+            } else {
+                cur.run_line = Some(run.trim().to_owned());
+            }
+        } else if let Some(val) = rest.strip_prefix("continue-on-error:") {
+            cur.continue_on_error = Some((no, val.to_owned()));
+        } else if let Some(cond) = rest.strip_prefix("if: ") {
+            cur.step_if = Some((no, cond.trim().to_owned()));
+        } else if let Some((_, val)) = rest.split_once(": ")
+            && is_block(val)
+        {
+            block = Some((8, false));
+        }
+    }
+    flush(job, &mut step, &mut bad);
+    bad
+}
+
+/// No job that `limits` waits for may silently ignore failures (`continue-on-error`) or gate its
+/// check step behind an unlisted step-level `if:`.
+#[test]
+fn no_check_is_silenced() {
+    let checks = workflows()
+        .into_iter()
+        .find(|(name, _)| name == "checks.yml")
+        .expect("checks.yml")
+        .1;
+    let found = silenced_checks(&checks);
+    assert!(
+        found.is_empty(),
+        "checks.yml has silenced checks: {}",
+        found.join("; ")
+    );
+
+    // Planted mistake 1: job-level `continue-on-error: true` on a job `limits` needs.
+    let job_coe = checks.replacen("  checks:\n", "  checks:\n    continue-on-error: true\n", 1);
+    assert!(
+        !silenced_checks(&job_coe).is_empty(),
+        "must catch job-level continue-on-error"
+    );
+
+    // Planted mistake 2: step-level `continue-on-error: true` on a check step.
+    let step_coe = checks.replacen(
+        "      - run: scripts/checks.sh ${{ matrix.part }}\n",
+        "      - run: scripts/checks.sh ${{ matrix.part }}\n        continue-on-error: true\n",
+        1,
+    );
+    assert!(
+        !silenced_checks(&step_coe).is_empty(),
+        "must catch step-level continue-on-error on a check step"
+    );
+
+    // Planted mistake 3: unlisted step-level `if:` on a check step (e.g. official-images).
+    let step_if = "\njobs:\n  official-images:\n    if: needs.what.outputs.batch == 'true'\n    steps:\n      - if: false\n        run: scripts/official-images.sh\n  limits:\n    needs: [official-images]\n";
+    let caught = silenced_checks(step_if);
+    assert!(
+        caught
+            .iter()
+            .any(|msg| msg.contains("official-images") && msg.contains("if: false")),
+        "must catch unlisted step-level if on official-images: {caught:?}"
+    );
+
+    // Planted mistake 4: an allowed condition (`if: failure()`) placed on `scripts/checks.sh`
+    // itself in job `checks` (where `failure()` is only allowed on the diagnostics step).
+    let checks_sh_if = checks.replacen(
+        "      - run: scripts/checks.sh ${{ matrix.part }}\n",
+        "      - if: failure()\n        run: scripts/checks.sh ${{ matrix.part }}\n",
+        1,
+    );
+    assert_ne!(checks_sh_if, checks, "checks.sh step must exist");
+    let caught = silenced_checks(&checks_sh_if);
+    assert!(
+        caught
+            .iter()
+            .any(|msg| msg.contains("scripts/checks.sh") && msg.contains("if: failure()")),
+        "must catch allowed `if: failure()` moved onto scripts/checks.sh: {caught:?}"
+    );
+}

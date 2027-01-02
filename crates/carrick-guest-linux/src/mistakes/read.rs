@@ -12,6 +12,8 @@ carrick_wire::mistakes! {
     /// The bytes before a hole count only if it's in the first stretch.
     ALaterHoleTakesItsStretch => ["carrick-guest-linux read::tests::a_hole_behind_the_first_stretch"
         says "what fitted into both stretches"];
+    /// A reader asks how long the file is and then waits until the position is free. Whoever had it has written more meanwhile, and the reader takes that for the end.
+    AReaderAsksTooEarly => ["carrick-guest-linux write_file::tests::whoever_reads_behind_a_writer_finds_its_bytes" says "how much is behind it"];
     /// A reader that finds a hole undoes what somebody else has asked for since.
     ThePositionGoesBackAnyway => ["carrick-guest-linux read::tests::a_hole_sets_the_position_back"
         says "somebody else has moved it"];
