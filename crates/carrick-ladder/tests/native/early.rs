@@ -5,7 +5,9 @@ use carrick_ladder::{
     early::{self, Early, Image, Later, SLICES, TRIED, Until},
     facts::{self, Origin},
     native::{Linux, RecordError, Taken, early_record_of, early_record_path, is_asked, record_of},
-    programs::{Case, Form, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, recorded, slice_2},
+    programs::{
+        Case, Files, Form, MANUALS, ProgramKind, Spec, TargetArch, WRITTEN, recorded, slice_2,
+    },
     refused::{
         UNHEARD, is_unheard, lost_the_last, needs_no_notice, needs_nothing, say_who_is_unheard,
         unheard,
@@ -131,6 +133,50 @@ fn every_program_of_ours_has_a_case() {
         }
     }
     assert!(without.is_empty(), "nobody runs these: {without:?}");
+}
+
+/// A case of ours that has to run gets the files that its program asks for. Only some of the tests run it without its image if its facts
+/// forget that, and those need minutes and a machine.
+#[test]
+fn whoever_wants_a_file_has_an_image() {
+    let runs = |its: &&facts::Facts| matches!(its.due, facts::Due::Now | facts::Due::AlreadyIn(_));
+    let without = |arch: TargetArch| {
+        let names = |case: &Case| {
+            let named = early::names_without_an_image(case, arch);
+            named.expect("its program is committed")
+        };
+        // This one reads a file, and the small image is all that it has.
+        let reads = facts::cases().find(|its| its.case.name == "fsescapeguard");
+        let reads = Case {
+            files: Files::NotAsked,
+            ..reads.expect("it's a case").case
+        };
+        assert_eq!(
+            names(&reads),
+            ["etc/passwd"],
+            "its facts could take the image away"
+        );
+        let here = |its: &&facts::Facts| its.case.ours().is_some_and(|one| one.is_for(arch));
+        let all = facts::cases().filter(runs).filter(here);
+        let all = all.flat_map(|its| {
+            names(&its.case)
+                .into_iter()
+                .map(|path| (its.case.name, path))
+        });
+        all.collect::<Vec<_>>()
+    };
+    // Each program comes out of its archive for this, so both CPUs' are looked at at once.
+    std::thread::scope(|threads| {
+        for one in TargetArch::ALL.map(|arch| threads.spawn(move || without(arch))) {
+            let without = one
+                .join()
+                .unwrap_or_else(|why| std::panic::resume_unwind(why));
+            assert!(
+                without.is_empty(),
+                "these name a file, and their facts say `Files::NotAsked`: {without:?}"
+            );
+        }
+    });
 }
 
 /// Also, no file is left behind by a case that has gone.

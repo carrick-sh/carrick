@@ -13,9 +13,9 @@
 
 use crate::facts::{self, Due, Facts, Program};
 use crate::images::Official;
-use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
+use crate::programs::{self, Case, Files, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
-use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
+use std::{collections::BTreeSet, io, sync::LazyLock, time::Duration};
 
 /// What programs find beside themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,6 +276,22 @@ pub const TEXTS: &[(&str, &str)] = &[(
 )];
 /// Path, and which of our programs is there. `nothing` stands for programs that only have to exist or to end well.
 pub const PROGRAMS: &[(&str, &str)] = &[("bin/sh", "nothing"), ("bin/true", "nothing")];
+/// What of this image the case's program names, though its facts say that it asks for no file ([`Files::NotAsked`]). Then carrick would run
+/// it without one, and it would hear that its file is missing. Nobody starts a machine for that: the path stands in the program's own bytes.
+pub fn names_without_an_image(case: &Case, arch: TargetArch) -> io::Result<Vec<&'static str>> {
+    let Some(program) = case.ours().filter(|_| case.files == Files::NotAsked) else {
+        return Ok(Vec::new());
+    };
+    let bytes = programs::committed_bytes(program, arch)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let texts = TEXTS.iter().map(|(path, _)| *path);
+    // The standard library names the shell in programs that never ask for it.
+    let others = PROGRAMS.iter().map(|(path, _)| *path);
+    let files = texts.chain(others.filter(|path| *path != "bin/sh"));
+    let is_named =
+        |path: &&str| text.contains(&format!("/{path}")) && !wrong!(NobodyLooksForAnImage);
+    Ok(files.filter(is_named).collect())
+}
 /// How the machine is called.
 pub const HOSTNAME: &str = "carrick";
 /// What Docker's `/etc/hosts` says beside `localhost`: Debian gives a machine's own name this address too.

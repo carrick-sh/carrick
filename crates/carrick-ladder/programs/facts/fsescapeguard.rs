@@ -9,6 +9,9 @@ pub const PROGRAM: Program = Program::old(
             &[exits(0), exits(101), ABORTS],
             "without memory it says so and ends, and else it prints what happened",
         ),
-        ..Facts::of(Case::plain("fsescapeguard"))
+        ..Facts::of(Case {
+            files: Files::Of(Image::Small),
+            ..Case::plain("fsescapeguard")
+        })
     }],
 );
