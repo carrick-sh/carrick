@@ -317,8 +317,8 @@ pub(crate) fn early<S: Sys>(
     }
 }
 
-/// Recorded parent folder and final component name from a walk, used to build `/proc/<pid>/exe`.
-struct LastStep<S: Sys> {
+/// The folder where a walk's last name was, and that name.
+pub(crate) struct LastStep<S: Sys> {
     parent: Place<S>,
     name: Bytes<S>,
 }
@@ -336,33 +336,23 @@ pub(crate) fn walk<S: Sys>(
     walk_inner(by, mounts, from, path.names(), last, None)
 }
 
-/// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
-/// into `exe` for `/proc/<pid>/exe`. A path longer than `PATH_MAX` (4,096 bytes) is recorded as
-/// [`ExePath::TooLong`] so `execve` still succeeds and only `readlink` reports `ENAMETOOLONG`.
-#[inline(never)]
-pub(crate) fn walk_way<S: Sys>(
+/// Like [`walk`], and it says by which name it got there. [`build_way`] makes a path of that.
+pub(crate) fn walk_with_its_step<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
     from: Location<S>,
     path: &Path<S>,
     last: Last,
-    exe: &mut Option<crate::about::ExePath<S>>,
+    step: &mut Option<LastStep<S>>,
 ) -> Result<Found<S>, WalkEnd> {
-    let root = from.root.clone();
-    let mut step = None;
-    // It's large, and stays where the caller wants it: a `?` would have a copy of its own here.
-    let found = walk_inner(by, mounts, from, path.names(), last, Some(&mut step));
-    if let Ok(it) = &found
-        && it.kind().is_some()
-        && let Some(step) = step
-    {
-        *exe = Some(build_way(by, mounts, root, step)?);
-    }
-    found
+    walk_inner(by, mounts, from, path.names(), last, Some(step))
 }
-
+/// The path of a program from its root, for `/proc/<pid>/exe`. One that is longer than `PATH_MAX` is [`TooLong`](crate::about::ExePath::TooLong): it runs, and only its
+/// `readlink` says ENAMETOOLONG.
+///
+/// It goes deep. So whoever asks keeps nothing large on the stack meanwhile (#6012).
 #[inline(never)]
-fn build_way<S: Sys>(
+pub(crate) fn build_way<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
     root: Place<S>,
@@ -492,10 +482,13 @@ fn walk_inner<S: Sys>(
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    match Walk::begins(by, (mounts, from), path, last, step) {
-        Ok(walk) => walk.finds(by),
-        Err(why) => Err(why),
-    }
+    // It's large, and stays where it has begun: a `?` would have a copy of its own here (#6012).
+    let mut walk = Walk::begins(by, (mounts, from), path, last, step);
+    let end = match &mut walk {
+        Ok(walk) => walk.arrives(by).map_err(|why| walk.has_gone(why))?,
+        Err(_) => End::Nothing,
+    };
+    walk.map(|walk| walk.ends(end))
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -546,12 +539,6 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             wants: Wants::Anything,
             step,
         })
-    }
-    fn finds(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
-        match self.arrives(by) {
-            Ok(end) => Ok(self.ends(end)),
-            Err(why) => Err(self.has_gone(why)),
-        }
     }
     /// What it has found, once it has gone all of its way.
     ///
