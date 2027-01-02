@@ -242,6 +242,11 @@ pub const GETUID: Miss = Miss {
     call: both(102, 174),
     why: "getuid: the C library puts it into the signal, and nobody looks at it there",
 };
+pub const SETUID: Miss = Miss {
+    name: "setuid",
+    call: both(105, 146),
+    why: "setuid: the program wants to be alone with what Linux counts for a user, and where it may not change that, it is",
+};
 pub const PAUSE: Miss = Miss {
     name: "pause",
     call: Number {
