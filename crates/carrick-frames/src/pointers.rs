@@ -200,8 +200,27 @@ fn signed(number: u32, len: u32) -> i64 {
     i64::from((number << up).cast_signed() >> up)
 }
 
-/// It goes through the code once, from its first instruction to its last, and a jump changes nothing. So it may take a register for what
-/// another way through the function has put there. No other value takes the place of an address, so that gives a call too many at most.
+/// Where a jump leads, if this instruction is one. Arm DDI 0487, C4.1.65: with a condition, on a register, on one bit of it, and always.
+///
+/// Bare: an instruction, and how many of them it goes on.
+fn jumps(word: u32) -> Option<i64> {
+    match (bits(word, 24, 8), bits(word, 25, 6), bits(word, 26, 6)) {
+        (0x54, ..) | (_, 0b01_1010, _) => Some(signed(bits(word, 5, 19), 19)),
+        (_, 0b01_1011, _) => Some(signed(bits(word, 5, 14), 14)),
+        (_, _, 0b00_0101) => Some(signed(bits(word, 0, 26), 26)),
+        _ => None,
+    }
+}
+/// Whether nobody comes from this instruction to the one behind it: `b`, `br` and `ret`.
+fn leads_away(word: u32) -> bool {
+    bits(word, 26, 6) == 0b00_0101
+        || word & 0xffdf_fc1f == 0xd61f_0000 && bits(word, 21, 1) == 0
+        || word & 0xffff_fc1f == 0xd65f_0000
+}
+
+/// It goes through the code once, from its first instruction to its last. Behind one that always leads away, the registers have what they had
+/// at the first jump that leads there. Where several ways meet, it takes one of them. So it may still take a register for what another way
+/// through the function has put there. No other value takes the place of an address, so that gives a call too many at most.
 pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
     let mut registers = Registers {
         file,
@@ -218,11 +237,26 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
     };
     let mut found = Pointers::default();
     let mut through = Vec::new();
+    // What the registers have where somebody jumps to, and it hasn't come there yet.
+    let mut jumped = BTreeMap::new();
+    let mut led_away = false;
     let mut left = Cursor::new(code);
     let words = iter::from_fn(|| left.take::<u32>());
     for (n, word) in words.enumerate() {
         let here = at.wrapping_add(n as u64 * 4);
         let (to, base, other) = (register(word, 0), register(word, 5), register(word, 10));
+        let came = jumped.remove(&here);
+        if let Some(came) = came.filter(|_| led_away && !wrong!(AJumpChangesNothing)) {
+            (registers.all, registers.kept) = came
+        }
+        led_away = leads_away(word);
+        if let Some(far) = jumps(word) {
+            let there = here.wrapping_add_signed(far.wrapping_mul(4));
+            jumped
+                .entry(there)
+                .or_insert_with(|| (registers.all, registers.kept.clone()));
+            continue;
+        }
         // blr and br
         if word & 0xffdf_fc1f == 0xd61f_0000 {
             let instead = bits(word, 21, 1) == 0;
@@ -426,6 +460,38 @@ mod tests {
         let found = in_arm64(0x1000, &bytes(&all[3..]), &file).through;
         let loan = through(5, Whose::Lent, false);
         assert_eq!(found, BTreeSet::from([loan]), "nobody has counted");
+    }
+    /// The compiler puts another way through the function between the count and what buries the object, and that one uses the register for
+    /// something else.
+    #[test]
+    fn a_jump_takes_its_registers_along() {
+        let file = Contents::new(Vec::new());
+        let code = [
+            // add x8, x20, #16; ldaddl x9, x8, [x8]; b.eq to the third from the end
+            0x9100_4288_u32,
+            0xf869_0108,
+            0x5400_0060,
+            // ldr x20, [x19, #24]; ret
+            0xf940_0e74,
+            0xd65f_03c0,
+            // ldr x8, [x20, #24]; ldr x8, [x8, #40]; blr x8
+            0xf940_0e88,
+            0xf940_1508,
+            0xd63f_0100,
+        ];
+        let found = in_arm64(0x1000, &bytes(&code), &file).through;
+        let pool = through(5, Whose::APool, false);
+        assert_eq!(
+            found,
+            BTreeSet::from([pool]),
+            "its count went down before the jump"
+        );
+        // The other three jumps: cbz x0, tbz w0 #0, and b.
+        for jump in [0xb400_0060, 0x3600_0060, 0x1400_0003] {
+            let code = code.map(|word| if word == 0x5400_0060 { jump } else { word });
+            let found = in_arm64(0x1000, &bytes(&code), &file).through;
+            assert_eq!(found, BTreeSet::from([pool]), "{jump:#x}");
+        }
     }
     #[test]
     fn what_is_done_with_a_part_is_no_closure() {
