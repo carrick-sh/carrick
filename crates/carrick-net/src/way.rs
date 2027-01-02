@@ -24,7 +24,9 @@ use super::{Direction, Face, Faces, OneLife, Phase, Shows, Unheard, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait},
+    half::{
+        self, Begins, Goes, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait,
+    },
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
@@ -463,7 +465,7 @@ impl<S: Sys> Connected<S> {
             } else {
                 UNTIL_A_PAUSE
             };
-            ring.write(at, me, from, (begins, most), &mut bytes)?;
+            ring.write(at, me, from, (begins, Goes::AsBytes, most), &mut bytes)?;
             if from.left() == 0 {
                 return Ok(Turn::Over(Why::Done));
             }
@@ -473,7 +475,13 @@ impl<S: Sys> Connected<S> {
             let until = *asked.get_or_insert_with(|| until(at));
             if until.is_none() && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
-                ring.write(at, me, from, (begins, usize::MAX), &mut bytes)?;
+                ring.write(
+                    at,
+                    me,
+                    from,
+                    (begins, Goes::AsBytes, usize::MAX),
+                    &mut bytes,
+                )?;
                 if from.left() == 0 {
                     return Ok(Turn::Over(Why::Done));
                 }

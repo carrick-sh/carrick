@@ -24,8 +24,12 @@ carrick_wire::mistakes! {
     AWriterForgetsItsFlags => [
         "carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended",
         "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
-    /// A program asks for a pipe of packets, gets an ordinary one, and nobody counts it.
-    PacketsAreBytes => ["carrick-ladder what_a_pipe_cant_do_is_counted" says "a pipe of packets"];
+    /// The reading end of a pipe of packets says `O_DIRECT` too. On Linux only the writing end does.
+    BothEndsSayPackets => ["carrick-ladder a_pipe_of_packets" says "how a program with a pipe of packets ended"];
+    /// A program wants to write packets into a pipe that it has, and hears that nobody has written that.
+    APipeTakesNoPackets => ["carrick-ladder a_pipe_of_packets" says "how a program with a pipe of packets ended"];
+    /// A program asks for a pipe of packets, and what it writes is bytes.
+    AWriteForgetsItsPackets => ["carrick-ladder a_pipe_of_packets" says "how a program with a pipe of packets ended"];
     /// After a breath a write looks before it lines up, like a new one, and takes the page that somebody in the line needs.
     ABreathGoesPast => ["carrick-ladder who_breathes_goes_behind_the_others" says "a wait takes them in the order"];
     /// A `poll` asks for nothing, so only the end is news for it. It hears of the first byte.
