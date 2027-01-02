@@ -43,7 +43,7 @@ pub(crate) enum Unwritten {
 /// How long this process may make a file: `RLIMIT_FSIZE`.
 ///
 /// Bare: a file's length in bytes.
-fn longest<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> u64 {
+pub(crate) fn longest<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> u64 {
     if wrong!(NoFileIsTooLong) {
         return u64::MAX;
     }
@@ -119,11 +119,22 @@ pub(crate) fn bytes<S: Sys>(
         Ok((Written { count, .. }, None)) => Ok(ByteCount::capped(count)),
         // But a page that has no memory ends the program.
         Ok((_, Some(NoMemory))) => Err(not_copied(cx, AccessError::NoMemory).into()),
-        Err(Unwritten::Memory(why)) => Err(not_copied(cx, why).into()),
-        Err(Unwritten::Stays(NodeStays::Because(ChangeEnd::TooLarge))) => {
-            Err(too_long(cx, me, longest))
-        }
-        Err(Unwritten::Stays(why)) => Err(why.into_early(None)),
+        Err(why) => Err(stays(cx, me, why, longest)),
+    }
+}
+/// What a call answers whose bytes didn't go in.
+///
+/// Bare: a file's length in bytes.
+pub(crate) fn stays<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    why: Unwritten,
+    longest: u64,
+) -> Early {
+    match why {
+        Unwritten::Memory(why) => not_copied(cx, why).into(),
+        Unwritten::Stays(NodeStays::Because(ChangeEnd::TooLarge)) => too_long(cx, me, longest),
+        Unwritten::Stays(why) => why.into_early(None),
     }
 }
 /// How many bytes a file may get, and what time it is then.

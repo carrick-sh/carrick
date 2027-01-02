@@ -181,7 +181,7 @@ impl PipeEnd {
 /// is no such case: the thread takes it before it goes on with its count.
 ///
 /// Bare: a count of bytes.
-fn so_far(Moved { bytes, end }: Moved) -> Result<usize, PipeEnd> {
+pub(crate) fn so_far(Moved { bytes, end }: Moved) -> Result<usize, PipeEnd> {
     let why = match end {
         // A write that pauses isn't over, and says so before it comes here. A reader's end is a count of 0.
         End::Done | End::Pause | End::NobodyWrites => return Ok(bytes),
@@ -222,6 +222,10 @@ impl<S: Sys> Reading<S> {
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Result<usize, PipeEnd> {
         so_far(self.end.read(at, me, to, Begins::New, until))
+    }
+    /// For bytes that go into a file.
+    pub(crate) fn end(&self) -> &Reader<S> {
+        &self.end
     }
     const POLLED: Polled = Polled {
         there: PollEvent::IN.with(PollEvent::RDNORM),
@@ -301,6 +305,10 @@ impl<S: Sys> Writing<S> {
             | End::Ended(_) => {}
         }
         so_far(Moved { bytes: *done, end }).map(Some)
+    }
+    /// For bytes that come from a file.
+    pub(crate) fn end(&self) -> &Writer<S> {
+        &self.end
     }
     const POLLED: Polled = Polled {
         there: PollEvent::OUT.with(PollEvent::WRNORM),

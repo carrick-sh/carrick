@@ -5,7 +5,8 @@
 use crate::{
     Arguments, LinuxRegs,
     args::Passed,
-    attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
+    attributes, between, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
+    links,
     linux::{Early, LinuxThread},
     machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
     signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
@@ -155,6 +156,9 @@ where
         | Call::Ftruncate
         | Call::Fsync
         | Call::Fdatasync
+        | Call::CopyFileRange
+        | Call::Sendfile
+        | Call::Splice
         | Call::Sync
         | Call::Listxattr
         | Call::Llistxattr
@@ -406,6 +410,9 @@ where
             passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
         }
         Call::Fdatasync => passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::Data)),
+        Call::CopyFileRange => passed.to(|args| between::copy_file_range(cx, me, args)),
+        Call::Sendfile => passed.to(|args| between::sendfile(cx, me, args)),
+        Call::Splice => passed.to(|args| between::splice(cx, me, args)),
         Call::Sync => answer(change::sync()),
         Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
         Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),

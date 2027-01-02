@@ -1,0 +1,516 @@
+//! Bytes from one open file to another, and never through the program: copy_file_range(2), sendfile(2) and splice(2).
+//!
+//! Each of the three names its mistakes in an order of its own, and refuses other things *(records: `moving_arguments`, `filetofile`, `filetopipe`)*. How
+//! the bytes go is the same: [`Place::copies`], [`Piece::goes_into`] and [`Place::takes_from`].
+//!
+//! **A call looks at a file's position when it begins, and sets it once the bytes have gone,** to where it began and so many bytes further. Nobody has
+//! the position meanwhile, so whoever reads the same open file while a call sleeps at a full pipe isn't kept waiting. Linux does the same there.
+//!
+//! What nobody has asked Linux about, or nobody has built yet, is ENOSYS, and the door counts it: from one pipe into another, the host's streams, and every
+//! device but the null device as a place to send to.
+use crate::{
+    args::{PlaceOrNull, PlaceToPut},
+    arguments,
+    descriptors::{Next, OpenFile, Reads, What},
+    devices::MemDevice,
+    folders::in_turn,
+    linux::{Early, LinuxThread},
+    names::written_at,
+    node::{NodeEnd, NodeStays, Piece, Piped, Place, Uncopied},
+    pipe::{self, Reading, Writing},
+    read::attr_of,
+    signal::{self, Cut, NotYet, waits},
+    write_file::{Unwritten, longest, stays},
+};
+use carrick_files::{ChangeEnd, CopyEnd, FileEnd, PipedEnd, WriteAt, WriteEnd};
+use carrick_kernel::{
+    Cx,
+    pipe::{End, Moved},
+};
+use carrick_linux_abi::{ByteCount, CopyFlags, Errno, Fd, Offset, Position, SpliceFlags, ToMove};
+use carrick_mem::{Ref, Sys};
+use carrick_sync::{Mutex, PositionL, Until};
+use carrick_wire::wrong;
+
+/// What an open file is to these calls.
+enum Is<'a, S: Sys> {
+    File(&'a Place<S>, &'a Mutex<Next, PositionL, S>),
+    /// Somebody makes up what is in it: `/proc`.
+    Text,
+    Folder,
+    Out(&'a Reading<S>),
+    Into(&'a Writing<S>),
+    Device(MemDevice),
+    /// The program's own input or output, which is the host's, or a socket. Nobody has written these yet.
+    Stream,
+    /// An eventfd and its like.
+    Other,
+}
+impl<S: Sys> Is<'_, S> {
+    fn of(open: &OpenFile<S>) -> Is<'_, S> {
+        match open.what() {
+            What::File(file, Reads::InPlace(next)) => Is::File(file, next),
+            What::File(_, Reads::Text(_)) => Is::Text,
+            // Whoever has only a place has nothing open: see [`opened`].
+            What::Folder(..) | What::Place(_) => Is::Folder,
+            What::Reading(pipe) => Is::Out(pipe),
+            What::Writing(pipe) => Is::Into(pipe),
+            What::Device(device, _) => Is::Device(*device),
+            What::Input(_) | What::Output(_) | What::Socket(_) => Is::Stream,
+            What::Counter(_)
+            | What::Timer(_)
+            | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_) => Is::Other,
+        }
+    }
+    fn is_a_pipe(&self) -> bool {
+        match self {
+            Is::Out(_) | Is::Into(_) => true,
+            Is::File(..) | Is::Text | Is::Folder | Is::Device(_) | Is::Stream | Is::Other => false,
+        }
+    }
+    /// Whether something in it can have a place, as for pread(2).
+    fn has_places(&self) -> bool {
+        match self {
+            Is::File(..) | Is::Text | Is::Folder | Is::Device(_) => true,
+            Is::Out(_) | Is::Into(_) | Is::Stream | Is::Other => false,
+        }
+    }
+}
+/// EBADF, also if it's only a place in the tree: `O_PATH`.
+fn opened<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    fd: Fd,
+) -> Result<Ref<OpenFile<S>>, Errno> {
+    let open = me.process.files.open.get(&mut cx.at, fd)?;
+    match open.what() {
+        What::Place(_) => Err(Errno::EBADF),
+        What::Device(..)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_)
+        | What::Socket(_)
+        | What::File(..)
+        | What::Folder(..) => Ok(open),
+    }
+}
+/// Only its end can be written.
+fn appends<S: Sys>(cx: &mut Cx<'_, S>, open: &OpenFile<S>) -> bool {
+    open.flags(&mut cx.at).append && !wrong!(AMoveGoesIntoALog)
+}
+
+/// A place that the program has given, and where the one behind the bytes goes.
+type Given = Option<(Offset, PlaceToPut<Offset>)>;
+fn given<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    place: Option<crate::args::Place<Offset>>,
+) -> Result<Given, Early> {
+    let given = place.map(|place| place.get_to_change(cx)).transpose();
+    Ok(given?)
+}
+/// Where a call begins in one of its files.
+struct Begins<'a, S: Sys> {
+    at: Position,
+    goes: Goes<'a, S>,
+}
+/// Who hears where the next one begins.
+enum Goes<'a, S: Sys> {
+    /// The program, and the file's position stays as it is.
+    Back(PlaceToPut<Offset>),
+    /// Whoever uses the open file next.
+    On(&'a Mutex<Next, PositionL, S>),
+    /// It's no file with a position.
+    Nowhere,
+}
+impl<'a, S: Sys> Begins<'a, S> {
+    /// `fits` says whether this call can begin there.
+    fn of(
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        (is, given): (&Is<'a, S>, Given),
+        fits: impl FnOnce(Offset) -> Result<Position, Errno>,
+    ) -> Result<Self, Early> {
+        let (from, goes) = match (given, is) {
+            (Some((place, back)), _) => (place, Goes::Back(back)),
+            (None, Is::File(_, next)) => {
+                let at = in_turn(cx, me, next, |next, _| next.at())?;
+                (at.into(), Goes::On(next))
+            }
+            (None, _) => (Position::START.into(), Goes::Nowhere),
+        };
+        let at = fits(from)?;
+        Ok(Begins { at, goes })
+    }
+    /// So many bytes have gone. If the program's place can't be written any more, that's EFAULT, and they have gone all the same.
+    ///
+    /// Bare: a count of bytes.
+    fn goes_on(self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>, bytes: usize) -> Result<(), Early> {
+        // It was in the file, or the file couldn't have taken it.
+        let behind = self.at.behind(bytes as u64).unwrap_or(self.at);
+        match self.goes {
+            Goes::Back(_) if wrong!(TheProgramsPlaceStays) => {}
+            Goes::Back(back) => back.put(cx, behind.into())?,
+            // Somebody else may have gone elsewhere, and this call has done nothing.
+            Goes::On(_) if bytes == 0 || wrong!(AMoveLeavesThePosition) => {}
+            Goes::On(next) => in_turn(cx, me, next, |next, _| {
+                next.set(behind);
+            })?,
+            Goes::Nowhere => {}
+        }
+        Ok(())
+    }
+}
+
+arguments! {
+    pub(crate) struct CopyFileRangeArgs {
+        from: Fd | EBADF,
+        from_place: PlaceOrNull<Offset>,
+        to: Fd | EBADF,
+        to_place: PlaceOrNull<Offset>,
+        len: ToMove,
+        flags: CopyFlags | EINVAL,
+    }
+}
+/// copy_file_range(2): only between two files of one tree, and the two ranges mustn't meet.
+///
+/// Linux's order *(records: `moving_arguments`, `filetofile`)*: both descriptors (EBADF), both places (EFAULT), the flags (EINVAL), what the two are (EISDIR,
+/// EINVAL), their rights (EBADF, also with `O_APPEND`), and then the places themselves. Where EXDEV stands in it nobody has asked.
+pub(crate) fn copy_file_range<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: CopyFileRangeArgs,
+) -> Result<ByteCount, Early> {
+    let source = opened(cx, me, args.from.read()?)?;
+    let target = opened(cx, me, args.to.read()?)?;
+    let from_place = given(cx, args.from_place.read())?;
+    let to_place = given(cx, args.to_place.read())?;
+    let _: CopyFlags = args.flags.read()?;
+    let (from, to) = (Is::of(&source), Is::of(&target));
+    let files = match (&from, &to) {
+        (Is::Folder, _) | (_, Is::Folder) => return Err(Errno::EISDIR.into()),
+        (Is::File(from, _), Is::File(to, _)) => Some((*from, *to)),
+        (Is::File(..) | Is::Text, Is::File(..) | Is::Text) => None,
+        _ => return Err(Errno::EINVAL.into()),
+    };
+    if !source.access().reads() || !target.access().writes() || appends(cx, &target) {
+        return Err(Errno::EBADF.into());
+    }
+    let Some((file, other)) =
+        files.filter(|(from, to)| from.is_beside(to) || wrong!(ACopyLeavesItsTree))
+    else {
+        return Err(Errno::EXDEV.into());
+    };
+    let len = args.len.read();
+    copies(
+        cx,
+        me,
+        (&source, file, from_place),
+        (&target, other, to_place),
+        len,
+    )
+}
+/// From here on nothing is wrong with the two files themselves.
+#[inline(never)]
+fn copies<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    from: (&OpenFile<S>, &Place<S>, Given),
+    to: (&OpenFile<S>, &Place<S>, Given),
+    len: ToMove,
+) -> Result<ByteCount, Early> {
+    let (file, other) = (from.1, to.1);
+    let begins = Begins::of(cx, me, (&Is::of(from.0), from.2), |at| len.copies_from(at))?;
+    let goes_to = Begins::of(cx, me, (&Is::of(to.0), to.2), |at| len.copies_from(at))?;
+    let len = has_behind(cx, me, (from.0, file), begins.at)?.min(len.in_one_call().get());
+    if len == 0 {
+        return Ok(ByteCount::capped(0));
+    }
+    // Only what the file has counts: whoever asks for more than that may begin at its end.
+    let way = begins.at.get().abs_diff(goes_to.at.get());
+    if file.same(other) && way < len as u64 && !wrong!(ACopyRunsIntoItself) {
+        return Err(Errno::EINVAL.into());
+    }
+    let piece = Piece {
+        of: file,
+        at: begins.at,
+        len,
+    };
+    let bytes = into_a_file(cx, me, &piece, (other, goes_to.at))?;
+    // Both of them, also if the first place can't be written.
+    let first = begins.goes_on(cx, me, bytes);
+    let second = goes_to.goes_on(cx, me, bytes);
+    first.and(second)?;
+    Ok(ByteCount::capped(bytes))
+}
+
+/// How many bytes a file has behind this place.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn has_behind<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (open, file): (&OpenFile<S>, &Place<S>),
+    at: Position,
+) -> Result<usize, Early> {
+    let size = attr_of(cx, me, open, file, Errno::EINVAL)?.size;
+    Ok(usize::try_from(size.saturating_sub(at.get())).unwrap_or(usize::MAX))
+}
+
+arguments! {
+    pub(crate) struct SendfileArgs {
+        to: Fd | EBADF,
+        from: Fd | EBADF,
+        place: PlaceOrNull<Offset>,
+        len: ToMove,
+    }
+}
+/// sendfile(2): from a file into a file or a pipe, also of another tree, and also over itself.
+///
+/// Linux's order *(records: `moving_arguments`, `filetofile`)*: the place (EFAULT), the source (EBADF, and ESPIPE if it has no places), where it begins
+/// (EINVAL), the target (EBADF), and then what the two are (EINVAL). The place is written back also if nothing has gone.
+pub(crate) fn sendfile<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SendfileArgs,
+) -> Result<ByteCount, Early> {
+    let place = given(cx, args.place.read())?;
+    let source = opened(cx, me, args.from.read()?)?;
+    if !source.access().reads() {
+        return Err(Errno::EBADF.into());
+    }
+    let from = Is::of(&source);
+    if place.is_some() && !from.has_places() {
+        return Err(Errno::ESPIPE.into());
+    }
+    let len = args.len.read();
+    let begins = Begins::of(cx, me, (&from, place), |at| len.begins_at(at))?;
+    let target = opened(cx, me, args.to.read()?)?;
+    if !target.access().writes() {
+        return Err(Errno::EBADF.into());
+    }
+    let file = match from {
+        Is::File(file, _) => file,
+        Is::Device(MemDevice::Null)
+        | Is::Text
+        | Is::Folder
+        | Is::Out(_)
+        | Is::Into(_)
+        | Is::Stream
+        | Is::Other => return Err(Errno::EINVAL.into()),
+        Is::Device(_) => return Err(Early::Unwritten),
+    };
+    if appends(cx, &target) {
+        return Err(Errno::EINVAL.into());
+    }
+    let len = len.in_one_call().get();
+    let piece = Piece {
+        of: file,
+        at: begins.at,
+        len,
+    };
+    let to = Is::of(&target);
+    let bytes = match &to {
+        Is::File(other, _) => {
+            let goes_to = Begins::of(cx, me, (&to, None), |at| {
+                let at = at.as_a_place().ok_or(Errno::EINVAL)?;
+                at.behind(len as u64).map(|_| at).ok_or(Errno::EINVAL)
+            })?;
+            let bytes = if len == 0 {
+                0
+            } else {
+                into_a_file(cx, me, &piece, (*other, goes_to.at))?
+            };
+            goes_to.goes_on(cx, me, bytes)?;
+            bytes
+        }
+        Is::Into(_) if len == 0 => 0,
+        Is::Into(pipe) => into_a_pipe(cx, me, &piece, |cx| (*pipe, target.waits(&mut cx.at)))?,
+        // It takes everything and looks at nothing, so nobody reads the file either.
+        Is::Device(MemDevice::Null) => has_behind(cx, me, (&source, file), begins.at)?.min(len),
+        // Nobody has asked Linux, or nobody has built it.
+        Is::Device(_) | Is::Text | Is::Folder | Is::Out(_) | Is::Stream | Is::Other => {
+            return Err(Early::Unwritten);
+        }
+    };
+    begins.goes_on(cx, me, bytes)?;
+    Ok(ByteCount::capped(bytes))
+}
+
+arguments! {
+    pub(crate) struct SpliceArgs {
+        from: Fd | EBADF,
+        from_place: PlaceOrNull<Offset>,
+        to: Fd | EBADF,
+        to_place: PlaceOrNull<Offset>,
+        len: ToMove,
+        flags: SpliceFlags | EINVAL,
+    }
+}
+/// splice(2): from a file into a pipe, or from a pipe into a file.
+///
+/// Linux's order *(records: `moving_arguments`, `filetopipe`)*: no bytes are 0 before anything else. Then the flags (EINVAL), both descriptors (EBADF), a
+/// place for a pipe (ESPIPE), both places (EFAULT), the rights (EBADF), and only then what the two are and where it begins (EINVAL).
+pub(crate) fn splice<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SpliceArgs,
+) -> Result<ByteCount, Early> {
+    let len = args.len.read();
+    if len.is_nothing() {
+        return Ok(ByteCount::capped(0));
+    }
+    let flags = args.flags.read()?;
+    let source = opened(cx, me, args.from.read()?)?;
+    let target = opened(cx, me, args.to.read()?)?;
+    let (from, to) = (Is::of(&source), Is::of(&target));
+    let (from_place, to_place) = (args.from_place.read(), args.to_place.read());
+    if from.is_a_pipe() && from_place.is_some() || to.is_a_pipe() && to_place.is_some() {
+        return Err(Errno::ESPIPE.into());
+    }
+    let from_place = given(cx, from_place)?;
+    let to_place = given(cx, to_place)?;
+    if !source.access().reads() || !target.access().writes() {
+        return Err(Errno::EBADF.into());
+    }
+    let how = (len, flags);
+    match (&from, &to) {
+        (Is::Out(one), Is::Into(other)) if one.id() == other.id() => Err(Errno::EINVAL.into()),
+        // Nobody has built that yet.
+        (Is::Out(_), Is::Into(_)) => Err(Early::Unwritten),
+        (Is::File(file, _), Is::Into(pipe)) => {
+            fills_a_pipe(cx, me, (&source, file, from_place), (&target, pipe), how)
+        }
+        (Is::Out(pipe), Is::File(file, _)) => {
+            empties_a_pipe(cx, me, (&source, pipe), (&target, file, to_place), how)
+        }
+        (Is::Device(_) | Is::Stream, Is::Into(_)) | (Is::Out(_), Is::Device(_) | Is::Stream) => {
+            Err(Early::Unwritten)
+        }
+        // Neither is a pipe, or the other one can't.
+        _ => Err(Errno::EINVAL.into()),
+    }
+}
+/// How long this call may wait for a pipe. Both the open file and the call can say that it may not.
+fn may_wait<S: Sys>(cx: &mut Cx<'_, S>, pipe: &OpenFile<S>, flags: SpliceFlags) -> Option<Until> {
+    let waits = pipe.waits(&mut cx.at);
+    waits.filter(|_| !flags.never_waits() || wrong!(ASpliceWaitsAnyway))
+}
+#[inline(never)]
+fn fills_a_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (source, file, place): (&OpenFile<S>, &Place<S>, Given),
+    (target, pipe): (&OpenFile<S>, &Writing<S>),
+    (len, flags): (ToMove, SpliceFlags),
+) -> Result<ByteCount, Early> {
+    let begins = Begins::of(cx, me, (&Is::of(source), place), |at| len.begins_at(at))?;
+    let piece = Piece {
+        of: file,
+        at: begins.at,
+        len: len.in_one_call().get(),
+    };
+    let to = |cx: &mut Cx<'_, S>| (pipe, may_wait(cx, target, flags));
+    let bytes = into_a_pipe(cx, me, &piece, to)?;
+    begins.goes_on(cx, me, bytes)?;
+    Ok(ByteCount::capped(bytes))
+}
+#[inline(never)]
+fn empties_a_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (source, pipe): (&OpenFile<S>, &Reading<S>),
+    (target, file, place): (&OpenFile<S>, &Place<S>, Given),
+    (len, flags): (ToMove, SpliceFlags),
+) -> Result<ByteCount, Early> {
+    if appends(cx, target) {
+        return Err(Errno::EINVAL.into());
+    }
+    let begins = Begins::of(cx, me, (&Is::of(target), place), |at| len.begins_at(at))?;
+    let (longest, kernel) = (longest(cx, me), cx.kernel());
+    let times = &|| written_at(kernel.now().wall);
+    let to = (WriteAt::Place(begins.at.get()), longest, times as _);
+    let most = len.in_one_call().get();
+    let bytes = waits(cx, me, Cut::Restarts, |cx| {
+        let first = may_wait(cx, source, flags);
+        let came = file.takes_from(cx, me, to, (pipe.end(), most), first);
+        came_through(cx, me, came, longest)
+    })?;
+    begins.goes_on(cx, me, bytes)?;
+    Ok(ByteCount::capped(bytes))
+}
+
+/// Bare: a count of bytes.
+#[inline(never)]
+fn into_a_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    piece: &Piece<'_, S>,
+    (to, at): (&Place<S>, Position),
+) -> Result<usize, Early> {
+    let (longest, kernel) = (longest(cx, me), cx.kernel());
+    let times = &|| written_at(kernel.now().wall);
+    let done = to.copies(cx, me, (WriteAt::Place(at.get()), longest, times), piece);
+    done.map(|done| done.count).map_err(|why| match why {
+        Uncopied::Source(why) => why.into_early(Errno::EINVAL),
+        Uncopied::Target(why) => stays(cx, me, why, longest),
+    })
+}
+/// `to` says for each try which pipe it is, and how long it may wait for room there.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn into_a_pipe<'a, S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    piece: &Piece<'_, S>,
+    to: impl Fn(&mut Cx<'_, S>) -> (&'a Writing<S>, Option<Until>),
+) -> Result<usize, Early> {
+    waits(cx, me, Cut::Restarts, |cx| {
+        let (pipe, room) = to(cx);
+        let went = piece.goes_into(cx, me, pipe.end(), room);
+        came_through(cx, me, went, u64::MAX)
+    })
+}
+/// Bare: a file's length in bytes, and a count of bytes.
+#[inline(never)]
+fn came_through<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    Piped { bytes, end }: Piped,
+    longest: u64,
+) -> Result<usize, NotYet> {
+    let why = match end {
+        PipedEnd::Done => return Ok(bytes),
+        PipedEnd::Pipe(end) => {
+            if matches!(end, End::NobodyReads) {
+                signal::Writer::new(cx, me).finds_nobody(&mut cx.at)
+            }
+            return pipe::so_far(Moved { bytes, end }).map_err(|why| why.early(cx, me));
+        }
+        PipedEnd::File(why) => why,
+    };
+    Err(match why {
+        CopyEnd::Source(FileEnd::Ended(why))
+        | CopyEnd::Target(WriteEnd::Change(ChangeEnd::File(FileEnd::Ended(why)))) => why.into(),
+        CopyEnd::Source(why) => NodeEnd::File(why).into_early(Errno::EINVAL).into(),
+        CopyEnd::Target(WriteEnd::Memory(why)) => {
+            stays(cx, me, Unwritten::Memory(why), longest).into()
+        }
+        CopyEnd::Target(WriteEnd::Change(why)) => {
+            let why = Unwritten::Stays(NodeStays::Because(why));
+            stays(cx, me, why, longest).into()
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests;

@@ -110,9 +110,16 @@ impl Position {
         self.0.checked_add(bytes).and_then(Position::new)
     }
 }
-/// A place, or a way from one, as lseek(2) and pread(2) take it. It may be below 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Offset(i64);
+carrick_wire::record! {
+    /// A place, or a way from one, as lseek(2) and pread(2) take it. It may be below 0. sendfile(2) and its like have it in the program's memory.
+    pub struct Offset(i64);
+}
+impl From<Position> for Offset {
+    fn from(at: Position) -> Offset {
+        // No position has the upper bit.
+        Offset(at.0.cast_signed())
+    }
+}
 impl Offset {
     /// Counted from the beginning. `None` below 0.
     pub fn as_a_place(self) -> Option<Position> {

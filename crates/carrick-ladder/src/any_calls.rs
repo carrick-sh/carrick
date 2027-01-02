@@ -199,7 +199,9 @@ impl Takes {
             "MarkedVa" => &[Pages],
             "ChildStack" | "Word" => &[Record],
             "Length" | "LengthOf" | "RoomFor" | "RoomForGroups" | "RoomForCpus" | "RseqLen"
-            | "Offset" | "MapOffset" | "EpollSize" | "FirstCount" | "AlarmIn" => &[Length],
+            | "Offset" | "MapOffset" | "EpollSize" | "FirstCount" | "AlarmIn" | "ToMove" => {
+                &[Length]
+            }
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
             | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
@@ -221,7 +223,7 @@ impl Takes {
             | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
             | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
             | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "LinkFlags"
-            | "NewUser" | "NewGroup" => &[Choice],
+            | "NewUser" | "NewGroup" | "CopyFlags" | "SpliceFlags" => &[Choice],
             _ => return None,
         })
     }
