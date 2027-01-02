@@ -95,7 +95,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe`, only on x86-64:** All of it.
 
-- **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
+- **`pipe2`:** All of it. With `O_DIRECT` it's a pipe of packets, and only the writing end says so. A packet that goes in behind plain bytes, into their page, is part of them *(record: `pipe_packets`)*.
 
 - **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
@@ -219,7 +219,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`dup3`:** All of it.
 
-- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows.
+- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` on any pipe, for `O_DIRECT` on a pipe with a name, for locks, and for the other commands that Linux knows.
 
 - **`stat`, only on x86-64:** All of it. "Different on purpose" has the few things that an image doesn't say.
 
@@ -297,7 +297,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
 
-- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. Any other option is ENOPROTOOPT, as with `setsockopt`.
+- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. So does one whose answer can't be written, but not one without a length *(record: `tcp_after_a_break`)*. Any other option is ENOPROTOOPT, as with `setsockopt`.
 
 - **`sendto`:** For a stream, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Any other flag is forgotten, as on Linux *(record: `tcp_messages`)*, but for `MSG_OOB`: see "Different on purpose". An address has to be there, and nobody looks at what it says.
 
@@ -924,11 +924,11 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Here nobody can tell how many layers there were.
 
 - **The order of the names in a folder.**
-  `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
+  `getdents64` gives `.` and `..`, and then those of the image in the order of their bytes and new ones in the order in which they came. In Docker the order depends on the host's file system.
   *Why:* It's the same on every host, and in each run.
 
-- **A list of a folder in memory in which names change,** as soon as programs can write files (#5819).
-  Each file that nobody touches meanwhile will come exactly once. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+- **A list of a folder in memory in which names change.**
+  Each file that nobody touches meanwhile comes exactly once. What is made after the list's first read comes only once it begins again, here and on Linux *(records: `list_places`, `list_and_change`)*. On Linux some of them come twice if another file takes the place of the one that comes next, or if that one goes *(records: `list_renamed-next`, `list_places-gone`)*.
   *Why:* Nobody can want the other.
 
 - **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
@@ -1123,7 +1123,10 @@ Nobody has chosen these for good. Don't rely on them.
   On Linux a `connect` to an address of the family `AF_UNSPEC` takes a stream back to what it was before *(record: `tcp_forgets`)*. Here it's EAFNOSUPPORT, and nothing changes. No program that we know asks for it, and it would end a connection in the middle of other threads' calls.
 
 - **No socket meets itself.**
-  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. Nobody has asked real Linux yet.
+  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. On Linux it can *(record: `tcp_next_connect`)*.
+
+- **A `connect` hears only of its own connection.**
+  A thread waits in `connect`, another one calls that off with `shutdown`, and has connected the socket to somebody else before the first one runs again. That one hears EPIPE here. On Linux it hears 0, which is the other connection's answer *(record: `tcp_next_connect`)*. It never asked for that one, and what it sends next would go to the wrong place.
 
 - **No stream waits at an address of many machines.**
   Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
@@ -1218,7 +1221,7 @@ Nobody has chosen these for good. Don't rely on them.
   Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
 
 - **Trees in memory over an image.**
-  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there, and in such a tree carrick does too. The new one has the rights 1777, as in Docker, and any other mount those of the folder that it covers.
 
 - **When something was last read.**
   `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
