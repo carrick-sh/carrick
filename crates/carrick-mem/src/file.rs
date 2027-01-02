@@ -32,12 +32,12 @@ use crate::{
     space::BlockNr,
     tally::takes,
 };
-use carrick_arch::{Frame, PAGE, Pages};
+use carrick_arch::{Arch, Frame, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, Mutex, PagesL,
-    PositionL, SizeL, StreamL, Until,
+    At, AtomU64, Current, Drain, Ended, Killed, Law, Level, Locked, MayAllocate, MayWaitForever,
+    Mutex, PagesL, PositionL, SizeL, StreamL, Until,
 };
-use carrick_wire::{Racy, check, index, must, stop, wrong};
+use carrick_wire::{Racy, Ticks, check, index, must, stop, wrong};
 use core::{
     mem,
     ops::Range,
@@ -330,7 +330,31 @@ pub(crate) struct Data<S: Sys> {
     /// So many mappings show it, or parts of one. The first one comes under the lock of `has`, so a look at a cut knows of it. Whoever makes
     /// another out of one that is there needs no lock, and whoever lets go of one has flushed before.
     mapped: S::U64,
+    /// When a program last touched one of its pages to write there through a mapping. It changes only in a hold of `has`.
+    touched: Latest<S::U64>,
     room: Ref<TreeRoom<S>>,
+}
+/// What the counter said at the latest of many moments, and 0 if there was none. It only grows, whatever becomes of the wall clock.
+struct Latest<N>(N);
+impl<N: AtomU64> Latest<N> {
+    /// Nobody else does this meanwhile. But what this CPU's counter says may be a little less than what the last one's said.
+    fn hears(&self, Ticks(now): Ticks) {
+        // Whoever looks has no lock, and wants no more than the number.
+        if now > self.0.load(Relaxed) || wrong!(AnOlderTouchComesBack) {
+            self.0.store(now, Relaxed)
+        }
+    }
+    fn get(&self) -> Ticks {
+        Ticks(self.0.load(Relaxed))
+    }
+}
+/// Why somebody asks for the file's own page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Touches {
+    Reads,
+    /// Also for a copy that only its program sees.
+    Copies,
+    Writes,
 }
 struct Has<S: Sys> {
     all: Map<BlockNr, List<S>, S>,
@@ -543,6 +567,7 @@ impl<S: Sys> Data<S> {
             len: S::U64::new(0),
             has: Locked::new(has),
             mapped: S::U64::new(0),
+            touched: Latest(S::U64::new(0)),
             room,
         }
     }
@@ -624,9 +649,9 @@ impl<S: Sys> Data<S> {
         Ok(done)
     }
     /// See [`MemObject::turn`].
-    fn write_turn<R>(
+    fn write_turn<R, H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
         f: impl FnOnce(&WriteTurn<'_, S>, &mut At<'_, SizeL>) -> R,
@@ -819,6 +844,7 @@ impl<S: Sys> Data<S> {
         &self,
         at: &mut At<'_, H>,
         nr: PageNr,
+        touches: Touches,
         brings: Brings<'_, S>,
     ) -> Result<(Frame, Came), NoFilePage> {
         self.has.with(at, |has, _| {
@@ -826,6 +852,7 @@ impl<S: Sys> Data<S> {
                 return Err(NoFilePage::PastTheEnd);
             }
             if let Some(frame) = has.frame(nr) {
+                self.hears_of(touches);
                 return Ok((frame, Came::Before));
             }
             let lacks = has.lacks(nr);
@@ -840,8 +867,21 @@ impl<S: Sys> Data<S> {
             let mut room = self.room.one(lacks).ok_or(NoFilePage::NoRoom)?;
             let page = must(brings.pages.next(), "it's there");
             has.brings(nr, page, brings.block, &mut room);
+            self.hears_of(touches);
             Ok((must(has.frame(nr), "it has just come"), Came::Now))
         })
+    }
+    /// In a hold of `has`, so two CPUs never do this at once.
+    fn hears_of(&self, touches: Touches) {
+        let writes = match touches {
+            Touches::Reads => false,
+            Touches::Copies => wrong!(ACopyIsAWriteToTheFile),
+            Touches::Writes => !wrong!(AWriteThroughAMappingHasNoTime),
+        };
+        if !writes {
+            return;
+        }
+        self.touched.hears(S::A::now())
     }
     /// The first page that is behind its end.
     pub(crate) fn end<H: Level>(&self, at: &mut At<'_, H>) -> PageNr {
@@ -906,9 +946,9 @@ impl<S: Sys> Data<S> {
     /// See [`MemObject::cut`].
     ///
     /// Bare: a file's length in bytes.
-    fn cut<R>(
+    fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
@@ -1043,9 +1083,9 @@ impl<S: Sys> MemObject<S> {
         })?
     }
     /// The file's turn, for one write or several. Whoever takes the bytes out of something that has a turn of its own takes that in here.
-    pub fn turn<R>(
+    pub fn turn<R, H: MayWaitForever>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
         f: impl FnOnce(&WriteTurn<'_, S>, &mut At<'_, SizeL>) -> R,
@@ -1057,15 +1097,21 @@ impl<S: Sys> MemObject<S> {
     pub fn is_mapped(&self) -> Maps {
         self.data().maps()
     }
+    /// When a program last touched a page to write there through a mapping, by the counter: [`Sys::wall_at`]. 0 if nobody has. It asks no lock.
+    ///
+    /// More writes to the same page, and one to a page that the mapping has read before, go by unseen.
+    pub fn last_touch(&self) -> Ticks {
+        self.data().touched.get()
+    }
     /// Makes it so long, shorter or longer. What is new is zeros.
     ///
     /// `look` is asked in the hold that changes the length, and may refuse. `then` comes right after that hold, still in the file's turn. A kill ends only the wait for the file's turn. Once the length has
     /// changed the cut has happened, and the pages behind the end have to go, whoever is killed. It gives way between two blocks of them.
     ///
     /// Bare: a file's length in bytes.
-    pub fn cut<R>(
+    pub fn cut<H: MayWaitForever, R>(
         &self,
-        at: &mut At<'_, PositionL>,
+        at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: u64,
         until: Until,
@@ -1073,5 +1119,23 @@ impl<S: Sys> MemObject<S> {
         then: impl FnOnce(&mut At<'_, SizeL>),
     ) -> Result<(), CutEnd<R>> {
         self.data().cut(at, me, to, until, look, then)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU64;
+
+    /// The later of two touches stays, whichever is heard first.
+    #[test]
+    fn the_latest_touch_stays() {
+        for both in [[3, 5], [5, 3]] {
+            let latest = Latest(AtomicU64::new(0));
+            for now in both {
+                latest.hears(Ticks(now))
+            }
+            assert_eq!(latest.get(), Ticks(5), "the later one of the two")
+        }
     }
 }
