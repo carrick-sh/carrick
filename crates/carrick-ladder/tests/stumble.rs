@@ -428,6 +428,7 @@ impl Stumbles {
     }
     /// A process that isn't the first one has lost its life or a call. Or it has written less than it wanted, and somebody may
     /// wait for the rest. The first one can do that to a child only with a signal: that comes, and what it was to say is missing.
+    /// A `connect` without memory counts for every process: nobody comes, and its own process may wait for that in `accept`.
     fn lost_a_child(&self) -> bool {
         let does_a_part = |doing| match doing {
             Doing::Call(number) => without_memory(call(number)).contains(&Came::Part),
@@ -437,8 +438,13 @@ impl Stumbles {
             Doing::Call(number) => matches!(call(number), Call::PidfdSendSignal),
             Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
         };
+        let connects = |doing| match doing {
+            Doing::Call(number) => matches!(call(number), Call::Connect),
+            Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
+        };
         let is_lost = |note: Note| match note.what {
-            Noted::Ended | Noted::NoFrame | Noted::Refused => note.who > 1,
+            Noted::Ended | Noted::NoFrame => note.who > 1,
+            Noted::Refused => note.who > 1 || connects(note.doing),
             Noted::Answered => does_a_part(note.doing) && (note.who > 1 || sends(note.doing)),
             Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };

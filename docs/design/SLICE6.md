@@ -205,7 +205,7 @@ So the order of an open is: its flags and the path's text, the descriptor's numb
 - **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
 - **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and stops it. So every way to a descriptor that may write goes through one place in the code. A test takes each line of the table above, and writes then or hears EBADF.
 
-*Open until programs can write:* `write` to a file of a tree isn't built yet, nor are `truncate`, `ftruncate` and a mapping for writing, and no program's root is a layer before commit 8. So the test of the table comes with the change that builds `write`, or with commit 8 if that is later. **Until then no program has gone through any of these:**
+*Open until a program's root is a layer:* `write`, `truncate` and `ftruncate` are built, but they have only met a tree in memory, and a mapping for writing isn't built yet. No program's root is a layer before commit 8. So the test of the table comes with commit 8. **Until then no program has gone through any of these:**
 - `O_WRONLY` and `O_RDWR` of a file of the image, the same with `O_CREAT` that finds it, and through `/proc/self/fd/N`
 - `O_TRUNC` of a file of the image, with `O_RDONLY` too, and `truncate` by a path
 - what copies nothing: `O_RDONLY`, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, and `access` with `W_OK`
@@ -222,6 +222,42 @@ What the tree does for them has its tests and its model in `carrick-files`. Of t
 - The copy is put in too early. Whoever copies gives the finished object back, and only then does step 5 have something to put in.
 - The bytes come before the length. The file's length is asked of its bytes, and the record has none of its own beside them.
 - A refused open keeps the file. What keeps it belongs to the open, and goes with it, however it ends.
+
+**How a name moves in a container's root.** This comes before its code too. The steps run as a sketch in `carrick-files/tests/model/layers.rs`, and its meetings are in `a_folder_over_another.rs` and `a_file_is_kept.rs` beside it. The code goes to the layer's other names, in `carrick-files/src/over.rs`, which comes with #5948. The scenarios run that then.
+
+*Nothing new waits, wakes or locks.* There are the same two as in a tree in memory (`names.rs`): a sleeping turn for folders that move, in order, with a wait that a kill ends, and one short lock for all names of the layer. The layer owns both, and the image owns nothing that changes.
+
+*The order of the locks:* the turn is at `NameL` (10), the names' lock at `TreeL` (53), and the last one is at `ObjectL` (60), for what a removed folder leaves. Nobody asks for the turn under the names' lock: that doesn't compile. What the image says of a file is asked before both, at `PositionL` (8), and that may wait for the host. In the names' lock only what `Frozen` has is asked: how many names a folder has, and what is above it. Those answers come from the image's list of names, which is in memory. They get no token (`At`), so they can neither lock nor wait.
+
+1. *Before any hold* the image says what it has by both names, and what it says of both folders. That never changes, so nobody has to ask again. Then comes all memory, as if everything had to be written down: see below.
+2. *One hold of the names' lock does all of it.* Both folders are there (if not, ENOENT). The old name leads somewhere. If that's a folder and the turn isn't theirs, the hold ends here, and nobody has looked. What has the new name now is found. The personality looks, once. **If both names lead to the same file, that's all:** nothing changes, and the program hears 0. Then a folder that has names, in the image or in the layer, isn't replaced. What had the new name loses it, the old name goes, and the new one leads to the same entry and the same file. The times of both folders and of what has moved are set. So are the folders' links: a folder that moves takes one from the folder that it leaves and gives one to the other, and a folder that is replaced takes one too.
+3. *A folder goes through the turn first.* In it they climb from the target to the top, a few folders in each hold: if the one that moves is on the way, it would be below itself. What is above a folder that the layer knows nothing of, the image says, and it has that in memory: the host is never asked there. Between two holds they pause and look for a kill. Then comes step 2. While somebody has the turn no folder gets another one above it, so what the climb has seen stays right. One that was removed meanwhile is ENOENT in step 2.
+
+- **No byte is copied, and nothing below a folder is touched.** A folder of the image keeps its number, and the image's names are found by that. Only where it is and what it's called is the layer's from then on. So `..` and `getcwd` ask the layer first.
+- **The old name of an image stays as "gone",** and the new name of a folder or a file is the layer's. **If something gets back to where the image has it, its entry stays and covers the image's name,** as the entry of any other file there does. Nobody takes it out. So the next removal turns it into "gone" in its place and needs no memory, also one that somebody has prepared for later by a name of the layer's own. Only its place in a list is another one: at the end.
+- **A name that was taken over counts once:** it's one of the layer's, and covers one of the image's. A folder's names are the layer's and those of the image that nothing covers. "Gone" covers one too, and is no name.
+- **Whoever has open what moves** keeps the same record, notes and bytes. The entry's number stays too, so a look by it finds the new place, and a removal that somebody has prepared for later takes the new name away.
+- **The place in a list:** a name that was there and gets another file keeps its place, also one in the image's half. One that was gone, or is new, comes to the end. Otherwise whoever lists the folder meanwhile could find a file twice, or miss a name that was there all the time. The code has only the second half of that today, so an entry has to say which place it has: the image's, or a mark of its own.
+- **A rename over the only name of an open file** leaves its bytes and its record alone, with 0 links, in the hold. The last one who has it open takes both out of the maps in a hold of their own, at a drain point, and frees them after it. If nobody has it open, the rename takes them out in its own hold, and frees them after that.
+- **A last name goes without memory.** A file of the image that has moved is removed by a name that the image knows nothing of, and perhaps at a drain point. So what "this one has gone" needs has to be there by then, and for a folder also what its end needs. **This room belongs to the name, and not to the record:** whoever gives a file of the image a name of the layer's own brings it, and puts it into the file's record if there is none yet. Only a rename and a second name do that. A record comes in many more ways, such as a write, a change of rights, or something new in a folder, and none of those has to know of this. As long as a file has only names of the image, each removal brings its own room, as today. `check()` asks for it in each test: **whoever has a name of the layer's own has a record of the layer's own,** and one for a file of the image has that room.
+- **Room in the hold:** measured with names of 250 bytes, and scaled up to the largest folder, a name that goes is at most 1,146 steps and one that comes 1,158. A rename over another name is two of the first kind and one of the second, with one look: about 3,500 of 6,000. That's a sum of parts, and nobody has counted a rename yet. That test comes first, before the calls use it. **If it says more than 6,000,** the records of the two folders above come in a hold before. The caller names these folders, so they can't become others, and a record that says the same as the image changes nothing. If a folder has gone meanwhile, that is ENOENT as always. So the test counts both: the hold with these records to make, and the one without. Whoever renames doesn't keep what is replaced: that would put another record into the hold instead, and for a folder more than one. If it isn't enough, the design comes back here, and the limit stays.
+- **What counts for the container:** each record, each "gone", and the room that waits with them.
+
+*Who hears what:* without memory ENOMEM, and nothing has changed. A kill in the turn or in the climb, and nothing has changed. To swap two names isn't in this slice (#5826). On Docker's root a folder of the image says EXDEV on some machines and moves on others. Here it always moves, and `docs/linux.md` says so.
+
+*What can go wrong, and who notices.* These are planted in the sketch already, and go over to the code: two folders move into each other without the turn; the climb stops at the image, or goes up where the image has the folder; the hold doesn't ask whether the old folder, or the new one, is still there; a folder is replaced though the image or the layer has names in it; a name that was gone gets its old place, and one that was taken a new one; who waits and who comes have two records after a rename; a file that was replaced is still found. New with the code:
+- A rename is two holds. Somebody finds neither name.
+- A folder in which something was made is renamed, and the room for its end doesn't come, because it has a record already. Then its last name goes at a drain point, without memory.
+- The entry goes as a file comes back to where the image has it. *Test:* there and back, and then a removal for later while there is no memory.
+- Two names of one file: a rename from one to the other takes the old one away.
+- A folder moves, and the links of the folders above stay as they were. The same if it replaces another one.
+- A name that was taken over counts as one of the layer's, and doesn't cover the image's: an empty folder can't be removed.
+- The entry gets a new number: a removal for later takes nothing away. *Model:* a rename beside such a removal.
+- The rename doesn't count as a change, so an open for writing in the middle of a copy brings its time. *Model:* a rename in the middle of a copy.
+- The climb goes on after a kill.
+- A "gone" counts twice, or not at all, once something has moved back: the folder can't be removed, or goes with a name in it.
+
+*Left out here:* second names (`link`) have their own piece before this one. It's the first that brings the room for a last name. Letters that count as the same aren't in a layer yet.
 
 ### 6.7 Files that are more than bytes
 
@@ -272,6 +308,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | `PositionL` | the place in an open file, for `read`, `write` and `lseek` |
 | `NameL`, sleeps | "a folder moves": one at a time in a tree |
 | `SizeL`, sleeps | who may change this file's length now, first come, first served |
+| `StreamL`, sleeps | the turn of a pipe or of a connection's half. Bytes go between it and a file with the file's turn first |
 | `ChangeL`, sleeps | a memory's list, for the walk of a cut |
 | `LayoutL` | where things are mapped in a memory. A touch has it when it asks the file (rule 2) |
 | `TreeL`, short | all names of one tree |
@@ -284,7 +321,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 2. A touch asks the file in the same hold in which the entry goes in. A cut sets the length first and walks after it. So one of the two sees the other.
 3. A fork puts the child on the list of all memories before it asks each file for its length, and asks before it lets go of its parent.
 4. Frames go back only when no CPU can still reach them by an old entry.
-5. Whoever has a turn at `SizeL` waits for only two things: memory, and a change of a memory's list that is under way (`ChangeL`), such as a long fork. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
+5. Whoever has a turn at `SizeL` waits for only three things: memory, a change of a memory's list that is under way (`ChangeL`), such as a long fork, and a pipe's turn (`StreamL`), whose holder asks for no file. It never sleeps until a pipe has room or bytes: for that it gives both turns back first. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
 6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`. In that turn they take only the locks of the new object, which nobody else knows yet, and the short one of the tree.
 7. No memory is asked for in a short hold. It comes before, and what a hold takes out is freed after it.
 

@@ -55,6 +55,8 @@ carrick_wire::mistakes! {
     /// A `poll` with a time limit sleeps as if it had none.
     ATimeLimitIsForEver => ["carrick-ladder poll_lists::the_time_of_a_poll_ends_with_its_tick"
         says "a tick too late"];
+    /// An open file has both ends of a pipe with a name, and a `poll` for room sleeps where only bytes come.
+    APollWaitsAtOneEnd => ["carrick-guest-linux polls::tests::a_poll_waits_at_each_end" says "assertion `left == right` failed: how many ends it waits at"];
     /// Nobody wants an input's bytes, and its end can't show before they are read. A `poll` waits for that end all the same.
     AnyPollOfAnInputWaits => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
     /// `ppoll` has no time to wait, and still asks each gate, as if it could sleep. So a line that nobody can wait for yet is ENOSYS.
@@ -80,7 +82,7 @@ carrick_wire::mistakes! {
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// `pselect6` looks at its time before it knows where its signals are. So a program with two mistakes hears of the other one.
-    TheTimeIsReadFirst => ["carrick-ladder cases_that_run_already_s_z" says "select-signals: not as on Linux"];
+    TheTimeIsReadFirst => ["carrick-ladder cases_that_run_already_s" says "select-signals: not as on Linux"];
     /// `select` of an input for what is special there says ENOSYS, because nobody has written how to wait for its end alone.
     WhatNeverComesIsUnwritten => ["carrick-ladder selects::what_never_comes_holds_nobody_up"
         says "how it ended"];

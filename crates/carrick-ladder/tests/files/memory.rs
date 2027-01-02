@@ -48,7 +48,7 @@ fn may(_: &mut At<'_, TreeL>, _: Seen<'_>) -> Result<(), Refused> {
 fn may_move(_: &mut At<'_, TreeL>, _: SeenMove<'_>) -> Result<(), Refused> {
     Ok(())
 }
-fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
+pub fn grows(cx: &mut Cx<'_, '_, '_>, limits: Limits) -> Result<Node, FileEnd> {
     let by = Tally::new(cx.at)?;
     grows_for(cx, by, limits)
 }

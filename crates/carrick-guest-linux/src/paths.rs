@@ -49,7 +49,7 @@ impl<S: Sys> Path<S> {
     /// All but the zero.
     ///
     /// Bare: a path. [`Name`] makes the type of each part.
-    fn names(&self) -> &[u8] {
+    pub(crate) fn names(&self) -> &[u8] {
         let zero = self.0.split_last();
         zero.map_or(&[], |(_, names)| names)
     }
@@ -284,6 +284,7 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
         What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place.clone()),
+        What::Named(named) => Some(named.place().clone()),
         What::Device(..)
         | What::Input(_)
         | What::Output(_)
@@ -293,7 +294,8 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
         | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
-        | What::Signals(_) => None,
+        | What::Signals(_)
+        | What::Socket(_) => None,
     }
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.

@@ -15,7 +15,8 @@ use carrick_mem::{
     AccessError, Array, Bytes, Itself, MemObject, Ref, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_sync::{
-    At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, Top, TreeL, Until,
+    At, Current, Drain, Ended, Law, Level, Locked, PagesL, PositionL, SizeL, StreamL, Top, TreeL,
+    Until,
 };
 use carrick_wire::{Racy, stop};
 use core::{any::Any, ops::ControlFlow};
@@ -153,7 +154,7 @@ pub enum Whose {
     Second,
 }
 /// Something of a personality's at a file or folder: that somebody is running it, or that nobody may remove it now.
-pub trait Note: Any + Send + Sync {}
+pub trait Note: Itself + Send + Sync {}
 /// The place for one [`Note`] of each personality. It's a part of a tree's own record of the file. So it goes with that, and nobody has to hear of
 /// the end. Only a look sees it.
 #[derive(Default)]
@@ -532,14 +533,14 @@ pub trait Takes<S: Sys> {
     /// Bare: a file's bytes. What they mean, only programs know.
     fn takes(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError>;
     /// The same for bytes that a program may change meanwhile, because it has that page of the file mapped.
     fn takes_racy(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         bytes: &Racy<'_>,
     ) -> Result<(), AccessError>;
@@ -550,7 +551,7 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
     }
     fn takes(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError> {
@@ -558,7 +559,7 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Takes<S> for Transfer<'_, S, L> {
     }
     fn takes_racy(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         bytes: &Racy<'_>,
     ) -> Result<(), AccessError> {
@@ -571,21 +572,36 @@ pub trait Gives<S: Sys> {
     fn left(&self) -> usize;
     /// Fills all of `to`. If there is less after all, because another file has become shorter, it fills the front, and the write ends there. If that
     /// fails, [`left`](Self::left) has gone down by as much as did come, and those bytes are at the front of `to`. A tree
-    /// asks for them in its turn at [`SizeL`], so nobody else changes the file meanwhile.
+    /// asks for them in its turn, so nobody else changes the file meanwhile, and only once it has the place for them.
     fn gives(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError>;
 }
+/// What a write takes its bytes from. Most give them as they are. A pipe has a turn of its own, and takes it here.
+pub trait Source<S: Sys> {
+    /// Calls `writes` once, with whoever gives the bytes, and with all that it needs for that.
+    ///
+    /// A tree asks this in the file's turn. So **the file's turn comes first, and the pipe's in it,** and whoever only reads the pipe never waits for the
+    /// file.
+    fn in_its_turn(
+        &mut self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        writes: &mut Writes<'_, S>,
+    ) -> Result<(), Ended>;
+}
+/// A whole write, of which a [`Source`] knows nothing.
+pub type Writes<'a, S> = dyn FnMut(&mut At<'_, StreamL>, &mut dyn Gives<S>) + 'a;
 impl<S: Sys, L: Iterator<Item = UserRange>> Gives<S> for Transfer<'_, S, L> {
     fn left(&self) -> usize {
         Transfer::left(self)
     }
     fn gives(
         &mut self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         to: &Racy<'_>,
     ) -> Result<(), AccessError> {
@@ -756,7 +772,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     /// Bare: a place in the file, and a count of bytes.
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -764,6 +780,9 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         until: Until,
     ) -> Result<usize, ReadEnd>;
     /// For a mapping, of something [kept](Self::ask). Whoever maps a file twice gets pages that agree.
+    ///
+    /// A touch of such a mapping may come from whoever copies between a pipe and a program's memory, with the pipe's turn. Pages in memory keep nobody waiting
+    /// there. If the host brings them, all who use that pipe wait for the host.
     ///
     /// For one that may write, the file's bytes have to be the tree's own. So a layer copies them up first, and that may find no room. A mapping that
     /// only reads hears nothing but a [`FileEnd`].
@@ -943,7 +962,7 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
         _by: &Asker<'_, S>,
         _of: &Which,
         _to: WriteTo<'_>,
-        _from: &mut dyn Gives<S>,
+        _from: &mut dyn Source<S>,
         _until: Until,
     ) -> Result<Written, WriteEnd> {
         Err(ChangeEnd::ReadOnly.into())

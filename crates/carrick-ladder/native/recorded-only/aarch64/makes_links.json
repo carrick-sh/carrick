@@ -1,0 +1,40 @@
+{
+  "program": "makes_links",
+  "arch": "aarch64",
+  "program_sha256": "5994f6f6f62168d8abd2f917f6d8d8180413f958df621089f8ae6107271afcbe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5711,
+  "stdout_sha256": "378ece8884f2d28e307e0947d52c0dc05136456a7989fb6623697fb4186daae9",
+  "stdout": "a new name:\n  symlink 0\n  that leads to nothing -2\n  link 0\n  of a folder -1\n  of what isn't there -2\n  from another mount -18\na new name and a slash:\n  symlink -2\n  that leads to nothing -2\n  link -2\n  of a folder -2\n  of what isn't there -2\n  from another mount -2\na file:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na file and a slash:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na folder:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na folder and a slash:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na link:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na link to a folder and a slash:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na link that leads nowhere:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\nthat one and a slash:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\nby a link to a folder:\n  symlink 0\n  that leads to nothing -2\n  link 0\n  of a folder -1\n  of what isn't there -2\n  from another mount -18\nthis folder:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\na folder itself:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\nabove a folder:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\nthe root:\n  symlink -17\n  that leads to nothing -2\n  link -17\n  of a folder -17\n  of what isn't there -2\n  from another mount -17\nin no folder:\n  symlink -2\n  that leads to nothing -2\n  link -2\n  of a folder -2\n  of what isn't there -2\n  from another mount -2\nin a file:\n  symlink -20\n  that leads to nothing -2\n  link -20\n  of a folder -20\n  of what isn't there -2\n  from another mount -20\nno path:\n  symlink -2\n  that leads to nothing -2\n  link -2\n  of a folder -2\n  of what isn't there -2\n  from another mount -2\na name that is too long:\n  symlink -36\n  that leads to nothing -2\n  link -36\n  of a folder -36\n  of what isn't there -2\n  from another mount -36\na file:\n  link 0\n  it follows 0\n  what it is 8\na file and a slash:\n  link -20\n  it follows -20\na folder and a slash:\n  link -1\n  it follows -1\na link:\n  link 0\n  it follows 0\n  what it is 10\na link and a slash:\n  link -20\n  it follows -20\na link to a folder:\n  link 0\n  it follows -1\n  what it is 10\na link to a folder and a slash:\n  link -1\n  it follows -1\na link that leads nowhere:\n  link 0\n  it follows -2\n  what it is 10\nthat one and a slash:\n  link -2\n  it follows -2\nthis folder:\n  link -1\n  it follows -1\nabove a folder:\n  link -1\n  it follows -1\nthe root:\n  link -18\n  it follows -18\nno path:\n  link -2\n  it follows -2\na name that is too long:\n  link -36\n  it follows -36\na file of /proc:\n  link -18\n  it follows -18\nwhere a tree begins:\n  link -1\n  it follows -1\nwhat linkat takes:\n  not to follow -22\n  a flag that there isn't -22\n  one in the upper half 0\n  an empty path may be, and it isn't 0\n  a flag that there isn't, and no path -22\na file by its descriptor:\n  for writing 0\n  with O_PATH 0\n  its name has gone -2\n  and the new one is taken -17\n  it has another one 0\n  this folder -1\n  a folder that has gone -1\n  nobody's -9\na path from nowhere:\n  symlink -14\n  where it leads -14\n  in a folder that isn't open -9\n  and it leads to nothing -2\n  link -14\n  to no path -14\n  to there, of what isn't there -2\n  to there -14\n  to a folder that isn't open -9\na new name in the root:\n  symlink -30\n  link -30\n  of a folder -30\n  of the root -30\n  of a file of /proc -30\nthat one and a slash:\n  symlink -2\n  link -2\n  of a folder -2\n  of the root -2\n  of a file of /proc -2\na folder of the root:\n  symlink -17\n  link -17\n  of a folder -17\n  of the root -17\n  of a file of /proc -17\nwhere another tree begins:\n  symlink -17\n  link -17\n  of a folder -17\n  of the root -17\n  of a file of /proc -17\na new name in another tree:\n  symlink 0\n  link -18\n  of a folder -18\n  of the root -18\n  of a file of /proc -18\na new name in /proc:\n  symlink -2\n  link -2\n  of a folder -2\n  of the root -2\n  of a file of /proc -2\nthat one and a slash:\n  symlink -2\n  link -2\n  of a folder -2\n  of the root -2\n  of a file of /proc -2\na file of /proc:\n  symlink -17\n  link -17\n  of a folder -17\n  of the root -17\n  of a file of /proc -17\nhow long a link's way may be:\n  bytes 1\n    symlink 0\n    its size 1\n    what readlink gives 1\n  bytes 2\n    symlink 0\n    its size 2\n    what readlink gives 2\n  bytes 255\n    symlink 0\n    its size 255\n    what readlink gives 255\n  bytes 1000\n    symlink 0\n    its size 1000\n    what readlink gives 1000\n  bytes 4095\n    symlink 0\n    its size 4095\n    what readlink gives 4095\n  bytes 4096\n    symlink -36\n    its size -2\n    what readlink gives -2\na new link:\n  what it is 10\n  it may 511\n  its links 1\none file with two names:\n  link 0\n  links of the file 2\n  by its other name 2\n  links of the other folder 2\n  it's the same file 1\n  it has changed 1\n  it was written long ago 1\n  the first folder was too 1\n  the other one was too 0\n  rights by one name are there by the other 384\n  with one name less 1\n  the first name again 0\n  and only that one 1\na link with two names:\n  link 0\n  its links 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a3d837816631ede861c946d1f05d5f47b2f25a9b4f33c49f9007dd82ccbfe7a8",
+    "noticed": [
+      34,
+      35,
+      36,
+      37,
+      49,
+      53,
+      56,
+      57,
+      64,
+      78,
+      79,
+      88,
+      115,
+      166
+    ],
+    "unnoticed": []
+  }
+}

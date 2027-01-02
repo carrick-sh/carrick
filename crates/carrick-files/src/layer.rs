@@ -9,12 +9,13 @@
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Gives, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made, Makes,
-    Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes, RowNr,
-    SameNames, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
+    Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made, Makes, Mapped,
+    Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes, RowNr, SameNames,
+    SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
     Whose, WriteEnd, WriteTo, Written,
     memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, writes},
     names::{Begins, NO_ENTRY, Was},
+    node::APage,
     over::{
         self, Above, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets,
         Wants,
@@ -28,7 +29,7 @@ use carrick_mem::{
     TreeRoom, as_dyn,
 };
 use carrick_sync::{
-    At, Current, Drain, Ended, MayAllocate, NameL, PagesL, PositionL, SizeL, Top, Until,
+    At, Current, Drain, Ended, MayAllocate, NameL, PagesL, PositionL, SizeL, StreamL, Top, Until,
 };
 use carrick_wire::{Racy, check, must};
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
@@ -217,46 +218,6 @@ fn has(of: &Which) -> Has {
 type CutTo<'a, 'b> = (u64, &'a mut LookAtCut<'b>);
 /// How it begins, and the bytes of a file.
 type NewNode<'a, S> = (&'a mut Begins, Option<Ref<MemObject<S>>>);
-/// A page of a copy. The file's bytes go there from the tree below.
-struct Into<'a> {
-    to: Racy<'a>,
-    /// Bare: a count of bytes.
-    done: usize,
-}
-impl Into<'_> {
-    /// Bare: a count of bytes.
-    fn next(&mut self, len: usize) -> Racy<'_> {
-        let to = must(
-            self.to.part(self.done, len),
-            "a read gives no more than is wanted",
-        );
-        self.done = self.done.saturating_add(len);
-        to
-    }
-}
-impl<S: Sys> Takes<S> for Into<'_> {
-    fn left(&self) -> usize {
-        self.to.len().saturating_sub(self.done)
-    }
-    fn takes(
-        &mut self,
-        _: &mut At<'_, SizeL>,
-        _: &Current<'_, S>,
-        bytes: &[u8],
-    ) -> Result<(), AccessError> {
-        self.next(bytes.len()).copy_from(bytes);
-        Ok(())
-    }
-    fn takes_racy(
-        &mut self,
-        _: &mut At<'_, SizeL>,
-        _: &Current<'_, S>,
-        bytes: &Racy<'_>,
-    ) -> Result<(), AccessError> {
-        bytes.move_to(&self.next(bytes.len()));
-        Ok(())
-    }
-}
 /// A name in a folder, and what the tree below says of both.
 struct Asked<'a> {
     folder: FileNr,
@@ -503,8 +464,8 @@ impl<S: Sys> Layer<S> {
     ) -> Result<(), ChangeEnd> {
         let mut place = 0_u64;
         let mut ended = Ok(());
-        let gives = &mut |at: &mut At<'_, SizeL>, me: &Current<'_, S>, to: &Racy<'_>| {
-            let mut into = Into { to: *to, done: 0 };
+        let gives = &mut |at: &mut At<'_, StreamL>, me: &Current<'_, S>, to: &Racy<'_>| {
+            let mut into = APage { to, done: 0 };
             let read = self.below().read(at, me, which, place, &mut into, until);
             place = place.saturating_add(into.done as u64);
             let end = match read {
@@ -524,7 +485,10 @@ impl<S: Sys> Layer<S> {
         };
         let all = usize::try_from(size).map_err(|_| ChangeEnd::NoRoom)?;
         let to = (carrick_mem::WriteAt::End, size, all);
-        let written = bytes.writes_after(at, me, to, until, &mut |_| (), gives);
+        let written = bytes.turn(at, me, until, |turn, at| {
+            turn.writes(&mut at.lend(), me, to, &mut |_| (), gives)
+        });
+        let written = written.unwrap_or_else(|why| Err(why.into()));
         ended?;
         let why = match written {
             Ok(written) if written.count == all || wrong!(AShortCopyIsACopy) => return Ok(()),
@@ -923,7 +887,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
     /// It looks once where the bytes are, and goes on with those.
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -980,7 +944,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
         by: &Asker<'_, S>,
         of: &Which,
         to: WriteTo<'_>,
-        from: &mut dyn Gives<S>,
+        from: &mut dyn Source<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
         let file = nr::<S>(of);
@@ -989,7 +953,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             bytes,
             "somebody writes to a file that nobody has opened for writing",
         );
-        let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
+        let stamps = |at: &mut At<'_, StreamL>, times| self.names.stamps(at, file, times);
         writes(&bytes, at, by.me, (to, from), until, &stamps)
     }
     /// The first change of a file may be this. Then only what stays is copied, and the rest happens to the copy.

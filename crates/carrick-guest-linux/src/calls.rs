@@ -26,8 +26,8 @@ use carrick_linux_abi::{
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
-    Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
-    low_half,
+    Count, End, Event, HostError, How, News, PersonalityName, Request, StartError, Writer,
+    bytes_of, low_half,
     x86::{MxcsrBits, XSave},
 };
 use core::{
@@ -803,6 +803,13 @@ fn an_unwritten_case_is_counted() {
         assert_eq!(answers, want, "what isn't written");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, unwritten.len() as u64);
+        let notes = host.trace().concat();
+        let noted = notes.iter().filter(|it| it.event == Event::UnknownCall);
+        let noted: Vec<_> = noted.map(|it| it.about).collect();
+        let calls = [SYS_POLL, SYS_POLL, SYS_PPOLL, SYS_PPOLL];
+        let fcntl = [SYS_FCNTL; 5];
+        let want: Vec<u64> = calls.iter().chain(&fcntl).map(|&nr| nr.into()).collect();
+        assert_eq!(noted, want, "which calls are missing");
         stop(host)
     })
 }
@@ -912,6 +919,129 @@ fn locks_go_with_their_feature() {
     })
 }
 
+/// Without it there is no family for it. A type that there isn't is still named first.
+#[test]
+fn the_internet_goes_with_its_feature() {
+    alone("calls::the_internet_goes_with_its_feature", || {
+        let mut host = boot();
+        const NO_TYPE: u32 = 15;
+        let steps = [STREAM, NO_TYPE].map(|kind| call(SYS_SOCKET, [INET, kind, 0]));
+        let without = Features::without([Feature::Internet]).unwrap();
+        for (job, features, socket) in [
+            (1, Features::default(), 3),
+            (2, without, no(Errno::EAFNOSUPPORT)),
+        ] {
+            let (_, answers) = runs(&mut host, job, &program_with(features, &steps, &[]));
+            let want = [socket, no(Errno::EINVAL)];
+            assert_eq!(answers, want, "with the internet, and without it")
+        }
+        stop(host)
+    })
+}
+/// `SOCK_NONBLOCK` is the same flag as `O_NONBLOCK`, and `fcntl` shows it. A call that waits although it mustn't would only be noticed once a limit is over.
+#[test]
+fn a_socket_keeps_its_flag() {
+    alone("calls::a_socket_keeps_its_flag", || {
+        let mut host = boot();
+        const NEVER_WAITS: u32 = 0o4000;
+        const F_GETFL: u32 = 3;
+        const BOTH: i64 = 2;
+        let steps = [
+            call(SYS_SOCKET, [INET, STREAM | NEVER_WAITS, 0]),
+            call(SYS_FCNTL, [3, F_GETFL]),
+            call(SYS_SOCKET, [INET, STREAM, 0]),
+            call(SYS_FCNTL, [4, F_GETFL]),
+        ];
+        let program = program_with(Features::default(), &steps, &[]);
+        let (_, answers) = runs(&mut host, 1, &program);
+        let want = [3, BOTH | i64::from(NEVER_WAITS), 4, BOTH];
+        assert_eq!(answers, want, "the flags of two sockets");
+        stop(host)
+    })
+}
+/// What the steps of [`sleeps_in_poll`] find: a pipe, and behind it their own sockets. `HERE` is a port above those of the system, at 127.0.0.1: ip(7).
+const SOCKET: u32 = 5;
+const HERE: [u8; 16] = [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+/// A child sleeps in `poll` at this socket until one of these events is there. Once it's that far, its parent does this, and waits for its end. These are
+/// the answers after the `fork`.
+///
+/// There is one CPU, and the child has it from its byte in the pipe until it sleeps.
+fn sleeps_in_poll(before: &[Step], (socket, events): (u8, u8), then: Step) -> Vec<i64> {
+    const ROOM: u32 = DATA + 32;
+    const FOR_EVER: u32 = u32::MAX;
+    let data = [&HERE[..], &[socket, 0, 0, 0, events, 0, 0, 0]].concat();
+    let polled = DATA + HERE.len() as u32;
+    let child = [
+        call(SYS_WRITE, [4, DATA, 1]),
+        call(SYS_POLL, [polled, 1, FOR_EVER]),
+    ];
+    let parent = [
+        call(SYS_READ, [3, ROOM, 1]),
+        then,
+        call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+    ];
+    let pipe = [call(SYS_PIPE, [ROOM])];
+    let steps = [&pipe, before, &forks(&child, &parent)].concat();
+    let mut host = boot_on(1);
+    let (_, mut answers) = runs(&mut host, 1, &program(&steps, &data));
+    stop(host);
+    answers.split_off(before.len() + 1)
+}
+/// The child's 0 and the parent's number from the `fork`, the byte from both, what the parent has done, and only then the child's `poll`. It's process 2.
+fn comes_to(answer: i64) -> [i64; 7] {
+    [0, 2, 1, 1, answer, 1, 2]
+}
+const INET: u32 = 2;
+const STREAM: u32 = 1;
+#[test]
+fn a_process_sleeps_in_poll_until_a_client_comes() {
+    const POLLIN: u8 = 1;
+    alone(
+        "calls::a_process_sleeps_in_poll_until_a_client_comes",
+        || {
+            let before = [
+                call(SYS_SOCKET, [INET, STREAM, 0]),
+                call(SYS_BIND, [SOCKET, DATA, 16]),
+                call(SYS_LISTEN, [SOCKET, 1]),
+                call(SYS_SOCKET, [INET, STREAM, 0]),
+            ];
+            let comes = call(SYS_CONNECT, [SOCKET + 1, DATA, 16]);
+            let answers = sleeps_in_poll(&before, (SOCKET as u8, POLLIN), comes);
+            assert_eq!(
+                answers,
+                comes_to(0),
+                "the client comes, and the server hears of it"
+            )
+        },
+    )
+}
+/// The queue has one place, and somebody is there. The next client gets in once that one is accepted.
+#[test]
+fn a_process_sleeps_in_poll_until_it_is_connected() {
+    const POLLOUT: u8 = 4;
+    const NEVER_WAITS: u32 = 0o4000;
+    alone(
+        "calls::a_process_sleeps_in_poll_until_it_is_connected",
+        || {
+            let before = [
+                call(SYS_SOCKET, [INET, STREAM, 0]),
+                call(SYS_BIND, [SOCKET, DATA, 16]),
+                call(SYS_LISTEN, [SOCKET, 0]),
+                call(SYS_SOCKET, [INET, STREAM, 0]),
+                call(SYS_CONNECT, [SOCKET + 1, DATA, 16]),
+                call(SYS_SOCKET, [INET, STREAM | NEVER_WAITS, 0]),
+                call(SYS_CONNECT, [SOCKET + 2, DATA, 16]),
+            ];
+            let accept = call(SYS_ACCEPT, [SOCKET, 0, 0]);
+            let answers = sleeps_in_poll(&before, (SOCKET as u8 + 2, POLLOUT), accept);
+            assert_eq!(
+                answers,
+                comes_to(8),
+                "one is accepted, and the next one hears that it's in"
+            )
+        },
+    )
+}
 /// Without them, whatever would give or take such a descriptor doesn't know the flag. That is no gap in carrick.
 #[test]
 fn pidfds_go_with_their_feature() {
