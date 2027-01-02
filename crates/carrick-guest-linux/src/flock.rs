@@ -50,7 +50,12 @@ pub(crate) fn flock<S: Sys>(
         // flock(2) has a word of its own for that.
         None => first_lock(cx, me, &file).map_err(|why| match why {
             Early::Refused(Errno::ENOMEM) => Early::NoMemory(Errno::ENOLCK),
-            why => why,
+            Early::Refused(_)
+            | Early::NoMemory(_)
+            | Early::Unwritten
+            | Early::Dying
+            | Early::Again
+            | Early::Moved => why,
         })?,
     };
     let LockAsks::Takes { kind, may_wait } = asks else {
