@@ -24,6 +24,9 @@ const SYMLINKAT: u64 = number(266, 36);
 const FCHMODAT: u64 = number(268, 53);
 const UTIMENSAT: u64 = number(280, 88);
 const NANOSLEEP: u64 = number(35, 101);
+const CLOCK_GETTIME: u64 = number(228, 113);
+const CLOCK_REALTIME: u64 = 0;
+const CLOCK_REALTIME_COARSE: u64 = 5;
 const O_NOATIME: u64 = 0o1000000;
 /// utimensat(2): this time stays as it is.
 const UTIME_OMIT: i64 = (1 << 30) - 2;
@@ -39,10 +42,20 @@ const FOLDER: &CStr = c"folder";
 const LINK: &CStr = c"link";
 const FROM_THE_IMAGE: &CStr = c"/etc/passwd";
 
-/// Longer than the longest tick, 10 ms, of any clock that a file's times are taken from, so that two moments are never the same.
+/// The time of day in nanoseconds, by one of the clocks of clock_gettime(2).
+fn by(clock: u64) -> i64 {
+    let mut now = [0i64; 2];
+    must(call(CLOCK_GETTIME, [clock, now.as_mut_ptr() as u64]));
+    now[0] * 1_000_000_000 + now[1]
+}
+/// Waits until two moments can't be the same. A file's times come from the coarse clock, which goes on in steps, and a busy machine may be
+/// late with a step. So no fixed time would do: this waits for that clock to come past the exact one.
 fn a_moment() {
-    let moment = [0u64, 12_000_000];
-    must(call(NANOSLEEP, [moment.as_ptr() as u64, 0]));
+    let now = by(CLOCK_REALTIME);
+    while by(CLOCK_REALTIME_COARSE) <= now {
+        let millisecond = [0u64, 1_000_000];
+        must(call(NANOSLEEP, [millisecond.as_ptr() as u64, 0]));
+    }
 }
 #[track_caller]
 fn at(path: &CStr) -> Stat {
