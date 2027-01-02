@@ -917,6 +917,18 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
   *Why:* A file has one content.
 
+- **Opening a file of the image for writing with a low `RLIMIT_FSIZE`,** as soon as programs can write files (#5819).
+  It will just open. In Docker the open copies the file, and if that is longer than the limit allows, the program gets SIGXFSZ and the open says EFBIG *(record: `copyup-limited`)*.
+  *Why:* The program writes nothing by that open. On no other file system does an open hear of this limit.
+
+- **A file of the image that a program has open for reading, and that then loses its name,** as soon as programs can write files (#5819).
+  `fstat` will say 0 links, and the file can be opened for writing through `/proc/self/fd/N`. In Docker `fstat` still says 1 link, and that open says EEXIST *(record: `copyup-nameless`)*.
+  *Why:* It's the same as on a tmpfs, and the name has gone.
+
+- **Changing a file of the image when there is no room left,** as soon as programs can write files (#5819).
+  `chmod`, `rename`, `link` and a cut to nothing will copy none of the file's bytes, so they need no room for those. What they say in Docker on a full disk hasn't been asked.
+  *Why:* None of them needs the old bytes.
+
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
   *Why:* An image has only that one. So a program finds the same in each run.
@@ -1114,6 +1126,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **No Unix sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
+
+- **An end of a pair that is on its way through another pair.**
+  There are no pairs yet. They come with step N5b of [NETWORK.md](design/NETWORK.md), and then a program can pass descriptors through them, as on Linux. Two things will be ETOOMANYREFS, and Linux lets both in *(record: `unix_ring`)*: to send an end that has other ends on their way to it, and to send an end to one that is on its way itself. Otherwise two ends could keep each other open for ever, after every program has closed them. Linux looks for such rings and clears them away. nginx sends neither, but browsers and systemd do. Slice 7 decides whether carrick clears rings away too.
 
 - **What `getrusage` says of faults, of memory, of switches and of files.**
   It says of each fault that nobody had to read a file for it (`ru_minflt`), and `ru_majflt` is always 0, because nobody counts which touch had to ask the host. Linux tells the two apart. The first touch of a page may bring more pages with it, so the number is another one than on Linux. A page that the kernel has to bring in the middle of a call, for a program's buffer, is no fault here. A forked child begins with as much memory as its parent has at that moment. But it has none of its copies yet, and each counts when it's made, as does what the child takes itself. `ru_maxrss` is the higher of the two numbers. On Linux the child has it all from the start, so what it takes comes on top. What a process still does after its files are closed, such as leaving its children to somebody else, is in nobody's time. Linux counts that too: a process that had 3,000 children took about 9 ms for its end, and its parent heard of them. Here the number has to be there before the process leaves its parent, and that leaving is what takes the time. Its clock stands still from there on, so it never shows more than the parent hears. A thread that moves another one with `sched_setaffinity` may have to wait until that one has left its CPU. Each such wait is a switch of its own accord (`ru_nvcsw`). Linux counts them so too, but waits less often: of 1,000 moves on Linux 7.0, between 50 and 71 were counted. `ru_inblock` and `ru_oublock` are 0: a machine has no block device of its own.
