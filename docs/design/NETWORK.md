@@ -374,12 +374,12 @@ Traced with `bpftrace` in Docker, with `nginx:1.27` on Linux 6.12 on x86-64: sta
 
 **The file belongs to the bytes that it came with.** It stands in a short list beside that half of the way, with its place in the stream, and keeps the open file as a table would. The list has a short lock of its own. The turn of the half can't guard it, because an end that goes can't sleep, and so can't take a turn.
 
-1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again. They do the same if not one byte found room or could be read from the program's memory: then nothing was sent, and the numbers below go back too.
+1. **Somebody sends:** in their turn they put bytes in first, and then the files into the list. A reader needs the turn too, so it finds both or nothing. If not one byte found room, or could be read from the program's memory, nothing was sent, and no file was ever in the list.
 2. **Somebody reads:** in their turn they take out what belongs to the bytes that they read. It goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
-3. **The reader's end goes:** it says so at its face first, and then takes the files out, a few at a time. The thread that runs finishes that, as for a listener's clients.
+3. **The reader's end goes:** in one hold of the list it says that this is over, and takes the first files out. Then it takes out the others, a few at a time. The thread that runs finishes that, as for a listener's clients. Whoever sends after the first hold finds the list over, and keeps its files.
 4. **The writer's end goes:** nothing changes for what is on its way.
 
-The sender and a reader's end that goes meet at the same face, so whoever comes second sees what the other one has left. It's the same argument as for bytes (section 6). Files are taken out in a hold, and closed after it.
+The list alone says whether it's over, so it doesn't matter when the face hears of that. Files are taken out in a hold, and closed after it.
 
 **A ring is never let in.** An end that lies in its own pair, or two that lie in each other's, would keep each other for ever. Linux looks for such rings and clears them away. We don't build that for nginx. Two rules keep every ring out:
 
@@ -390,7 +390,7 @@ So ends never lie more than one deep, and a ring would need two. Every other kin
 
 **One number at each end is enough for both rules.** An end is free, or so many are on their way to it, or it is on its way itself, so many times. It is never two of these at once. Whoever sends first says at the receiving end "one more is on its way to you", and then at each end in the message "you are on your way". Each is a short hold of that end alone. If one of them can't, those before it take back what they said. So no lock sees two pairs. Of two sends at once that would make a ring at most one gets through, and sometimes none.
 
-All of this is in the turn, and after the look for room, so whoever is killed as it waits has marked nothing yet. The marks come before the files go into the list, because a reader's end may go at any moment, and it takes back the marks of what it finds there. Whoever takes files out of a list takes back their marks, and nobody else does.
+All of this is in the turn, and after the look for room, so whoever is killed as it waits has marked nothing yet. The marks come before the files go into the list, because a reader's end may go at any moment, and it takes back the marks of what it finds there. Whoever takes files out of a list takes back their marks, and nobody else does. If no byte went in, or the list was over, the sender takes them back itself.
 
 Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, so it goes into `docs/linux.md` with N5b. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
 

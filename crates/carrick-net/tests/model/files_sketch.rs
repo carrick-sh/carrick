@@ -5,12 +5,14 @@
 //! **What must hold, once nobody does anything any more:**
 //!
 //! - A file is open exactly if some program can come to it: it has it, or it can still read it out of an end that it can come to.
+//! - Files are in a list exactly as long as nobody has read the bytes that they came with.
 //! - An end says that others are on their way to it, or that it's on its way itself, exactly as often as that is so.
 //!
-//! **Who does what.** Somebody who sends has the turn of that direction from the look for room until its bytes show. Only then it marks the ends, puts
-//! the files into the list, and shows the bytes at the reader's face. An end that goes has no turn, because it mustn't sleep. So it says first that nobody
-//! is there any more, and then takes the files out. Whoever has taken files out of a list, and nobody else, takes back their marks and lets go of them.
-use std::collections::HashSet;
+//! **Who does what.** Somebody who sends has the turn of that direction. Once there is room it marks the ends, puts bytes in, and then the files into the
+//! list. All of this is in its turn, so a reader finds both or nothing. An end that goes has no turn, because it mustn't sleep. But the list has a lock of
+//! its own, and says itself that it's over, in the hold in which the first files are taken out. Nobody puts any in after that. Whoever has taken files out
+//! of a list takes back their marks and lets go of them, and nobody else does.
+use std::{collections::HashSet, mem::replace};
 
 /// Ends 0 and 1 are a pair, and so are 2 and 3. Then there is an ordinary file, which holds no others.
 const FILE: usize = 4;
@@ -25,14 +27,14 @@ fn is_an_end(thing: usize) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shape {
     Ours,
-    /// An end that goes takes the files out, and then says that it has gone.
-    TakesThemOutBeforeItSaysSo,
-    /// Somebody who sends doesn't look whether the reader has gone.
-    ASenderDoesntLook,
-    /// The bytes show, and then their files go into the list.
-    TheBytesShowFirst,
-    /// No byte goes in, and the files stay in the list.
-    NoRoomLeavesThem,
+    /// An end goes, takes the files out, and doesn't say that nobody will do that again.
+    AListForgetsThatItIsOver,
+    /// The files go into the list once the turn is over.
+    TheFilesComeAfterTheTurn,
+    /// No byte finds room, and the marks stay.
+    NoRoomKeepsItsMarks,
+    /// The list is over, and the marks of a message that has come too late stay.
+    ALateOneKeepsItsMarks,
     /// Nobody says at the reader's end that others are on their way to it.
     OnlyWhoIsSentIsMarked,
     /// Nobody says at an end that it is on its way.
@@ -90,16 +92,14 @@ enum Does {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Step {
     Begins,
-    /// All of these are in the turn of whoever sends. It looks for room first, so a wait comes before any mark.
-    Looks,
+    /// All of these are in the turn of whoever sends. It has looked for room before, so a wait comes before any mark.
     Marks(usize),
     /// Only in [`Shape::ALookIsNoMark`].
     MarksAfterItsLook(usize),
+    /// Bytes go in, and then their files into the list.
     PutsThemIn,
-    PutsBytesIn,
-    Shows,
-    /// The reader had gone, or nothing found room. If somebody else has taken them out by now, there is nothing to do.
-    TakesItsOwnOut,
+    /// Only in [`Shape::TheFilesComeAfterTheTurn`].
+    PutsThemInLate,
     /// So many marks are still to be taken back, and then it's over.
     TakesBack(usize),
     /// A reader has the turn.
@@ -109,7 +109,7 @@ enum Step {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Rest {
     LetsGo(usize),
-    Says(usize),
+    /// The first time it also says that the list is over.
     TakesOneOut(usize),
     /// The ends of a message that has been taken out of the list of that end, so many of them.
     TakesBack(usize, Files, usize),
@@ -123,13 +123,16 @@ struct Program {
     /// What it has open.
     has: Files,
     was_refused: bool,
+    /// Its message, in the call that goes on.
+    has_put_them_in: bool,
 }
 /// How somebody finds its own files again.
 type Name = (usize, usize);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct End {
     mark: Mark,
-    has_gone: bool,
+    /// The list says that nobody reads here any more.
+    is_over: bool,
     /// The turn of what comes here.
     turn: Option<usize>,
     /// For each message with bytes that nobody has read: who sent it.
@@ -155,6 +158,7 @@ impl All {
             rest: vec![],
             has: has.to_vec(),
             was_refused: false,
+            has_put_them_in: false,
         });
         All {
             ends: Default::default(),
@@ -175,10 +179,10 @@ impl All {
             Shape::OnlyWhoIsSentIsMarked => nth > 0,
             Shape::OnlyTheReaderIsMarked => nth == 0,
             Shape::Ours
-            | Shape::TakesThemOutBeforeItSaysSo
-            | Shape::ASenderDoesntLook
-            | Shape::TheBytesShowFirst
-            | Shape::NoRoomLeavesThem
+            | Shape::AListForgetsThatItIsOver
+            | Shape::TheFilesComeAfterTheTurn
+            | Shape::NoRoomKeepsItsMarks
+            | Shape::ALateOneKeepsItsMarks
             | Shape::ALookIsNoMark
             | Shape::MarksComeLate
             | Shape::ARefusedSendKeepsItsMarks
@@ -203,13 +207,10 @@ impl All {
             (Step::Begins, Some(Does::Read(at))) => self.ends[*at].turn.is_none(),
             (Step::Begins, Some(Does::Close(_))) => true,
             (
-                Step::Looks
-                | Step::Marks(_)
+                Step::Marks(_)
                 | Step::MarksAfterItsLook(_)
                 | Step::PutsThemIn
-                | Step::PutsBytesIn
-                | Step::Shows
-                | Step::TakesItsOwnOut
+                | Step::PutsThemInLate
                 | Step::TakesBack(_)
                 | Step::Takes,
                 _,
@@ -223,21 +224,16 @@ impl All {
     }
     /// One step of whoever has let go of something, after its call or in the middle of it.
     fn rests(&mut self, who: usize, rest: Rest, shape: Shape) {
-        let first_says = shape != Shape::TakesThemOutBeforeItSaysSo;
         let mut more = vec![];
         match rest {
             Rest::LetsGo(thing) => {
                 self.counts[thing] -= 1;
                 if self.counts[thing] == 0 && is_an_end(thing) {
-                    let two = [Rest::TakesOneOut(thing), Rest::Says(thing)];
-                    more.extend(two);
-                    if !first_says {
-                        more.reverse()
-                    }
+                    more.push(Rest::TakesOneOut(thing))
                 }
             }
-            Rest::Says(end) => self.ends[end].has_gone = true,
             Rest::TakesOneOut(end) => {
+                self.ends[end].is_over = shape != Shape::AListForgetsThatItIsOver;
                 let files = &mut self.ends[end].files;
                 if !files.is_empty() {
                     let (_, files) = files.remove(0);
@@ -317,11 +313,7 @@ impl All {
         let to = other(by);
         let marked = Self::marked(to, &files);
         let name = (who, program.todo.len());
-        let after_marks = if matches!(shape, Shape::MarksComeLate | Shape::TheBytesShowFirst) {
-            Step::PutsBytesIn
-        } else {
-            Step::PutsThemIn
-        };
+        let many = marked.len();
         let next = match program.step {
             Step::Begins => {
                 // The call has all of them as long as it goes on, whatever closes beside it.
@@ -329,12 +321,15 @@ impl All {
                     self.counts[*thing] += 1
                 }
                 self.ends[to].turn = Some(who);
-                Step::Looks
+                if shape == Shape::MarksComeLate {
+                    Step::PutsThemIn
+                } else {
+                    Step::Marks(0)
+                }
             }
-            Step::Looks if shape == Shape::MarksComeLate => Step::PutsThemIn,
-            Step::Looks => Step::Marks(0),
             Step::Marks(nth) => match marked.get(nth) {
-                None => after_marks,
+                None if shape == Shape::MarksComeLate => Step::TakesBack(0),
+                None => Step::PutsThemIn,
                 Some(_) if !Self::is_marked(nth, shape) => Step::Marks(nth + 1),
                 Some(end) => match self.ends[*end].mark.with_one_more(nth > 0) {
                     Some(_) if shape == Shape::ALookIsNoMark => Step::MarksAfterItsLook(nth),
@@ -344,11 +339,12 @@ impl All {
                     }
                     None => {
                         self.programs[who].was_refused = true;
-                        if shape == Shape::ARefusedSendKeepsItsMarks {
-                            Step::TakesBack(0)
+                        let many = if shape == Shape::ARefusedSendKeepsItsMarks {
+                            0
                         } else {
-                            Step::TakesBack(nth)
-                        }
+                            nth
+                        };
+                        Step::TakesBack(many)
                     }
                 },
             },
@@ -357,53 +353,32 @@ impl All {
                 end.mark = end.mark.with_one_more(nth > 0).unwrap_or(end.mark);
                 Step::Marks(nth + 1)
             }
+            Step::PutsThemIn if !finds_room && shape == Shape::NoRoomKeepsItsMarks => {
+                Step::TakesBack(0)
+            }
+            Step::PutsThemIn if !finds_room => Step::TakesBack(many),
             Step::PutsThemIn => {
-                for file in &files {
-                    self.counts[*file] += 1
-                }
-                if !files.is_empty() {
-                    self.ends[to].files.push((name, files.clone()))
-                }
-                if shape == Shape::MarksComeLate {
-                    Step::Marks(0)
-                } else if shape == Shape::TheBytesShowFirst {
-                    Step::TakesBack(0)
-                } else {
-                    Step::PutsBytesIn
-                }
-            }
-            Step::PutsBytesIn if finds_room => {
                 self.ends[to].bytes.push(name);
-                Step::Shows
-            }
-            Step::PutsBytesIn if shape == Shape::NoRoomLeavesThem => Step::TakesBack(0),
-            Step::PutsBytesIn => Step::TakesItsOwnOut,
-            Step::Shows => {
-                let has_gone = self.ends[to].has_gone && shape != Shape::ASenderDoesntLook;
-                if has_gone {
-                    Step::TakesItsOwnOut
-                } else if shape == Shape::TheBytesShowFirst {
-                    Step::PutsThemIn
+                if shape == Shape::TheFilesComeAfterTheTurn {
+                    self.ends[to].turn = None;
+                    Step::PutsThemInLate
                 } else {
-                    Step::TakesBack(0)
+                    self.puts_them_in(who, (to, name, &files), many, shape)
                 }
             }
-            Step::TakesItsOwnOut => {
-                let list = &mut self.ends[to].files;
-                match list.iter().position(|(its, _)| *its == name) {
-                    Some(nth) => {
-                        list.remove(nth);
-                        let rest = &mut self.programs[who].rest;
-                        rest.extend(files.iter().map(|file| Rest::LetsGo(*file)));
-                        Step::TakesBack(marked.len())
-                    }
-                    None => Step::TakesBack(0),
-                }
-            }
+            Step::PutsThemInLate => self.puts_them_in(who, (to, name, &files), many, shape),
             Step::TakesBack(0) => {
-                self.ends[to].turn = None;
-                let rest = &mut self.programs[who].rest;
-                rest.extend(files.iter().chain([&by]).map(|it| Rest::LetsGo(*it)));
+                if self.ends[to].turn == Some(who) {
+                    self.ends[to].turn = None
+                }
+                let program = &mut self.programs[who];
+                let files = if replace(&mut program.has_put_them_in, false) {
+                    vec![]
+                } else {
+                    files
+                };
+                let all = files.iter().chain([&by]);
+                program.rest.extend(all.map(|it| Rest::LetsGo(*it)));
                 return self.is_over(who);
             }
             Step::TakesBack(many) => {
@@ -413,6 +388,32 @@ impl All {
             Step::Takes => unreachable!("only a reader takes"),
         };
         self.programs[who].step = next
+    }
+    /// One hold of the list. What the call has open is the list's from then on.
+    fn puts_them_in(
+        &mut self,
+        who: usize,
+        (to, name, files): (usize, Name, &Files),
+        many: usize,
+        shape: Shape,
+    ) -> Step {
+        if self.ends[to].is_over {
+            let many = if shape == Shape::ALateOneKeepsItsMarks {
+                0
+            } else {
+                many
+            };
+            return Step::TakesBack(many);
+        }
+        if !files.is_empty() {
+            self.ends[to].files.push((name, files.clone()));
+            self.programs[who].has_put_them_in = true
+        }
+        if shape == Shape::MarksComeLate {
+            Step::Marks(0)
+        } else {
+            Step::TakesBack(0)
+        }
     }
     /// All that some program can come to.
     fn in_reach(&self) -> HashSet<usize> {
@@ -448,6 +449,10 @@ impl All {
             };
             if (sent, here.count()) != is_marked {
                 return Some("its mark isn't what is on its way");
+            }
+            let End { bytes, files, .. } = &self.ends[end];
+            if files.iter().any(|(name, _)| !bytes.contains(name)) {
+                return Some("files wait here, and somebody has read their bytes");
             }
         }
         None
@@ -608,10 +613,10 @@ fn nginx_is_never_refused() {
 #[test]
 fn other_shapes_lose_files_or_leave_them() {
     for shape in [
-        Shape::TakesThemOutBeforeItSaysSo,
-        Shape::ASenderDoesntLook,
-        Shape::TheBytesShowFirst,
-        Shape::NoRoomLeavesThem,
+        Shape::AListForgetsThatItIsOver,
+        Shape::TheFilesComeAfterTheTurn,
+        Shape::NoRoomKeepsItsMarks,
+        Shape::ALateOneKeepsItsMarks,
         Shape::OnlyWhoIsSentIsMarked,
         Shape::OnlyTheReaderIsMarked,
         Shape::ALookIsNoMark,
