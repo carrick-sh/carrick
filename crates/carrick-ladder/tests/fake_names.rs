@@ -191,7 +191,7 @@ fn holds_are_short(same: SameNames) {
                 let name = long(n);
                 let new = NewAttribute {
                     name: AttributeName::new(name.as_bytes()).expect("a name"),
-                    value: Bytes::new(at, b"1").expect("there is memory"),
+                    value: &mut Some(Bytes::new(at, b"1").expect("there is memory")),
                     when: PutIf::Always,
                 };
                 let looks = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(Change::default());
@@ -209,7 +209,7 @@ fn holds_are_short(same: SameNames) {
             });
             short(at, "a part of a list of attributes", |at, _| {
                 let mut heard = 0;
-                let end = one.attributes(at, by, until, &mut |_, _| {
+                let end = one.attributes(at, by, None, until, &mut |_, _| {
                     heard += 1;
                     match heard {
                         100 => ControlFlow::Break(()),

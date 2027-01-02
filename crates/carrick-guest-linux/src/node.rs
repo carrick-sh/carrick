@@ -15,10 +15,11 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, AttributeName, AttributeNames, AttributeText, BadImage, Can, Change, ChangeEnd,
+    Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
+    LookAtMove, Made, Mark, MayWrite, MountAs, MountWord, Name, New, NewAttribute, NewTimes,
+    PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel, TakesNotes, Target,
+    TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -209,6 +210,81 @@ impl<S: Sys> Place<S> {
         let kept = self.kept(at, me)?;
         wait_to_change(at, me, |tok, asker, until| {
             kept.change(tok, asker, until, look)
+        })
+    }
+    /// The value of one of its attributes, if it's there.
+    pub(crate) fn attribute<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        name: AttributeName<'_>,
+    ) -> Result<Option<Ref<AttributeText<S>>>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let any = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
+            self.0.node().attribute(tok, asker, name, until, any)
+        })
+    }
+    /// How long the names of its attributes are.
+    pub(crate) fn attribute_names<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<AttributeNames, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.node().attribute_names(tok, asker, until)
+        })
+    }
+    /// Those names behind `after`, until `each` breaks off.
+    pub(crate) fn attributes<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        after: Option<&Ref<AttributeText<S>>>,
+        mut each: impl FnMut(
+            &mut At<'_, PositionL>,
+            &Current<'_, S>,
+            &Ref<AttributeText<S>>,
+        ) -> ControlFlow<()>,
+    ) -> Result<ListedEnd<()>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            let each = &mut |tok: &mut At<'_, _>, one: &Ref<_>| each(tok, asker.me, one);
+            self.0.node().attributes(tok, asker, after, until, each)
+        })
+    }
+    /// Puts an attribute there, and then the file also changes as `also` says.
+    pub(crate) fn put_attribute<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        new: NewAttribute<'_, S>,
+        also: Change,
+    ) -> Result<ItsAttribute, NodeStays> {
+        let kept = self.kept(at, me)?;
+        let NewAttribute { name, value, when } = new;
+        wait_to_change(at, me, |tok, asker, until| {
+            // It's asked again after a signal with a handler, so the value stays here until the tree takes it.
+            let mut early;
+            let value = if wrong!(AValueGoesWithTheFirstAsking) {
+                early = value.take();
+                &mut early
+            } else {
+                &mut *value
+            };
+            let new = NewAttribute { name, value, when };
+            ItsAttribute::of(kept.put_attribute(tok, asker, new, until, &mut |_, _| Ok(also)))
+        })
+    }
+    /// The same for taking one away.
+    pub(crate) fn take_attribute<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        name: AttributeName<'_>,
+        also: Change,
+    ) -> Result<ItsAttribute, NodeStays> {
+        let kept = self.kept(at, me)?;
+        wait_to_change(at, me, |tok, asker, until| {
+            ItsAttribute::of(kept.take_attribute(tok, asker, name, until, &mut |_, _| Ok(also)))
         })
     }
     /// What a walk gives out may be only a number. This is the file itself, where it was found, and it can't end as long as somebody has it, whatever becomes of its
@@ -561,6 +637,24 @@ impl NodeEnd {
     }
 }
 
+/// What has become of an attribute.
+pub(crate) enum ItsAttribute {
+    Changed,
+    /// So it isn't a new one, and nothing has changed.
+    IsThere,
+    /// So nothing has changed either.
+    Missing,
+}
+impl ItsAttribute {
+    fn of(end: Result<(), ChangeEnd>) -> Result<ItsAttribute, ChangeEnd> {
+        match end {
+            Ok(()) => Ok(ItsAttribute::Changed),
+            Err(ChangeEnd::Taken) => Ok(ItsAttribute::IsThere),
+            Err(ChangeEnd::Missing) => Ok(ItsAttribute::Missing),
+            Err(why) => Err(why),
+        }
+    }
+}
 /// Why nothing has changed.
 pub(crate) enum NodeStays {
     Early(Early),

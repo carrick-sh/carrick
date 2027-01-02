@@ -1,6 +1,7 @@
 //! Names with a value each beside a file's bytes (the plan of 6.7 on #5819), in the tree in memory. What only some orders of two CPUs break is in the
 //! model of `carrick-files`, and how long a hold is in `fake_names.rs`.
 use super::{Cx, Node, in_the_kernel, memory};
+use carrick_arch::PAGE;
 use carrick_files::{
     Asker, AttributeName, AttributeNames, Change, ChangeEnd, FileEnd, HasAttributes, IfThere,
     Limits, ListedEnd, NewAttribute, NewTimes, OwnerBytes, PutIf, Refused, Seen, TreeSize,
@@ -37,7 +38,7 @@ impl Cx<'_, '_, '_> {
     ) -> Result<(), ChangeEnd> {
         let new = NewAttribute {
             name: name(called),
-            value: Bytes::new(self.at, value).expect("there is memory"),
+            value: &mut Some(Bytes::new(self.at, value).expect("there is memory")),
             when,
         };
         let by = Asker {
@@ -53,7 +54,7 @@ impl Cx<'_, '_, '_> {
     /// Without memory there is none of it.
     pub fn has_an_attribute_or_none(&mut self, of: &Node) -> Result<(), ChangeEnd> {
         let by = Asker::nobody(self.me);
-        let value = Bytes::new(self.at, b"1").map_err(FileEnd::from)?;
+        let value = &mut Some(Bytes::new(self.at, b"1").map_err(FileEnd::from)?);
         let new = NewAttribute {
             name: name(b"a"),
             value,
@@ -88,8 +89,8 @@ impl Cx<'_, '_, '_> {
             whose,
             ..Asker::nobody(self.me)
         };
-        let end = of.attributes(self.at, &by, Until::default(), &mut |_, one| {
-            all.push(String::from_utf8(one.bytes().to_vec()).expect("a test's own"));
+        let end = of.attributes(self.at, &by, None, Until::default(), &mut |_, one| {
+            all.push(String::from_utf8(one.bytes.to_vec()).expect("a test's own"));
             ControlFlow::Continue(())
         });
         assert!(matches!(end, Ok(ListedEnd::Done)));
@@ -99,7 +100,13 @@ impl Cx<'_, '_, '_> {
         self.lists_as((of, Whose::First))
     }
     fn how_long(&mut self, of: &Node) -> AttributeNames {
-        let by = Asker::nobody(self.me);
+        self.how_long_as((of, Whose::First))
+    }
+    fn how_long_as(&mut self, (of, whose): (&Node, Whose)) -> AttributeNames {
+        let by = Asker {
+            whose,
+            ..Asker::nobody(self.me)
+        };
         let all = of.attribute_names(self.at, &by, Until::default());
         all.expect("it's there")
     }
@@ -190,6 +197,10 @@ fn they_belong_to_the_file() {
         assert_eq!(cx.gets(&file, b"theirs"), None, "only its own");
         let theirs = cx.lists_as((&file, Whose::Second));
         assert_eq!(theirs, ["theirs", "of"], "only its own");
+        let all = AttributeNames { many: 1, bytes: 2 };
+        assert_eq!(cx.how_long(&file), all, "only its own");
+        let all = AttributeNames { many: 2, bytes: 8 };
+        assert_eq!(cx.how_long_as((&file, Whose::Second)), all, "only its own");
         assert_eq!(
             cx.gets_as((&file, Whose::Second), b"of").as_deref(),
             Some(&b"two"[..])
@@ -433,9 +444,10 @@ fn a_list_goes_on_beside_changes() {
         let end = file.attributes(
             cx.at,
             &Asker::nobody(me),
+            None,
             Until::default(),
             &mut |at, one| {
-                let one = String::from_utf8(one.bytes().to_vec()).expect("a test's own");
+                let one = String::from_utf8(one.bytes.to_vec()).expect("a test's own");
                 // The very name that the list is at goes, and so does one behind it. Another one comes in between.
                 let by = &Asker::nobody(me);
                 let until = Until::default();
@@ -446,7 +458,7 @@ fn a_list_goes_on_beside_changes() {
                 let called = [b'+', n];
                 let new = NewAttribute {
                     name: name(&called),
-                    value: Bytes::new(at, b"2").expect("there is memory"),
+                    value: &mut Some(Bytes::new(at, b"2").expect("there is memory")),
                     when: PutIf::Free,
                 };
                 if n < 40 {
@@ -467,17 +479,65 @@ fn a_list_goes_on_beside_changes() {
             "each exactly once"
         );
 
-        // Whoever has enough hears no more.
-        let mut heard = 0;
-        let end = file.attributes(cx.at, &Asker::nobody(me), Until::default(), &mut |_, _| {
-            heard += 1;
-            match heard {
-                5 => ControlFlow::Break(()),
-                _ => ControlFlow::Continue(()),
+        // Whoever has enough hears no more, and goes on behind the last one later, also if that one has gone meanwhile.
+        let (whole, by) = (cx.lists(&file), &Asker::nobody(me));
+        let (mut heard, mut last, until) = (vec![], None, Until::default());
+        let end = file.attributes(cx.at, by, None, until, &mut |_, one| {
+            heard.push(one.bytes.to_vec());
+            if heard.len() < 5 {
+                return ControlFlow::Continue(());
             }
+            last = Some(one.clone());
+            ControlFlow::Break(())
         });
         assert!(matches!(end, Ok(ListedEnd::Break(()))));
-        assert_eq!(heard, 5);
+        let last = last.expect("there are five");
+        file.take_attribute(cx.at, by, name(&last.bytes), until, &mut stamps)
+            .expect("it's there");
+        let end = file.attributes(cx.at, by, Some(&last), until, &mut |_, one| {
+            heard.push(one.bytes.to_vec());
+            ControlFlow::Continue(())
+        });
+        assert!(matches!(end, Ok(ListedEnd::Done)));
+        let whole: Vec<_> = whole.into_iter().map(String::into_bytes).collect();
+        assert_eq!(heard, whole, "in two parts");
+    })
+}
+
+/// The smallest ones still take memory: two texts and a place in the list for each, and the file's first one brings a record with it. All of that counts for
+/// whoever has the tree.
+#[test]
+fn small_ones_count_too() {
+    const MANY: usize = 1_000;
+    in_the_kernel("attributes::small_ones_count_too", |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = memory::grows_for(cx, by.clone(), memory::NO_LIMIT).expect("there is memory");
+        let files: Vec<_> = (0..MANY).map(|n| cx.file(&root, &format!("{n}"))).collect();
+        let one = cx.file(&root, "one");
+        let mut each = |does: &mut dyn FnMut(&mut Cx<'_, '_, '_>)| {
+            cx.settles();
+            let before = by.held().0;
+            does(cx);
+            cx.settles();
+            (by.held().0 - before) * PAGE / MANY
+        };
+        let of_one_file = each(&mut |cx| {
+            for n in 0..MANY {
+                cx.puts(&one, format!("{n:04}").as_bytes(), b"")
+                    .expect("there is room")
+            }
+        });
+        let first = each(&mut |cx| {
+            for file in &files {
+                cx.puts(file, b"0000", b"").expect("there is room")
+            }
+        });
+        // Two texts are about 100 bytes, its place in the list is 120, and a record is more than 100.
+        assert!(of_one_file >= 200, "each: {of_one_file} bytes");
+        assert!(
+            first >= of_one_file + 100,
+            "a file's first one: {first} bytes, and each other one {of_one_file}"
+        );
     })
 }
 
@@ -491,9 +551,16 @@ fn many_of_them_end_in_parts() {
         cx.settles();
         let before = memory::pieces();
         let file = cx.file(&root, "file");
+        // Of both personalities, so that neither goes at once behind the other one's.
         for n in 0..1_000 {
-            cx.puts(&file, format!("{n}").as_bytes(), b"1")
-                .expect("there is room");
+            let whose = [Whose::First, Whose::Second][n % 2];
+            let new = (format!("{n}"), b"1", PutIf::Free);
+            cx.puts_as(
+                (&file, whose),
+                (new.0.as_bytes(), new.1, new.2),
+                &mut stamps,
+            )
+            .expect("there is room");
         }
         cx.removes(&root, Some("file")).expect("it's there");
         cx.settles();

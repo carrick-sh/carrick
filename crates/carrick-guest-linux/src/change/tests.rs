@@ -206,7 +206,7 @@ fn a_program_sets_the_times() {
     })
 }
 
-/// What `cp` and `tar` ask of a file beside that. Nothing here has extended attributes, and no two files share blocks.
+/// What `cp` and `tar` ask of a file beside that. This file has no extended attribute, and no two files share blocks.
 #[test]
 fn what_cp_asks_beside_that() {
     alone("change::tests::what_cp_asks_beside_that", || {

@@ -138,7 +138,7 @@ const SLICE: [&str; 20] = [
      timerfd_settime timerfd_gettime times signalfd signalfd4 pidfd_open pidfd_send_signal",
     // Slice 6: names, and what is known of a file. `sync` and the lists are what `tar` and `cp` ask beside that (#5819, 6.4).
     "creat mkdir mkdirat mknod mknodat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
-     futimesat utimensat sync listxattr llistxattr flistxattr",
+     futimesat utimensat sync setxattr lsetxattr fsetxattr getxattr lgetxattr fgetxattr listxattr llistxattr flistxattr removexattr lremovexattr fremovexattr",
     // Slice 6: bytes into a file, and how long it is (#5819, 6.4).
     "pwrite64 truncate ftruncate fsync fdatasync",
     // Slice 6: links, and more than one name (#5819, 6.5).

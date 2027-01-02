@@ -819,10 +819,11 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
         of: &Which,
+        after: Option<&Ref<AttributeText<S>>>,
         _: Until,
-        each: &mut EachAttribute<'_>,
+        each: &mut EachAttribute<'_, S>,
     ) -> Result<ListedEnd<()>, FileEnd> {
-        let mut last = None;
+        let mut last = after.cloned();
         loop {
             let mut some = [const { None }; attributes::LISTS];
             file::<S>(of).some_attributes(at, by.whose, last.as_ref(), &mut some);
@@ -830,9 +831,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 let Some(one) = one else {
                     return Ok(ListedEnd::Done);
                 };
-                if let Some(name) = AttributeName::new(&one.bytes)
-                    && let ControlFlow::Break(()) = each(at, name)
-                {
+                if let ControlFlow::Break(()) = each(at, &one) {
                     return Ok(ListedEnd::Break(()));
                 }
                 last = Some(one)
@@ -849,7 +848,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         look: &mut LookAtChange<'_>,
     ) -> Result<(), ChangeEnd> {
         let file = ((of.held().0, file(of)), by.whose);
-        let new = (new.name, new.value, new.when);
+        let value = must(new.value.take(), "whoever asks has a value");
+        let new = (new.name, value, new.when);
         (self.names).puts_attribute(at, file, new, &self.counts(), look)
     }
     fn take_attribute(

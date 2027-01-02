@@ -756,13 +756,14 @@ impl<S: Sys> Node<S> {
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
+        after: Option<&Ref<AttributeText<S>>>,
         until: Until,
-        each: &mut EachAttribute<'_>,
+        each: &mut EachAttribute<'_, S>,
     ) -> Result<ListedEnd<()>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::List, until)?;
         let at = &mut at.lend();
-        self.ask_its_tree(|tree, which| tree.attributes(at, by, which, until, each))
+        self.ask_its_tree(|tree, which| tree.attributes(at, by, which, after, until, each))
     }
     /// [`Tree::put_attribute`].
     pub fn put_attribute<H: MayWaitForever>(

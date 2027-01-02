@@ -22,6 +22,7 @@
 
 mod about;
 mod arm64_cpu;
+mod attribute;
 mod call;
 mod change;
 mod clock;
@@ -67,6 +68,7 @@ pub use about::{
     AccessFlags, Control, ControlNumber, FileAdvice, PathFlags, StatFlags, StatxFlags, Wanted,
 };
 pub use arm64_cpu::{arm64_can, arm64_id};
+pub use attribute::{AttributeSpace, Called, FileCapabilities, KeptCapabilities, PutAttribute};
 pub use call::{
     Aarch64, Answer, ByteCount, Call, Cpu, FromAnyArg, FromArg, WaitidBounds, X86_64, aarch64,
     x86_64,

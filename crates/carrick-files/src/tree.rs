@@ -129,8 +129,11 @@ pub enum PutIf {
 /// What becomes of an attribute.
 pub struct NewAttribute<'a, S: Sys> {
     pub name: AttributeName<'a>,
-    /// Bare: only programs know what it means. It has been copied from there already, and the tree keeps this very copy.
-    pub value: Bytes<S>,
+    /// It has been copied from the program already, and the tree keeps this very copy. Whoever asks has one here, and it stays theirs until the tree takes it
+    /// out. No tree does that before its last wait, because whoever hears of a signal there asks again with the same one.
+    ///
+    /// Bare: only programs know what it means.
+    pub value: &'a mut Option<Bytes<S>>,
     pub when: PutIf,
 }
 /// Whether a tree finds a name that is there in other letters, such as `A` for `a`. It's for a personality whose programs expect that. In a tree that
@@ -673,8 +676,8 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Gives<S> for Transfer<'_, S, L> {
     }
 }
 /// Gets one name after the other, and breaks off when it has enough.
-pub type EachAttribute<'a> =
-    dyn FnMut(&mut At<'_, PositionL>, AttributeName<'_>) -> ControlFlow<()> + 'a;
+pub type EachAttribute<'a, S> =
+    dyn FnMut(&mut At<'_, PositionL>, &Ref<AttributeText<S>>) -> ControlFlow<()> + 'a;
 /// Gets one name after the other, and breaks off when it has enough.
 pub type Each<'a> = dyn FnMut(&mut At<'_, PositionL>, Listed<'_>) -> ControlFlow<()> + 'a;
 
@@ -1030,15 +1033,16 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<AttributeNames, FileEnd> {
         Ok(AttributeNames::default())
     }
-    /// All names. One that stays comes exactly once, whatever comes and goes meanwhile. So they may be more than [`Self::attribute_names`] has said.
+    /// All names behind `after`, which is one that this has given before. One that stays comes exactly once, whatever comes and goes meanwhile. So they may be more than [`Self::attribute_names`] has said.
     /// No lock is held as `each` gets them.
     fn attributes(
         &self,
         _at: &mut At<'_, PositionL>,
         _by: &Asker<'_, S>,
         _of: &Which,
+        _after: Option<&Ref<AttributeText<S>>>,
         _until: Until,
-        _each: &mut EachAttribute<'_>,
+        _each: &mut EachAttribute<'_, S>,
     ) -> Result<ListedEnd<()>, FileEnd> {
         Ok(ListedEnd::Done)
     }

@@ -257,6 +257,77 @@ impl Argument<2> for RoomForNames {
         at.room_for_names(len)
     }
 }
+/// Where getxattr(2) puts a value, or listxattr(2) the names. Without any room a program only asks how long it is, and nobody looks where it would go.
+pub struct RoomForAttributes {
+    at: Arg,
+    /// Bare: a count of bytes, all 64 bits of it.
+    len: u64,
+}
+impl RoomForAttributes {
+    /// Linux gives no more than this at once, however much room there is: xattr(7).
+    pub const MOST: usize = 1 << 16;
+    /// Where a value of so many bytes goes. ERANGE if there isn't room for all of it.
+    ///
+    /// Bare: a count of bytes.
+    pub fn for_a_value(&self, n: usize) -> Result<Option<UserRange>, Errno> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        self.part(0, n).map(Some)
+    }
+    /// The same for all names. If they are longer than any list may be, the most room there is doesn't help: E2BIG. If there is no name, nobody
+    /// looks where it would go.
+    ///
+    /// Bare: a count of bytes.
+    pub fn for_names(&self, n: usize) -> Result<Option<UserRange>, Errno> {
+        if n == 0 {
+            return Ok(None);
+        }
+        let all = self.for_a_value(n);
+        if n > Self::MOST && self.len >= Self::MOST as u64 && !wrong!(AListThatIsTooLongNeedsRoom) {
+            return Err(Errno::E2BIG);
+        }
+        all
+    }
+    /// So many bytes of it, behind the first `done`.
+    ///
+    /// Bare: two counts of bytes.
+    pub(crate) fn part(&self, done: usize, len: usize) -> Result<UserRange, Errno> {
+        let end = done.saturating_add(len);
+        if end as u64 > self.len.min(Self::MOST as u64) && !wrong!(AnAttributeGoesPastItsRoom) {
+            return Err(Errno::ERANGE);
+        }
+        let at = self.at.0.checked_add(done as u64).ok_or(Errno::EFAULT)?;
+        Arg(at).range(len as u64)
+    }
+}
+impl Argument<2> for RoomForAttributes {
+    type Read = RoomForAttributes;
+    fn read([at, len]: [Arg; 2]) -> RoomForAttributes {
+        RoomForAttributes { at, len: len.0 }
+    }
+}
+/// What setxattr(2) puts there.
+pub struct ValueOfAnAttribute {
+    at: Arg,
+    len: Arg,
+}
+impl ValueOfAnAttribute {
+    /// More than 64 KiB is E2BIG, wherever it is. And if it's empty, nobody looks at the address.
+    pub fn all(self) -> Result<UserRange, Errno> {
+        if self.len.0 > RoomForAttributes::MOST as u64 && !wrong!(AnAttributeMayBeLonger) {
+            return Err(Errno::E2BIG);
+        }
+        let at = if self.len.0 == 0 { Arg(0) } else { self.at };
+        at.range(self.len.0)
+    }
+}
+impl Argument<2> for ValueOfAnAttribute {
+    type Read = ValueOfAnAttribute;
+    fn read([at, len]: [Arg; 2]) -> ValueOfAnAttribute {
+        ValueOfAnAttribute { at, len }
+    }
+}
 /// Where mincore(2) says of each page whether it's in memory: a byte for each, one behind the other. Linux looks first whether all of them
 /// have a place in the user half, and whether there is memory only as it writes.
 pub struct RoomForPages {

@@ -124,8 +124,11 @@ mod libcs {
             SYS_TIMERFD_CREATE SYS_timerfd_create, SYS_TIMERFD_SETTIME SYS_timerfd_settime,
             SYS_TIMERFD_GETTIME SYS_timerfd_gettime, SYS_TIMES SYS_times,
             SYS_MKDIRAT SYS_mkdirat, SYS_MKNODAT SYS_mknodat, SYS_UNLINKAT SYS_unlinkat, SYS_SYMLINKAT SYS_symlinkat, SYS_LINKAT SYS_linkat, SYS_RENAMEAT SYS_renameat, SYS_RENAMEAT2 SYS_renameat2, SYS_FCHMOD SYS_fchmod, SYS_FCHMODAT SYS_fchmodat, SYS_FCHMODAT2 SYS_fchmodat2,
-            SYS_FCHOWN SYS_fchown, SYS_FCHOWNAT SYS_fchownat, SYS_UTIMENSAT SYS_utimensat, SYS_SYNC SYS_sync, SYS_LISTXATTR SYS_listxattr,
-            SYS_LLISTXATTR SYS_llistxattr, SYS_FLISTXATTR SYS_flistxattr,
+            SYS_FCHOWN SYS_fchown, SYS_FCHOWNAT SYS_fchownat, SYS_UTIMENSAT SYS_utimensat, SYS_SYNC SYS_sync, SYS_SETXATTR SYS_setxattr,
+            SYS_LSETXATTR SYS_lsetxattr, SYS_FSETXATTR SYS_fsetxattr, SYS_GETXATTR SYS_getxattr,
+            SYS_LGETXATTR SYS_lgetxattr, SYS_FGETXATTR SYS_fgetxattr, SYS_LISTXATTR SYS_listxattr,
+            SYS_LLISTXATTR SYS_llistxattr, SYS_FLISTXATTR SYS_flistxattr, SYS_REMOVEXATTR SYS_removexattr,
+            SYS_LREMOVEXATTR SYS_lremovexattr, SYS_FREMOVEXATTR SYS_fremovexattr,
         };
         // On arm64 the crate hasn't got these either.
         #[cfg(target_arch = "aarch64")]

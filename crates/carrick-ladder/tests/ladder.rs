@@ -762,8 +762,14 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Futimesat
         | Call::Utimensat
         | Call::Truncate
+        | Call::Setxattr
+        | Call::Lsetxattr
+        | Call::Getxattr
+        | Call::Lgetxattr
         | Call::Listxattr
-        | Call::Llistxattr => true,
+        | Call::Llistxattr
+        | Call::Removexattr
+        | Call::Lremovexattr => true,
         // Whether it has a terminal changes nothing, and whether 2 can wait does.
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
@@ -779,7 +785,13 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // None of them is a folder.
         Call::Fchdir => false,
         // None of them is a file with a name, but for the null device. What is known of that one changes nothing for the program.
-        Call::Fchmod | Call::Fchown | Call::Flistxattr | Call::Sync => false,
+        Call::Fchmod
+        | Call::Fchown
+        | Call::Fsetxattr
+        | Call::Fgetxattr
+        | Call::Flistxattr
+        | Call::Fremovexattr
+        | Call::Sync => false,
         Call::Getpid | Call::Getppid | Call::Gettid | Call::SetTidAddress => false,
         // Its own children are in its group too, and it waits for each of them by its number or for all.
         Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => false,

@@ -56,6 +56,12 @@ carrick_wire::mistakes! {
     EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
     /// There is room for more events than an `int` can count the bytes of, and the call takes that.
     RoomForAnyCountOfEvents => ["carrick-ladder epolls::a_set_refuses_what_linux_refuses" says "what a set refuses"];
+    /// The names are longer than any list may be, and the program hears that it has to bring more room.
+    AListThatIsTooLongNeedsRoom => ["carrick-ladder cases_that_run_already_f_m" says "file_attributes: not as on Linux"];
+    /// A value is longer than the room for it, and the kernel writes over what comes behind.
+    AnAttributeGoesPastItsRoom => ["carrick-ladder cases_that_run_already_f_m" says "file_attributes: not as on Linux"];
+    /// A value is longer than any may be, and the file gets it.
+    AnAttributeMayBeLonger => ["carrick-ladder cases_that_run_already_f_m" says "file_attributes: not as on Linux"];
     /// `sendto` with an address that isn't there sends all the same.
     NobodyLooksWhetherAnAddressIsThere => ["carrick-ladder cases_that_run_already_t_z" says "tcp_messages: not as on Linux"];
 }

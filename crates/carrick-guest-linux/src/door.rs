@@ -27,6 +27,7 @@ use crate::moves;
 use crate::names;
 use crate::open;
 use crate::paths;
+use crate::paths::Last;
 use crate::pidfd;
 use crate::pipe;
 use crate::polls;
@@ -45,6 +46,7 @@ use crate::usage;
 use crate::users;
 use crate::write;
 use crate::write_file;
+use crate::xattr;
 use carrick_arch::Arch;
 use carrick_files::SyncLevel;
 use carrick_kernel::{Cx, Kill};
@@ -250,6 +252,22 @@ door_dispatch! {
         Call::Times => passed.to(|args| usage::times(cx, me, args)),
     }
 
+    /// The calls of `xattr.rs`.
+    group attributes_of_a_file(cx, me, passed) {
+        Call::Fgetxattr => passed.to(|args| xattr::fgetxattr(cx, me, args)),
+        Call::Flistxattr => passed.to(|args| xattr::flistxattr(cx, me, args)),
+        Call::Fremovexattr => passed.to(|args| xattr::fremovexattr(cx, me, args)),
+        Call::Fsetxattr => passed.to(|args| xattr::fsetxattr(cx, me, args)),
+        Call::Getxattr => passed.to(|args| xattr::gets(cx, me, args, Last::Follow)),
+        Call::Lgetxattr => passed.to(|args| xattr::gets(cx, me, args, Last::Itself)),
+        Call::Listxattr => passed.to(|args| xattr::lists(cx, me, args, Last::Follow)),
+        Call::Llistxattr => passed.to(|args| xattr::lists(cx, me, args, Last::Itself)),
+        Call::Lremovexattr => passed.to(|args| xattr::removes(cx, me, args, Last::Itself)),
+        Call::Lsetxattr => passed.to(|args| xattr::sets(cx, me, args, Last::Itself)),
+        Call::Removexattr => passed.to(|args| xattr::removes(cx, me, args, Last::Follow)),
+        Call::Setxattr => passed.to(|args| xattr::sets(cx, me, args, Last::Follow)),
+    }
+
     /// The calls of `start.rs`, `futex.rs`, `rseq.rs`, and `prctl.rs`.
     group before_main(cx, me, passed) {
         Call::ArchPrctl => passed.to(|args| start::arch_prctl(cx, me, args)),
@@ -275,7 +293,6 @@ door_dispatch! {
         Call::Fchown => passed.to(|args| change::fchown(cx, me, args)),
         Call::Fchownat => passed.to(|args| change::fchownat(cx, me, args)),
         Call::Fdatasync => passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::Data)),
-        Call::Flistxattr => passed.to(|args| attributes::flistxattr(cx, me, args)),
         Call::Fsync => {
             passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
         }
@@ -284,8 +301,6 @@ door_dispatch! {
         Call::Lchown => passed.to(|args| change::lchown(cx, me, args)),
         Call::Link => passed.to(|args| links::link(cx, me, args)),
         Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
-        Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
-        Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),
         Call::Mkdir => passed.to(|args| names::mkdir(cx, me, args)),
         Call::Mkdirat => passed.to(|args| names::mkdirat(cx, me, args)),
         Call::Mknod => passed.to(|args| names::mknod(cx, me, args)),

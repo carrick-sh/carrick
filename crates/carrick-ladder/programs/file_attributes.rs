@@ -2,7 +2,8 @@
 #![no_main]
 
 //! Extended attributes: setxattr(2), getxattr(2), listxattr(2), removexattr(2), each also with `l` and `f` in front, and xattr(7). In `/a`, a tree in memory,
-//! and with `root` on the container's own root. With `another-user`, who may: a child becomes user 1000, asks and ends.
+//! and with `root` on the container's own root. With `capability`, what a file's capabilities may look like, and with `capability-goes`, what takes them
+//! away. With `another-user`, who may: a child becomes user 1000, asks and ends.
 //!
 //! **What the pages don't say:** which mistake comes first where there are two, what root of a container may set, in which order a list is, which times move,
 //! and how a tree in memory counts them.
@@ -36,6 +37,7 @@ const FCHMODAT: u64 = number(268, 53);
 const FCHOWNAT: u64 = number(260, 54);
 const SETUID: u64 = number(105, 146);
 const SETGID: u64 = number(106, 144);
+const FTRUNCATE: u64 = number(77, 46);
 const STATFS: u64 = number(137, 43);
 const NANOSLEEP: u64 = number(35, 101);
 const AT_REMOVEDIR: u64 = 0x200;
@@ -126,6 +128,7 @@ fn each_kind_and_name() {
             (&b"  user.name "[..], NAME),
             (b"  trusted.name ", c"trusted.name"),
             (b"  security.name ", c"security.name"),
+            (b"  security. ", c"security."),
             (b"  security.capability ", c"security.capability"),
             (b"  system.name ", c"system.name"),
             (b"  system.posix_acl_access ", c"system.posix_acl_access"),
@@ -151,14 +154,14 @@ fn each_kind_and_name() {
         b"  at a link ",
         sets_at(ITSELF, at(c"link"), c"security.capability", raw, 0),
     );
-    let file = must(open(c"file", O_RDWR));
-    say(b"  somebody writes ", call(WRITE, [file, at(c"x"), 1]));
-    must(call(CLOSE, [file]));
-    say(b"  get ", gets(c"file", c"security.capability", 32));
     say(b"  remove ", removes(c"file", c"security.capability"));
 }
 fn flags_and_lengths() {
     title(b"flags:");
+    say(
+        b"  both, and it isn't there ",
+        sets(c"file", NAME, b"1", CREATE | REPLACE),
+    );
     say(
         b"  replace what isn't there ",
         sets(c"file", NAME, b"1", REPLACE),
@@ -274,18 +277,15 @@ fn lists_and_links() {
         LINKAT,
         [AT_FDCWD, at(c"file"), AT_FDCWD, at(c"second"), 0],
     ));
+    made(call(UNLINKAT, [AT_FDCWD, at(c"file"), 0]));
+    made(removes(c"second", c"user.zz"));
     made(call(
-        RENAMEAT2,
-        [AT_FDCWD, at(c"file"), AT_FDCWD, at(c"file2"), 0],
+        LINKAT,
+        [AT_FDCWD, at(c"second"), AT_FDCWD, at(c"file"), 0],
     ));
-    made(removes(c"file2", c"user.zz"));
-    say(b"  gone there ", gets(c"second", c"user.zz", 32));
-    say(b"  get ", gets(c"second", c"user.aa", 32));
     made(call(UNLINKAT, [AT_FDCWD, at(c"second"), 0]));
-    made(call(
-        RENAMEAT2,
-        [AT_FDCWD, at(c"file2"), AT_FDCWD, at(c"file"), 0],
-    ));
+    say(b"  gone there ", gets(c"file", c"user.zz", 32));
+    say(b"  get ", gets(c"file", c"user.aa", 32));
     title(b"through a link:");
     say(b"  set ", sets(c"link", NAME, b"1", 0));
     say(b"  get from the file ", gets(c"file", NAME, 32));
@@ -359,6 +359,85 @@ fn times() {
     moves(b"  remove nothing", || {
         removes(c"file", NAME);
     });
+}
+
+const CAPABILITY: &CStr = c"security.capability";
+/// capabilities(7): a version with a flag, two sets of 64 bits, and in the third version a user's number.
+fn shapes() {
+    fn its(version: u32, last: &[u32], shape: impl FnOnce(&[u8]) -> i64) -> i64 {
+        let mut all = [0u8; 32];
+        let numbers = [version, 0x2000, 0, 0, 0];
+        let numbers = numbers.iter().chain(last);
+        let len = 4 * (5 + last.len());
+        for (to, number) in all.chunks_exact_mut(4).zip(numbers) {
+            to.copy_from_slice(&number.to_le_bytes())
+        }
+        shape(&all[..len])
+    }
+    made(opens(open(c"file", O_CREAT | O_EXCL | O_RDWR)));
+    for (words, version, last) in [
+        (&b"version 1:"[..], 0x0100_0000, &[][..]),
+        (b"version 2:", 0x0200_0000, &[]),
+        (b"version 2, at once:", 0x0200_0001, &[]),
+        (b"version 2, another flag:", 0x0200_0002, &[]),
+        (b"version 2, a flag far up:", 0x0280_0000, &[]),
+        (b"version 2, with a user:", 0x0200_0000, &[0]),
+        (b"version 3 without a user:", 0x0300_0000, &[]),
+        (b"version 3 of user 0:", 0x0300_0000, &[0]),
+        (b"version 3 of user 0, at once:", 0x0300_0001, &[0]),
+        (b"version 3 of user 5:", 0x0300_0001, &[5]),
+        (b"version 3, too long:", 0x0300_0000, &[0, 0]),
+        (b"version 4:", 0x0400_0000, &[]),
+    ] {
+        title(words);
+        let set = |value: &[u8]| sets(c"file", CAPABILITY, value, 0);
+        say(b"  set ", its(version, last, set));
+        let mut value = [OLD; 32];
+        let to = value.as_mut_ptr() as u64;
+        let len = call(GET[FOLLOWS], [at(c"file"), at(CAPABILITY), to, 32]);
+        say(b"  get ", len);
+        if len > 0 {
+            for (words, place) in [
+                (&b"    the flag "[..], 0),
+                (b"    the version ", 3),
+                (b"    the first set ", 5),
+                (b"    the user ", 20),
+            ] {
+                if place < len as usize {
+                    say(words, value[place].into())
+                }
+            }
+        }
+        say(b"  how long it is ", gets(c"file", CAPABILITY, 0));
+        say(b"  remove ", removes(c"file", CAPABILITY));
+    }
+    title(b"an empty one:");
+    say(b"  set ", sets(c"file", CAPABILITY, b"", 0));
+    say(b"  get ", gets(c"file", CAPABILITY, 32));
+    say(b"  how long it is ", gets(c"file", CAPABILITY, 0));
+    says_all(c"file");
+    say(b"  remove ", removes(c"file", CAPABILITY));
+}
+/// Whoever changes what a program does, or whose it is, doesn't give what it may do to somebody else.
+fn what_takes_them_away() {
+    let file = must(open(c"file", O_CREAT | O_EXCL | O_RDWR));
+    let after = |words: &[u8], does: &dyn Fn() -> i64| {
+        made(sets(c"file", CAPABILITY, &MAY_BE_RAW, 0));
+        title(words);
+        say(b"  it says ", does());
+        say(b"  get ", gets(c"file", CAPABILITY, 32));
+    };
+    let of_root = |user: u64| call(FCHOWNAT, [AT_FDCWD, at(c"file"), user, user, 0]);
+    after(b"nothing:", &|| 0);
+    after(b"a write of nothing:", &|| call(WRITE, [file, at(c"x"), 0]));
+    after(b"a write:", &|| call(WRITE, [file, at(c"x"), 1]));
+    after(b"it gets shorter:", &|| call(FTRUNCATE, [file, 0]));
+    after(b"another owner:", &|| of_root(5));
+    after(b"no other owner:", &|| of_root(!0));
+    after(b"other rights:", &|| {
+        call(FCHMODAT, [AT_FDCWD, at(c"file"), 0o755])
+    });
+    after(b"another attribute:", &|| sets(c"file", NAME, b"1", 0));
 }
 
 /// User 1000 has no right of root's.
@@ -441,18 +520,28 @@ fn who_may() {
     ended(child, 0)
 }
 
+/// A file that gets another name keeps its attributes.
+fn another_name() {
+    title(b"it gets another name:");
+    made(sets(c"file", NAME, b"four", 0));
+    made(call(
+        RENAMEAT2,
+        [AT_FDCWD, at(c"file"), AT_FDCWD, at(c"renamed"), 0],
+    ));
+    say(b"  get ", gets(c"renamed", NAME, 32));
+}
 /// A tree in memory takes files for them.
 fn how_they_count() {
-    fn free() -> i64 {
-        // `struct statfs`: statfs(2). The seventh number says how many files may still come.
+    fn used() -> i64 {
+        // `struct statfs`: statfs(2). The sixth number says how many files there may be, and the seventh how many of them may still come.
         let mut about = [0i64; 15];
         must(call(STATFS, [at(c"/a"), about.as_mut_ptr() as u64]));
-        about[6]
+        about[5] - about[6]
     }
     let long = [7u8; MOST];
-    title(b"files that are free, fewer than before:");
-    let all = free();
-    let fewer = |words: &[u8]| say(words, all - free());
+    title(b"files in use, more than before:");
+    let before = used();
+    let more = |words: &[u8]| say(words, used() - before);
     for (words, len) in [
         (&b"  a value of 10 "[..], 10),
         (b"  of 1000 ", 1000),
@@ -461,10 +550,10 @@ fn how_they_count() {
         (b"  of 10 again ", 10),
     ] {
         made(sets(c"file", NAME, &long[..len], 0));
-        fewer(words)
+        more(words)
     }
     made(removes(c"file", NAME));
-    fewer(b"  none ");
+    more(b"  none ");
     title(b"300 names of 255 bytes:");
     made(call(MKDIRAT, [AT_FDCWD, at(c"many"), 0o755]));
     let mut name = [b'n'; 256];
@@ -483,9 +572,22 @@ fn how_they_count() {
     }
     say(b"  a list of all ", lists(c"many", 0));
     say(b"  with too little room ", lists(c"many", 9));
-    fewer(b"  files for them, and one for the folder ");
+    for (words, room) in [
+        (
+            &b"  nowhere, one byte less than there ever is "[..],
+            MOST - 1,
+        ),
+        (b"  nowhere, as much as there ever is ", MOST),
+        (b"  nowhere, more than that ", 1 << 20),
+    ] {
+        say(
+            words,
+            call(LIST[FOLLOWS], [at(c"many"), NOWHERE, room as u64]),
+        )
+    }
+    more(b"  files for them, and one for the folder ");
     made(call(UNLINKAT, [AT_FDCWD, at(c"many"), AT_REMOVEDIR]));
-    fewer(b"  the folder has gone ")
+    more(b"  the folder has gone ")
 }
 /// The root can only be read there.
 fn other_places() {
@@ -512,6 +614,14 @@ pub fn main(start: Start) {
             must(call(CHDIR, [at(c"/a")]));
             return who_may();
         }
+        Some(part) if part == c"capability" => {
+            must(call(CHDIR, [at(c"/a")]));
+            return shapes();
+        }
+        Some(part) if part == c"capability-goes" => {
+            must(call(CHDIR, [at(c"/a")]));
+            return what_takes_them_away();
+        }
         Some(part) if part == c"root" => {
             made(call(MKDIRAT, [AT_FDCWD, at(c"/attributes"), 0o755]));
             c"/attributes"
@@ -528,5 +638,7 @@ pub fn main(start: Start) {
     if folder == c"/a" {
         how_they_count();
         other_places()
+    } else {
+        another_name()
     }
 }

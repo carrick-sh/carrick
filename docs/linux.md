@@ -155,11 +155,29 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`utimensat`:** All of it, in a tree in memory. In the image it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
 
-- **`listxattr`:** There are no extended attributes, so the list is empty. The other calls for them are ENOSYS.
+- **`setxattr`:** All of it, in a tree in memory, for files and folders with names that begin with `user.`, and with `security.capability` for everything that has a name. In the image it's EROFS. Every other name says what it says to root in a container of Docker: EPERM for `trusted.` and the rest of `security.`, and EOPNOTSUPP for a space that nobody knows *(records: `file_attributes`, `file_attributes-capability`)*. See "Different for now" for lists of rights and for capabilities.
 
-- **`llistxattr`:** The same.
+- **`lsetxattr`:** The same, for a link itself.
 
-- **`flistxattr`:** The same.
+- **`fsetxattr`:** The same. A descriptor that only says where a file is (`O_PATH`) is EBADF.
+
+- **`getxattr`:** All of it. Of a file from the image there is none yet: see "Different for now".
+
+- **`lgetxattr`:** The same, for a link itself.
+
+- **`fgetxattr`:** The same, and a descriptor as for `fsetxattr`.
+
+- **`listxattr`:** All of it. The names come as on a tmpfs of Linux, by their bytes and the last one first.
+
+- **`llistxattr`:** The same, for a link itself.
+
+- **`flistxattr`:** The same, and a descriptor as for `fsetxattr`.
+
+- **`removexattr`:** All of it.
+
+- **`lremovexattr`:** The same, for a link itself.
+
+- **`fremovexattr`:** The same, and a descriptor as for `fsetxattr`.
 
 - **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
@@ -1209,7 +1227,10 @@ Nobody has chosen these for good. Don't rely on them.
   `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
 
 - **Extended attributes.**
-  An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
+  An image loses them when it's packed, so its files have none. In a tree in memory a program can put `security.capability` at a file, and it stays there, but `execve` doesn't look at it. On Linux a write, a cut and a new owner also take it away *(record: `file_attributes-capability-goes`)*. Here nothing does yet, and both come together ([#5819](https://github.com/carrick-sh/carrick/issues/5819)).
+
+- **Lists of rights for more users than one** (acl(5)).
+  No file has one. Whoever wants to put one hears EOPNOTSUPP, as `setfacl` does on a file system without them. To ask for one or to remove one is as on Linux for a file that has none.
 
 - **A file that runs as its owner or its group.**
   The bits for that do nothing: whoever runs the file stays root, and `AT_SECURE` is 0. On Linux it gets the file's owner or group (`AT_EUID`, `AT_EGID`), and if that is another one than before, `AT_SECURE` is 1. In Debian `chage` is such a file.
