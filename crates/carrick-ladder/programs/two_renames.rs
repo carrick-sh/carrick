@@ -170,8 +170,9 @@ pub fn main(start: Start) {
         for side in &SIDES {
             counts(read_byte(side.source) != Some(side.tag), &LOST);
         }
-        for path in [SIDES[0].source, SIDES[1].source, TARGET] {
-            let _ = call(UNLINKAT, [AT_FDCWD, at(path), 0]);
+        // Each has put its file back, so nobody has the name that both wanted.
+        for side in &SIDES {
+            must(call(UNLINKAT, [AT_FDCWD, at(side.source), 0]));
         }
         let met = CALLS.met();
         // One mistake is enough to say so.
