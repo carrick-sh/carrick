@@ -324,6 +324,35 @@ fn a_listener_has_rules_of_its_own() {
         cx.close([claim, second])
     })
 }
+/// Its rules are those that it has now, and not those that it came with.
+#[test]
+fn a_claim_gets_other_rules() {
+    once("a_claim_gets_other_rules", |cx| {
+        let mut first = cx.binds(one(), 80, Lets::NOTHING).expect("nobody has it");
+        let refused = cx.binds(one(), 80, Lets::EVERYTHING).err();
+        assert_eq!(refused, Some(NoPort::Taken), "it lets nothing pass yet");
+        first.has_rules(cx.at, Lets::EVERYTHING);
+        let second = cx.binds(one(), 80, Lets::EVERYTHING);
+        let second = second.expect("it lets everything pass now");
+        first.has_rules(cx.at, Lets::NOTHING);
+        let refused = cx.binds(one(), 80, Lets::EVERYTHING).err();
+        assert_eq!(refused, Some(NoPort::Taken), "it has taken that back");
+        cx.closes(second);
+        cx.listens(&mut first, 1, Lets::NOTHING)
+            .expect("nobody listens");
+        first.has_rules(cx.at, Lets::EVERYTHING);
+        let refused = cx.binds(one(), 80, Lets::EVERYTHING).err();
+        assert_eq!(
+            refused,
+            Some(NoPort::Taken),
+            "it listens, and that has rules of its own"
+        );
+        drop(first.stops(cx.at));
+        let second = cx.binds(one(), 80, Lets::EVERYTHING);
+        let second = second.expect("they count once it has stopped");
+        cx.close([first, second])
+    })
+}
 #[test]
 fn the_very_address_comes_first() {
     once("the_very_address_comes_first", |cx| {
@@ -405,7 +434,7 @@ fn the_numbers_say_what_a_list_would() {
         let mut pick = |n: usize| random.range(n);
         let all_rules: Vec<_> = rules().collect();
         let mut list: Vec<Listed> = Vec::new();
-        let mut came = [0_u32; 7];
+        let mut came = [0_u32; 8];
         for step in 0..60_000_u32 {
             let (host, nr) = (hosts()[pick(6)], 80 + pick(3) as u16);
             // Most of them let much pass, or there would never be many.
@@ -417,7 +446,7 @@ fn the_numbers_say_what_a_list_would() {
             // So that it's empty now and then, and full.
             let goes = if step / 500 % 2 == 0 { 2 } else { 6 };
             let listed = (!list.is_empty()).then(|| pick(list.len()));
-            let what = match (pick(4 + goes), listed) {
+            let what = match (pick(5 + goes), listed) {
                 (0 | 1, _) | (_, None) => {
                     let good = list
                         .iter()
@@ -470,6 +499,11 @@ fn the_numbers_say_what_a_list_would() {
                     });
                     5
                 }
+                (4, Some(n)) => {
+                    list[n].claim.has_rules(cx.at, lets);
+                    list[n].lets = lets;
+                    7
+                }
                 (_, Some(n)) => {
                     let gone = list.swap_remove(n);
                     let listened = gone.listens.map(|(nr, _)| nr);
@@ -488,7 +522,9 @@ fn the_numbers_say_what_a_list_would() {
                 assert_eq!(cx.connects(ours, nr), found, "step {step}: who is found")
             }
         }
-        println!("{came:?}: refused, claimed, no listen, a listen, a stop, accepted, closed");
+        println!(
+            "{came:?}: refused, claimed, no listen, a listen, a stop, accepted, closed, other rules"
+        );
         assert!(
             came.iter().all(|n| *n > 100),
             "each of them comes often: {came:?}"
