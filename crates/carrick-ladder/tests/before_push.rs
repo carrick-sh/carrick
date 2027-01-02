@@ -106,7 +106,10 @@ fn list_test_failure_stops_before_mistakes() {
     assert!(!calls.contains("--bin mistakes -- check"), "{calls}");
     assert!(!calls.contains("--bin mistakes -- --since"), "{calls}");
     assert!(!calls.contains("cargo clippy "), "{calls}");
-    assert!(said.contains("FAILED at step [2/5 list tests]"), "{said}");
+    assert!(
+        said.contains("FAILED at step [2/2 source and list tests]"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -127,7 +130,7 @@ fn records_check_failure_stops_before_mistakes() {
     assert!(!calls.contains("--bin mistakes -- --since"), "{calls}");
     assert!(!calls.contains("cargo clippy "), "{calls}");
     assert!(
-        said.contains("FAILED at step [2/5 records check]"),
+        said.contains("FAILED at step [2/2 records check]"),
         "{said}"
     );
 }
@@ -139,7 +142,7 @@ fn mistakes_list_failure_is_not_swallowed() {
             ("FAKE_DIFF", "M\tcrates/carrick-kernel/src/lib.rs"),
             ("FAKE_MISTAKES_LIST_FAIL", "1"),
         ],
-        &[],
+        &["deep"],
     );
     assert!(!ok, "{said}");
     assert!(
@@ -171,7 +174,7 @@ fn witness_check_failure_stops_before_clippy_and_mistakes() {
             ),
             ("FAKE_MISTAKES_CHECK_FAIL", "1"),
         ],
-        &[],
+        &["deep"],
     );
     assert!(!ok, "{said}");
     assert!(
@@ -208,7 +211,7 @@ fn touched_mistake_runs_mistakes_and_propagates_failure() {
             ),
             ("FAKE_MISTAKES_FAIL", "1"),
         ],
-        &[],
+        &["deep"],
     );
     assert!(!ok, "{said}");
     assert!(
@@ -238,7 +241,7 @@ fn new_case_also_triggers_mistakes_run() {
                 "new     carrick-ladder memory_may_run_out_anywhere_since_slice_5, foo",
             ),
         ],
-        &[],
+        &["deep"],
     );
     assert!(ok, "{said}");
     assert!(
@@ -307,7 +310,7 @@ fn custom_base_uses_merge_base_and_runs_all_expected_checks() {
             ("FAKE_MERGE_BASE", "abc1234"),
             ("FAKE_MISTAKES_LIST", "leave   carrick_kernel::Example"),
         ],
-        &["custom/base"],
+        &["deep", "custom/base"],
     );
     assert!(ok, "{said}");
     assert!(
@@ -330,7 +333,9 @@ fn custom_base_uses_merge_base_and_runs_all_expected_checks() {
         "missing rustfmt for programs/std/src: {calls}"
     );
     assert!(
-        calls.contains("cargo test --locked -p carrick-ladder --test facts --test layers --test soft_arm64 --test plant --test workflows"),
+        calls.contains("cargo test --locked -p carrick-linux-abi --test every_number --test features")
+            && calls.contains("cargo test --locked -p carrick-guest-linux --test door --test order")
+            && calls.contains("cargo test --locked -p carrick-ladder --bin sort_probes --test bare --test facts --test layers --test limits --test plant --test soft_arm64 --test tiers --test workflows"),
         "{calls}"
     );
     assert!(
@@ -417,7 +422,7 @@ fn over_cap_skips_mistakes_run_and_writes_not_tried_receipt() {
                 "try     carrick_kernel::A: touched\ntry     carrick_kernel::B: touched\nnew     carrick_kernel::C: added",
             ),
         ],
-        &[],
+        &["deep"],
     );
     assert!(ok, "{said}");
     assert!(
@@ -595,7 +600,7 @@ fn pre_push_allows_worktree_for_ask_existing_commit_tag_and_delete() {
 fn clippy_runs_plain_and_planted_for_touched_crate() {
     let (ok, said, calls) = ran(
         &[("FAKE_DIFF", "M\tcrates/carrick-ladder/tests/fake_names.rs")],
-        &[],
+        &["deep"],
     );
     assert!(ok, "{said}");
     assert!(
@@ -616,7 +621,7 @@ fn clippy_runs_plain_and_planted_for_touched_crate() {
 fn clippy_runs_bare_metal_kernel_targets_and_lse_for_personality_crate() {
     let (ok, said, calls) = ran(
         &[("FAKE_DIFF", "M\tcrates/carrick-guest-linux/src/paths.rs")],
-        &[],
+        &["deep"],
     );
     assert!(ok, "{said}");
     for expected in [
@@ -643,19 +648,25 @@ fn clippy_batches_multiple_touched_crates_and_covers_all_roles() {
             "FAKE_DIFF",
             "M\tcrates/carrick-kernel/src/lib.rs\nM\tcrates/carrick-wire/src/lib.rs\nM\tcrates/carrick-cpu-x86/src/lib.rs\nM\tcrates/carrick/src/lib.rs\nM\tcrates/carrick-oci/src/lib.rs",
         )],
-        &[],
+        &["deep"],
     );
     assert!(ok, "{said}");
-    // All touched crates batched into one host --all-targets call.
+    // All touched crates (plus carrick-guest-linux because carrick-kernel changed) batched into one host --all-targets call.
     assert!(
         calls.contains(
-            "-p carrick-kernel -p carrick-wire -p carrick-cpu-x86 -p carrick -p carrick-oci --all-targets"
+            "-p carrick-kernel -p carrick-wire -p carrick-cpu-x86 -p carrick -p carrick-oci -p carrick-guest-linux --all-targets"
         ),
         "expected batched host clippy call: {calls}"
     );
-    // kernel role (carrick-kernel)
+    // kernel role (carrick-kernel + carrick-guest-linux)
     assert!(
-        calls.contains("--target x86_64-unknown-none -p carrick-kernel -- -D warnings"),
+        calls.contains("--target x86_64-unknown-none -p carrick-kernel -- -D warnings")
+            || calls.contains(
+                "--target x86_64-unknown-none -p carrick-kernel -p carrick-guest-linux -- -D warnings"
+            )
+            || calls.contains(
+                "--target x86_64-unknown-none -p carrick-guest-linux -p carrick-kernel -- -D warnings"
+            ),
         "missing kernel role: {calls}"
     );
     // guest role (carrick-wire)
@@ -693,7 +704,7 @@ fn clippy_plain_failure_stops_before_mistakes_and_writes_no_receipt() {
             ),
             ("FAKE_CLIPPY_PLAIN_FAIL", "1"),
         ],
-        &[],
+        &["deep"],
     );
     assert!(!ok, "{said}");
     assert!(calls.contains("cargo clippy "), "{calls}");
@@ -713,7 +724,7 @@ fn clippy_plain_failure_stops_before_mistakes_and_writes_no_receipt() {
 
 #[test]
 fn top_level_clippy_toml_change_warns_without_crate_edit() {
-    let (ok, said, calls) = ran(&[("FAKE_DIFF", "M\tclippy.toml")], &[]);
+    let (ok, said, calls) = ran(&[("FAKE_DIFF", "M\tclippy.toml")], &["deep"]);
     assert!(ok, "{said}");
     assert!(!calls.contains("cargo clippy "), "{calls}");
     assert!(
@@ -723,59 +734,211 @@ fn top_level_clippy_toml_change_warns_without_crate_edit() {
 }
 
 #[test]
-fn guest_linux_src_runs_any_calls_and_native_early_checks() {
-    let (ok, said, calls) = ran(
-        &[("FAKE_DIFF", "M\tcrates/carrick-guest-linux/src/door.rs")],
+fn default_mode_runs_format_and_source_list_tests_without_clippy_or_mistakes() {
+    let sha = "cccccccccccccccccccccccccccccccccccccccc";
+    let (ok, said, calls, receipt) = ran_full(
+        &[
+            ("FAKE_DIFF", "M\tcrates/carrick-guest-linux/src/door.rs"),
+            ("FAKE_HEAD", sha),
+        ],
         &[],
     );
     assert!(ok, "{said}");
+    assert!(calls.contains("cargo fmt --all --check"), "{calls}");
     assert!(
-        calls.contains(
-            "cargo test --locked -p carrick-ladder --test any_calls -- --exact the_source_says_what_each_call_takes a_seed_is_a_list_and_no_call_is_left_out"
-        ),
-        "expected any_calls source check: {calls}"
+        calls.contains("cargo test --locked -p carrick-linux-abi --test every_number --test features")
+            && calls.contains("cargo test --locked -p carrick-guest-linux --test door --test order")
+            && calls.contains("cargo test --locked -p carrick-ladder --bin sort_probes --test bare --test facts --test layers --test limits --test plant --test soft_arm64 --test tiers --test workflows")
+            && calls.contains("cargo test --locked -p carrick-ladder --test any_calls -- --exact the_source_says_what_each_call_takes a_seed_is_a_list_and_no_call_is_left_out")
+            && calls.contains("cargo test --locked -p carrick-ladder --test native -- --exact early::the_lists_are_the_page"),
+        "missing source/list tests in default fast mode: {calls}"
     );
     assert!(
-        calls.contains(
-            "cargo test --locked -p carrick-ladder --test native -- --exact early::the_lists_are_the_page"
-        ) && calls.contains("early::a_slice_whose_calls_are_here_isnt_early"),
-        "expected native early list checks: {calls}"
+        !calls.contains("cargo clippy "),
+        "default mode must skip clippy: {calls}"
     );
     assert!(
-        !calls.contains("early::the_records_are_what_linux_says")
-            && !calls.contains("early::a_case_ends_as_its_facts_say")
-            && !calls.contains("early::the_early_programs_are_built_from_their_source"),
-        "must not run slow or program-starting native tests: {calls}"
+        !calls.contains("--bin mistakes "),
+        "default mode must skip planted mistakes: {calls}"
+    );
+    assert_eq!(receipt.trim(), format!("{sha} fast origin/main"), "{said}");
+    assert!(said.contains("before-push.sh deep"), "{said}");
+}
+
+#[test]
+fn clippy_includes_guest_linux_when_core_kernel_crate_changes() {
+    for core in [
+        "carrick-mem",
+        "carrick-files",
+        "carrick-net",
+        "carrick-kernel",
+    ] {
+        let diff = format!("M\tcrates/{core}/src/lib.rs");
+        let (ok, said, calls) = ran(&[("FAKE_DIFF", &diff)], &["deep"]);
+        assert!(ok, "{core}: {said}");
+        assert!(
+            calls.contains("-p carrick-guest-linux --all-targets"),
+            "{core} change must also clippy carrick-guest-linux: {calls}"
+        );
+        assert!(
+            calls.lines().any(|line| {
+                line.contains("--target x86_64-unknown-none")
+                    && line.contains("-p carrick-guest-linux")
+            }),
+            "{core} change must clippy carrick-guest-linux on bare-metal targets: {calls}"
+        );
+    }
+    let (ok, said, calls) = ran(
+        &[("FAKE_DIFF", "M\tcrates/carrick-ladder/src/lib.rs")],
+        &["deep"],
+    );
+    assert!(ok, "{said}");
+    assert!(
+        !calls
+            .lines()
+            .any(|line| line.contains("clippy") && line.contains("-p carrick-guest-linux")),
+        "carrick-ladder-only change must not clippy carrick-guest-linux: {calls}"
     );
 }
 
 #[test]
-fn facts_change_runs_native_early_checks_without_any_calls() {
-    let (ok, said, calls) = ran(
-        &[(
-            "FAKE_DIFF",
-            "M\tcrates/carrick-ladder/programs/facts/hello.rs",
-        )],
+fn low_disk_space_warns_without_failing() {
+    // 20 GiB free (under 40 GiB threshold): warns, but exit code stays 0.
+    let avail = if wrong!(LowDiskWarningSilenced) {
+        "104857600"
+    } else {
+        "20971520"
+    };
+    let (ok, said, _) = ran(
+        &[
+            ("FAKE_DIFF", "M\tdocs/linux.md"),
+            ("FAKE_DF_AVAIL_KB", avail),
+        ],
+        &[],
+    );
+    assert!(ok, "low disk space must only warn, not fail: {said}");
+    assert!(
+        said.contains("warning: only ") && said.contains("under 40 GB"),
+        "expected low-disk warning under 40 GB: {said}"
+    );
+
+    // 100 GiB free: no warning.
+    let (ok, said, _) = ran(
+        &[
+            ("FAKE_DIFF", "M\tdocs/linux.md"),
+            ("FAKE_DF_AVAIL_KB", "104857600"),
+        ],
         &[],
     );
     assert!(ok, "{said}");
     assert!(
-        !calls.contains("--test any_calls"),
-        "facts-only edit should not run any_calls: {calls}"
-    );
-    assert!(
-        calls.contains("--test native -- --exact")
-            && calls.contains("early::a_slice_whose_calls_are_here_isnt_early"),
-        "facts edit must run native early checks: {calls}"
+        !said.contains("under 40 GB"),
+        "should not warn when >= 40 GB free: {said}"
     );
 }
 
+/// Every workspace test target that only reads source, docs, workflows, Cargo metadata, or ABI/call
+/// lists (without starting a VM, Docker, loom/fake model, or kernel build) must be run by
+/// `scripts/before-push.sh` or explicitly exempted below with a reason.
 #[test]
-fn unrelated_crate_skips_any_calls_and_native_early_checks() {
-    let (ok, said, calls) = ran(&[("FAKE_DIFF", "M\tcrates/carrick-mem/src/lib.rs")], &[]);
-    assert!(ok, "{said}");
+fn every_source_and_list_test_is_in_before_push() {
+    // Test files that match the static heuristic but are intentionally outside default `before-push.sh`.
+    const EXEMPT: &[(&str, &str)] = &[
+        // Helper script / tool self-tests (not checking repo-wide source or lists).
+        ("carrick-ladder", "ask_linux"),
+        ("carrick-ladder", "before_push"),
+        ("carrick-ladder", "many_times"),
+        ("carrick-ladder", "rebalance"),
+        ("carrick-ladder", "run_bg"),
+        ("carrick-ladder", "stumble_script"),
+        ("carrick-ladder", "to_facts"),
+        // Runs `cargo clippy` on synthetic examples (~135s on CI).
+        ("carrick-ladder", "habits"),
+        // Builds the release kernel via `carrick_frames::build`.
+        ("carrick-ladder", "reasons"),
+        // Unit tests of individual ABI/host types rather than cross-file source/list checks.
+        ("carrick-guest-linux", "linux"),
+        ("carrick-linux-abi", "about"),
+        ("carrick-linux-abi", "flags"),
+        ("carrick-linux-abi", "payload"),
+        ("carrick-linux-abi", "time"),
+        ("carrick-machine", "ram"),
+    ];
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = fs::read_to_string(root.join("scripts/before-push.sh")).expect("before-push.sh");
+    let crates_dir = root.join("crates");
+    let mut missing = Vec::new();
+
+    for entry in fs::read_dir(&crates_dir).expect("crates/") {
+        let crate_dir = entry.expect("entry").path();
+        if !crate_dir.is_dir() {
+            continue;
+        }
+        let crate_name = crate_dir.file_name().unwrap().to_str().unwrap().to_owned();
+        let tests_dir = crate_dir.join("tests");
+        if !tests_dir.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(&tests_dir).expect("tests/") {
+            let path = file.expect("test entry").path();
+            let (target_name, src_path) = if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            {
+                (path.file_stem().unwrap().to_str().unwrap().to_owned(), path)
+            } else if path.is_dir() && path.join("main.rs").is_file() {
+                (
+                    path.file_name().unwrap().to_str().unwrap().to_owned(),
+                    path.join("main.rs"),
+                )
+            } else {
+                continue;
+            };
+            let text = fs::read_to_string(&src_path).expect("read test");
+            let has_vm = [
+                "build_kernel",
+                "Machine::",
+                "carrick_bare::alone",
+                "carrick_soft",
+                "carrick_kvm",
+                "on_carrick",
+                "launch_case",
+                "ForCarrick",
+            ]
+            .iter()
+            .any(|k| text.contains(k));
+            let has_docker = text.to_ascii_lowercase().contains("docker")
+                || text.contains("on_linux")
+                || text.contains("NativeRecord");
+            let has_model = text.contains("loom::")
+                || text.contains("carrick_model")
+                || text.contains("Fake::")
+                || text.contains("fake_cpu");
+            let reads_source_or_lists = [
+                "read_to_string",
+                "include_str!",
+                "read_dir",
+                "CARGO_MANIFEST_DIR",
+                "Feature::ALL",
+                "SYS_",
+            ]
+            .iter()
+            .any(|k| text.contains(k));
+            if has_vm || has_docker || has_model || !reads_source_or_lists {
+                continue;
+            }
+            if EXEMPT.contains(&(crate_name.as_str(), target_name.as_str())) {
+                continue;
+            }
+            let flag = format!("--test {target_name}");
+            let is_present = script.contains(&flag)
+                && !(wrong!(MissingSourceTestGoesUnnoticed) && target_name == "layers");
+            if !is_present {
+                missing.push(format!("{crate_name} --test {target_name}"));
+            }
+        }
+    }
     assert!(
-        !calls.contains("--test any_calls") && !calls.contains("--test native"),
-        "unrelated crate should skip both checks: {calls}"
+        missing.is_empty(),
+        "source/list test missing from scripts/before-push.sh (add it there or exempt with a reason): {missing:?}"
     );
 }
