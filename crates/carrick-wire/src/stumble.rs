@@ -488,9 +488,9 @@ impl Row {
         self.all.fetch_sub(1, Relaxed);
     }
 }
-const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 15);
+const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 16);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 144 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 15,
+    size_of::<Stumbling>() == 144 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 16,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}

@@ -564,7 +564,10 @@ where
             } else {
                 Goes::ItAlone
             };
-            while let Err(before) = member.thread_goes(&mut exiting.at(), called, who) {
+            let mut place = exiting.place();
+            while let Err(before) =
+                member.thread_goes_with(&mut exiting.at(), called, who, &mut place)
+            {
                 sorts(exiting, before)
             }
             sorts(exiting, called.row());

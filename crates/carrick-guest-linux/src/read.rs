@@ -124,7 +124,7 @@ fn read_text<S: Sys>(
     }
     let call = cx.current_call();
     let (done, end) = in_turn(cx, me, state, |state, mut turn| {
-        let mut refresh = state.pos.0 == Position::START;
+        let mut refresh = state.pos.at() == Position::START;
         if wrong!(ASeekBackShowsTheOldText) {
             refresh = false;
         }
@@ -136,13 +136,14 @@ fn read_text<S: Sys>(
                 .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
-        let (done, end) = copy_text_slice(&mut turn, slice, state.pos.0, len, buffers);
+        let (done, end) = copy_text_slice(&mut turn, slice, state.pos.at(), len, buffers);
         let advance = if wrong!(TextReadMovesByAsked) {
             len
         } else {
             done
         };
-        state.pos.0 = state.pos.0.behind(advance as u64).unwrap_or(state.pos.0);
+        let here = state.pos.at();
+        state.pos.set(here.behind(advance as u64).unwrap_or(here));
         Ok::<_, Early>((done, end))
     })??;
     so_far(done, end.map_err(|why| not_copied(cx, why).into()))
@@ -178,22 +179,39 @@ fn read_in_place<S: Sys>(
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
     let attr = attr(cx, me, open, file)?;
-    let stretch = next.with(&mut cx.at, |next, _| {
-        let stretch = Stretch::of(&attr, next.0, asked, len)?;
-        let claimed = !wrong!(AReaderCopiesFirst);
-        if claimed && !wrong!(ReadersHaveTheirOwnPosition) {
-            next.0 = stretch.after(stretch.len)
-        }
-        Ok::<_, Errno>(stretch)
+    let (stretch, mine) = next.with(&mut cx.at, |next, _| {
+        let stretch = Stretch::of(&attr, next.at(), asked, len)?;
+        // Nobody has moved it if there is nothing to read. Otherwise whoever stands before a hole would leave its rest to nobody.
+        let only_asks = stretch.len == 0 && !wrong!(WhoeverAsksHasSetIt);
+        let copies_first = wrong!(AReaderCopiesFirst);
+        let stays = only_asks || copies_first || wrong!(ReadersHaveTheirOwnPosition);
+        let mine = (!stays).then(|| next.set(stretch.after(stretch.len)));
+        Ok::<_, Errno>((stretch, mine))
     })?;
     let (done, end) = copy(cx, me, file, stretch, buffers);
     if wrong!(AReaderCopiesFirst) {
-        next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
+        next.with(&mut cx.at, |next, _| {
+            next.set(stretch.after(done));
+        })
     }
     if done < stretch.len && !wrong!(AHoleIsPassedOver) {
         next.with(&mut cx.at, |next, _| {
-            if next.0 == stretch.after(stretch.len) || wrong!(ThePositionGoesBackAnyway) {
-                next.0 = stretch.after(done)
+            let is_mine = if wrong!(OnlyThePlaceIsCompared) {
+                next.at() == stretch.after(stretch.len)
+            } else {
+                mine.is_some_and(|mine| next.is_as_of(mine))
+            };
+            if is_mine || wrong!(ThePositionGoesBackAnyway) {
+                let was = stretch.after(done);
+                match mine {
+                    // Somebody else may stand before a hole too, and has set it before.
+                    Some(mine) if done == 0 && !wrong!(WhoeverGotNothingHasSetIt) => {
+                        next.undo(mine, was)
+                    }
+                    _ => {
+                        next.set(was);
+                    }
+                }
             }
         })
     }
@@ -208,7 +226,7 @@ pub(crate) fn of_a_folder<S: Sys>(
     next: &Mutex<Next, PositionL, S>,
     asked: usize,
 ) -> Early {
-    match in_turn(cx, me, next, |next, _| next.0) {
+    match in_turn(cx, me, next, |next, _| next.at()) {
         Ok(from) if from.behind(asked as u64).is_none() && !wrong!(AFolderHasNoFarPlaces) => {
             Errno::EINVAL.into()
         }
@@ -286,7 +304,7 @@ pub(crate) fn left<S: Sys>(
     match reads {
         Reads::InPlace(next) => {
             let size = attr(cx, me, open, file)?.size;
-            let here = next.with(&mut cx.at, |next, _| next.0);
+            let here = next.with(&mut cx.at, |next, _| next.at());
             let left = size.cast_signed().saturating_sub(here.get().cast_signed());
             Ok(ControlNumber::new(left))
         }
@@ -413,7 +431,9 @@ fn pread_in_place<S: Sys>(
     let stretch = Stretch::of(&attr, from, asked, all.len())?;
     let (done, end) = copy(cx, me, file, stretch, iter::once(all));
     if wrong!(PreadMovesThePosition) {
-        next.with(&mut cx.at, |next, _| next.0 = stretch.after(done))
+        next.with(&mut cx.at, |next, _| {
+            next.set(stretch.after(done));
+        })
     }
     so_far(done, end)
 }
@@ -477,7 +497,7 @@ impl Next {
         let end = end.ok_or(Errno::EINVAL);
         let to = match whence {
             Whence::Start => by.as_a_place(),
-            Whence::Here => self.0.moved(by),
+            Whence::Here => self.at().moved(by),
             Whence::End => end?.moved(by),
             Whence::Data | Whence::Hole => {
                 let (end, from) = (end?, by.as_a_place());
@@ -485,8 +505,13 @@ impl Next {
                 Some(if whence == Whence::Data { from } else { end })
             }
         };
-        self.0 = to.ok_or(Errno::EINVAL)?;
-        Ok(self.0)
+        let to = to.ok_or(Errno::EINVAL)?;
+        // Whoever goes nowhere from here only asks.
+        let only_asks = whence == Whence::Here && to == self.at();
+        if !only_asks || wrong!(WhoeverAsksHasSetIt) {
+            self.set(to);
+        }
+        Ok(to)
     }
 }
 

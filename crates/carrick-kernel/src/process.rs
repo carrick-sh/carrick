@@ -294,6 +294,11 @@ impl<S: Sys> Process<S> {
         }
         goes
     }
+    /// What this thread has in the container, for whoever gives it back before the thread retires.
+    pub(crate) fn place_of(&self, at: &mut At<'_, Drain>, its: ThreadId) -> Option<OneThread<S>> {
+        self.members
+            .with(at, |members, _| members.all.get_mut(&its)?.counts.take())
+    }
     /// Whether it has another thread than this one. The hidden one counts too.
     pub(crate) fn has_another(&self, at: &mut At<'_, Drain>, me: ThreadId) -> bool {
         self.members.with(at, |members, _| !members.has_only(me))
@@ -708,6 +713,10 @@ impl<S: Sys> Kernel<S> {
     /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
     pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
         (self.sched.usage)(&process.account, at)
+    }
+    /// The same for whoever holds a spinlock, and compares it with what that lock keeps. It looks only at the CPUs that run a thread of this process.
+    pub fn used_in_a_hold<H: Spin>(&self, process: &Process<S>, at: &mut At<'_, H>) -> Usage {
+        (self.sched.usage_in_a_hold)(&process.account, &mut at.lend())
     }
     /// The owner hears once this process has used so much. It has a lock around this and around [`Process::forgets`], the same one each time.
     ///

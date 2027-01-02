@@ -79,7 +79,7 @@ pub(crate) fn getdents64<S: Sys>(
                     signal::breathe(cx, me)?
                 }
                 if wrong!(ASeekInThePauseIsMissed) {
-                    last = Some(in_turn(cx, me, next, |next, _| next.0)?)
+                    last = Some(in_turn(cx, me, next, |next, _| next.at())?)
                 }
                 continue;
             }
@@ -219,16 +219,16 @@ fn stretch<S: Sys>(
     last: Option<Position>,
 ) -> Result<Stretch, Early> {
     if wrong!(TwoGetTheSameNames) {
-        let from = in_turn(cx, me, next, |next, _| next.0)?;
+        let from = in_turn(cx, me, next, |next, _| next.at())?;
         let (process, thread) = (cx.process(), cx.thread());
         let space = &*cx.space;
         let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
         let some = copied(&mut at, me, space, folder, from, to, done);
-        in_turn(cx, me, next, |next, _| next.0 = some.behind)?;
+        in_turn(cx, me, next, |next, _| next.set(some.behind))?;
         return Ok(some);
     }
     in_turn(cx, me, next, |next, mut turn| {
-        let from = next.0;
+        let from = next.at();
         if last.is_some_and(|last| last != from) && !wrong!(AListGoesOnElsewhere) {
             let (bytes, end, behind) = (0, End::NoMore, from);
             return Stretch { bytes, end, behind };
@@ -236,7 +236,7 @@ fn stretch<S: Sys>(
         let space = turn.space;
         let some = copied(&mut turn, me, space, folder, from, to, done);
         if !wrong!(AListForgetsWhereItWas) {
-            next.0 = some.behind
+            next.set(some.behind);
         }
         some
     })

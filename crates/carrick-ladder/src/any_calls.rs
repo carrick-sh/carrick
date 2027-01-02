@@ -218,7 +218,7 @@ impl Takes {
             | "WaitidOptions" | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags"
             | "PidfdSignalFlags" | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags"
             | "TimerFdTime" | "Rights" | "Removes" | "KindAndRights" | "NewDevice"
-            | "ChangeFlags" | "NewUser" | "NewGroup" => &[Choice],
+            | "ChangeFlags" | "LinkFlags" | "NewUser" | "NewGroup" => &[Choice],
             _ => return None,
         })
     }

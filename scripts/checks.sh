@@ -17,13 +17,14 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel waits pages turns operations models long-models guests guest-models net others"
+parts="memory native programs kernels ladder kernel waits pages pieces turns operations models long-models guests guest-models net others"
 memory="fake_linux fake_memory habits beside slice3"
 native="linux native stumble frames stacks space only_builds"
 programs="children embedder forms jobs ladder line streams"
+kernels="any_calls d_scripts elsewhere kernel reasons tiers whole_stacks"
 kernel="carrick-kernel"
 models="::ships::"
-split="pages=model::memory:: pages=model::pieces:: pages=model::pockets:: turns=model::sleeps:: turns=::turns::
+split="pages=model::memory:: pieces=model::pieces:: pieces=model::pockets:: turns=model::sleeps:: turns=::turns::
     operations=model::operations::
     long-models=model::exits::ships:: long-models=model::by_key::ships:: models=$models
     waits=model::exits:: waits=model::by_key::"
@@ -48,6 +49,7 @@ part_of() {
     case " $memory " in *" $1 "*) echo memory; return ;; esac
     case " $native " in *" $1 "*) echo native; return ;; esac
     case " $programs " in *" $1 "*) echo programs; return ;; esac
+    case " $kernels " in *" $1 "*) echo kernels; return ;; esac
     echo ladder
 }
 # Checks that the kernel has such a test. The first argument says which, and the others are for cargo.
@@ -81,9 +83,9 @@ parts)
     # ["one", "two"]
     printf '"%s"\n' $parts | paste -sd, - | sed 's/.*/[&]/'
     ;;
-memory | native | programs | ladder)
+memory | native | programs | kernels | ladder)
     all=$(files)
-    for name in $memory $native $programs; do
+    for name in $memory $native $programs $kernels; do
         echo "$all" | grep -qx "$name" || { echo "checks.sh has \"$name\", and the ladder has no such file of tests" >&2; exit 1; }
     done
     set -- -p carrick-ladder
@@ -93,7 +95,7 @@ memory | native | programs | ladder)
     done
     tests "$@"
     ;;
-kernel | waits | pages | turns | operations | models | long-models)
+kernel | waits | pages | pieces | turns | operations | models | long-models)
     of_the_kernel
     ;;
 guests | guest-models)

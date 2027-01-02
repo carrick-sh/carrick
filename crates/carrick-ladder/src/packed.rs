@@ -4,8 +4,9 @@
 //! `official`.
 
 use crate::{
-    directly::its_mounts,
+    directly::{its_limit, its_mounts},
     early::{self, Early},
+    facts::Tasks,
     images::{self, Official},
     programs::{Case, Input, TargetArch, named},
     run::places_for,
@@ -64,6 +65,7 @@ impl ForCarrick {
                     input.bytes().map_or(Stdin::Null, Stdin::Bytes)
                 }
             },
+            most_threads: its_limit(case).and_then(Tasks::most),
             ..crate::run::with_trees(
                 its_mounts(case),
                 carrick_linux::Features::default(),

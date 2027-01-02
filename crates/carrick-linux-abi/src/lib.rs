@@ -45,6 +45,7 @@ mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod moving;
 mod open;
 mod owner;
 mod payload;
@@ -72,8 +73,8 @@ pub use call::{
     x86_64,
 };
 pub use change::{
-    ChangeFlags, KindAndRights, NewDevice, NewGroup, NewTime, NewTimesOf, NewUser, Removes, Rights,
-    TwoSeconds, TwoTimeVals, TwoTimes,
+    ChangeFlags, KindAndRights, LinkFlags, NewDevice, NewGroup, NewTime, NewTimesOf, NewUser,
+    Removes, Rights, TwoSeconds, TwoTimeVals, TwoTimes,
 };
 pub use clock::{ClockId, CpuClock, CpuTime, Seconds, SleepTime, TimeVal, TimeZone, Worker};
 pub use clone::{
@@ -109,6 +110,7 @@ pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
     MoveFlags, NewRights, PageSize, Stretch,
 };
+pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
 pub use payload::{First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, Told, TreeLimit};
