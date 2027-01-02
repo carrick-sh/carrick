@@ -4,8 +4,9 @@
 //! A call waits at a socket, something ends that, and before the call runs again the socket connects to somebody else. What does the call hear: what came of
 //! its own connection, or of the next one? No page says it.
 //!
-//! **The meeting is certain.** Both have one CPU, and the one that waits gets it only when nobody else wants it (`SCHED_IDLE` of sched(7)). `/proc` counts how
-//! often it has had the CPU, so a round in which it has run too early is thrown away and made again, and says nothing.
+//! **The meeting is certain.** The one that waits has one CPU, and gets it only when nobody else wants it (`SCHED_IDLE` of sched(7)). A third process does
+//! nothing but want it. `/proc` counts how often the first one has had its CPU, so a round in which it has run too early is thrown away and made again, and
+//! says nothing. Who ends the connection may sleep meanwhile: it has another CPU.
 //!
 //! Beside that: an error that `SO_ERROR` can't write down, a port that a program has named and whose connect came to nothing, and a socket that connects to
 //! itself.
@@ -19,17 +20,48 @@ mod shared_tcp;
 use shared::*;
 use shared_caught::*;
 use shared_cpus::takes_cpu;
+use shared_signals::KILL;
 use shared_tcp::*;
 
 const SCHED_SETSCHEDULER: u64 = number(144, 119);
 const SCHED_IDLE: u64 = 5;
 
 fn only_if_nobody_else_wants_it() {
+    takes_cpu(0);
     let parameter = 0u32;
     must(call(
         SCHED_SETSCHEDULER,
         [0, SCHED_IDLE, &raw const parameter as u64],
     ));
+}
+/// Wants the CPU of the one that waits, for as long as it's there.
+struct Busy(u64);
+impl Busy {
+    #[track_caller]
+    fn new() -> Busy {
+        const PRCTL: u64 = number(157, 167);
+        const PR_SET_PDEATHSIG: u64 = 1;
+        let runs = Pipe::new();
+        let id = fork();
+        if id == 0 {
+            // It makes no calls later, so nobody else could tell it that it's alone.
+            must(call(PRCTL, [PR_SET_PDEATHSIG, 9]));
+            takes_cpu(0);
+            runs.writer().give(1);
+            loop {
+                core::hint::spin_loop()
+            }
+        }
+        let reader = runs.reader();
+        reader.take();
+        reader.close();
+        Busy(id)
+    }
+    #[track_caller]
+    fn ends(self) {
+        must(call(KILL, [self.0, 9]));
+        must(call(WAIT4, [self.0, 0, 0]));
+    }
 }
 /// How often this child has given the CPU back: proc_pid_status(5). The two lines are the last ones.
 #[track_caller]
@@ -60,8 +92,7 @@ fn has_run(child: u64) -> u64 {
     }
     all
 }
-/// Whether the socket shows one of these soon. Nobody sleeps for that, or the child would have the CPU. If the child has run all the same, and taken what
-/// was to be seen, this is in vain.
+/// Whether the socket shows one of these soon. If the child has run too early, and taken what was to be seen, this is in vain.
 fn comes(it: &Tcp, signs: i16) -> bool {
     const SECONDS: u64 = 5;
     let end = seconds() + SECONDS;
@@ -91,8 +122,10 @@ fn meets<T>(
     for _ in 0..200 {
         let all = ready();
         let one = Caught::new(which, only_if_nobody_else_wants_it, || makes(&all));
+        let busy = Busy::new();
         let before = has_run(one.id);
         let is_certain = then(&all) && has_run(one.id) == before;
+        busy.ends();
         if !is_certain {
             // Whatever it still waits for never comes, maybe.
             one.hears(9);
@@ -312,7 +345,7 @@ fn to_itself() {
 }
 
 pub fn main(_: Start) {
-    takes_cpu(0);
+    takes_cpu(1);
     in_connect();
     in_receive();
     an_error_without_a_place();
