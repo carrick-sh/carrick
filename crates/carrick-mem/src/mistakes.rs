@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     APageKeepsItsRoom => ["carrick-ladder rows::a_full_tree_says_how_much_is_in" says "room again after"];
     /// Each tree of files may have seven eighths of the machine's memory, and not all of them together.
     EachTreeHasAllForItself => ["carrick-ladder rows::all_files_leave_some_memory" says "two trees without a limit take"];
+    /// The names and records of trees in memory take memory, and no limit for all files knows of them.
+    NamesTakeNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "200 files take room"];
     /// A file in memory takes frames, and its container doesn't hear of them.
     AFilesPageIsntCounted => ["carrick-ladder rows::a_file_does_what_bytes_do" says "what its container holds"];
     /// A file gets shorter and then longer, and the old bytes are there again.
@@ -1610,6 +1612,14 @@ carrick_wire::mistakes! {
     OneOfThemStaysCounted => ["carrick-ladder a_container_watches_so_many_things" says "there is room again"];
     /// A program may have only so many small things in its purse, and gets one more.
     APurseHasNoLimit => ["carrick-ladder a_program_has_so_many_operations" says "one too many"];
+    /// The parts of all its things together may be as many as anybody likes.
+    PartsHaveNoLimit => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "one piece too many"];
+    /// Something is refused for its parts, and counts as one of the things all the same.
+    WhoIsRefusedForItsPartsCounts => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "whoever was refused left something behind"];
+    /// A thing without parts comes to an owner that has things with parts. It's refused for parts that it doesn't bring.
+    WhoBringsNoPartsAsksForThem => ["carrick-ladder whoever_brings_no_parts_has_no_limit_there" says "one without parts is refused"];
+    /// Something goes, and its parts count for good.
+    PartsStayCounted => ["carrick-ladder a_programs_pieces_have_a_limit_too" says "there is room again"];
     /// One of them has gone, and still counts there. Then there is never room for another one.
     AShareStaysCounted => ["carrick-ladder a_program_has_so_many_operations" says "there is room again"];
     /// A container may have one more, and two CPUs both see that. Each takes it.

@@ -7,8 +7,8 @@ use crate::{
     args::Passed,
     attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
-    machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
-    signalfd, sleep, sockets, start, timers, turns, usage, users, write,
+    machine, memory, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq,
+    signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -95,11 +95,9 @@ where
         Call::Getpid => answer(process::getpid(cx, me)),
         Call::Getppid => answer(process::getppid(cx, me)),
         Call::Gettid => answer(process::gettid(cx, me)),
-        Call::Setpgid => passed.to(|args| process::setpgid(cx, me, args)),
-        Call::Getpgid => passed.to(|args| process::getpgid(cx, me, args)),
-        Call::Getpgrp => answer(process::getpgrp(cx, me)),
-        Call::Setsid => answer(process::setsid(cx, me)),
-        Call::Getsid => passed.to(|args| process::getsid(cx, me, args)),
+        Call::Setpgid | Call::Getpgid | Call::Getpgrp | Call::Setsid | Call::Getsid => {
+            about_groups(cx, me, call, passed)
+        }
         Call::SchedYield => answer(process::sched_yield(cx, me)),
 
         Call::Read => passed.to(|args| files::read(cx, me, args)),
@@ -139,6 +137,9 @@ where
         | Call::Symlinkat
         | Call::Link
         | Call::Linkat
+        | Call::Rename
+        | Call::Renameat
+        | Call::Renameat2
         | Call::Chmod
         | Call::Fchmod
         | Call::Fchmodat
@@ -225,13 +226,22 @@ where
         | Call::Setuid
         | Call::Setgid
         | Call::Getgroups
-        | Call::Socket
-        | Call::Getpeername
         | Call::SchedSetaffinity
         | Call::SchedGetaffinity
         | Call::Getcpu
         | Call::Getrusage
         | Call::Sysinfo => who_and_where(cx, me, call, passed),
+
+        Call::Socket
+        | Call::Bind
+        | Call::Listen
+        | Call::Accept
+        | Call::Accept4
+        | Call::Connect
+        | Call::Getsockname
+        | Call::Getpeername
+        | Call::Setsockopt
+        | Call::Getsockopt => to_a_socket(cx, me, call, passed),
 
         Call::ClockGettime
         | Call::ClockGetres
@@ -374,6 +384,9 @@ where
         Call::Symlinkat => passed.to(|args| links::symlinkat(cx, me, args)),
         Call::Link => passed.to(|args| links::link(cx, me, args)),
         Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
+        Call::Rename => passed.to(|args| moves::rename(cx, me, args)),
+        Call::Renameat => passed.to(|args| moves::renameat(cx, me, args)),
+        Call::Renameat2 => passed.to(|args| moves::renameat2(cx, me, args)),
         Call::Chmod => passed.to(|args| change::chmod(cx, me, args)),
         Call::Fchmod => passed.to(|args| change::fchmod(cx, me, args)),
         Call::Fchmodat => passed.to(|args| change::fchmodat(cx, me, args)),
@@ -478,7 +491,52 @@ where
         _ => Err(Early::Unwritten),
     }
 }
-/// The calls of `users.rs`, `sockets.rs` and `machine.rs`, for the same reason.
+/// Groups of processes and sessions, for the same reason.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn about_groups<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early> {
+    match call {
+        Call::Setpgid => passed.to(|args| process::setpgid(cx, me, args)),
+        Call::Getpgid => passed.to(|args| process::getpgid(cx, me, args)),
+        Call::Getpgrp => answer(process::getpgrp(cx, me)),
+        Call::Setsid => answer(process::setsid(cx, me)),
+        Call::Getsid => passed.to(|args| process::getsid(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `sockets.rs`, for the same reason.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "`go` names every call, and sends only these"
+)]
+fn to_a_socket<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Call,
+    passed: &Passed,
+) -> Result<Answer, Early> {
+    match call {
+        Call::Socket => passed.to(|args| sockets::socket(cx, me, args)),
+        Call::Bind => passed.to(|args| sockets::bind(cx, me, args)),
+        Call::Listen => passed.to(|args| sockets::listen(cx, me, args)),
+        Call::Accept => passed.to(|args| sockets::accept(cx, me, args)),
+        Call::Accept4 => passed.to(|args| sockets::accept4(cx, me, args)),
+        Call::Connect => passed.to(|args| sockets::connect(cx, me, args)),
+        Call::Getsockname => passed.to(|args| sockets::getsockname(cx, me, args)),
+        Call::Getpeername => passed.to(|args| sockets::getpeername(cx, me, args)),
+        Call::Setsockopt => passed.to(|args| sockets::setsockopt(cx, me, args)),
+        Call::Getsockopt => passed.to(|args| sockets::getsockopt(cx, me, args)),
+        _ => Err(Early::Unwritten),
+    }
+}
+/// The calls of `users.rs` and `machine.rs`, for the same reason.
 #[expect(
     clippy::wildcard_enum_match_arm,
     reason = "`go` sends only these here, and has every call by name"
@@ -495,8 +553,6 @@ fn who_and_where<S: Sys>(
         Call::Setuid => passed.to(users::setuid),
         Call::Setgid => passed.to(users::setgid),
         Call::Getgroups => passed.to(|args| users::getgroups(cx, args)),
-        Call::Socket => passed.to(sockets::socket),
-        Call::Getpeername => passed.to(|args| sockets::getpeername(cx, me, args)),
         Call::SchedSetaffinity => passed.to(|args| turns::sched_setaffinity(cx, me, args)),
         Call::SchedGetaffinity => passed.to(|args| turns::sched_getaffinity(cx, me, args)),
         Call::Getcpu => passed.to(|args| turns::getcpu(cx, me, args)),

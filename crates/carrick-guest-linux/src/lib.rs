@@ -14,7 +14,7 @@ mod beside {
     macro_rules! tests_beside {
         () => {
             #[cfg(test)]
-            mod tests;
+            pub(crate) mod tests;
         };
     }
     /// How many of something are done in one hold of a lock. In the model it's one at a time, so that a few processes are enough to
@@ -35,6 +35,7 @@ use {
 
 mod about;
 mod args;
+mod at_file;
 mod attributes;
 mod bell;
 #[cfg(test)]
@@ -70,6 +71,7 @@ mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounting;
+mod moves;
 mod names;
 mod news;
 mod node;
@@ -89,6 +91,7 @@ mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod streams;
 mod timers;
 mod turns;
 mod usage;

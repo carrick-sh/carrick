@@ -19,6 +19,7 @@ carrick-files.workspace = true
 carrick-kernel.workspace = true
 carrick-linux-abi.workspace = true
 carrick-mem.workspace = true
+carrick-net.workspace = true
 carrick-sync.workspace = true
 carrick-wire.workspace = true
 

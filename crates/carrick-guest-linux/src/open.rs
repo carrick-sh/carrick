@@ -4,7 +4,9 @@
 use crate::{
     CpuOf, LinuxRegs, RoomForALink, RoomForAPath, Text,
     args::not_copied,
-    arguments, change,
+    arguments,
+    at_file::Writes,
+    change,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     files,
@@ -158,13 +160,63 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
 ) -> Result<OpenFile<S>, Early> {
+    let (mut file, is_new) = found_or_new(cx, me, (folder, path), how, (flags, rights))?;
+    let writes = is_written(cx, me, &file, how)?;
+    if is_new == IsNew::No {
+        empties(cx, me, &file, how)?
+    }
+    // Whoever only empties it and reads doesn't write any more.
+    if file.access().writes() {
+        file.writes_to(writes)
+    }
+    Ok(file)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IsNew {
+    Yes,
+    No,
+}
+#[inline(never)]
+fn found_or_new<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (folder, path): (RelativeTo, &Path<S>),
+    how: How,
+    (flags, rights): (OpenFlags<C>, Rights),
+) -> Result<(OpenFile<S>, IsNew), Early> {
     let mut found = find(cx, me, folder, path, last(how))?;
     if makes(cx, me, &mut found, how, rights)? {
-        return Ok(new_file(found.there()?, how, flags));
+        return Ok((new_file(found.there()?, how, flags), IsNew::Yes));
     }
-    let file = opened(found, how, flags)?;
-    empties(cx, me, &file, how)?;
-    Ok(file)
+    Ok((opened(found, how, flags)?, IsNew::No))
+}
+/// Before anything in it changes, and after all else that can be wrong: nobody runs it.
+///
+/// A new file is made in one hold and counted in this one. If somebody runs it in between, its maker hears ETXTBSY, and the file stays. That ends once
+/// a look at [something new](carrick_files::SeenNew) has a place for a note.
+#[inline(never)]
+fn is_written<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    how: How,
+) -> Result<Option<Writes<S>>, Early> {
+    let (
+        What::File(place, _),
+        How::File {
+            access, truncate, ..
+        },
+    ) = (file.what(), how)
+    else {
+        return Ok(None);
+    };
+    if !access.writes() && !truncate {
+        return Ok(None);
+    }
+    let writes = place
+        .node()
+        .is_written(&mut Steps::new(cx, me), &me.process.linux.at_files.notes);
+    writes.map_err(|why| walk_end(cx, me, why))
 }
 /// What becomes of the last name.
 fn last(how: How) -> Last {
@@ -562,6 +614,7 @@ fn itself<S: Sys>(
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }

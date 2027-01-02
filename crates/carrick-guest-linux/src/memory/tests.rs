@@ -907,7 +907,7 @@ fn way_back_moves_inside_space_change() {
     use super::{MremapArgs, mremap_in};
     use crate::{
         Arg, Arguments,
-        about::{About, OfTheMemory},
+        about::{About, ItsProgram, OfTheMemory},
     };
     use carrick_arch::{Pages, Rights, UserVa, VaRange};
     use carrick_kernel::{
@@ -1001,7 +1001,12 @@ fn way_back_moves_inside_space_change() {
             what: &Launch<Fakes>,
         ) -> Result<Roles<Fakes>, StartError> {
             let process = self.toy.admit(at, what)?.process;
-            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A), None)?;
+            let mem = OfTheMemory::new(
+                at,
+                &self.of_memory,
+                UserVa::new(PAGE_A),
+                ItsProgram::default(),
+            )?;
             let about = Ref::new(at, &self.abouts, About::first(mem))?;
             let thread = Ref::new(at, &self.threads, WayBackThread { host: self, about })?;
             Ok(Roles {

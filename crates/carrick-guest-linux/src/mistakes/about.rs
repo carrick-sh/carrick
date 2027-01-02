@@ -78,4 +78,6 @@ carrick_wire::mistakes! {
     /// A thread says that no program gives it new rights, and a thread it spawns may get some.
     AThreadMayGetNewRights => ["carrick-ladder threads::thread_own_settings_are_per_thread"
         says "every per-thread prctl setting stayed per-thread"];
+    /// A fork's child doesn't count. Its parent ends, and somebody writes into the program that the child still runs.
+    ACopyRunsNothing => ["carrick-guest-linux at_file::tests::a_program_is_busy_as_long_as_a_memory_runs_it" says "to write while only its child runs"];
 }

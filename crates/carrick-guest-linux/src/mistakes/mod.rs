@@ -1,6 +1,7 @@
 //! What can go wrong in this crate, and who notices. There is a list for each file that has a hook, with its name.
 mod about;
 mod args;
+mod at_file;
 mod attributes;
 mod bell;
 mod chain;
@@ -29,6 +30,7 @@ mod load;
 mod machine;
 mod memory;
 mod mounting;
+mod moves;
 mod names;
 mod node;
 mod open;
@@ -46,6 +48,7 @@ mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod streams;
 mod timers;
 mod told;
 mod turns;
@@ -55,6 +58,7 @@ mod write;
 carrick_wire::mistakes_of!(
     about,
     args,
+    at_file,
     attributes,
     bell,
     chain,
@@ -83,6 +87,7 @@ carrick_wire::mistakes_of!(
     machine,
     memory,
     mounting,
+    moves,
     names,
     node,
     open,
@@ -100,6 +105,7 @@ carrick_wire::mistakes_of!(
     sleep,
     sockets,
     start,
+    streams,
     timers,
     told,
     turns,
