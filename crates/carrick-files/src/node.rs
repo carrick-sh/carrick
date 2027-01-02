@@ -724,6 +724,18 @@ impl<S: Sys> Node<S> {
         let at = &mut at.lend();
         self.ask_its_tree(|tree, which| tree.change(at, by, which, until, look))
     }
+    /// [`Tree::for_writing`].
+    pub fn for_writing<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        times: &SaysTimes<'_>,
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Write, until)?;
+        self.ask_its_tree(|tree, which| tree.for_writing(&mut at.lend(), by, which, times, until))
+    }
     /// [`Tree::write`].
     pub fn write<H: MayWaitForever>(
         &self,

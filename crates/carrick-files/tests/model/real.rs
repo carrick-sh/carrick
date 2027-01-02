@@ -1,6 +1,7 @@
 //! The library's own names of a layer, [`over`](super::over), over an image of names with one letter. A hold of a list goes over one name here, and a part of an
 //! end over one record. So something can come between any two of them.
 use super::{
+    a_first_write::{Bytes, PAGES},
     layers::{Image, Made, No, Use, What},
     machine::{OnEachCpu, Place as Name},
     names::{Begins, Few, Was},
@@ -19,7 +20,7 @@ use carrick_kernel::{
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Tally, as_dyn};
 use carrick_sync::{At, Drain, TreeL};
-use std::any::Any;
+use std::{any::Any, sync::Arc};
 
 const ONE: Few = Few {
     climbs: 1,
@@ -42,8 +43,8 @@ const WE: Whose = Whose::First;
 const ITS_NUMBER: TreeId = TreeId::new(9000);
 
 /// A name's place in the image's table is its entry's number.
-pub struct Under(Image<char>);
-impl Under {
+pub struct Under<const SHIPS: bool>(Image<char>);
+impl<const SHIPS: bool> Under<SHIPS> {
     fn find(&self, (folder, name): Name) -> Option<Before> {
         let mut all = (1..).zip(self.0.0);
         let (nr, its) = all.find(|(_, it)| (it.0, it.1) == (folder, name))?;
@@ -57,19 +58,21 @@ impl Under {
         })
     }
     fn attr(&self, file: FileNr, kind: Kind) -> Attr {
-        let folders = (self.0.0.iter())
+        let all = self.0.0.iter();
+        let folders = (all.clone())
             .filter(|it| it.0 == file && it.3 == super::layers::Kind::Folder)
             .count();
+        let names = all.filter(|it| it.2 == file).count();
         Attr {
             id: FileId {
                 tree: ITS_NUMBER,
                 nr: file.0,
             },
             kind,
-            size: 0,
+            size: if kind == Kind::File { PAGES as u64 } else { 0 },
             links: match kind {
                 Kind::Folder => 2 + folders as u32,
-                Kind::File | Kind::Link | Kind::Special => 1,
+                Kind::File | Kind::Link | Kind::Special => names as u32,
             },
             times: Times::all(WallTime(0)),
             runnable: false,
@@ -94,7 +97,8 @@ impl Under {
         self.has(file).then(|| self.attr(file, kind))
     }
 }
-impl Below for Under {
+impl<const SHIPS: bool> Below for Under<SHIPS> {
+    type Bytes = Bytes<SHIPS>;
     fn free_numbers(&self) -> Found {
         Found {
             entry: EntryNr(100),
@@ -140,13 +144,21 @@ impl Pooled for Does {
 }
 /// Somebody keeps a file, and that is the note they have found or left.
 pub struct Has<const SHIPS: bool> {
-    keeper: Ref<over::Keeper<char, Under, Loom<SHIPS>>>,
+    keeper: Ref<over::Keeper<char, Under<SHIPS>, Loom<SHIPS>>>,
     entry: EntryNr,
     pub note: Ref<dyn Note>,
 }
 impl<const SHIPS: bool> Has<SHIPS> {
     pub fn nr(&self) -> FileNr {
         self.keeper.file()
+    }
+    /// Somebody else has the same one.
+    pub fn again(&self) -> Self {
+        Has {
+            keeper: self.keeper.clone(),
+            entry: self.entry,
+            note: self.note.clone(),
+        }
     }
 }
 /// What this thread has let go ends, also what ends in parts.
@@ -160,7 +172,7 @@ fn a_pool<const SHIPS: bool, T: Pooled>() -> &'static Pool<T> {
     Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()))
 }
 
-pub struct Real<const SHIPS: bool>(Names<char, Under, Loom<SHIPS>>);
+pub struct Real<const SHIPS: bool>(pub Names<char, Under<SHIPS>, Loom<SHIPS>>);
 impl<const SHIPS: bool> OnEachCpu<SHIPS> for Real<SHIPS> {}
 impl<const SHIPS: bool> Clone for Real<SHIPS> {
     fn clone(&self) -> Self {
@@ -170,8 +182,11 @@ impl<const SHIPS: bool> Clone for Real<SHIPS> {
 impl<const SHIPS: bool> Real<SHIPS> {
     /// When all CPUs have stopped and everybody has let go, it is as a layer should be. After its end nothing is left.
     pub fn with(image: Image<char>, does: impl FnOnce(&Self)) {
+        Self::in_a_world(image, |layer, _| does(layer))
+    }
+    pub fn in_a_world(image: Image<char>, does: impl FnOnce(&Self, &Arc<World<SHIPS>>)) {
         // The CPUs are part of it.
-        let _world = World::<SHIPS>::new();
+        let world = World::<SHIPS>::new();
         start::<SHIPS>(|_, _| Ok(()));
         let at = &mut top();
         let by = Tally::new(at).expect("there is memory");
@@ -180,7 +195,7 @@ impl<const SHIPS: bool> Real<SHIPS> {
         let names = Over::new(ITS_NUMBER, Under(image), parts, purse, ONE);
         let names = Ref::new(at, a_pool::<SHIPS, _>(), Portions::new(names));
         let layer = Real(names.expect("there is memory"));
-        does(&layer);
+        does(&layer, &world);
         join_all::<SHIPS>();
         finishes::<SHIPS>();
         layer.is_right();
@@ -193,6 +208,15 @@ impl<const SHIPS: bool> Real<SHIPS> {
     /// As far as anybody can say who sees all of it.
     pub fn is_right(&self) {
         assert_eq!(self.0.check(&mut top()), Ok(()))
+    }
+    /// What the tree below says of it.
+    pub fn below(&self, file: FileNr) -> Attr {
+        self.0.below().attr_of(file).expect("the image has it")
+    }
+    /// For somebody who keeps it, or as long as it has a name.
+    pub fn attr(&self, file: FileNr, has: over::Has) -> Result<Attr, No> {
+        let attr = (self.0).attr(&mut top(), (file, has), Some(&self.below(file)), WE);
+        attr.map_err(gone)
     }
     fn with_place<R>(&self, (folder, name): Name, f: impl FnOnce(&Place<'_, char>) -> R) -> R {
         let below = self.0.below();
@@ -266,7 +290,13 @@ impl<const SHIPS: bool> Real<SHIPS> {
             stamps: STAMPS,
         };
         let made = self.with_place(place, |its| {
-            Over::make(&self.0, &mut top(), its, (place.1, &mut new, WE), &mut may)
+            Over::make(
+                &self.0,
+                &mut top(),
+                its,
+                (place.1, (&mut new, None), WE),
+                &mut may,
+            )
         });
         let made = made.map(|(was, _, keeper)| match was {
             Was::Made => Made::New(keeper.file()),
