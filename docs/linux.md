@@ -930,7 +930,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
-  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
+  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. Two of one file are alike only if both come from one open file, here as on Linux. But if the file is one of the image, Linux joins them only once their rights have changed *(record: `opened_twice`)*. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
 
 - **`MAP_HUGETLB` with a second mistake.**
