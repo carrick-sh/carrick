@@ -5,7 +5,7 @@
 #
 # 1. Format (`cargo fmt --all --check`, and `rustfmt --edition 2024 --check` on
 #    `crates/carrick-ladder/programs/*.rs` and `crates/carrick-ladder/programs/std/src/**/*.rs`).
-# 2. The tests of our lists (`facts`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
+# 2. The tests of our lists (`facts`, `layers`, `soft_arm64`, `plant`, `workflows`, plus `take_records --records`
 #    when `scripts/tier.sh` says the change touches `crates/carrick-ladder/`).
 # 3. Mistakes list & witness check (`scripts/mistakes.sh check --since BASE --near`): reads the
 #    tree once, lists touched mistakes, and verifies every touched witness test exists in the
@@ -120,7 +120,7 @@ find crates/carrick-ladder/programs/std/src -name '*.rs' -exec rustfmt --edition
 
 current_step="2/5 list tests"
 echo "before-push.sh: [2/5] list tests"
-cargo test --locked -p carrick-ladder --test facts --test soft_arm64 --test plant --test workflows
+cargo test --locked -p carrick-ladder --test facts --test layers --test soft_arm64 --test plant --test workflows
 touches_guest_src=$(
     printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
         /^crates\/carrick-guest-linux\/src\// { print; exit }

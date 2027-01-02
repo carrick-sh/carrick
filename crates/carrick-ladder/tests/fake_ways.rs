@@ -13,7 +13,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{Place, own_errands},
 };
-use carrick_mem::{Pool, Purse, Ref, Space, TakeError, Tally, Transfer, UserRange};
+use carrick_mem::{Array, Pool, Purse, Ref, Space, TakeError, Tally, Transfer, UserRange};
 use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Unheard, Ways, Why};
 use carrick_sync::{Alerts, At, Current, StreamL, Top, Until};
 use carrick_wire::{Count, Racy};
@@ -278,6 +278,40 @@ fn a_long_write_pauses_if_it_may_wait() {
             }
             program.lets_go(one);
             program.lets_go(other)
+        }
+    })
+}
+/// Nobody has read anything, and both ends go. At the next drain point only a few pages go back, and the others once the thread finishes what it has let go.
+///
+/// Both directions are full, or only the one that goes second, or there is just as much as goes in one part.
+#[test]
+fn a_connection_ends_in_parts() {
+    const A_FEW: usize = 32;
+    /// The connection is over then, and counts for both.
+    const ITSELF: usize = 2;
+    on("a_connection_ends_in_parts", 1, |program| {
+        program.has(vec![b'x'; PAGE]);
+        for pages in [[300, 300], [0, 300], [0, A_FEW]] {
+            let ends = program.connects(640);
+            for (end, pages) in ends.iter().zip(pages) {
+                let mut its = program.memory_so_often(PAGE, pages);
+                let until = Waits::Never.until();
+                let Moved { bytes, .. } =
+                    end.writes(program.at, program.me, &mut its, Begins::New, until);
+                assert_eq!(bytes, pages * PAGE, "there is room for all of it")
+            }
+            let of_both = |program: &Program| program.counts().into_iter().sum::<usize>();
+            let all = of_both(program);
+            assert!(all >= pages[0] + pages[1], "they count: {all}");
+            drop(ends);
+            own_errands(&mut program.at.lend());
+            let gone = all - of_both(program);
+            assert!(
+                (1..=A_FEW + ITSELF).contains(&gone),
+                "the end goes in parts, and not {gone} pages in one"
+            );
+            program.goes_back();
+            assert_eq!(of_both(program), 0, "the rest goes before the call is over")
         }
     })
 }
@@ -717,17 +751,19 @@ fn a_list_that_cant_grow_has_less_room() {
             bytes == 16 * PAGE && matches!(why, Why::Done),
             "{bytes}: {why:?}"
         );
-        // Until the heap has no piece left for a longer one.
+        // Until the heap has no piece left, of whatever size.
         let mut pieces = vec![];
-        let wrote = loop {
-            let none = Refuse::From(0).during(|| program.tries_to_connect(640));
-            match none {
-                (Some(ends), _) => pieces.push(ends),
-                (None, _) => {
-                    break Refuse::From(0).during(|| program.sends(&one, PAGE, Waits::Never));
+        for size in (1..=PAGE / 64).map(|nth| nth * 64) {
+            loop {
+                let mut piece = Array::<u8, Fake>::new();
+                let took = Refuse::From(0).during(|| piece.reserve(program.at, size));
+                if took.0.is_err() {
+                    break;
                 }
+                pieces.push(piece)
             }
-        };
+        }
+        let wrote = Refuse::From(0).during(|| program.sends(&one, PAGE, Waits::Never));
         let (Moved { bytes, why }, refused) = wrote;
         assert!(refused, "a longer list needs memory");
         assert!(
@@ -746,7 +782,8 @@ fn a_list_that_cant_grow_has_less_room() {
         }
         assert_eq!(program.looks(&one).room, There::Something, "a third of 16");
         program.writes(&one, b"x");
-        for end in pieces.into_iter().flatten().chain([one, other]) {
+        drop(pieces);
+        for end in [one, other] {
             program.lets_go(end)
         }
     })

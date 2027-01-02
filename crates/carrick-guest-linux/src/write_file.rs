@@ -364,7 +364,7 @@ fn cut<S: Sys>(
     );
     match done {
         Err(_) if is_too_long => Err(too_long(cx, me, longest)),
-        Err(why) => Err(why.into_early(None)),
+        Err(why) => Err(why.before_a_copy()),
         Ok(()) => Ok(()),
     }
 }

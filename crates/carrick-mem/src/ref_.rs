@@ -72,7 +72,7 @@ impl<T: Pooled> Ref<T> {
         fill: impl FnOnce(&mut T),
     ) -> Result<Ref<T>, TakeError> {
         let pool = &pool.common;
-        let piece = match (pool.take)(&mut at.lend(), pool.size) {
+        let piece = match pool.piece(&mut at.lend()) {
             Ok(piece) => piece,
             Err(why) => {
                 if wrong!(WhatHasNoRoomIsForgotten) {
@@ -337,18 +337,18 @@ unsafe fn bury<S: Sys>(errand: NonNull<Errand>) {
         on_its_way::<S>(errand)
     }
 }
+/// [`Common::take`], the same for every pool.
+fn takes<S: Sys>(at: &mut At<'_, ChangeL>, size: Size) -> Result<NonNull<u8>, TakeError> {
+    let memory = S::memory();
+    let piece = (memory.heap).take(at, &memory.frames, size, Need::CanDoWithout)?;
+    Ok(piece.into_raw())
+}
 impl Common {
     const fn new<S: Sys>(size: Size, list: Lists) -> Common {
         Common {
             size,
             list,
-            take: |at, size| {
-                let memory = S::memory();
-                Ok(memory
-                    .heap
-                    .take(at, &memory.frames, size, Need::CanDoWithout)?
-                    .into_raw())
-            },
+            take: takes::<S>,
             give: |at, piece, size| {
                 // SAFETY: the caller's.
                 unsafe { S::memory().heap.give(at, piece, size) }
@@ -357,6 +357,12 @@ impl Common {
             live: AtomicUsize::new(0),
             ends: AtomicPtr::new(ptr::null_mut()),
         }
+    }
+    /// Memory for an object. It's a function of its own, and so is the one that it calls through its pointer: the lint that adds up frames knows both by
+    /// their names. In its caller nobody could tell the pool's pointer from any other.
+    #[inline(never)]
+    fn piece(&self, at: &mut At<'_, ChangeL>) -> Result<NonNull<u8>, TakeError> {
+        (self.take)(at, self.size)
     }
     /// How much of an object's memory lies in front of it.
     ///
