@@ -586,6 +586,7 @@ fn remembered<C: Cpu>(flags: OpenFlags<C>) -> (FileFlags, Kept) {
     };
     let kept = Kept {
         folder,
+        nameless: has(OpenFlag::NAMELESS) && !wrong!(AnOpenForgetsThatItHadNoName),
         no_follow,
         data_sync: has(OpenFlag::DATA_SYNC) || file_sync,
         file_sync,

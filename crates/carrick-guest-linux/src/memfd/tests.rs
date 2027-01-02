@@ -3,7 +3,7 @@ extern crate std;
 
 use crate::{
     calls::{DATA, PAGE, Texts, boot_on, call, no},
-    mounting::tests::image,
+    mounting::tests::{STAT, image, its, says},
     names::tests::each_says,
 };
 use carrick_ladder::{alone::alone, hosted::stop};
@@ -61,6 +61,15 @@ fn a_file_that_no_path_leads_to() {
             ("a name of 249 bytes", makes(long, 2), 5),
         ];
         each_says(&mut host, (image(), 1), &rows, &texts);
+
+        let [asks, writes] = says(SYS_FSTAT, 3, STAT);
+        let rows = [
+            ("a new one", makes(name, 0), 3),
+            ("about it", asks, 0),
+            ("its words", writes, STAT as i64),
+        ];
+        let said = each_says(&mut host, (image(), 2), &rows, &texts);
+        assert_eq!(its(&said).mode, 0o100_777, "everybody may do everything");
         stop(host)
     })
 }
