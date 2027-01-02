@@ -6,7 +6,7 @@ use crate::{
     args::not_copied,
     arguments,
     at_file::Writes,
-    descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
+    descriptors::{Descriptor, FileFlags, Kept, List, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
     fifo::{Fifo, OpenEnd, OpensTo},
     files,
@@ -429,7 +429,7 @@ fn opened<S: Sys, C: Cpu>(
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
                 Kind::File => what_a_file_is(there.place),
-                Kind::Folder => What::Folder(there.place, Mutex::new(Next::beginning())),
+                Kind::Folder => What::Folder(there.place, Mutex::new(List::beginning())),
                 Kind::Special
                     if there.attr.owner.read::<Owner>().mode.kind() == Some(FileKind::Pipe) =>
                 {

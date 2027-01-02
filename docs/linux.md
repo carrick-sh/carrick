@@ -900,11 +900,11 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Here nobody can tell how many layers there were.
 
 - **The order of the names in a folder.**
-  `getdents64` gives `.` and `..`, and then all others in the order of their bytes. In Docker the order depends on the host's file system.
+  `getdents64` gives `.` and `..`, and then those of the image in the order of their bytes and new ones in the order in which they came. In Docker the order depends on the host's file system.
   *Why:* It's the same on every host, and in each run.
 
-- **A list of a folder in memory in which names change,** as soon as programs can write files (#5819).
-  Each file that nobody touches meanwhile will come exactly once. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
+- **A list of a folder in memory in which names change.**
+  Each file that nobody touches meanwhile comes exactly once. What is made after the list's first read comes only once it begins again, here and on Linux *(records: `list_places`, `list_and_change`)*. On Linux some of them come twice if another file takes the place of the one that comes next *(record: `list_renamed-next`)*.
   *Why:* Nobody can want the other.
 
 - **A file of the image that somebody has open while somebody else changes it,** as soon as programs can write files (#5819).
@@ -1182,7 +1182,7 @@ Nobody has chosen these for good. Don't rely on them.
   Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
 
 - **Trees in memory over an image.**
-  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there.
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, but nobody can write into a file there yet: ENOSYS. The folder has to be in the image, or in another such tree. Docker makes one that isn't there, and in such a tree carrick does too. The new one has the rights 1777, as in Docker, and any other mount those of the folder that it covers.
 
 - **When something was last read.**
   `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
