@@ -26,7 +26,7 @@ pub(crate) struct Table<S: Sys> {
     pub(crate) open: Files<S>,
     users: Locked<Users, ObjectL, S>,
 }
-/// Bare: a count of threads.
+/// So many threads.
 struct Users(usize);
 impl Law for Users {
     /// Nobody waits for it.

@@ -10,6 +10,10 @@ carrick_wire::mistakes! {
     ATableIsCountedInTwoHolds => ["carrick-guest-linux table_ends::ships::the_last_two_go_beside_another_process" says "a process has ended, and its files are open"];
     /// The last user doesn't close the files, because they go with the table. But somebody may still look at it.
     TheObjectClosesTheFiles => ["carrick-guest-linux table_ends::ships::the_last_two_go" says "a process has ended, and its files are open"];
+    /// A child has its table, and then there is no memory for the rest of it. Nobody gives the table back.
+    ARefusedChildKeepsItsTable => [
+        "carrick-ladder a_fork_without_memory_is_refused" says "are out after a fork has failed",
+        "carrick-ladder a_launch_without_memory_is_refused" says "pieces that are out after place"];
     /// The first process that ends closes the files of another one that has the same table.
     TheFirstUserClosesTheFiles => ["carrick-guest-linux table_ends::ships::the_last_two_go_beside_another_process" says "a file is closed, and somebody uses the table"];
     /// A thread is refused, and its count on the table goes only with its objects. So nobody closes the files when its process ends.

@@ -60,6 +60,10 @@ impl<S: Sys> OfThread<S> {
         open: Files<S>,
     ) -> Result<Self, TakeError> {
         let table = Ref::new(at, tables, Table::of_one(open))?;
+        if wrong!(ARefusedChildKeepsItsTable) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            core::mem::forget(table.clone());
+        }
         Ok(OfThread { table })
     }
     /// For a new thread of the same process. Whoever makes that one [counts](Table::has_one_more) it.
