@@ -71,10 +71,10 @@ fn until_one_comes(end: u64) {
     let mut room = [0u8; PAGE];
     let at = room.as_mut_ptr() as u64;
     until(|| {
-        // Nothing is there just now, or some bytes are. With any other answer nobody would make room, and this would go on for ever.
+        // Nothing is there just now, or some bytes are. With any other answer, also with the end, nobody writes any more, and this would go on for ever.
         let got = call(READ, [end, at, PAGE as u64]);
-        if got != EAGAIN {
-            must(got);
+        if got != EAGAIN && must(got) == 0 {
+            exit(1)
         }
         HAS_HEARD.load(Relaxed) != before
     })
