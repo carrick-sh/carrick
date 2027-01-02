@@ -534,7 +534,7 @@ pub enum Came {
     Refused,
     /// The call answers what it always does. It had asked for memory in case it needs some, or somebody gave some back for it.
     Nothing,
-    /// The call did a part of it and said how much that is.
+    /// The call did a part of it and said how much that is. `fallocate` can only say that it wasn't all.
     Part,
     /// A thread has queued, and gone on.
     Queued,
