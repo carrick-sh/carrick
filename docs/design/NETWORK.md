@@ -403,6 +403,7 @@ Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on thei
 - **Who owns what.** The object alone knows the owner, whether signals are wanted, what it has seen, and whether it waits at the face. One short lock has all of it. The face only knows that somebody waits.
 - **Who wakes whom.** Whoever changes the face wakes the object, and by then everything can be seen that the signal is about. The object sends at the next drain point, with no lock held, as an alarm does.
 - **Nobody leaves the face but at the socket's end.** Whoever wants no more signals is left there, and the next news finds that out. Otherwise an old wake could still be on its way while a new wait has begun.
+- **Switching on takes what the face shows then as seen,** in the same hold, also if the object has waited there since an earlier time. So a wake that is still on its way tells nobody of what had come before.
 - **The object keeps the face and the face keeps the object,** as long as it waits there. So the socket's end takes it away, before anything else goes.
 - **The owner is a process and never only its number.** Once it has ended, nobody hears anything, whoever has the number then.
 
