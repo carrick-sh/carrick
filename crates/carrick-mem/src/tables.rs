@@ -564,13 +564,16 @@ impl<S: Sys> Spare<S> {
 /// A shootdown has room for so many pages and for the tables of two blocks. So 64 pages and all that goes with them need one
 /// flush, wherever they are.
 const ROOM: usize = AT_ONCE + 6;
+/// The tables of one block, from its last one up.
+type OneBlocks<S> = [PageSlot<S>; Above::TABLES.len()];
 /// What was changed in the page tables, and what a CPU may still remember of it.
+///
+/// It lies in the frame of whoever makes it, and most of it is the places for pages. So each maker says how many it needs. Whoever gets
+/// one doesn't ask, and has the same code for all of them: `P` is a slice there.
 #[must_use = "every CPU has to flush: call `release`"]
-pub struct Shootdown<'s, S: Sys> {
+pub(crate) struct Shootdown<'s, S: Sys, P: AsMut<[PageSlot<S>]> + ?Sized = [PageSlot<S>]> {
     space: &'s Space<S>,
     range: Option<VaRange>,
-    /// Out of the tables and out of their mapping. A CPU may still use them. Page tables are among them.
-    pages: [PageSlot<S>; ROOM],
     /// Bare: a count of frames.
     used: usize,
     /// All pages of a block, for which the same goes.
@@ -583,24 +586,46 @@ pub struct Shootdown<'s, S: Sys> {
     /// For a mistake: it has said once that it takes some.
     #[cfg(carrick_planted)]
     has_said_so: bool,
+    /// Out of the tables and out of their mapping. A CPU may still use them. Page tables are among them.
+    pages: P,
 }
-impl<'s, S: Sys> Shootdown<'s, S> {
-    pub(crate) fn new(space: &'s Space<S>) -> Shootdown<'s, S> {
+impl<'s, S: Sys> Shootdown<'s, S, [PageSlot<S>; ROOM]> {
+    /// For a turn of pages, and all that goes with them.
+    pub(crate) fn new(space: &'s Space<S>) -> Self {
+        Shootdown::with_room(space, [const { PageSlot::empty() }; ROOM])
+    }
+}
+impl<'s, S: Sys> Shootdown<'s, S, OneBlocks<S>> {
+    /// For a block without a page: only its tables go.
+    pub(crate) fn of_an_empty_block(space: &'s Space<S>) -> Self {
+        Shootdown::with_room(space, [const { PageSlot::empty() }; _])
+    }
+}
+impl<'s, S: Sys> Shootdown<'s, S, [PageSlot<S>; 0]> {
+    /// For entries alone: nothing goes back before the flush.
+    pub(crate) fn of_entries(space: &'s Space<S>) -> Self {
+        Shootdown::with_room(space, [])
+    }
+}
+impl<'s, S: Sys, P: AsMut<[PageSlot<S>]>> Shootdown<'s, S, P> {
+    fn with_room(space: &'s Space<S>, pages: P) -> Self {
         Shootdown {
             space,
             range: None,
-            pages: [const { PageSlot::empty() }; ROOM],
             used: 0,
             list: None,
             mappings: [None, None],
             flushed: None,
             #[cfg(carrick_planted)]
             has_said_so: false,
+            pages,
         }
     }
+}
+impl<S: Sys, P: AsMut<[PageSlot<S>]> + ?Sized> Shootdown<'_, S, P> {
     /// Whether there is room for so many page tables, and for the list of a block.
-    pub(crate) fn takes(&self, Missing(n): Missing) -> bool {
-        n <= ROOM - self.used && self.list.is_none()
+    pub(crate) fn takes(&mut self, Missing(n): Missing) -> bool {
+        n <= self.pages.as_mut().len() - self.used && self.list.is_none()
     }
     /// Keeps a file until every CPU has flushed. Its mapping is gone, and its entries are. If there is no place left, they flush now.
     pub(crate) fn keep_mapping<H: MaySleep>(&mut self, at: &mut At<'_, H>, mapping: Mapping<S>) {
@@ -638,7 +663,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     /// Keeps `page` until every CPU has flushed. Gives it back if there's no room.
     pub(crate) fn add(&mut self, page: PageSlot<S>) -> Result<(), PageSlot<S>> {
         self.takes_some();
-        match self.pages.get_mut(self.used) {
+        match self.pages.as_mut().get_mut(self.used) {
             Some(place) => *place = page,
             None => return Err(page),
         }
@@ -679,7 +704,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
     }
     /// Flushes, waits for every CPU, and gives back the pages. After that it's empty, and can be used again.
     /// Nobody waits for a flush while holding a spinlock.
-    pub fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
+    pub(crate) fn release<H: MaySleep>(&mut self, _: &mut At<'_, H>) {
         self.flush()
     }
     /// For the mistakes: it says that every CPU has flushed, and none has. Its pages never come back.
@@ -689,7 +714,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
             self.space.layout.is_heard()
         }
         self.used = 0;
-        for page in &mut self.pages {
+        for page in self.pages.as_mut() {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(mem::replace(page, PageSlot::empty()))
         }
@@ -700,13 +725,13 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         if let Some(range) = self.range.take() {
             S::count(Count::Flush);
             if wrong!(PagesGoBeforeTheFlush) {
-                self.pages = [const { PageSlot::empty() }; ROOM];
+                self.pages.as_mut().fill_with(PageSlot::empty);
                 self.list = None
             }
             if !wrong!(ProtectDoesntFlush) {
                 let asked = S::A::flush(self.space.root(), range);
                 if wrong!(PagesGoDuringTheFlush) {
-                    self.pages = [const { PageSlot::empty() }; ROOM];
+                    self.pages.as_mut().fill_with(PageSlot::empty);
                     self.list = None
                 }
                 S::count(Count::FlushAsked);
@@ -716,7 +741,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         }
         self.mappings = [None, None];
         let used = mem::take(&mut self.used);
-        for page in self.pages.iter_mut().take(used) {
+        for page in self.pages.as_mut().iter_mut().take(used) {
             *page = PageSlot::empty()
         }
         if let Some(list) = self.list.take() {
@@ -724,7 +749,7 @@ impl<'s, S: Sys> Shootdown<'s, S> {
         }
     }
 }
-impl<S: Sys> Drop for Shootdown<'_, S> {
+impl<S: Sys, P: AsMut<[PageSlot<S>]> + ?Sized> Drop for Shootdown<'_, S, P> {
     fn drop(&mut self) {
         if cfg!(debug_assertions) {
             check(self.range.is_none(), "PAGE: nobody released a shootdown");
