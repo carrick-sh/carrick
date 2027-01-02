@@ -5,7 +5,6 @@ use crate::{
     PlaceOrNull, Text, arguments,
     descriptors::What,
     linux::{Early, LinuxThread},
-    names::written_at,
     node::Place,
     paths::{Last, find_there, path_of, place_of},
 };
@@ -92,19 +91,6 @@ fn change<S: Sys>(
         place.change(cx, me, look)
     };
     done.map_err(|stays| stays.into_early(why))
-}
-/// `O_TRUNC` sets the times also of a file that was empty already *(asked)*. No program can write to one yet, so each of them is.
-pub(crate) fn is_emptied<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    place: &Place<S>,
-) -> Result<(), Early> {
-    change(cx, me, place, |_, now| {
-        Ok(Change {
-            times: written_at(now),
-            ..Change::default()
-        })
-    })
 }
 /// It's changed, and its other times stay.
 fn with_owner(owner: &Owner, now: WallTime) -> Change {
