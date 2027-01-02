@@ -105,8 +105,8 @@ carrick_wire::mistakes! {
     AnOwnerHearsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_signs: not as on Linux"];
     /// A socket goes, and whatever tells its owner stays at its face. Each keeps the other one for ever.
     AnEndStaysWithItsOwner => [
-        "carrick-guest-linux tells::many::news_beside_the_end" says "is left",
-        "carrick-guest-linux tells::ships::news_beside_the_end" says "is left"];
+        "carrick-guest-linux tells::many::news_beside_the_end" says "what is out",
+        "carrick-guest-linux tells::ships::news_beside_the_end" says "what is out"];
     /// A program switches its signals off and on again. It hears of what had come before that.
     OldNewsIsNews => [
         "carrick-guest-linux tells::many::news_beside_an_off_and_on" says "it had seen that",
