@@ -1312,7 +1312,7 @@ fn an_old_space_goes_beside_a_busy_cpu() {
             let sole = cx.narrow().expect("nobody kills it");
             let old = cx.commit_space(&sole, new);
             cx.reopen(sole);
-            old.release(&mut cx.at);
+            old.release(&mut cx.at, &cx.me);
             cx.breathe().expect("nobody kills it");
             assert_eq!(
                 frames(),

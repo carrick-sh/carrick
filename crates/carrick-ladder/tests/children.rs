@@ -259,7 +259,6 @@ impl Work {
         let shared = Shared {
             copied,
             rights_back: 0,
-            after_an_end: 0,
             both_write: want.both_write,
         };
         let counts = &without_who_was_first(counts, cpus, shared);
@@ -295,8 +294,6 @@ struct Shared {
     copied: [u64; 2],
     /// So often a right to write comes back whoever is first, because the other one has gone.
     rights_back: u64,
-    /// So many of those at most come back after one child's end.
-    after_an_end: u64,
     /// At so many pages both may meet: see [`Work`].
     both_write: u64,
 }
@@ -309,7 +306,6 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
     let Shared {
         copied,
         rights_back,
-        after_an_end,
         both_write,
     } = shared;
     let mut counts = counts.clone();
@@ -327,12 +323,6 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
     );
     // On one CPU only a cut lets the child be first.
     let tells = rounds::TELLS_OF_A_RIGHT;
-    let rights = rounds::Rights {
-        come_back: rights_back,
-        after_an_end,
-        copied_instead: pages,
-    };
-    let no_space_stays = rounds::as_if_no_space_stayed(&counts.kernel, rights, tells);
     if cpus == 1 {
         assert_eq!(
             count(Count::SpaceStays),
@@ -341,7 +331,7 @@ fn without_who_was_first(counts: &Counts, cpus: u32, shared: Shared) -> Counts {
         )
     }
     let (fair, child_was_first) =
-        rounds::as_if_the_parent_was_first(&no_space_stays, rights_back, tells);
+        rounds::as_if_the_parent_was_first(&counts.kernel, rights_back, tells);
     let may_be_first = match cpus {
         1 => Did::of(&counts.kernel, Count::Flush).cuts as u64,
         _ => both_write,
@@ -2048,7 +2038,6 @@ fn kernel_memory_comes_back() {
 const ONE_FORK: Shared = Shared {
     copied: [1, 2],
     rights_back: 0,
-    after_an_end: 0,
     both_write: 1,
 };
 /// So many flushes are for these rights that come back.
@@ -2330,7 +2319,6 @@ fn a_fork_costs_exactly_this() {
                     Shared {
                         copied: [rounds * (1 + parent + child), lists],
                         rights_back: rounds * after,
-                        after_an_end: after,
                         both_write: rounds,
                     }
                 });
@@ -2392,7 +2380,6 @@ fn a_vfork_costs_exactly_this() {
                     // Both are in one memory, so no page has two owners.
                     copied: [0, 0],
                     rights_back: 0,
-                    after_an_end: 0,
                     both_write: 0,
                 });
                 rounds.each_cost(&name, &cost(records));
@@ -2452,7 +2439,6 @@ fn a_start_costs_exactly_this() {
                 Shared {
                     copied: [rounds * copies as u64, rounds * lists as u64],
                     rights_back: 0,
-                    after_an_end: 0,
                     both_write: rounds,
                 }
             });

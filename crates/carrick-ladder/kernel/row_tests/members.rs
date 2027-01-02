@@ -504,7 +504,7 @@ impl CrewThread {
             Err(why) => panic!("no program: {why:?}"),
         }
         cx.reopen(sole);
-        old.release(&mut cx.at);
+        old.release(&mut cx.at, &cx.me);
         if self.how == 0 {
             self.adds_many(cx)
         }
@@ -660,7 +660,7 @@ impl CrewThread {
             Err(why) => panic!("no program: {why:?}"),
         }
         cx.reopen(sole);
-        old.release(&mut cx.at);
+        old.release(&mut cx.at, &cx.me);
         let second = self.has_a_hidden_one(cx);
         assert_ne!(
             first, second,

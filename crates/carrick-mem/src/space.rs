@@ -1,7 +1,7 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Map, Mapped, MemObject, NoMemory, Owners, PageNr, PageRef, Pooled, Ref,
-    Singles, StillHas, Sys, TakeError, Tally, Vacant, Whose,
+    About, Counted, Map, Mapped, MemObject, NoMemory, NobodyHasIt, Owners, PageNr, PageRef, Pooled,
+    Ref, Singles, StillHas, Sys, TakeError, Tally, Vacant, Whose,
     counts::{self, InAList, Named, Names},
     file::{Came, Data, NoFilePage, Touches},
     frames::{Marked, Need, NotAtOnce, Nr},
@@ -160,6 +160,13 @@ fn lets_go_too_early() -> bool {
         wrong!(ShootdownIsDropped),
     ];
     all.contains(&true)
+}
+/// All that was mapped in a space, without the space. Its pages and its files go with it.
+#[must_use = "it ends before anybody hears that its program has gone"]
+pub struct Contents<S: Sys> {
+    _mappings: AllMapped<S>,
+    #[cfg_attr(not(debug_assertions), expect(dead_code, reason = "it's there to go"))]
+    front: Front<S>,
 }
 /// What is mapped where, the pages there, and their entries in the page tables. No two mappings overlap.
 ///
@@ -722,6 +729,23 @@ impl<S: Sys> Layout<S> {
             moves: None,
             is_ahead: false,
             is_forking: false,
+        }
+    }
+    /// The entries stay as they are. Nothing looks at one any more that has to be right: there is no mapping.
+    fn empties(&mut self, counts: &counts::OfASpace) -> Contents<S> {
+        check(
+            self.moves.is_none() && !self.is_halfway(),
+            "PAGE: a program lets go of a space in the middle of a change",
+        );
+        Contents {
+            _mappings: mem::take(&mut self.mappings),
+            front: mem::replace(
+                &mut self.front,
+                Front {
+                    named: counts.are_gone(),
+                    ..Front::new()
+                },
+            ),
         }
     }
     /// Whoever has `change` isn't done, and has let go of the list all the same. Not every CPU may have heard of what has changed so far,
@@ -2001,6 +2025,26 @@ fn slots_of<S: Sys>(list: &List<S>, turn: VaRange) -> &[PageSlot<S>] {
     must(slots, NO_SLOT)
 }
 
+/// What a CPU has of the space that is active there: a count, and with it the tables that it may walk. **It shows nobody anything of the space.** Its
+/// last program may have gone, and then there is nothing but tables. Whoever wants something of a program's memory needs a thread that is in it.
+///
+/// Who ends this, and when? The same CPU, the next time that it looks for a thread: it goes to that one's space, or to none if that one has none or
+/// nobody is there. It never computes for a program in between. So it may take longer only if the host has stopped the CPU.
+pub struct Active<S: Sys> {
+    _keeps: Ref<Space<S>>,
+}
+impl<S: Sys> Active<S> {
+    /// From now on this CPU's user addresses mean this space.
+    ///
+    /// # Safety
+    /// This CPU keeps it until it activates another one, or calls [`Space::deactivate`].
+    pub unsafe fn new(space: Ref<Space<S>>) -> Active<S> {
+        // SAFETY: the caller's.
+        unsafe { space.activate() };
+        Active { _keeps: space }
+    }
+}
+
 impl<S: Sys> Pooled for Space<S> {
     /// Its tables go with its fields, and they are on this CPU's list then. Whoever hears that it has closed waits for that.
     fn last(&mut self, at: &mut At<'_, Drain>) {
@@ -2211,6 +2255,41 @@ impl<S: Sys> Space<S> {
     /// A program has ended and lets go of it. Says who has it now.
     pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>) -> StillHas {
         self.owners.lets_go(at)
+    }
+    /// Takes out all that is mapped here, for the last program that had the space. From then on that is the program's own, and it ends it before anybody
+    /// hears that the program has gone.
+    ///
+    /// **Nobody flushes, and the tables stay.** A CPU that a thread of the program has left may still have the space. No instruction uses an address of it
+    /// there: a program's threads leave a space before the program lets go of it, and the kernel copies only for a thread that is in it. The CPU by itself
+    /// may still walk the tables, read ahead through an old entry, and note in a table that it was there. So they stay until it has gone to another
+    /// space ([`Active::new`]) or to none ([`deactivate`](Self::deactivate)), and with that it forgets each entry of this one.
+    ///
+    /// - Intel SDM Vol. 3A (December 2024), 5.10.4.4, "Delayed Invalidation": an entry may stay "for an extended period of time", and reads can come
+    ///   ahead of any program. That harms only where a read has an effect, and a page is plain memory. A frame should not go to somebody else before the
+    ///   flush because software might still write there. Here nobody does: no instruction uses the address. 5.10.4.1, MOV to CR3 without `CR4.PCIDE`:
+    ///   it forgets every entry that isn't global, and what it remembers of tables.
+    /// - Arm DDI 0487 N.a, D8.15 and D8.17: an entry stays until something invalidates it. Each switch does that for all entries with the one
+    ///   id that programs have (`TLBI ASIDE1`).
+    ///
+    /// Whoever else has a count on the space finds nothing there: a cut of a file and a look for unused pages in its list, and a
+    /// [`Walk`](crate::Walk) in its counts. What a cut or a look has taken just before is on that CPU's way back.
+    ///
+    /// It may wait for one of those, for a single hold of theirs. No kill ends that, because the program has ended already, or is another one.
+    pub fn empties<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        _: NobodyHasIt,
+    ) -> Contents<S> {
+        let counts = &self.layout.counts;
+        #[cfg_attr(
+            not(debug_assertions),
+            expect(unused_mut, reason = "only a check takes it apart")
+        )]
+        let mut gone = (self.layout).write(at, me, |layout, _| layout.empties(counts));
+        #[cfg(debug_assertions)]
+        gone.front.check_names(counts);
+        gone
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks

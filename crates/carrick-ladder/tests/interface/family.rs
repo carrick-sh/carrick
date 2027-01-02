@@ -397,7 +397,7 @@ fn sys_exec<S: Sys>(cx: &mut Cx<'_, S>, words: UserRange) -> Result<(), Early> {
     *cx.regs() = UserRegs::start(stack, top);
     cx.begin_extra();
     cx.reopen(sole);
-    old.release(&mut cx.at);
+    old.release(&mut cx.at, &cx.me);
     Ok(())
 }
 

@@ -85,7 +85,7 @@ fn an_exec_beside<W: Ends, const STAYS: bool, const SHIPS: bool>() {
             let old = cx.commit_space(&sole, new);
             NEW.set([true, false]);
             cx.reopen(sole);
-            old.release(&mut cx.at);
+            old.release(&mut cx.at, &cx.me);
             new_one
         } else {
             knows_of_its_end(cx);

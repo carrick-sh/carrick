@@ -122,6 +122,17 @@ carrick_wire::mistakes! {
     /// space isn't its own to take apart.
     ALoanGoesBeforeTheMemory => ["carrick-kernel model::lends::ships::a_child_leaves_beside_a_kill"
         says "a parent goes on, and its child still counts as one that has its space"];
+    /// A child ends that has a copy of its parent's space. The parent goes on, and only then what the child had mapped goes.
+    ALoanGoesBeforeTheDrain => ["carrick-kernel model::lends::ships::a_copy_leaves"
+        says "a parent goes on, and what its child's mapping kept is still there"];
+    /// The last program lets go of a space, and what was mapped there goes only with the last CPU that has it.
+    WhatWasMappedStaysWithTheSpace => [
+        "carrick-ladder a_space_stays_until_its_cpu_goes_on" says "while a CPU still has the child's space",
+        "carrick-ladder a_space_stays_where_a_slice_has_ended" says "while a CPU still has the child's space",
+        "carrick-ladder an_old_space_stays_until_its_cpu_goes_on" says "while a CPU still has the child's space",
+        "carrick-ladder an_end_gives_its_pages_beside_a_cpu_that_has_the_space"
+            says "whether the parent waits for a CPU that has its child's space",
+        "carrick-ladder whoever_hears_of_an_end_may_run_its_file" says "how the parent ended"];
     /// A child that has its parent's space isn't counted as one more program there. So it's the last one as it ends, and then its parent
     /// is one too many.
     ABorrowerIsntCounted => [

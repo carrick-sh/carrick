@@ -17,7 +17,7 @@ use carrick_arch::{
     Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, OwnerCount, SavedSp, Ticks,
 };
 use carrick_mem::{
-    Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
+    Active, Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
 };
 use carrick_sync::{
     AlarmIs, AskFor, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level,
@@ -126,7 +126,7 @@ pub struct ThisCpu<S: Sys> {
     /// The free memory that this CPU keeps for itself. It may sleep with that: whoever wants it wakes the CPU.
     pub(crate) pocket: UnsafeCell<Pocket<S>>,
     /// The space that is active here. So a space outlives every CPU that is on it.
-    space: Cell<Option<Ref<Space<S>>>>,
+    space: Cell<Option<Active<S>>>,
     pub(crate) ground: Ground<S>,
     /// The number of the thread that runs here, for the trace. 0 is none.
     ///
@@ -522,8 +522,8 @@ impl<S: Sys> ThisCpu<S> {
         // SAFETY: the caller's, and the count stays with whoever has it.
         let theirs = ManuallyDrop::new(unsafe { Ref::from_raw(space) });
         let ours = Ref::clone(&theirs);
-        // SAFETY: we keep `ours` until the next one is active, or none is.
-        unsafe { ours.activate() };
+        // SAFETY: we keep it until the next one is active, or none is.
+        let ours = unsafe { Active::new(ours) };
         drop(self.space.replace(Some(ours)));
     }
     /// This CPU has no user addresses from now on. False if it had none.

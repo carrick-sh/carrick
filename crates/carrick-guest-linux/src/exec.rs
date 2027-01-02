@@ -125,7 +125,7 @@ where
     if !wrong!(AnExecNeverReopens) {
         cx.reopen(sole)
     }
-    let mut lent = old.leaves(&mut cx.at);
+    let mut lent = old.leaves(&mut cx.at, &cx.me);
     if wrong!(AnExecGivesBackTooEarly)
         && let Some(lent) = lent.take()
     {

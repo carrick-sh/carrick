@@ -6,8 +6,9 @@ use core::sync::atomic::Ordering::Relaxed;
 
 /// The programs that have one [`Space`](crate::Space). It outlives both.
 ///
-/// The space counts as one that has to close, beside its programs. The last of those may have closed, and another CPU still has the space: then
-/// its pages come only when that CPU lets go.
+/// The space counts as one that has to close, beside its programs. The last of those may have closed, and another CPU still has the space. Its pages
+/// have gone with that program ([`Space::empties`](crate::Space::empties)), and its page tables come when the CPU lets go. So whoever stands in
+/// line for memory may still wait for them. That is soon: the CPU leaves the space the next time that it looks for a thread.
 ///
 /// If memory runs out, one memory [ends](Owners::ends_as_a_whole) with every program that has it. If only one of two programs ended, its
 /// memory would stay, and the other one may be what keeps the first from ending (#4980).
@@ -127,7 +128,7 @@ impl<S: Sys> Owners<S> {
     fn one_has_it_no_longer(&self, line: &mut Line) -> StillHas {
         one_less(&self.have_it, TWICE);
         let still = StillHas::of(self.have_it.load(Relaxed));
-        if still == StillHas::Nobody && !wrong!(TheMarkForgetsWhoWent) {
+        if matches!(still, StillHas::Nobody(_)) && !wrong!(TheMarkForgetsWhoWent) {
             line.a_memory_goes()
         }
         still
@@ -198,16 +199,24 @@ pub enum Owner {
     HadToGo,
 }
 /// Which programs have a memory after one has let go of it. A CPU may have its space all the same.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub enum StillHas {
     AProgram,
-    Nobody,
+    Nobody(NobodyHasIt),
+}
+/// Proof that no program has the memory any more, for the one that let go of it last. There is one for each memory, and with it that program takes out
+/// what is mapped there: [`Space::empties`](crate::Space::empties).
+#[derive(Debug)]
+pub struct NobodyHasIt {
+    _only_from_here: (),
 }
 impl StillHas {
     /// Bare: how many programs have it.
     fn of(programs: u64) -> StillHas {
         match programs {
-            0 => StillHas::Nobody,
+            0 => StillHas::Nobody(NobodyHasIt {
+                _only_from_here: (),
+            }),
             _ => StillHas::AProgram,
         }
     }

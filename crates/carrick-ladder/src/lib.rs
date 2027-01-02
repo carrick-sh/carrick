@@ -559,12 +559,12 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Loan, OldSpace};
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(pages: &mut Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
+    /// fn f(pages: &mut Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     pages.release(at);
-    ///     space.release(at);
+    ///     space.release(at, me);
     ///     loan.release();
     /// }
-    /// let _: fn(_, _, _, &mut At<Top>) = f;
+    /// let _: fn(_, _, _, &mut At<Top>, &Current<Fake>) = f;
     /// ```
     /// With it:
     /// ```
@@ -572,12 +572,12 @@ pub mod must_not_compile {
     /// use carrick_kernel::{Loan, OldSpace};
     /// use carrick_mem::Shootdown;
     /// use carrick_sync::*;
-    /// fn f(pages: &mut Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>) {
+    /// fn f(pages: &mut Shootdown<Fake>, space: OldSpace<Fake>, loan: Loan<Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     pages.release(at);
-    ///     space.release(at);
+    ///     space.release(at, me);
     ///     loan.release(at);
     /// }
-    /// let _: fn(_, _, _, &mut At<Top>) = f;
+    /// let _: fn(_, _, _, &mut At<Top>, &Current<Fake>) = f;
     /// ```
     pub mod release_without_the_token {}
 

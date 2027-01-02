@@ -679,7 +679,7 @@ impl Works {
             Err(why) => panic!("no program: {why:?}"),
         }
         cx.reopen(sole);
-        old.release(&mut cx.at);
+        old.release(&mut cx.at, &cx.me);
         has_its_pages(cx);
         let all = self.its(cx);
         self.reads(cx, &all, &scene, 2, UNTOUCHED);

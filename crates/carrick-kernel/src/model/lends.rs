@@ -36,7 +36,11 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill, Maker};
-use carrick_mem::Space;
+use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_mem::{
+    MapError, Mapped, Mark, MemObject, NewMapping, PageNr, Pool, Pooled, Ref, Source, Space,
+};
+use carrick_sync::{At, Drain};
 use std::cell::Cell;
 
 scenarios! {
@@ -63,12 +67,19 @@ scenarios! {
 std::thread_local! {
     /// The child is through with its parent's space, or is just about to be.
     static IS_THROUGH: Cell<bool> = const { Cell::new(false) };
+    /// It first maps memory that nobody else has.
+    static MAPS_ITS_OWN: Cell<bool> = const { Cell::new(false) };
+    /// Something that only this mapping keeps.
+    static IS_KEPT: Cell<bool> = const { Cell::new(false) };
 }
 /// The child's program. Its first call.
 fn is_through<const EXEC: bool, const SHIPS: bool>(
     cx: &mut Cx<'_, Loom<SHIPS>>,
     its: &Its<Loom<SHIPS>>,
 ) {
+    if MAPS_ITS_OWN.replace(false) {
+        maps_its_own(cx)
+    }
     if EXEC && !IS_THROUGH.get() {
         let new = Space::new(&mut cx.at).expect("there is memory");
         // Its parent may have been killed, and that one is the first process of the container.
@@ -76,11 +87,47 @@ fn is_through<const EXEC: bool, const SHIPS: bool>(
             let old = cx.commit_space(&sole, new);
             cx.reopen(sole);
             IS_THROUGH.set(true);
-            return old.release(&mut cx.at);
+            return old.release(&mut cx.at, &cx.me);
         }
     }
     IS_THROUGH.set(true);
     leaves(cx, its)
+}
+/// What a mapping keeps, such as the open file that it was mapped from.
+struct Keeps;
+impl Pooled for Keeps {
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        IS_KEPT.set(false)
+    }
+}
+/// Nobody touches it, and it keeps something for as long as it's there.
+fn maps_its_own<const SHIPS: bool>(cx: &mut Cx<'_, Loom<SHIPS>>) {
+    let object = MemObject::zeros(&mut cx.at, Pages(1), None).expect("there is memory");
+    let pool = Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+    let keeps = Ref::new(&mut cx.at, pool, Keeps).expect("there is memory");
+    IS_KEPT.set(true);
+    let range = VaRange {
+        start: UserVa::new(PAGE as u64).expect("a user address"),
+        pages: Pages(1),
+    };
+    let rights = Rights {
+        write: false,
+        execute: false,
+    };
+    let new = NewMapping {
+        rights: Some(rights),
+        mark: Mark::default(),
+        what: Mapped::Shared(Source {
+            object,
+            first: PageNr(0),
+            most: rights,
+            keeps: Some(Ref::kept(keeps)),
+        }),
+    };
+    let mapped: Result<(), MapError> = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+        all.map(at, &cx.me, range, new)
+    });
+    mapped.expect("there is memory")
 }
 /// A child that its parent waits for. `COPY`: it has a copy of its parent's space, and otherwise that space itself.
 fn is_waited_for<'a, const COPY: bool, const SHIPS: bool>(
@@ -103,6 +150,8 @@ fn a_child_has_the_space<
     const SHIPS: bool,
 >() {
     IS_THROUGH.set(false);
+    MAPS_ITS_OWN.set(COPY && !KILL);
+    IS_KEPT.set(false);
     start::<SHIPS>(add);
     let parent = launch(kernel::<SHIPS>(), |cx, its| {
         let child = is_waited_for::<COPY, SHIPS>(cx, its, is_through::<EXEC, SHIPS>);
@@ -122,6 +171,10 @@ fn a_child_has_the_space<
                 assert!(
                     !cx.space.others_have_it(&mut cx.at),
                     "a parent goes on, and its child still counts as one that has its space"
+                );
+                assert!(
+                    !IS_KEPT.get(),
+                    "a parent goes on, and what its child's mapping kept is still there"
                 )
             }
             Err(_) => {
@@ -199,7 +252,7 @@ impl Does for TheSecondExecs {
         if let Ok(sole) = cx.narrow() {
             let old = cx.commit_space(&sole, new);
             cx.reopen(sole);
-            old.release(&mut cx.at);
+            old.release(&mut cx.at, &cx.me);
             its.sleeps(cx)
         }
     }

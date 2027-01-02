@@ -5,10 +5,7 @@
 use super::threads::NUMBER;
 use super::*;
 
-const OPENAT: u64 = 257;
 const POLL: u64 = 7;
-/// `AT_FDCWD`, as half a register.
-const FROM_HERE: u32 = -100_i32 as u32;
 /// The first number that is free: a program begins with three.
 const NEW: u32 = 3;
 

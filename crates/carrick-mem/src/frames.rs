@@ -719,7 +719,7 @@ struct FreeFrames<S: Sys> {
 ///    looks again. A thread that is killed doesn't look, so the picker looks once more. Whoever has a space's list can't look, and
 ///    nobody asks here with one ([`MayAllocate`]): it hears whether there is a frame at once ([`NotAtOnce`]).
 ///
-///    A look has a count on the space that it is in. If that program ends meanwhile, all that it had goes with the look, on the CPU that
+///    A look has a count on the space that it is in. If that program ends meanwhile, its page tables go with the look, on the CPU that
 ///    lets go of the space. So as a look is over, the first in line waits for that CPU too.
 ///
 ///    Whoever wants a piece of the heap stands here for a frame to cut, and a piece will do as well. So a CPU that says that its list is empty
