@@ -30,6 +30,7 @@ mod load;
 mod machine;
 mod memory;
 mod mounting;
+mod moves;
 mod names;
 mod node;
 mod open;
@@ -54,6 +55,7 @@ mod turns;
 mod usage;
 mod users;
 mod write;
+mod write_file;
 mod xattr;
 carrick_wire::mistakes_of!(
     about,
@@ -87,6 +89,7 @@ carrick_wire::mistakes_of!(
     machine,
     memory,
     mounting,
+    moves,
     names,
     node,
     open,
@@ -111,5 +114,6 @@ carrick_wire::mistakes_of!(
     usage,
     users,
     write,
+    write_file,
     xattr
 );

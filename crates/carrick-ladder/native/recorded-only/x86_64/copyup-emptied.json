@@ -1,0 +1,36 @@
+{
+  "program": "copyup",
+  "arch": "x86_64",
+  "program_sha256": "ae7913e10136bca6a7a2fcecc30a74727510e201fce7a61e30ba1c42744aa5f1",
+  "args": [
+    "emptied"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 409,
+  "stdout_sha256": "41bbcfa1ffe3510c85e2b184e10173acb850fa3474ff073f19c1b33ffc0af28f",
+  "stdout": "it's emptied, or stays as long as it was:\n  by an open for reading 1\n      it's as long as before 0\n      it's empty 1\n      it was written and changed just now 1\n  by one for writing 1\n      it's as long as before 0\n      it's empty 1\n      it was written and changed just now 1\n  by its path, as long as it was 0\n      it's as long as before 1\n      it's empty 0\n      it was written and changed just now 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "702019899a37726fe853efa0dd9bc425a3961dd4eb22abf79695e9b688d0b2db",
+    "noticed": [
+      1,
+      3,
+      24,
+      76,
+      228,
+      257,
+      262
+    ],
+    "unnoticed": []
+  }
+}

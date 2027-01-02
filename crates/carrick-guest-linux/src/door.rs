@@ -7,12 +7,13 @@ use crate::{
     args::Passed,
     attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
-    machine, memory, names, open,
+    machine, memory, moves, names, open,
     paths::{self, Last},
     pidfd, pipe, polls, prctl, process, read, rseq, signal, signalfd, sleep, sockets, start,
-    timers, turns, usage, users, write, xattr,
+    timers, turns, usage, users, write, write_file, xattr,
 };
 use carrick_arch::Arch;
+use carrick_files::SyncLevel;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
@@ -139,6 +140,9 @@ where
         | Call::Symlinkat
         | Call::Link
         | Call::Linkat
+        | Call::Rename
+        | Call::Renameat
+        | Call::Renameat2
         | Call::Chmod
         | Call::Fchmod
         | Call::Fchmodat
@@ -151,6 +155,11 @@ where
         | Call::Utimes
         | Call::Futimesat
         | Call::Utimensat
+        | Call::Pwrite64
+        | Call::Truncate
+        | Call::Ftruncate
+        | Call::Fsync
+        | Call::Fdatasync
         | Call::Sync
         | Call::Setxattr
         | Call::Lsetxattr
@@ -392,6 +401,9 @@ where
         Call::Symlinkat => passed.to(|args| links::symlinkat(cx, me, args)),
         Call::Link => passed.to(|args| links::link(cx, me, args)),
         Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
+        Call::Rename => passed.to(|args| moves::rename(cx, me, args)),
+        Call::Renameat => passed.to(|args| moves::renameat(cx, me, args)),
+        Call::Renameat2 => passed.to(|args| moves::renameat2(cx, me, args)),
         Call::Chmod => passed.to(|args| change::chmod(cx, me, args)),
         Call::Fchmod => passed.to(|args| change::fchmod(cx, me, args)),
         Call::Fchmodat => passed.to(|args| change::fchmodat(cx, me, args)),
@@ -404,6 +416,13 @@ where
         Call::Utimes => passed.to(|args| change::utimes(cx, me, args)),
         Call::Futimesat => passed.to(|args| change::futimesat(cx, me, args)),
         Call::Utimensat => passed.to(|args| change::utimensat(cx, me, args)),
+        Call::Pwrite64 => passed.to(|args| write_file::pwrite64(cx, me, args)),
+        Call::Truncate => passed.to(|args| write_file::truncate(cx, me, args)),
+        Call::Ftruncate => passed.to(|args| write_file::ftruncate(cx, me, args)),
+        Call::Fsync => {
+            passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
+        }
+        Call::Fdatasync => passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::Data)),
         Call::Sync => answer(change::sync()),
         Call::Setxattr => passed.to(|args| xattr::sets(cx, me, args, Last::Follow)),
         Call::Lsetxattr => passed.to(|args| xattr::sets(cx, me, args, Last::Itself)),

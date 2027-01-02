@@ -379,6 +379,9 @@ impl<S: Sys> Purse<S> {
     ) -> Result<Share<S>, NoMore> {
         Self::takes_all(this, bytes, (1, parts), most)
     }
+    /// Both limits are asked here, and nowhere else.
+    ///
+    /// Bare: a count of bytes, and one of whatever the first limit counts.
     fn takes_all(
         this: &Ref<Self>,
         bytes: usize,

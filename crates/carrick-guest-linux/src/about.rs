@@ -727,9 +727,10 @@ fn nobody_holds_it(what: Resource, new: Rlimit) -> bool {
         Resource::OpenFiles => false,
         // Linux goes by it no more: getrlimit(2).
         Resource::Rss => false,
+        // `write_file` goes by it.
+        Resource::FileSize => false,
         // There is nothing yet that a program could have too much of.
-        Resource::FileSize
-        | Resource::Core
+        Resource::Core
         | Resource::LockedMemory
         | Resource::FileLocks
         | Resource::PendingSignals

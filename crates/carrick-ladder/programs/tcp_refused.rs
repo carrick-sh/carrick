@@ -66,6 +66,9 @@ pub fn main(_: Start) {
         say(b"    to one that listens ", it.connect(to));
         is_the_same(it, name);
         says_where(it);
+        // Nobody has accepted it, so after a mere close this connection would still have its port. Once in 14,000 times the next connect gets the same one,
+        // and then nobody else can bind it.
+        it.breaks_off();
         for one in [it, other] {
             one.close()
         }
