@@ -1,0 +1,39 @@
+{
+  "program": "moving_limits",
+  "arch": "aarch64",
+  "program_sha256": "9a55dd127eeca1f3bb6bb40945802c022ad16c7cea68357ec098036aca3ac5e0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1126,
+  "stdout_sha256": "fb85ecec15acd2b7d9810bd9f497b40a48d8eb42434517088cb51b93aaa12e72",
+  "stdout": "copy_file_range\n  up to it 3\n    signals so far 0\n  from there on -27\n    signals so far 1\n  further on -27\n    signals so far 2\n  no bytes, below it 0\n    signals so far 2\n  no bytes, from there on -27\n    signals so far 3\n  from the other's end, below it 0\n    signals so far 3\n  from the other's end, from there on -27\n    signals so far 4\ncopy_file_range in one file\n  what has room is in front 2\n    signals so far 4\n  what has room isn't -22\n    signals so far 4\n  from there on -27\n    signals so far 5\nsendfile\n  up to it 3\n    signals so far 6\n  as much as has room 3\n    signals so far 6\n  there is no more 3\n    signals so far 6\n  from there on -27\n    signals so far 7\n  no bytes, from there on 0\n    signals so far 7\n  from the other's end, from there on 0\n    signals so far 7\nsplice\n  an empty pipe, from there on -11\n    signals so far 7\n  up to it 3\n    signals so far 8\n  from there on -27\n    signals so far 9\n  below it, all but one 4\n    signals so far 9\n  from there on, the last one -27\n    signals so far 10\n  the last one 1\n    signals so far 10\n  nobody writes, from there on 0\n    signals so far 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8c240c38f7c048baa02bc78d870dd75087bcab78ba06341491073492b826d37b",
+    "noticed": [
+      56,
+      57,
+      59,
+      62,
+      64,
+      71,
+      76,
+      134,
+      135,
+      215,
+      222,
+      261,
+      285
+    ],
+    "unnoticed": []
+  }
+}
