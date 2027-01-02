@@ -380,7 +380,7 @@ impl<const SHIPS: bool> Here<SHIPS> {
     ) -> Result<Shows, Ended> {
         let shows = stands.waits(&mut top(), &self.world.me(who), until);
         goes_back::<SHIPS>(());
-        shows
+        shows.map(|shows| shows.expect("it connects once"))
     }
     pub fn gives_up(&self, stands: Stands<Lo<SHIPS>>) -> Stood {
         let stood = stands.gives_up(&mut top().lend());

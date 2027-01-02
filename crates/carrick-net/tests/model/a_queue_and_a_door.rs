@@ -26,8 +26,9 @@ carrick_kernel::scenarios! {
     a_shorter_queue = a_shorter_queue::<SHIPS>, None, None;
     two_tell_of_one_queue = two_tell_of_one_queue::<SHIPS>, None, None;
     a_client_gives_up_beside_an_accept = a_client_gives_up::<SHIPS>, Some(3), Some(3);
-    a_connect_is_called_off_beside_a_sleeper = || a_connect_is_called_off::<SHIPS>(Waits::AnAnswer), None, None;
-    a_connect_is_called_off_beside_a_watcher = || a_connect_is_called_off::<SHIPS>(Waits::For(WENT_WRONG)), None, None;
+    a_connect_is_called_off_beside_a_sleeper = || a_connect_is_called_off::<SHIPS>(Who::Sleeps), None, None;
+    a_connect_is_called_off_beside_a_watcher = || a_connect_is_called_off::<SHIPS>(Who::Watches), None, None;
+    a_sleeper_beside_the_next_connect = a_sleeper_beside_the_next_connect::<SHIPS>, None, None;
     a_client_is_killed_at_the_door = a_client_is_killed::<SHIPS>, Some(3), Some(3);
     a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(3), Some(3);
     a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(1), Some(2);
@@ -278,8 +279,13 @@ fn a_client_gives_up<const SHIPS: bool>() {
         here.stops(server)
     })
 }
+#[derive(Clone, Copy)]
+enum Who {
+    Sleeps,
+    Watches,
+}
 /// A thread waits for a connect, and another one calls it off. The first one hears of it, and who asks later doesn't hear it again.
-fn a_connect_is_called_off<const SHIPS: bool>(waits: Waits) {
+fn a_connect_is_called_off<const SHIPS: bool>(who: Who) {
     Here::<SHIPS>::with(|here| {
         let server = here.listens(most(1));
         let [first, second] = [(); 2].map(|()| here.client());
@@ -289,14 +295,50 @@ fn a_connect_is_called_off<const SHIPS: bool>(waits: Waits) {
         let second = second.expect("somebody listens");
         let its = way.clone();
         here.beside(move |here| {
-            let shows = its.sleeps(&mut top(), &here.world.me(1), waits, Until::default());
-            assert_eq!(shows.expect("nobody is killed").phase, Phase::Stopped);
+            let (at, me, until) = (&mut top(), here.world.me(1), Until::default());
+            let shows = match who {
+                Who::Sleeps => its.now(at).waits_for_an_answer(at, &me, until),
+                Who::Watches => its.sleeps(at, &me, Waits::For(WENT_WRONG), until).map(Some),
+            };
+            let shows = shows
+                .expect("nobody is killed")
+                .expect("nobody tries again");
+            assert_eq!(shows.phase, Phase::Stopped);
             let heard = its.hears_what_went_wrong(&mut top());
             assert_eq!(heard, Unheard::CalledOff);
         });
         assert_eq!(here.gives_up(second), Stood::AtTheDoor);
         join_all::<SHIPS>();
         assert_eq!(way.hears_what_went_wrong(&mut top()), Unheard::Nothing);
+        drop((first, way));
+        here.stops(server)
+    })
+}
+/// The same, and it connects anew before the first thread has looked or gone to sleep. That one waits for its own connect, and never for the next one.
+fn a_sleeper_beside_the_next_connect<const SHIPS: bool>() {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let [first, second] = [(); 2].map(|()| here.client());
+        let way = second.face.clone();
+        let first = here.connects(first, IfFull::SaysSo);
+        let second = here.connects(second, IfFull::ToTheDoor);
+        let its = way.now(&mut top());
+        here.beside(move |here| {
+            let (at, me) = (&mut top(), here.world.me(1));
+            let shows = its.waits_for_an_answer(at, &me, Until::default());
+            match shows.expect("nobody is killed") {
+                // It has heard before the next one began.
+                Some(shows) => assert_eq!(shows.phase, Phase::Stopped),
+                None => assert!(its.is_over(at), "its own connect goes on"),
+            }
+        });
+        let stood = here.gives_up(second.expect("somebody listens"));
+        assert_eq!(stood, Stood::AtTheDoor);
+        let next = here.connects(here.client_with(&way), IfFull::ToTheDoor);
+        let next = next.expect("somebody listens");
+        join_all::<SHIPS>();
+        assert_eq!(looks(&way).phase, Phase::Connecting, "nobody has let it in");
+        here.gives_up(next);
         drop((first, way));
         here.stops(server)
     })

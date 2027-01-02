@@ -806,14 +806,14 @@ pub fn connects<S: Sys, H: MayAllocate>(
     Err(No::NobodyListens)
 }
 impl<S: Sys> Stands<S> {
-    /// Sleeps until somebody has let it in or said no. Whatever else ends the wait, it stands where it stood.
+    /// Sleeps until somebody has let it in or said no. Whatever else ends the wait, it stands where it stood. `None` if its socket connects anew already.
     pub fn waits<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
-    ) -> Result<Shows, Ended> {
-        let ended = self.end.face().waits_for_an_answer(at, me, until);
+    ) -> Result<Option<Shows>, Ended> {
+        let ended = self.end.client().waits_for_an_answer(at, me, until);
         if ended.is_err() && wrong!(ASignalTakesItAway) {
             drop(self.its.queue.with(at, |it, _| it.door.take(&self.nr)))
         }

@@ -239,7 +239,11 @@ carrick_wire::mistakes! {
     AnOldCallLooksAtTheNextLife => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "an old end looks at the next connect",
         "carrick-net ways::ships::a_writer_beside_the_next_connect" says "an old end looks at the next connect"];
-    /// The same, and it has looked before. It goes to sleep only now, and until something comes of the next connect nobody wakes it.
+    /// A connect is called off, and its socket connects anew. A thread that waited for the first one goes to sleep only now, and waits for the next one.
+    AConnectWaitsForTheNextOne => [
+        "carrick-net a_queue_and_a_door::many::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever"];
+    /// Somebody reads, and its connection breaks. It has looked before its socket connects anew. It goes to sleep only now, and until something comes of the next connect nobody wakes it.
     AnOldCallSleepsInTheNextLife => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
         "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];

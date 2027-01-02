@@ -651,7 +651,10 @@ impl<S: Sys> Socket<S> {
         to: EndIpv4,
         if_long: IfItTakesLong,
     ) -> Result<(), Early> {
-        let step = self.in_turn(cx, me, |is, at| self.begins(at, is, to, if_long))??;
+        let (step, its) = self.in_turn(cx, me, |is, at| {
+            let step = self.begins(at, is, to, if_long)?;
+            Ok::<_, Early>((step, self.face.now(at)))
+        })??;
         match (step, if_long) {
             (Step::IsIn, _) => return Ok(()),
             (Step::HasBegun, IfItTakesLong::SaysSo) => return Err(Errno::EINPROGRESS.into()),
@@ -660,11 +663,21 @@ impl<S: Sys> Socket<S> {
         }
         let shows = signal::waits(cx, me, signal::Cut::Restarts, |cx| {
             let until = signal::until_a_signal();
-            let shows = self.face.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
+            let shows = its.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
             Ok(shows)
         });
         let shows = shows?;
         let heard = self.in_turn(cx, me, |is, at| {
+            // As it was in the turn that found its connect.
+            let its = if wrong!(AConnectAsksTooLateWhoseItIs) {
+                self.face.now(at)
+            } else {
+                its
+            };
+            // Another thread was faster, and has begun the next connect. What comes of that is for others.
+            let Some(shows) = shows.filter(|_| !its.is_over(at)) else {
+                return Err(Errno::EPIPE);
+            };
             let heard = self.hears(at, is);
             heard.unwrap_or_else(|| {
                 if shows.phase == Phase::Connected || wrong!(ASecondSleeperIsIn) {
