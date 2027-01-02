@@ -16,6 +16,8 @@ mistakes! {
     AStructIsALoan => ["carrick-frames pointers::tests::what_is_done_with_a_part_is_no_closure" says "a part of what it has"];
     /// What a call gives back passes for what was in the register before, so a closure that it gives back is in no sum.
     ACallGivesNothingBack => ["carrick-frames pointers::tests::what_a_call_gives_back_is_something_new" says "a closure that it got"];
+    /// An instruction of x86-64 may begin at any byte. So the end of one and the beginning of the next pass for a jump, and a way is in the sum that isn't there.
+    AnInstructionBeginsAnywhere => ["carrick-frames ways::tests::a_call_is_an_instruction" says "no jump"];
     /// The object-size check lets every heap block pass, even when a guarded type spills into the next block.
     AnyObjectBlockWillDo => ["carrick-frames objects::tests::guard_catches_one_word_growth_and_missing_type" says "too large"];
     /// The object-size check accepts empty compiler output or a missing wrapper kind without failing.

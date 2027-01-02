@@ -20,6 +20,7 @@ use crate::{
 };
 use carrick_elf::{Elf, Machine};
 use carrick_wire::{Cursor, index, wrong};
+use iced_x86::{Decoder, DecoderOptions};
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
@@ -180,7 +181,8 @@ impl Calls {
             });
         }
         for (&at, (name, code)) in &codes {
-            let mut named = named(at, code);
+            let mut named = named(at, code)
+                .ok_or_else(|| format!("{name} has something in it that is no instruction"))?;
             let mut by_pointer = pointers::Pointers::default();
             if follows {
                 by_pointer = pointers::in_arm64(at, code, &contents);
@@ -417,7 +419,7 @@ fn keep(ends: &mut Ends, end: End, way: Deep) {
     ways.truncate(WAYS_KEPT)
 }
 /// `bl` and `b`: Arm DDI 0487, C6.2. Each instruction is a word, and the place is in words from there, in 26 bits with a sign.
-fn aarch64(at: u64, code: &[u8]) -> Vec<Called> {
+fn aarch64(at: u64, code: &[u8]) -> Option<Vec<Called>> {
     let mut left = Cursor::new(code);
     let words = iter::from_fn(|| left.take::<u32>());
     let calls = words.enumerate().filter_map(|(n, word)| {
@@ -431,24 +433,28 @@ fn aarch64(at: u64, code: &[u8]) -> Vec<Called> {
         let at = here.wrapping_add_signed(far.into());
         Some(Called { at, instead })
     });
-    calls.collect()
+    Some(calls.collect())
 }
-/// `call` and `jmp`: Intel SDM Vol. 2, one byte and how far it is from its end, in 32 bits. Nobody here knows where an instruction begins. So
-/// this looks at each byte, and only a place where a function begins counts. Hardly any other four bytes say one.
-fn x86_64(at: u64, code: &[u8]) -> Vec<Called> {
-    let calls = code.windows(5).enumerate().filter_map(|(n, bytes)| {
-        let mut left = Cursor::new(bytes);
-        let instead = match left.take::<u8>()? {
-            0xe8 => false,
-            0xe9 => true,
-            _ => return None,
-        };
-        let far = left.take::<u32>()?.cast_signed();
-        let end = at.wrapping_add(n as u64 + 5);
-        let at = end.wrapping_add_signed(far.into());
-        Some(Called { at, instead })
-    });
-    calls.collect()
+/// `call`, `jmp`, and a jump that only some take. `None` if something in there is no instruction.
+fn x86_64(at: u64, code: &[u8]) -> Option<Vec<Called>> {
+    let mut decoder = Decoder::with_ip(64, code, at, DecoderOptions::NONE);
+    let mut calls = Vec::new();
+    while decoder.can_decode() {
+        let (from, here) = (decoder.position(), decoder.ip());
+        let one = decoder.decode();
+        let instead = one.is_jmp_short_or_near() || one.is_jcc_short_or_near();
+        if one.is_call_near() || instead {
+            let at = one.near_branch_target();
+            calls.push(Called { at, instead })
+        }
+        if wrong!(AnInstructionBeginsAnywhere) {
+            decoder.set_position(from + 1).ok()?;
+            decoder.set_ip(here + 1)
+        } else if one.is_invalid() {
+            return None;
+        }
+    }
+    Some(calls)
 }
 impl<'a> Sections<'a> {
     /// Each function with its name and its code, by its address.
@@ -610,9 +616,6 @@ mod tests {
     }
     #[test]
     fn calls_are_read_from_the_code() {
-        let found = |all: Vec<Called>| -> Vec<_> {
-            all.iter().map(|call| (call.at, call.instead)).collect()
-        };
         // nop; bl .+8; b .-8; ret
         let words = [0xd503_201f_u32, 0x9400_0002, 0x17ff_fffe, 0xd65f_03c0];
         let code: Vec<_> = words
@@ -626,5 +629,18 @@ mod tests {
         let code = [0x90, 0xe8, 11, 0, 0, 0, 0xe9, 0xfa, 0xff, 0xff, 0xff];
         let x86 = found(x86_64(0x1000, &code));
         assert_eq!(x86, [(0x1011, false), (0x1005, true)])
+    }
+    /// From a kernel whose sum had a wait in it that isn't there, below a spinlock (#6012).
+    #[test]
+    fn a_call_is_an_instruction() {
+        // mov ecx, ebp; mov r8d, 1; je .+16
+        let code = [0x89, 0xe9, 0x41, 0xb8, 1, 0, 0, 0, 0x0f, 0x84, 10, 0, 0, 0];
+        let calls = found(x86_64(0x1000, &code));
+        assert_eq!(calls, [(0x1018, true)], "no jump before the last one");
+        assert!(x86_64(0x1000, &code[..7]).is_none(), "half an instruction");
+    }
+    fn found(all: Option<Vec<Called>>) -> Vec<(u64, bool)> {
+        let all = all.expect("these are instructions");
+        all.iter().map(|call| (call.at, call.instead)).collect()
     }
 }
