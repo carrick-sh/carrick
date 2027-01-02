@@ -20,4 +20,6 @@ carrick_wire::mistakes! {
     AScriptKeepsItsFirstArgument => ["carrick-guest-linux chain::tests::a_script_is_run_by_another_file" says "\"/plain\", \"zero\", \"more\""];
     /// A program starts from a mount, and whoever has mounted that has said that none may.
     AnyMountRunsPrograms => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "execve, and programs may run there: false"];
+    /// A file counts as running before anybody has asked whether it may run there. Whoever has it open to write is in the way of a start that is refused anyway.
+    ARefusedStartCounts => ["carrick-guest-linux mounting::tests::a_mount_says_whether_programs_run" says "execve of a file that is open to write, and programs may run there: false"];
 }

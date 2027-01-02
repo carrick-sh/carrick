@@ -1,0 +1,52 @@
+{
+  "program": "tcp_meets",
+  "arch": "aarch64",
+  "program_sha256": "c6f1944f1ed3914c74b16fcc0706018fbe35e8601e254879f555a9e35adb049b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3621,
+  "stdout_sha256": "ec9f19aae2f66d0e0089bfa2807363adf75aea064cc799417d287d8c1abc4c7f",
+  "stdout": "a client and a server:\n  a new one has a port 0\n  its peer -107\n  accept says who it is 1\n    and how long that is 16\n  the client's peer is the server 1\n  the server's peer is the client 1\n  the server has the listener's name 1\n    poll 4\n    bind -22\n    it listens 0\n    poll 4\n    bind -22\n    it listens 0\n  the listener:\n    its peer -107\n    bind -22\n    connect -106\n    it listens 1\n  what they are:\n    1\n    6\n    2\nwhere a client is:\n  to 127.0.0.2:\n    the client is at\n      2130706433\n    and the server at\n      2130706434\n  bound to all, to 127.0.0.1:\n    the client is at\n      2130706433\n    and the server at\n      2130706433\n    its port stays 1\n  bound to all, to 127.0.0.2:\n    the client is at\n      2130706433\n    and the server at\n      2130706434\n    its port stays 1\n  bound to 127.0.0.2, to 127.0.0.1:\n    the client is at\n      2130706434\n    and the server at\n      2130706433\n    its port stays 1\nnobody listens, and it waits:\n  it has no port:\n    connect -111\n    poll 20\n    its peer -107\n    it has a port 1\n    the same 0\n    once more -111\n    to one that listens 0\n  it has bound one:\n    connect -111\n    poll 20\n    its peer -107\n    it has a port 1\n    the same 1\n    once more -111\n    to one that listens 0\nnobody listens, and it doesn't wait:\n  connect -115\n  poll 8221\n  its peer -107\n  listen -22\n  again -111\n  poll 20\n  it has a port 1\n  to one that listens -115\n  again 0\n  and again -106\nthe queue is full:\n  connect -115\n  again -114\n  its peer -107\n  it has a port 1\n  listen -22\n  bind -22\n  poll 0\n  there is room:\n    its peer 0\n    connect 0\n    again -106\nwhat an accepted one has from the one that listens:\n  accept:\n    it doesn't wait 0\n    execve closes it 0\n    SO_REUSEADDR 1\n    SO_LINGER 1\n  accept4:\n    it doesn't wait 0\n    execve closes it 0\n    SO_REUSEADDR 1\n    SO_LINGER 1\n  accept4, with both flags:\n    it doesn't wait 1\n    execve closes it 1\n    SO_REUSEADDR 1\n    SO_LINGER 1\nits address has no place:\n  nowhere for the address:\n    accept -14\n    poll at the client 8197\n    poll at the listener 0\n  nowhere, and room for nothing:\n    accept 0\n    poll at the client 8197\n    poll at the listener 0\n  less than no room:\n    accept -22\n    poll at the client 8197\n    poll at the listener 0\nno number is free:\n  accept -24\n  accept, and nobody has come -24\n  accept, and it doesn't listen -24\n  socket -24\n  socket, with a type that there isn't -94\n  the client is still there 1\n  accept 0\na thread sleeps in accept:\n  getsockname 1\n  the second of two new descriptors comes so far behind the lowest one 2\n  a longer queue 0\n  it sleeps on 1\n  another accept, without waiting -11\n  it sleeps on 1\n  its descriptor is closed:\n    it sleeps on 1\n    its port is taken -98\n    connect 0\n    accept 1\n    the port, beside that connection -98\n    and after it 0\na thread sleeps in connect:\n  it has a port 1\n  another connect, without waiting -114\n  it sleeps on 1\n  there is room, and it says 0\n  another connect -106\na thread sleeps in connect, and the listener closes:\n  connect -111\n  poll at the one in the queue 8221\na child has the same sockets:\n  it connects 0\n  it has ended, and poll says 8197\n  another one has closed the listener, and ended. connect 0\n  and now -111\nSO_REUSEADDR at both, and after the bind of the first one:\n  before -98\n  after 0\n  the first one has taken it back, and a third one binds -98\na connection gets the option after its listener has gone:\n  before -98\n  after 0\n127.0.0.0:\n  bind 0\n  listen 0\n  connect 0\n127.255.255.255:\n  bind 0\n  listen 0\n  connect -101\n127.255.255.254:\n  bind 0\n  listen 0\n  connect 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ecad8d20a89115aabe4f9c1f96e5f4d222cf30381bcc79a50d896652ff34480e",
+    "noticed": [
+      25,
+      56,
+      57,
+      63,
+      64,
+      73,
+      98,
+      122,
+      123,
+      124,
+      168,
+      172,
+      198,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      208,
+      209,
+      220,
+      222,
+      242,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}

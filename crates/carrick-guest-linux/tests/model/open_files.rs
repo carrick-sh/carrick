@@ -18,8 +18,8 @@ use std::{boxed::Box, cell::Cell};
 #[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
-use super::{bells::bell, counters::counter, news};
-use around::{devices, epoll, node, pidfd, pipe, signal};
+use super::{at_file, bells::bell, counters::counter, news};
+use around::{devices, epoll, node, pidfd, pipe, signal, streams};
 #[cfg(carrick_planted)]
 use node::Attr;
 
@@ -67,6 +67,22 @@ mod around {
         #[cfg(carrick_planted)]
         #[derive(Clone, Copy)]
         pub(in super::super) struct Attr;
+    }
+    pub(super) mod streams {
+        use carrick_linux_abi::PollEvents;
+        use carrick_mem::{Pooled, Sys};
+        use carrick_sync::{At, Drain, Level};
+        use std::marker::PhantomData;
+        /// Nobody makes one here.
+        pub(in super::super) struct Socket<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Pooled for Socket<S> {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl<S: Sys> Socket<S> {
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvents::NONE
+            }
+        }
     }
     pub(super) mod signal {
         pub(in super::super) use super::super::super::signal::until_a_signal;

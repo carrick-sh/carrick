@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 
 mod image;
-mod kept;
 #[cfg(carrick_planted)]
 pub mod later;
 mod layer;
@@ -24,6 +23,12 @@ mod mounts;
 )]
 mod names;
 mod node;
+#[cfg_attr(
+    test,
+    expect(dead_code, reason = "only the model has a check of a whole layer")
+)]
+mod over;
+mod piped;
 mod tree;
 
 use carrick_wire::wrong;
@@ -37,4 +42,5 @@ pub use made::*;
 pub use memory::*;
 pub use mounts::*;
 pub use node::*;
+pub use piped::*;
 pub use tree::*;

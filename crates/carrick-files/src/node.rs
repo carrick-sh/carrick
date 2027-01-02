@@ -1,15 +1,17 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Gives, IfThere, Keeps, Lasts, Link, Look,
-    LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
-    OwnerBytes, SaysTimes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd,
-    WriteTo, Written,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Data, Frozen, Gives, IfThere, Keeps, Lasts,
+    Link, Look, LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless,
+    NewTimes, OwnerBytes, SaysTimes, Source, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which,
+    Whose, WriteEnd, WriteTo, Writes, Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
     AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError,
 };
-use carrick_sync::{At, Current, Drain, Ended, MayWaitForever, PositionL, SizeL, Top, Until};
+use carrick_sync::{
+    At, Current, Drain, Ended, MayWaitForever, PositionL, SizeL, StreamL, Top, Until,
+};
 use carrick_wire::{Racy, image::NodeNr, must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -150,6 +152,8 @@ impl Mark {
     pub const FIRST: Mark = Mark(0);
     /// Nothing comes behind it, in any folder.
     pub const LAST: Mark = Mark((1 << 62) - 1);
+    /// For a tree over another one: its own begin here, and those of the tree below are all less.
+    pub const SECOND_HALF: Mark = Mark(1 << 61);
     /// What a program gives back. `None` if nobody can have got that.
     ///
     /// Bare: a number that programs keep, and give back.
@@ -268,6 +272,10 @@ impl<S: Sys> Node<S> {
             In::Image(image, nr) => ask(image, &image::key(*nr)),
             In::Tree(tree, which) => ask(&**tree, which),
         }
+    }
+    /// The same tree for who lies over it, and may ask it in a hold. `None` if it may change or wait.
+    pub fn frozen(&self) -> Option<&dyn Frozen<S>> {
+        self.its_tree().0.frozen()
     }
     /// For a tree that lies over this one, and asks it all the time.
     pub(crate) fn its_tree(&self) -> (&dyn Tree<S>, Which) {
@@ -725,9 +733,79 @@ impl<S: Sys> Node<S> {
         from: &mut dyn Gives<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
+        self.write_from(at, by, to, &mut AsTheyAre(from), until)
+    }
+    /// The same from something that has a turn of its own.
+    pub(crate) fn write_from<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        to: WriteTo<'_>,
+        from: &mut dyn Source<S>,
+        until: Until,
+    ) -> Result<Written, WriteEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Write, until).map_err(ChangeEnd::File)?;
         self.ask_its_tree(|tree, which| tree.write(&mut at.lend(), by, which, to, from, until))
+    }
+    /// Copies bytes out of another file into this one, in this one's turn, and says how much is in. Less than was asked for is in if the other file ends
+    /// before, or if something came in the way. An error only if nothing is in. The two may be one file. Each byte is copied once.
+    ///
+    /// The other one's turn nobody asks for. So it may change meanwhile, and a copy to a file's own end goes on through what it has just written.
+    ///
+    /// What begins at the other file's end or behind it writes nothing, and then the times stay as they are, as on Linux.
+    pub fn copies(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        to: WriteTo<'_>,
+        from: Part<'_, S>,
+        until: Until,
+    ) -> Result<Written, CopyEnd> {
+        let Part {
+            file,
+            at: place,
+            len,
+        } = from;
+        let size = file.size_to_copy(at, by, until).map_err(CopyEnd::Source)?;
+        let left = if place >= size && !wrong!(ACopyOfNothingSetsTheTimes) {
+            0
+        } else {
+            len
+        };
+        if !wrong!(ACopyTellsTheHostNothing) {
+            file.wanted_soon(at, place, left)
+        }
+        let mut from = FromAFile {
+            file,
+            place,
+            left,
+            until,
+            failed: None,
+        };
+        let written = self.write(at, by, to, &mut from, until);
+        match (written, from.failed) {
+            (Ok(Written { count: 0, .. }), Some(why)) if !wrong!(ADamagedFileIsAnEmptyOne) => {
+                Err(CopyEnd::Source(why))
+            }
+            (written, _) => written.map_err(CopyEnd::Target),
+        }
+    }
+    /// How long it is, if it has bytes that somebody can copy. A text belongs to whoever has the file open, and here nobody has.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) fn size_to_copy(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<u64, FileEnd> {
+        let is = self.attr(at, by, until)?;
+        let in_place = is.kind == Kind::File && self.can().data == Data::InPlace;
+        if !in_place && !wrong!(AFolderIsCopiedAsAnEmptyFile) {
+            return Err(FileEnd::OtherKind);
+        }
+        Ok(is.size)
     }
     /// [`Tree::cut`].
     ///
@@ -771,6 +849,113 @@ pub struct Target<'a, S: Sys> {
     pub stamps: Stamps,
 }
 
+/// Which bytes of a file.
+pub struct Part<'a, S: Sys> {
+    pub file: &'a Node<S>,
+    /// Bare: a place in the file.
+    pub at: u64,
+    /// Bare: a count of bytes. There may be fewer.
+    pub len: usize,
+}
+/// Why nothing has been copied.
+#[derive(Debug)]
+pub enum CopyEnd {
+    /// The file that is read.
+    Source(FileEnd),
+    /// The one that is written.
+    Target(WriteEnd),
+}
+/// Bytes that somebody gives without a turn.
+struct AsTheyAre<'a, S: Sys>(&'a mut dyn Gives<S>);
+impl<S: Sys> Source<S> for AsTheyAre<'_, S> {
+    fn in_its_turn(
+        &mut self,
+        at: &mut At<'_, SizeL>,
+        _: &Current<'_, S>,
+        writes: &mut Writes<'_, S>,
+    ) -> Result<(), Ended> {
+        writes(&mut at.lend(), self.0);
+        Ok(())
+    }
+}
+/// A file's bytes, for a write to another one.
+struct FromAFile<'a, S: Sys> {
+    file: &'a Node<S>,
+    /// Bare: a place in the file.
+    place: u64,
+    /// Bare: a count of bytes.
+    left: usize,
+    until: Until,
+    /// Why it gives no more. A write only hears that there is no more.
+    failed: Option<FileEnd>,
+}
+impl<S: Sys> Gives<S> for FromAFile<'_, S> {
+    fn left(&self) -> usize {
+        self.left
+    }
+    fn gives(
+        &mut self,
+        at: &mut At<'_, StreamL>,
+        me: &Current<'_, S>,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        let mut page = APage { to, done: 0 };
+        let read = (self.file).read_in_a_turn(at, me, self.place, &mut page, self.until);
+        let done = page.done;
+        self.left = self.left.saturating_sub(done);
+        if !wrong!(ACopyReadsOnePlace) {
+            self.place = self.place.saturating_add(done as u64)
+        }
+        match read {
+            Ok(_) => Ok(()),
+            Err(ReadEnd::Memory(why)) => Err(why),
+            Err(ReadEnd::File(why)) => {
+                self.failed = Some(why);
+                Ok(())
+            }
+        }
+    }
+}
+/// A part of a file's page, which gets another file's bytes.
+pub(crate) struct APage<'a, 'b> {
+    pub(crate) to: &'a Racy<'b>,
+    /// Bare: a count of bytes.
+    pub(crate) done: usize,
+}
+impl<'b> APage<'_, 'b> {
+    /// Where the next ones go.
+    ///
+    /// Bare: a count of bytes.
+    fn next(&mut self, len: usize) -> Racy<'b> {
+        let to = self.to.part(self.done, len);
+        self.done = self.done.saturating_add(len);
+        must(to, "a tree gives no more than was asked for")
+    }
+}
+impl<S: Sys> Takes<S> for APage<'_, '_> {
+    fn left(&self) -> usize {
+        self.to.len().saturating_sub(self.done)
+    }
+    fn takes(
+        &mut self,
+        _: &mut At<'_, StreamL>,
+        _: &Current<'_, S>,
+        bytes: &[u8],
+    ) -> Result<(), AccessError> {
+        self.next(bytes.len()).copy_from(bytes);
+        Ok(())
+    }
+    fn takes_racy(
+        &mut self,
+        _: &mut At<'_, StreamL>,
+        _: &Current<'_, S>,
+        bytes: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        bytes.move_to(&self.next(bytes.len()));
+        Ok(())
+    }
+}
+
 /// The kernel's own memory, for [`Node::look_at`].
 struct Ours<'a> {
     /// Bare: a file's bytes.
@@ -784,7 +969,7 @@ impl<S: Sys> Takes<S> for Ours<'_> {
     }
     fn takes(
         &mut self,
-        _: &mut At<'_, SizeL>,
+        _: &mut At<'_, StreamL>,
         _: &Current<'_, S>,
         bytes: &[u8],
     ) -> Result<(), AccessError> {
@@ -796,7 +981,7 @@ impl<S: Sys> Takes<S> for Ours<'_> {
     }
     fn takes_racy(
         &mut self,
-        _: &mut At<'_, SizeL>,
+        _: &mut At<'_, StreamL>,
         _: &Current<'_, S>,
         bytes: &Racy<'_>,
     ) -> Result<(), AccessError> {
