@@ -1318,7 +1318,7 @@ pub const TIMED_FILES: &[Timed] = &[
     Timed {
         tree: Some(THE_TREE),
         limit: Limit::FOUR,
-        ..Timed::line("debian-unpack", Official::Debian, UNPACKS, Rounds(30))
+        ..Timed::line("debian-unpack", Official::Debian, UNPACKS, Rounds(60))
     },
 ];
 /// A folder's size is the file system's own business, so nobody compares that.
