@@ -4,11 +4,11 @@ use super::{
     a_first_write::{Bytes, PAGES},
     layers::{Image, Made, No, Use, What},
     machine::{OnEachCpu, Place as Name},
-    names::{Begins, Few, Was},
-    over::{self, Above, Aim, Before, Below, Names, Over, Parts, Place, Wants},
+    names::{Begins, Few, NO_ENTRY, Was},
+    over::{self, Aim, Before, Below, Names, Over, Parts, Place, Wants},
 };
 use carrick_files::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, NewTimes, Note,
+    Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, Kind, Mark, NewTimes, Note,
     OwnerBytes, Refused, Seen, Stamps, Times, TreeId, WallTime, Whose,
 };
 use carrick_kernel::{
@@ -142,6 +142,7 @@ impl Note for Does {}
 impl Pooled for Does {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+type ToFind<const SHIPS: bool> = over::ToFind<char, Under<SHIPS>, Loom<SHIPS>>;
 /// Somebody keeps a file, and that is the note they have found or left.
 pub struct Has<const SHIPS: bool> {
     keeper: Ref<over::Keeper<char, Under<SHIPS>, Loom<SHIPS>>>,
@@ -218,6 +219,14 @@ impl<const SHIPS: bool> Real<SHIPS> {
         let attr = (self.0).attr(&mut top(), (file, has), Some(&self.below(file)), WE);
         attr.map_err(gone)
     }
+    /// Its rights, its owner or its times, by somebody who keeps it.
+    pub fn changes(&self, file: FileNr, change: Change) -> Result<(), No> {
+        let what = (file, Some(&self.below(file)));
+        let (at, aim) = (&mut top(), Aim::Entry(NO_ENTRY, None));
+        let done = (self.0).change(at, what, &aim, WE, &mut |_, _| Ok(change));
+        finishes::<SHIPS>();
+        Ok(done?)
+    }
     fn with_place<R>(&self, (folder, name): Name, f: impl FnOnce(&Place<'_, char>) -> R) -> R {
         let below = self.0.below();
         let (its, found) = (below.attr_of(folder), below.find((folder, name)));
@@ -273,13 +282,53 @@ impl<const SHIPS: bool> Real<SHIPS> {
         finishes::<SHIPS>();
         Ok(has?)
     }
-    pub fn finds(&self, (folder, name): Name) -> Result<FileNr, No> {
-        let below = self.0.below().find((folder, name)).map(|it| Found {
+    fn found_below(&self, place: Name) -> Option<Found> {
+        let its = self.0.below().find(place);
+        its.map(|it| Found {
             entry: it.entry,
             file: FileNr(it.attr.id.nr),
-        });
-        let found = self.0.find(&mut top(), folder, name, below);
+        })
+    }
+    pub fn finds(&self, (folder, name): Name) -> Result<FileNr, No> {
+        let below = self.found_below((folder, name));
+        let found = Over::find(&self.0, &mut top(), folder, name, below);
+        let found = found.map(|found| found.map(|(_, keeper)| keeper.file()));
+        finishes::<SHIPS>();
         found.map_err(gone)?.ok_or(No::NotThere)
+    }
+    /// For one look-up in this folder.
+    pub fn rooms_to_find(&self, folder: FileNr) -> ToFind<SHIPS> {
+        Over::rooms_to_find(&self.0, &mut top(), folder).expect("there is memory")
+    }
+    /// A look-up is one hold. All that it needs was there before, and goes with the rooms.
+    pub fn finds_in_a_hold(
+        &self,
+        (folder, name): Name,
+        rooms: &mut ToFind<SHIPS>,
+    ) -> Result<FileNr, No> {
+        let what = (folder, name, self.found_below((folder, name)));
+        let found = self.0.looks_up(&mut top(), what, rooms).map_err(gone)?;
+        found.map(|it| it.file).ok_or(No::NotThere)
+    }
+    /// As open(2) does it: they find the name, and then open what they have found. `None` if nothing has it.
+    pub fn finds_and_opens(&self, (folder, name): Name) -> Result<Option<FileNr>, No> {
+        let at = &mut top();
+        let opened = self.with_place((folder, name), |place| {
+            let below = place.below.map(|it| Found {
+                entry: it.entry,
+                file: FileNr(it.attr.id.nr),
+            });
+            let found = Over::find(&self.0, at, folder, name, below)?;
+            let Some((entry, keeper)) = found else {
+                return Ok::<_, ChangeEnd>(None);
+            };
+            let (file, aim) = (keeper.file(), Aim::Entry(entry, Some(*place)));
+            let its = self.0.below().attr_of(file);
+            (self.0).ask_open(at, (file, its.as_ref()), &aim, WE, &mut may)?;
+            Ok(Some(file))
+        });
+        finishes::<SHIPS>();
+        Ok(opened?)
     }
     /// Nobody keeps it afterwards.
     pub fn makes(&self, place: Name, kind: Kind) -> Result<Made, No> {
@@ -330,18 +379,10 @@ impl<const SHIPS: bool> Real<SHIPS> {
         Ok(done?)
     }
     pub fn above(&self, folder: FileNr) -> Result<FileNr, No> {
-        let above = match self
-            .0
-            .above(
-                &mut top(),
-                (folder, over::Has::TheFile),
-                self.0.below().folder_above(folder),
-            )
-            .map_err(gone)?
-        {
-            Above::Is(folder) => folder,
-            Above::Was(keeper) => keeper.file(),
-        };
+        let below = self.0.below().folder_above(folder);
+        let what = (folder, over::Has::TheFile);
+        let above = Over::above(&self.0, &mut top(), what, below);
+        let above = above.map(|keeper| keeper.file()).map_err(gone)?;
         finishes::<SHIPS>();
         Ok(above)
     }

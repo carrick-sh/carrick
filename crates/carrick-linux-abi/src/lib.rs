@@ -111,7 +111,9 @@ pub use mapping::{
 pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
-pub use payload::{First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, Told, TreeLimit};
+pub use payload::{
+    First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, RootIs, Told, TreeLimit,
+};
 pub use pid::{
     ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
     WaitidOptions, WaitsFor, Whom,

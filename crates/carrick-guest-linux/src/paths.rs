@@ -485,13 +485,16 @@ fn walk_inner<S: Sys>(
     // It's large, and stays where it has begun: a `?` would have a copy of its own here (#6012).
     let mut walk = Walk::begins(by, (mounts, from), path, last, step);
     let end = match &mut walk {
-        Ok(walk) => walk.arrives(by).map_err(|why| walk.has_gone(why))?,
+        Ok(walk) => walk.arrives(by)?,
         Err(_) => End::Nothing,
     };
     walk.map(|walk| walk.ends(end))
 }
-/// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
-const A_LINK_COSTS: usize = 8;
+/// How many [steps](Loader::step) a name takes. In a container's own root each one is looked up in the layer, and kept: 128 of them took 76 µs there and 22 µs in an image
+/// (fake CPU, x86-64, the best of 200). So a stretch has 64 names, in less than 40 µs.
+const A_NAME_COSTS: usize = 2;
+/// As much as eight names: it takes memory for the text, and copies up to 4 KiB.
+const A_LINK_COSTS: usize = 8 * A_NAME_COSTS;
 /// path_resolution(7): 40, in one path.
 const MOST_LINKS: u32 = 40;
 
@@ -577,20 +580,6 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
         }
         Ok(end)
-    }
-    /// A walk finds a name, and somebody removes it before the next step. That is as if it had never been there: ENOENT. Only where things
-    /// [go by themselves](carrick_files::Lasts::MayGo), as what is told of a process, it's ESRCH.
-    ///
-    /// A mount's folder and the root of what is mounted stay. So what has gone is in the tree where the walk is.
-    fn has_gone(&self, why: WalkEnd) -> WalkEnd {
-        match why {
-            WalkEnd::File(FileEnd::Gone)
-                if !self.here.place.may_go() && !wrong!(ANameThatGoesIsAProcess) =>
-            {
-                Errno::ENOENT.into()
-            }
-            WalkEnd::File(_) | WalkEnd::Refused(_) | WalkEnd::Killed => why,
-        }
     }
 }
 /// What is left of a text.
@@ -681,7 +670,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         loop {
             let cost = match self.one_name(by)? {
                 One::End(end) => return Ok(end),
-                One::Name => 1,
+                One::Name => A_NAME_COSTS,
                 One::Link(link) => {
                     self.follows(by, &link)?;
                     A_LINK_COSTS
@@ -936,10 +925,15 @@ impl<S: Sys> OfProcess<S> {
         let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
         Ok(Self::at(stand))
     }
-    /// From now on these are its mounts. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
+    /// From now on these are its mounts, and it stands in their root. That happens once, in one step, and before it has a second thread or a child: so nobody ever sees a table that isn't
     /// finished.
     pub(crate) fn sees<H: Level>(&self, at: &mut At<'_, H>, mounts: Ref<Mounts<S>>) {
-        let before = (self.stand.0).with(at, |now, _| now.mounts.replace(mounts));
+        let [root, folder] = [(); 2].map(|()| mounts.root());
+        let at_the_root = Some(Location { root, folder });
+        let (before, _old) = (self.stand.0).with(at, |now, _| {
+            let old = replace(&mut now.location, at_the_root);
+            (now.mounts.replace(mounts), old)
+        });
         check(before.is_none(), "a container's mounts never change")
     }
     /// For a child: fork(2) and clone(2). It has the mount table with its parent.

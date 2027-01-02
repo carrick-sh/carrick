@@ -1,10 +1,11 @@
 //! What is written is what is read, and nothing else is ever read.
 use carrick_linux_abi::{
-    Feature, Features, First, MountAt, MountList, Payload, Programs, Told, TreeLimit,
+    Feature, Features, First, MountAt, MountList, Payload, Programs, RootIs, Told, TreeLimit,
 };
 use carrick_wire::{Writer, bytes_of, record};
 use std::{
     ffi::{CStr, CString},
+    mem::offset_of,
     num::NonZeroU64,
 };
 
@@ -17,6 +18,8 @@ record! {
         features: u64,
         mounts: u32,
         mounts_len: u32,
+        /// 1 if nobody may change the root.
+        root_stays: u64,
     }
 }
 /// The head, the program's path and its folder, and then whatever is in `rest`.
@@ -38,6 +41,7 @@ fn raw_with(
         mounts,
         mounts_len,
         features,
+        root_stays: 0,
     };
     to.put(&head).unwrap();
     to.bytes(its).unwrap();
@@ -52,6 +56,7 @@ fn here(features: Features) -> First<'static> {
         path: c"",
         folder: c"/",
         features,
+        root: RootIs::Writable,
         mounts: MountList::default(),
     }
 }
@@ -131,6 +136,7 @@ fn a_payload_says_where_the_program_is() {
             path,
             folder,
             features,
+            root: RootIs::Writable,
             mounts: MountList::default(),
         };
         let bytes = written_with(&first, &[c"a"], &[c"B=1"]);
@@ -216,6 +222,25 @@ fn a_payload_says_which_features_are_off() {
         let payload = Payload::read(&bytes).expect("what we wrote");
         assert_eq!(payload.first().features, set);
         assert!(payload.args().eq([c"a"]) && payload.env().eq([c"B=1"]));
+    }
+}
+#[test]
+fn a_payload_says_whether_the_root_stays() {
+    for root in [RootIs::Writable, RootIs::ReadOnly] {
+        let first = First {
+            root,
+            ..here(Features::default())
+        };
+        let mut bytes = written_with(&first, &[c"a"], &[]);
+        let payload = Payload::read(&bytes).expect("what we wrote");
+        assert_eq!(
+            payload.first().root,
+            root,
+            "what programs may do with the root"
+        );
+        // Nothing but 0 and 1 says so.
+        bytes[offset_of!(Head, root_stays)] = 2;
+        assert!(Payload::read(&bytes).is_none(), "2 says nothing")
     }
 }
 /// A bit for something that isn't in the list, or for a set that nobody can make.

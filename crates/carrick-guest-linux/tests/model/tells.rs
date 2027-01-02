@@ -17,10 +17,6 @@ use loom::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::boxed::Box;
 
 #[path = "../../src/streams/tells.rs"]
-#[expect(
-    dead_code,
-    reason = "a program's question about its owner has no scenario here"
-)]
 mod library;
 
 carrick_kernel::scenarios! {
