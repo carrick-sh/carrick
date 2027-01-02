@@ -348,6 +348,7 @@ door_dispatch! {
         Call::Mmap => passed.to(|args| memory::mmap(cx, me, args)),
         Call::Mprotect => passed.to(|args| memory::mprotect(cx, me, args)),
         Call::Mremap => passed.to(|args| memory::mremap(cx, me, args)),
+        Call::Msync => passed.to(|args| memory::msync::msync(cx, me, args)),
         Call::Munmap => passed.to(|args| memory::munmap(cx, me, args)),
     }
 

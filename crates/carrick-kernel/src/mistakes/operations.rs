@@ -8,6 +8,8 @@ carrick_wire::mistakes! {
     ACancelForgetsTheBytes => [
         "carrick-kernel model::operations::many::a_cancel_beside_the_try" says "a byte is lost, or there twice",
         "carrick-kernel model::operations::ships::a_cancel_beside_the_try" says "a byte is lost, or there twice",
+        "carrick-kernel model::operations::many::a_cancel_at_a_drain" says "a byte is lost, or there twice",
+        "carrick-kernel model::operations::ships::a_cancel_at_a_drain" says "a byte is lost, or there twice",
         "carrick-kernel model::operations::many::a_cancel_of_half_a_write" says "how much is in",
         "carrick-kernel model::operations::ships::a_cancel_of_half_a_write" says "how much is in",
         "carrick-ladder a_cancel_beside_the_try" says "the program has heard"];
@@ -25,6 +27,8 @@ carrick_wire::mistakes! {
     NobodyAsksForTheNext => [
         "carrick-kernel model::operations::many::two_reads_and_bytes_for_one" says "a thread sleeps for ever",
         "carrick-kernel model::operations::ships::two_reads_and_bytes_for_one" says "a thread sleeps for ever",
+        "carrick-net operations::many::two_want_to_hear_of_one_byte" says "a thread sleeps for ever",
+        "carrick-net operations::ships::two_want_to_hear_of_one_byte" says "a thread sleeps for ever",
         "carrick-ladder an_operation_goes_on_after_its_call" says "every thread sleeps, and the row isn't over"];
     /// The first try of a call is enough. Meanwhile another one has lined up behind it, and nobody asks for that.
     TheCallForgetsTheNext => [
@@ -99,8 +103,8 @@ carrick_wire::mistakes! {
         "carrick-ladder the_program_ends_beside_a_first_try" says "a program that has ended hears of an operation"];
     /// The thread takes an entry whose first operation a call is just trying, and tries it too.
     TheThreadTriesWhatACallTries => [
-        "carrick-kernel model::operations::many::a_call_tries_and_the_thread_comes" says "whoever is being done stays in the row",
-        "carrick-kernel model::operations::ships::a_call_tries_and_the_thread_comes" says "whoever is being done stays in the row"];
+        "carrick-kernel model::operations::many::a_call_tries_and_the_thread_comes" says "whoever has tried gives back what the operation asks for",
+        "carrick-kernel model::operations::ships::a_call_tries_and_the_thread_comes" says "whoever has tried gives back what the operation asks for"];
     /// A row is in the program's list before its entry is in the lookout. Another thread finds it there, and asks for an entry that nobody knows.
     TheRowIsThereBeforeItsEntry => [
         "carrick-kernel model::operations::many::two_first_reads_at_one_side" says "a thread sleeps for ever",
@@ -109,6 +113,8 @@ carrick_wire::mistakes! {
     ATryBeginsWithTheFirstPiece => ["carrick-ladder a_write_goes_on_inside_of_a_piece" says "the bytes come in their order"];
     /// An operation may have any number of pieces.
     PiecesWithoutEnd => ["carrick-ladder an_operation_has_so_many_pieces" says "one too many"];
+    /// A program brings lists with room for a thousand pieces and one piece in each. They count as if they were as short as that.
+    AnEmptyListCountsForNothing => ["carrick-ladder a_list_counts_with_all_its_room" says "a list with one piece in it"];
     /// Operations take the kernel's memory, and the container never pays for it.
     AnOperationCountsForNobody => ["carrick-ladder a_program_has_so_many_operations" says "one counts"];
     /// The last handle goes, and everybody else waits until all that waited there is over.
@@ -135,4 +141,12 @@ carrick_wire::mistakes! {
         "carrick-ladder half_a_write_says_what_ended_it" says "what ended half a write",
         "carrick-kernel model::operations::many::a_cancel_of_half_a_write" says "how much is in",
         "carrick-kernel model::operations::ships::a_cancel_of_half_a_write" says "how much is in"];
+    /// A program goes beside its own try. That says as it ends that the last handle has gone, and another program still has one.
+    AGoingProgramCutsOff => [
+        "carrick-net operations::many::a_program_goes_beside_its_try" says "another program had it still",
+        "carrick-net operations::ships::a_program_goes_beside_its_try" says "another program had it still"];
+    /// Somebody calls off an operation as its program ends. The hidden thread has let go of all ends by then, and one more comes.
+    AnEndOutlivesItsProgram => [
+        "carrick-kernel model::operations::many::a_cancel_at_a_drain_beside_the_way_out" says "an operation stays, and its program has gone",
+        "carrick-kernel model::operations::ships::a_cancel_at_a_drain_beside_the_way_out" says "an operation stays, and its program has gone"];
 }

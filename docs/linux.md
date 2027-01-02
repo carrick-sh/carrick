@@ -80,7 +80,7 @@ is missing.
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
 | Entries in all `epoll` sets of a container together (`max_user_watches` in epoll(7)) | As many as fit into 4 % of the machine's memory |
-| All files in memory together, with their names and records: behind that it's ENOSPC | 7/8 of the machine's memory |
+| All files in memory together, with their names, records and attributes: behind that it's ENOSPC | 7/8 of the machine's memory |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
@@ -283,9 +283,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getpeername`:** All of it.
 
-- **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
+- **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
 
-- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. So does one whose answer can't be written, but not one without a length *(record: `tcp_after_a_break`)*. Any other option is ENOPROTOOPT, as with `setsockopt`.
+- **`getsockopt`:** The same six, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. So does one whose answer can't be written, but not one without a length *(record: `tcp_after_a_break`)*. Any other option is ENOPROTOOPT, as with `setsockopt`.
 
 - **`sendto`:** For a stream, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Any other flag is forgotten, as on Linux *(record: `tcp_messages`)*, but for `MSG_OOB`: see "Different on purpose". An address has to be there, and nobody looks at what it says.
 
@@ -295,7 +295,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`brk`:** All of it.
 
-- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
+- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and files, private or shared, at any place or a fixed one. A file in a tree in memory can be written that way too, if it's open for that *(record: `shared_writes`)*. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
 
 - **`munmap`:** All of it.
 
@@ -304,6 +304,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`mremap`:** All of it.
 
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
+
+- **`msync`:** All of it. What a program writes to a shared mapping is in the file at once, and nothing else is left to do for any file that a program can write.
 
 - **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it. The same goes for a page behind the end of an image's file: here it's there, and on Linux 6.12 whoever could write the file hears that it isn't.
 
@@ -963,6 +965,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched, and `mincore` says of them that they are in memory. The few free pages that each CPU keeps for itself count as used too, together less than a thirtieth of the memory (#5401). Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
+- **When a write through a mapping gives the file a new time.**
+  The first write to each page does, as on a tmpfs of Linux. Two others don't. One is a write to a page that the program has only read there before, and the other is one more write to the same page. So it is on a tmpfs too. But a container's root says a new time for both *(asked on Linux 6.12, on ext4)*. A program that compares times, such as `make`, can take such a file for older than it is.
+  *Why:* To notice them, each page that was read first would cost one more fault.
+
 - **Two alike mappings side by side.**
   They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. Two of one file are alike only if both come from one open file, here as on Linux. But if the file is one of the image, Linux joins them only once their rights have changed *(record: `opened_twice`)*. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
@@ -1118,6 +1124,10 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **No stream waits at an address of many machines.**
   Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
+
+- **A time limit of a socket** comes back from `getsockopt` as it was set. Linux counts it in its own ticks and rounds up, and how long those are depends on how it was built: with 250 in a second, 50 milliseconds come back as 52. A limit of 292 years or more is none here, and nobody has asked Linux from where on that is so there.
+
+- **The time limit of a socket counts from the beginning of the call** here, with all that the call does. On Linux only the time counts in which the call waits. A `send` with a limit of half a second was held for 0.9 seconds in the middle of its copying, and after that it still waited its whole half second for room (Linux 6.12). Here it comes back at once then, with what it had sent. A program only sees that if copying takes as long as its limit, as on a very slow CPU, and it has to expect a part of its bytes anyway.
 
 - **A linger of less than no seconds** comes back from `getsockopt` as it was set. Linux gives another number then, which depends on how it was built.
 
