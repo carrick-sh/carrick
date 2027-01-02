@@ -6,7 +6,7 @@ use crate::{
     Linux,
     calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, file, forks, no, program, runs_in},
     fifo::Fifos,
-    mounting::tests::{STAT, at, image, mounted, says},
+    mounting::tests::{STAT, at, image, mounted, says, with_a_root},
     names::tests::{Row, each_says, times_of},
     node::Mounts,
     paths::{
@@ -28,7 +28,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, TreePath};
 use carrick_linux_abi::{
-    Aarch64, Features, FromAnyArg, Gid, LINUX, Limit, Mode, Rlimit, Uid, X86_64, x86_64::*,
+    Aarch64, Features, FromAnyArg, Gid, LINUX, Limit, Mode, Rlimit, RootIs, Uid, X86_64, x86_64::*,
 };
 use carrick_mem::{Bytes, Pool, Ref, Tally};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -595,7 +595,7 @@ fn an_open_file_knows_its_flags() {
 
 const RAM: u64 = if cfg!(miri) { 14 << 20 } else { 64 << 20 };
 
-/// The next open finds no frame, and of pieces of the heap of this size only so many. Of all others there are enough.
+/// The next open(2) or truncate(2) finds no frame, and of pieces of the heap of this size only so many. Of all others there are enough.
 static SHORT: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 /// A personality whose opens run short of memory.
 struct ShortOpen {
@@ -633,8 +633,8 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
         self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
-        let is_open = cx.regs().number() == SYS_OPEN;
-        let short = is_open.then(|| SHORT.lock().unwrap().take()).flatten();
+        let may_be_short = matches!(cx.regs().number(), SYS_OPEN | SYS_TRUNCATE);
+        let short = may_be_short.then(|| SHORT.lock().unwrap().take()).flatten();
         let Some(pieces) = short else {
             return self.0.syscall(cx, imm);
         };
@@ -853,6 +853,42 @@ fn a_refused_open_empties_nothing() {
         assert!(opened > 0, "there was never enough");
         stop(host)
     })
+}
+
+/// A file of the image that is opened for writing or cut by its path gets bytes of its own first. Without a page for them both say ENOSPC, as a write does, and
+/// the file is as it was. Once there is one, both go.
+#[test]
+fn a_file_of_the_image_has_no_room_for_its_copy() {
+    const O_RDWR: u32 = 2;
+    alone(
+        "open::tests::a_file_of_the_image_has_no_room_for_its_copy",
+        || {
+            let mut texts = Texts::default();
+            let file = texts.at("/other/covered");
+            let stat = says(SYS_STAT, file, STAT);
+            let calls = [
+                ("open", call(SYS_OPEN, [file, O_RDWR]), i64::from(FILE)),
+                ("truncate", call(SYS_TRUNCATE, [file, 3]), 0),
+            ];
+            let mut host = boots_short();
+            for (job, (what, step, goes)) in (1..).zip(calls) {
+                let steps = [&stat[..], &[step], &stat, &[step]].concat();
+                let root = with_a_root((RootIs::Writable, &[]), c"/", &steps, &texts);
+                // There is enough of everything but pages.
+                *SHORT.lock().unwrap() = Some((0, 64));
+                let (said, answers) = runs_in(&mut host, image(), job, &root);
+                let heard = [answers[2], answers[5]];
+                assert_eq!(
+                    heard,
+                    [no(Errno::ENOSPC), goes],
+                    "what a program hears when there is no room for a copy: {what}"
+                );
+                let (before, after) = said.split_at(STAT);
+                assert_eq!(before, after, "nothing has changed: {what}")
+            }
+            stop(host)
+        },
+    )
 }
 
 /// A pipe with a name, in a tree in memory. Linux says the same: `fifonode`, `fifoepolleof` and `named_pipes` in the ladder have its answers, but not those

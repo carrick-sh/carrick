@@ -580,7 +580,11 @@ impl NodeStays {
     pub(crate) fn before_a_copy(self) -> Early {
         match self {
             NodeStays::Because(ChangeEnd::NoRoom) if !wrong!(NoRoomForACopyIsAnyError) => {
-                Early::NoMemory(Errno::ENOSPC)
+                Early::NoMemory(if wrong!(NoRoomForACopyIsNoMemory) {
+                    Errno::ENOMEM
+                } else {
+                    Errno::ENOSPC
+                })
             }
             stays @ (NodeStays::Early(_) | NodeStays::Because(_)) => stays.into_early(None),
         }
