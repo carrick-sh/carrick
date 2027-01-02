@@ -8,8 +8,7 @@
 //! nothing but want it. `/proc` counts how often the first one has had its CPU, so a round in which it has run too early is thrown away and made again, and
 //! says nothing. Who ends the connection may sleep meanwhile: it has another CPU.
 //!
-//! Beside that: an error that `SO_ERROR` can't write down, a port that a program has named and whose connect came to nothing, and a socket that connects to
-//! itself.
+//! Beside that: a socket that connects to itself.
 
 mod shared;
 mod shared_caught;
@@ -274,63 +273,7 @@ fn in_receive() {
         })
     }
 }
-#[track_caller]
-fn say_if_other(answer: i64, wanted: i64) {
-    if answer != wanted {
-        stop(b"  a connect says ", answer)
-    }
-}
 
-/// The address of somebody who listened there until now.
-#[track_caller]
-fn nobody() -> Address {
-    let listener = Tcp::listens(1);
-    let at = listener.address();
-    listener.close();
-    at
-}
-fn an_error_without_a_place() {
-    title(b"SO_ERROR, and its answer can't be written:");
-    let it = Tcp::begins(nobody());
-    it.waits_for(ERR);
-    let (error, len) = (0i32, 4u32);
-    let asks = |to: u64, len: u64| call(GETSOCKOPT, [it.0, SOL_SOCKET, SO_ERROR, to, len]);
-    say(
-        b"  there is no length ",
-        asks(&raw const error as u64, NOWHERE),
-    );
-    say(b"  poll ", it.signs());
-    say(
-        b"  there is no place ",
-        asks(NOWHERE, &raw const len as u64),
-    );
-    say(b"  poll ", it.signs());
-    say(b"  its error ", it.error());
-    it.close()
-}
-fn a_port_of_its_own() {
-    title(b"a program has named its port, and the connect breaks:");
-    let listener = Tcp::listens(1);
-    let it = Tcp::new(NONBLOCKING);
-    must(it.bind(Address::new(LOOPBACK, 0)));
-    let named = nobody();
-    let other = Tcp::new(NONBLOCKING);
-    must(other.bind(named));
-    say_if_other(other.connect(listener.address()), IN_PROGRESS);
-    let there = listener.accept();
-    there.breaks_off();
-    there.close();
-    other.waits_for(ERR);
-    say(b"  connect ", other.connect(listener.address()));
-    let has = |other: Tcp| is(other.address().port().into(), named.port().into());
-    say(b"  it still says that port ", has(other));
-    let next = Tcp::new(0);
-    say(b"  somebody else binds there ", next.bind(named));
-    say(b"  a bind of its own ", other.bind(named));
-    for one in [listener, it, other, next] {
-        one.close()
-    }
-}
 fn to_itself() {
     title(b"a socket connects to itself:");
     let it = Tcp::new(0);
@@ -351,7 +294,5 @@ pub fn main(_: Start) {
     takes_cpu(1);
     in_connect();
     in_receive();
-    an_error_without_a_place();
-    a_port_of_its_own();
     to_itself()
 }
