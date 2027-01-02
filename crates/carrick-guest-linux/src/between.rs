@@ -435,7 +435,7 @@ fn through_a_pipe<S: Sys>(
     match (&Is::of(source), &Is::of(target)) {
         (Is::Pipe(one), Is::Pipe(other)) if one.is_of_the_same(other) => Err(Errno::EINVAL.into()),
         (Is::Pipe(one), Is::Pipe(other)) => {
-            let ends = ((&*source, one.to_read()?), (&*target, other.to_write()?));
+            let ends = ((source, one.to_read()?), (target, other.to_write()?));
             from_pipe_to_pipe(cx, me, ends, how, Stay::Gone)
         }
         (Is::File(file, _), Is::Pipe(pipe)) => {
