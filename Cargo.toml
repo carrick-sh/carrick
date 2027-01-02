@@ -143,3 +143,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+
+# `Tree::read` parses every Rust file with `syn` in `mistakes` and `tests/plant.rs`, and `take_records` parses
+# every Linux record with `serde_json`. Unoptimised, those two took over 4 minutes on a warm tree.
+[profile.dev.package.syn]
+opt-level = 2
+[profile.dev.package.proc-macro2]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.serde_core]
+opt-level = 2

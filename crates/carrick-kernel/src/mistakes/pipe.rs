@@ -98,6 +98,14 @@ carrick_wire::mistakes! {
         "carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
     /// A write has put bytes into a pipe, and then comes to a bad address. Only the first few hear of the bytes.
     AnErrorForgetsTheRest => ["carrick-ladder poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
+    /// Somebody sleeps at a full pipe with pages that it has filled from a file. They count for nobody.
+    PagesInHandCountForNobody => ["carrick-ladder piped::somebody_is_faster_than_a_files_pages" says "a page in somebody's hand counts"];
+    /// The last reader goes while somebody fills pages from a file. They go in all the same, and nobody will ever read them.
+    PagesInHandAskNobody => ["carrick-ladder piped::the_last_reader_goes_while_pages_are_filled" says "nobody reads any more"];
+    /// A page of a file goes into a pipe that has bytes already. Whoever waits for news hears nothing of it.
+    AFilesPageIsNoNews => ["carrick-ladder piped::a_files_page_is_news" says "the second page is news too"];
+    /// A short write goes in behind a file's bytes, into their page. On Linux that page is the file's.
+    AFilesPageGrows => ["carrick-ladder a_short_write_stays_out_of_a_files_page" says "it has a page of its own"];
     /// Somebody waits in `open` for the other side, and one comes there and goes at once. The open sees only that nobody is there.
     AnOpenSeesOnlyWhoStays => [
         "carrick-kernel model::named_pipes::many::somebody_comes_and_goes" says "its open is done, and nobody has come",

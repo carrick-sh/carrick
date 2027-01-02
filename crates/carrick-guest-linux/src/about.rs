@@ -5,7 +5,7 @@
 //! The family finds it by the process's number, also once that has ended, until somebody has waited for it. So it's an object of its
 //! own, which outlives the process's other parts. And the loom model `families` in `carrick-kernel` compiles this very file with the
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
-use super::{STACK, wrong};
+use super::{STACK, at_file::Running, wrong};
 use carrick_arch::{UserVa, VaRange};
 use carrick_kernel::shown::{Comes, Rests, Says, Shown, Watching};
 use carrick_linux_abi::{
@@ -271,15 +271,37 @@ struct Said<S: Sys> {
     /// Where a handler goes back to that brings no way of its own: `signal/way_back.rs`. Its program has a page there from its start,
     /// if its CPU is an arm64.
     way_back: Option<UserVa>,
-    /// Canonical path of the running executable for `/proc/<pid>/exe`.
-    exe: Option<ExePath<S>>,
+    program: ItsProgram<S>,
+}
+/// What a memory knows of the program that it runs.
+pub(crate) struct ItsProgram<S: Sys> {
+    /// Canonical absolute path (without NUL), for `/proc/<pid>/exe`.
+    pub(crate) exe: Option<ExePath<S>>,
+    /// `None` if nobody can write to its file, as in an image, and for an interpreter of it.
+    pub(crate) runs: Option<Ref<Running<S>>>,
+}
+impl<S: Sys> Default for ItsProgram<S> {
+    fn default() -> Self {
+        ItsProgram {
+            exe: None,
+            runs: None,
+        }
+    }
+}
+impl<S: Sys> Clone for ItsProgram<S> {
+    fn clone(&self) -> Self {
+        ItsProgram {
+            exe: self.exe.clone(),
+            runs: self.runs.clone(),
+        }
+    }
 }
 impl<S: Sys> Clone for Said<S> {
     fn clone(&self) -> Self {
         Said {
             its: self.its,
             way_back: self.way_back,
-            exe: self.exe.clone(),
+            program: self.program.clone(),
         }
     }
 }
@@ -296,10 +318,15 @@ impl<S: Sys> OfTheMemory<S> {
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
         way_back: Option<UserVa>,
-        exe: Option<ExePath<S>>,
+        program: ItsProgram<S>,
     ) -> Result<Ref<Self>, TakeError> {
         let its = ItsMemory::FIRST;
-        OfTheMemory::that_says(at, all, Said { its, way_back, exe })
+        let said = Said {
+            its,
+            way_back,
+            program,
+        };
+        OfTheMemory::that_says(at, all, said)
     }
     fn that_says(
         at: &mut At<'_, Top>,
@@ -316,7 +343,7 @@ impl<S: Sys> OfTheMemory<S> {
         self.said.with(at, |said, _| said.way_back)
     }
     fn exe(&self, at: &mut At<'_, SignalsL>) -> Option<ExePath<S>> {
-        self.said.with(at, |said, _| said.exe.clone())
+        self.said.with(at, |said, _| said.program.exe.clone())
     }
     /// What a child with a copy of this memory gets: `ItsMemory::copied()` (clearing
     /// `PR_MDWE_NO_INHERIT`, keeping `dumpable` and `huge_pages`) together with `way_back` and `exe`.
@@ -330,10 +357,14 @@ impl<S: Sys> OfTheMemory<S> {
                 its.dumpable = Dumpable::Yes;
             }
             let way_back = said.way_back.filter(|_| !wrong!(AChildHasNoWayBack));
+            let mut program = said.program.clone();
+            if wrong!(ACopyRunsNothing) {
+                program.runs = None
+            }
             Said {
                 its,
                 way_back,
-                exe: said.exe.clone(),
+                program,
             }
         })
     }
@@ -489,13 +520,13 @@ impl<S: Sys> About<S> {
             memory.said.with(at, |said, _| said.way_back = way_back)
         })
     }
-    /// Sets the executable path for the first program of a container.
-    pub(crate) fn set_exe(&self, at: &mut At<'_, Top>, exe: Option<ExePath<S>>) {
+    /// The first program of a container is there.
+    pub(crate) fn runs(&self, at: &mut At<'_, Top>, program: ItsProgram<S>) {
         let old = self.all.with(at, |all, at| {
             let memory = all.memory.memory();
             memory
                 .said
-                .with(at, |said, _| mem::replace(&mut said.exe, exe))
+                .with(at, |said, _| mem::replace(&mut said.program, program))
         });
         drop(old)
     }

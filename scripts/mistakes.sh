@@ -39,7 +39,7 @@ if [ -n "${CARRICK_MISTAKES_PREBUILT_WRITE-}" ] && [ "${1-}" = "" ]; then
     set -- build
 fi
 case "${1-}" in
-miri | list) ;;
+miri | list | check) ;;
 build)
     RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
     export RUSTUP_TOOLCHAIN

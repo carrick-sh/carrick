@@ -247,6 +247,10 @@ carrick_wire::mistakes! {
     AnOldCallSleepsInTheNextLife => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
         "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];
+    /// The same, and who goes to sleep asks the face whose connection this is, instead of saying for which one it came.
+    ASleepAsksForWhateverLifeIsThere => [
+        "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];
     /// A connect comes to nothing, and its socket connects anew. The end of the first try goes only now, and says that nobody has the socket any more. So the
     /// new connection breaks at its first byte.
     AnOldEndSpeaksInTheNextLife => [

@@ -6,6 +6,7 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    at_file::Writes,
     bell::Bell,
     counter::{Counter, Seen},
     devices::MemDevice,
@@ -38,6 +39,8 @@ use super::Attr;
 /// What a descriptor stands for. `dup` and a fork share it with its flags, and whoever is in the middle of a call has it
 /// too. It's closed when the last [`Ref`] goes.
 pub(crate) struct OpenFile<S: Sys> {
+    /// Nobody can run the file that it may write to. It's the first part, so it goes before the file does.
+    _writes: Option<Writes<S>>,
     what: What<S>,
     /// What it was opened for. That never changes.
     access: Access,
@@ -188,6 +191,7 @@ impl<S: Sys> OpenFile<S> {
     ) -> OpenFile<S> {
         let flags = Locked::new(flags);
         OpenFile {
+            _writes: None,
             what,
             access,
             flags,
@@ -196,6 +200,10 @@ impl<S: Sys> OpenFile<S> {
             #[cfg(carrick_planted)]
             kept_attr: None,
         }
+    }
+    /// Until its last user has gone.
+    pub(crate) fn writes_to(&mut self, writes: Option<Writes<S>>) {
+        self._writes = writes
     }
     #[cfg(carrick_planted)]
     pub(crate) fn with_kept_attr(mut self, attr: Attr) -> Self {
