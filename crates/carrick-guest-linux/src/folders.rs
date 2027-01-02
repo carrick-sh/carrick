@@ -7,7 +7,7 @@ use crate::{
     args::not_copied,
     arguments,
     attributes::kind_of,
-    descriptors::{Next, What},
+    descriptors::{List, What},
     linux::{Early, LinuxThread},
     node::{NodeEnd, Place},
     signal::{self, AtWait, NotYet},
@@ -37,8 +37,8 @@ pub(crate) fn getdents64<S: Sys>(
     args: Getdents64Args,
 ) -> Result<ByteCount, Early> {
     let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
-    let (folder, next) = match file.what() {
-        What::Folder(folder, next) => (folder, next),
+    let (folder, list) = match file.what() {
+        What::Folder(folder, list) => (folder, list),
         What::Place(_) => return Err(Errno::EBADF.into()),
         What::Device(..)
         | What::File(..)
@@ -63,7 +63,7 @@ pub(crate) fn getdents64<S: Sys>(
         } else {
             done
         };
-        let stretch = stretch(cx, me, folder, next, &to, behind, last)?;
+        let stretch = stretch(cx, me, folder, list, &to, behind, last)?;
         let Stretch { bytes, end, behind } = stretch;
         last = Some(behind);
         done = if wrong!(OnlyTheLastStretchCounts) {
@@ -80,7 +80,7 @@ pub(crate) fn getdents64<S: Sys>(
                     signal::breathe(cx, me)?
                 }
                 if wrong!(ASeekInThePauseIsMissed) {
-                    last = Some(in_turn(cx, me, next, |next, _| next.at())?)
+                    last = Some(in_turn(cx, me, list, |list, _| list.next.at())?)
                 }
                 continue;
             }
@@ -213,40 +213,61 @@ impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {
 /// `last` is where the stretch before this one ended, if the call has had one. If the folder is somewhere else by now, the list ends
 /// there: whatever comes next, one answer of Linux has no name twice, and leaves none out.
 ///
+/// Its first read, and one from the beginning again, asks for the folder's last name. It shows none that came later *(record: `list_places`)*.
+///
 /// Bare: a count of bytes.
 fn stretch<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: &Place<S>,
-    next: &Mutex<Next, PositionL, S>,
+    list: &Mutex<List, PositionL, S>,
     to: &RoomForNames,
     done: usize,
     last: Option<Position>,
 ) -> Result<Stretch, Early> {
     if wrong!(TwoGetTheSameNames) {
-        let from = in_turn(cx, me, next, |next, _| next.at())?;
+        let from = in_turn(cx, me, list, |list, _| list.next.at())?;
         let (process, thread) = (cx.process(), cx.thread());
         let space = &*cx.space;
         let mut at = (&mut cx.at, &cx.me, &**process, &**thread);
-        let some = copied(&mut at, me, space, folder, from, to, done);
-        in_turn(cx, me, next, |next, _| next.set(some.behind))?;
+        let some = copied(
+            &mut at,
+            me,
+            space,
+            folder,
+            (from, behind(Mark::LAST)),
+            to,
+            done,
+        );
+        in_turn(cx, me, list, |list, _| list.next.set(some.behind))?;
         return Ok(some);
     }
-    in_turn(cx, me, next, |next, mut turn| {
-        let from = next.at();
+    in_turn(cx, me, list, |list, mut turn| {
+        let from = list.next.at();
         if last.is_some_and(|last| last != from) && !wrong!(AListGoesOnElsewhere) {
             let (bytes, end, behind) = (0, End::NoMore, from);
             return Stretch { bytes, end, behind };
         }
+        let begins_anew = from.get() < OWN && !wrong!(ANewBeginningKeepsTheEnd);
+        let end = match list.end {
+            Some(end) if !begins_anew => end,
+            _ => match folder.last_mark(&mut turn, me) {
+                Ok(last) => *list.end.insert(behind(last)),
+                Err(why) => {
+                    let (bytes, end, behind) = (0, End::File(why), from);
+                    return Stretch { bytes, end, behind };
+                }
+            },
+        };
         let space = turn.space;
-        let some = copied(&mut turn, me, space, folder, from, to, done);
+        let some = copied(&mut turn, me, space, folder, (from, end), to, done);
         if !wrong!(AListForgetsWhereItWas) {
-            next.set(some.behind);
+            list.next.set(some.behind);
         }
         some
     })
 }
-/// The names from there on, and where the next ones begin.
+/// The names from there on, up to the place `until`, and where the next ones begin.
 ///
 /// Bare: a count of bytes.
 fn copied<S: Sys, W: AtWait<S>>(
@@ -254,7 +275,7 @@ fn copied<S: Sys, W: AtWait<S>>(
     me: &LinuxThread<S>,
     space: &Space<S>,
     folder: &Place<S>,
-    from: Position,
+    (from, until): (Position, Position),
     to: &RoomForNames,
     done: usize,
 ) -> Stretch {
@@ -265,15 +286,13 @@ fn copied<S: Sys, W: AtWait<S>>(
         names: 0,
         behind: from,
     };
-    let end = entries(at, me, folder, from, |tok, current, one| {
+    let end = entries(at, me, folder, (from, until), |tok, current, one| {
         copy.one(tok, current, one)
     });
     let end = match end {
         Ok(ListedEnd::Done) => End::NoMore,
         Ok(ListedEnd::More(next)) => {
-            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.get())) {
-                copy.behind = behind;
-            }
+            copy.behind = behind(next);
             End::GoesOn
         }
         Ok(ListedEnd::Break(end)) => end,
@@ -350,17 +369,23 @@ impl<'a> Entry<'a> {
         Some(Entry { head, name, behind })
     }
 }
-/// The names from there on, until `each` breaks off.
+/// A folder's own two, `.` and `..`, come before a tree's.
+const OWN: u64 = 2;
+/// The place behind the name that has this mark.
+fn behind(mark: Mark) -> Position {
+    let place = Position::new(OWN).and_then(|own| own.behind(mark.get()));
+    must(place, "a mark is below 2^62")
+}
+/// The names from there on, up to the place `until`, as long as `each` goes on.
 ///
 /// Place 0 is in front of `.`, 1 is in front of `..`, and from 2 on it's a [`Mark`] of `carrick-files` and 2 more.
 fn entries<S: Sys, W: AtWait<S>>(
     at: &mut W,
     me: &LinuxThread<S>,
     folder: &Place<S>,
-    from: Position,
+    (from, until): (Position, Position),
     mut each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
 ) -> Result<ListedEnd<End>, NodeEnd> {
-    const OWN: u64 = 2;
     if from.get() < OWN {
         // Real Linux 7.0 `getdents64` (record: `proc_walk`, #5444) keeps `..` inside the mount's
         // own tree (returning the mount root's own inode at the top of a mount) rather than
@@ -399,9 +424,12 @@ fn entries<S: Sys, W: AtWait<S>>(
             owner,
             mark,
         } = one;
-        let behind = Position::new(OWN).and_then(|own| own.behind(mark.get()));
+        let behind = behind(mark);
+        if behind > until && !wrong!(AListShowsWhatIsNew) {
+            return Break(End::NoMore);
+        }
         let entry =
-            kind_of(kind, &owner).and_then(|kind| Entry::new(nr, kind, name.bytes(), behind));
+            kind_of(kind, &owner).and_then(|kind| Entry::new(nr, kind, name.bytes(), Some(behind)));
         match entry {
             Some(entry) => each(tok, current, entry),
             None => Break(End::File(NodeEnd::File(FileEnd::Damaged))),

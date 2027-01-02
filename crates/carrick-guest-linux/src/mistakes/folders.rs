@@ -26,4 +26,8 @@ carrick_wire::mistakes! {
     /// A wait for the host while holding a folder's position ignores a kill, so whoever waits for the folder hangs too.
     AWaitUnderThePosition => ["carrick-guest-linux folders::tests::a_kill_ends_a_wait_under_the_position"
         says "a kill did not end the wait under the position"];
+    /// `mv` of each file that a list shows, to a new name in the same folder, never comes to an end.
+    AListShowsWhatIsNew => ["carrick-guest-linux folders::tests::what_is_new_comes_in_the_next_list" says "there is no new one"];
+    /// A program goes back to the beginning of a folder, and never sees what has come since it first looked.
+    ANewBeginningKeepsTheEnd => ["carrick-guest-linux folders::tests::what_is_new_comes_in_the_next_list" says "the new one too"];
 }
