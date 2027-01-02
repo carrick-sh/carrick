@@ -725,6 +725,21 @@ impl<S: Sys> Ring<S> {
         }
         done
     }
+    /// At most so many leave the pipe, and nobody gets them. It says how many.
+    ///
+    /// Bare: counts of bytes.
+    pub(crate) fn loses(&mut self, most: usize) -> usize {
+        let mut done = 0usize;
+        while done < most
+            && let Some(gone) = self.gives((0, Takes::ThemAway), most.saturating_sub(done), |_| {
+                Ok::<_, Infallible>(())
+            })
+        {
+            let Ok(some) = gone;
+            done = done.saturating_add(some)
+        }
+        done
+    }
     /// Copies out as much as there is room for. Bytes leave the pipe only once the program has them.
     ///
     /// Bare: `done` counts bytes.

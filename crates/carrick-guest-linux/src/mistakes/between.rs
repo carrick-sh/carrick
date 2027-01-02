@@ -16,4 +16,12 @@ carrick_wire::mistakes! {
     APipeWithANameHasOneEnd => ["carrick-guest-linux between::tests::a_pipe_with_a_name_has_both_ends" says "two go in"];
     /// `SPLICE_F_NONBLOCK` says nothing, and the call sleeps at an empty pipe.
     ASpliceWaitsAnyway => ["carrick-guest-linux between::tests::nobody_has_to_wait" says "it waits, after [3, 0]"];
+    /// The null device gives zeros to `sendfile` and `splice`, and never ends.
+    TheNullDeviceGivesZeros => ["carrick-guest-linux between::tests::devices_give_and_take" says "null gives nothing"];
+    /// The full device takes a pipe's bytes, and they are gone.
+    TheFullDeviceSwallows => ["carrick-guest-linux between::tests::devices_give_and_take" says "full takes nothing"];
+    /// A program gives a place for a device, and hears another one.
+    ADeviceHasPlaces => ["carrick-guest-linux between::tests::devices_give_and_take" says "the place"];
+    /// `sendfile` refuses a folder as a source also if it's to send nothing.
+    NothingIsRefused => ["carrick-guest-linux between::tests::devices_give_and_take" says "nothing of a folder"];
 }

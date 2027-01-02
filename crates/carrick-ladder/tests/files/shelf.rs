@@ -6,10 +6,10 @@ use carrick_files::{
     Asker, Asks, Attr, Can, Change, ChangeEnd, CopyEnd, Custody, Data, Each, EntryNr, FileEnd,
     FileId, Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
     LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
-    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, OwnerBytes, Part, ReadEnd,
-    Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenEntry, SeenMove, SeenNode, SeenThere,
-    Source, Stamps, SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize, WallTime,
-    What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, Origin, OwnerBytes, Part,
+    ReadEnd, Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenEntry, SeenMove, SeenNode,
+    SeenThere, Source, Stamps, SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize,
+    WallTime, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -988,7 +988,7 @@ fn a_copy_hears_of_damage() {
                 times: &NewTimes::default,
             };
             let from = Part {
-                file: from,
+                of: Origin::File(from),
                 at: 0,
                 len: text.len(),
             };

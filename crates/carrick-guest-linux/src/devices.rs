@@ -9,9 +9,10 @@ use crate::{
     write::split,
 };
 use carrick_arch::PAGE;
-use carrick_kernel::Cx;
+use carrick_kernel::{Cx, Kernel};
 use carrick_linux_abi::{ByteCount, Device, Errno, FileKind, Gid, Mode, Owner, Uid};
 use carrick_mem::{AccessError, Sys, Transfer, UserRange};
+use carrick_sync::{At, StreamL};
 use carrick_wire::{Racy, must, wrong};
 
 /// The ones that are only memory.
@@ -75,6 +76,53 @@ impl MemDevice {
             | MemDevice::Random
             | MemDevice::Urandom => Errno::ENOTTY,
         }
+    }
+}
+
+/// What these devices are to sendfile(2) and splice(2), which never have bytes of the program in hand *(record: `devices_between`)*.
+impl MemDevice {
+    /// Makes up their bytes. `None` if it has none for them: the null device isn't just empty there.
+    pub(crate) fn gives<S: Sys>(
+        self,
+        kernel: &'static Kernel<S>,
+    ) -> Option<impl Fn(&mut At<'_, StreamL>, &Racy<'_>)> {
+        let zeros = match self {
+            MemDevice::Zero | MemDevice::Full => true,
+            MemDevice::Random | MemDevice::Urandom => false,
+            MemDevice::Null if wrong!(TheNullDeviceGivesZeros) => true,
+            MemDevice::Null => return None,
+        };
+        Some(move |at: &mut At<'_, StreamL>, to: &Racy<'_>| {
+            if zeros {
+                to.copy_from(must(ZEROS.get(..to.len()), "it is a part of a page"));
+            } else {
+                random_page(kernel, at, to)
+            }
+        })
+    }
+    /// EINVAL where a write(2) finds no room, also if there is nothing to take.
+    pub(crate) fn swallows(self) -> Result<(), Errno> {
+        match self {
+            MemDevice::Full if !wrong!(TheFullDeviceSwallows) => Err(Errno::EINVAL),
+            MemDevice::Null
+            | MemDevice::Zero
+            | MemDevice::Full
+            | MemDevice::Random
+            | MemDevice::Urandom => Ok(()),
+        }
+    }
+}
+/// Piece by piece over the kernel's own stack. Nobody needs to clear that one: whoever reads the file or the pipe has the same bytes.
+#[inline(never)]
+fn random_page<S: Sys>(kernel: &Kernel<S>, at: &mut At<'_, StreamL>, to: &Racy<'_>) {
+    let mut bytes = [0; PIECE];
+    let mut done = 0;
+    while done < to.len() {
+        let len = to.len().saturating_sub(done).min(PIECE);
+        let ours = must(bytes.get_mut(..len), "a piece is no longer");
+        kernel.random(at, ours);
+        must(to.part(done, len), "it is a part of what is left").copy_from(ours);
+        done = done.saturating_add(len)
     }
 }
 

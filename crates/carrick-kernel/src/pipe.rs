@@ -35,7 +35,7 @@
 pub use crate::half::{Begins, End, Hand, Moved, NoRoom, Untold};
 use crate::{
     AllIdle, Finding,
-    half::{Half, Left, Of, Pieces, Ring, Shows, Takes, Turn, UNTIL_A_PAUSE},
+    half::{Half, Left, Of, Pieces, Ring, Shows, Stops, Takes, Turn, UNTIL_A_PAUSE},
     lookout::{self, Sight, Times},
     rest::{HasARest, Rest},
 };
@@ -638,11 +638,43 @@ impl<S: Sys> Reader<S> {
         begins: Begins,
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
-        let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         if to.left() == 0 {
-            let end = End::Done;
+            let (bytes, end) = (0, End::Done);
             return Moved { bytes, end };
         }
+        self.moves(at, me, begins, until, |ring, at, bytes| {
+            ring.read(at, me, to, Takes::Them, bytes)
+        })
+    }
+    /// The same for somebody who has no use for them: at most `most` leave the pipe, and nobody gets them. With 0 there is nothing to wait for.
+    ///
+    /// Bare: a count of bytes.
+    pub fn throws_away<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        most: usize,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
+        if most == 0 {
+            let (bytes, end) = (0, End::Done);
+            return Moved { bytes, end };
+        }
+        self.moves(at, me, Begins::New, until, |ring, _, bytes| {
+            *bytes = ring.loses(most);
+            Ok(())
+        })
+    }
+    /// `takes` says how many bytes it has taken. Of none it has to be asked again.
+    fn moves<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        begins: Begins,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+        mut takes: impl FnMut(&mut Ring<S>, &mut At<'_, StreamL>, &mut usize) -> Result<(), Stops>,
+    ) -> Moved {
+        let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
         let all = pipe
             .half
             .call(at, me, (pipe, Of::Readers), begins, |ring, at| {
@@ -651,7 +683,7 @@ impl<S: Sys> Reader<S> {
                 if wrong!(EndBeforeTheBytes) && is_over {
                     return Ok(Turn::Over(End::NobodyWrites));
                 }
-                ring.read(at, me, to, Takes::Them, &mut bytes)?;
+                takes(ring, at, &mut bytes)?;
                 if bytes > 0 {
                     return Ok(Turn::Over(End::Done));
                 }

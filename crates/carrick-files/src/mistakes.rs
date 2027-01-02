@@ -132,6 +132,8 @@ carrick_wire::mistakes! {
     ADamagedFileIsAnEmptyOne => ["carrick-ladder shelf::a_copy_hears_of_damage" says "nothing of it can be read"];
     /// The same for what has no bytes at all.
     AFolderIsCopiedAsAnEmptyFile => ["carrick-ladder bytes::a_copy_says_which_file_is_at_fault" says "a folder has no bytes"];
+    /// Bytes that somebody makes up are never made. Whoever gets them sees what was in the page before.
+    WhatIsMadeUpNeverComes => ["carrick-ladder bytes::made_up_bytes_go_into_a_file" says "what somebody makes up"];
     /// Somebody copies a file of an image, and the host hears of no page before it's touched.
     ACopyTellsTheHostNothing => ["carrick-ladder objects::soon::a_copy_says_what_it_will_read" says "the stretches of a copy"];
     /// Pages come from a file, and another writer fills the pipe first. They still count as gone, and the next call goes on behind them.

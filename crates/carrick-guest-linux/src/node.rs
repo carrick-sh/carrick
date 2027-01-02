@@ -16,8 +16,9 @@ use crate::{
 use carrick_files::{
     Asker, Attr, BadImage, Can, ChangeEnd, CopyEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps,
     Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
-    MountWord, Name, New, NewTimes, Part, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps,
-    SyncLevel, TakesNotes, Target, TreeSize, Waits, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    MountWord, Name, New, NewTimes, Origin, Part, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen,
+    Stamps, SyncLevel, TakesNotes, Target, TreeSize, Waits, Writable, WriteAt, WriteEnd, WriteTo,
+    Written,
 };
 pub(crate) use carrick_files::{Piped, Shown};
 use carrick_kernel::{
@@ -83,17 +84,17 @@ pub(crate) struct Called<S: Sys> {
     pub(crate) name: Bytes<S>,
 }
 
-/// Bytes of a file, for another one or for a pipe.
+/// Bytes of a file or a device, for another file or for a pipe.
 pub(crate) struct Piece<'a, S: Sys> {
-    pub(crate) of: &'a Place<S>,
+    pub(crate) of: Origin<'a, S>,
     pub(crate) at: Position,
-    /// Bare: a count of bytes. The file may have fewer.
+    /// Bare: a count of bytes. A file may have fewer.
     pub(crate) len: usize,
 }
 impl<S: Sys> Piece<'_, S> {
     fn part(&self) -> Part<'_, S> {
         Part {
-            file: self.of.0.node(),
+            of: self.of,
             at: self.at.get(),
             len: self.len,
         }
@@ -142,6 +143,10 @@ impl<S: Sys> Place<S> {
     /// Whether one tree has both, whatever mount leads there.
     pub(crate) fn is_beside(&self, other: &Place<S>) -> bool {
         self.0.node().is_beside(other.0.node())
+    }
+    /// For a [`Piece`] of it.
+    pub(crate) fn origin(&self) -> Origin<'_, S> {
+        Origin::File(self.0.node())
     }
     /// [`carrick_files::Node::copies`]: where to, how long the file may get by it, and its new times.
     ///

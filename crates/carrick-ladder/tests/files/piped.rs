@@ -9,8 +9,8 @@ use super::{
 };
 use carrick_arch::{CpuId, PAGE, Pages};
 use carrick_files::{
-    Asker, ChangeEnd, CopyEnd, FileEnd, Gives, Limits, NewTimes, Part, Piped, PipedEnd, Waits,
-    WallTime, WriteAt, WriteEnd, WriteTo,
+    Asker, ChangeEnd, CopyEnd, FileEnd, Gives, Limits, NewTimes, Origin, Part, Piped, PipedEnd,
+    Waits, WallTime, WriteAt, WriteEnd, WriteTo,
 };
 use carrick_kernel::{
     lookout,
@@ -113,7 +113,11 @@ impl Cx<'_, '_, '_> {
         until: Option<Until>,
     ) -> Piped {
         let by = &Asker::nobody(self.me);
-        let from = Part { file, at, len };
+        let from = Part {
+            of: Origin::File(file),
+            at,
+            len,
+        };
         Node::goes_into(from, self.at, by, &pipe.writer, waits(until))
     }
     fn out_of_it(
