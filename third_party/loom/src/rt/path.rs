@@ -13,6 +13,9 @@ pub(crate) struct Path {
     /// Try every order at every branch, without DPOR.
     pub(crate) every_order: bool,
 
+    /// The next schedule branch is a place where its thread may be left for free.
+    pub(super) is_free: bool,
+
     /// Current execution's position in the branches vec.
     ///
     /// When the execution starts, this is zero, but `branches` might not be
@@ -138,6 +141,7 @@ impl Path {
         Path {
             preemption_bound,
             every_order: false,
+            is_free: false,
             pos: 0,
             branches: object::Store::with_capacity(max_branches),
             exploring,
@@ -253,6 +257,7 @@ impl Path {
         execution_id: execution::Id,
         seed: impl ExactSizeIterator<Item = Thread>,
     ) -> Option<thread::Id> {
+        let is_free = std::mem::take(&mut self.is_free);
         if self.is_traversed() {
             assert_path_len!(self.branches);
 
@@ -312,7 +317,7 @@ impl Path {
             let before = prev.map_or(Some(0), |prev| {
                 prev.get(&self.branches).active_thread_index()
             });
-            let initial_active = active.filter(|_| active == before);
+            let initial_active = active.filter(|_| active == before && !is_free);
 
             let preemptions = prev
                 .map(|prev| prev.get(&self.branches).preemptions())
@@ -328,7 +333,9 @@ impl Path {
             let schedule = schedule_ref.get_mut(&mut self.branches);
             schedule.initial_active = initial_active;
             schedule.preemptions = preemptions;
-            if self.every_order
+            // Nobody may depend on anything that is done at a free place, so nobody would ask for a
+            // turn there.
+            if (self.every_order || is_free)
                 && (initial_active.is_none() || self.preemption_bound != Some(preemptions))
             {
                 for th in &mut schedule.threads {

@@ -26,7 +26,7 @@ mod instead {
 }
 use face::{
     Already, Change, CountsFrom, Direction, Face, Faces, OneLife, Phase, Question, QueueSays,
-    Shows, Waits,
+    Shows, Unheard, Waits,
 };
 use instead::wrong;
 use ports::{Claim, Lets, Network};
