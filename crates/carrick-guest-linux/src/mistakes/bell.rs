@@ -22,6 +22,22 @@ carrick_wire::mistakes! {
         "carrick-guest-linux bells::ships::a_ring_beside_a_reader" says "a thread sleeps for ever",
         "carrick-guest-linux bells::many::a_ring_beside_a_poll" says "a thread sleeps for ever",
         "carrick-guest-linux bells::ships::a_ring_beside_a_poll" says "a thread sleeps for ever"];
+    /// A read leaves it to the next one to tell the clock. Somebody else went to sleep while that read was on its way out, and no clock rings for them.
+    TheNextReadSetsTheClock => [
+        "carrick-guest-linux bells::many::a_reader_sleeps_beside_a_read" says "a thread sleeps for ever",
+        "carrick-guest-linux bells::ships::a_reader_sleeps_beside_a_read" says "a thread sleeps for ever"];
+    /// Somebody sets it to a time that is over, and a `poll` that sleeps there hears of it only once somebody else looks.
+    ATimeThatIsOverWakesNobody => [
+        "carrick-guest-linux bells::many::a_poll_beside_a_time_that_is_over" says "a thread sleeps for ever",
+        "carrick-guest-linux bells::ships::a_poll_beside_a_time_that_is_over" says "a thread sleeps for ever"];
+    /// A reader is killed just as it comes, and throws that time away. So nobody else can read it.
+    AKilledReaderTakesATimeAlong => [
+        "carrick-guest-linux bells::many::a_reader_is_killed_beside_a_ring" says "one reader has it",
+        "carrick-guest-linux bells::ships::a_reader_is_killed_beside_a_ring" says "one reader has it"];
+    /// One that comes only once has been read, and is still there for the next one.
+    OnceIsReadAgain => [
+        "carrick-guest-linux bells::many::two_readers_of_one_time" says "how often it has come",
+        "carrick-guest-linux bells::ships::two_readers_of_one_time" says "how often it has come"];
     /// A clock rings for a time that a program has changed meanwhile, and that counts for the new one.
     AnOldBellRings => ["carrick-guest-linux bells::many::a_ring_beside_a_later_time" says "it rang for a time that was gone"];
     /// Its last descriptor has gone, and it goes on waiting for its time. Until then nobody can use its memory again.

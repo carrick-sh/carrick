@@ -105,7 +105,9 @@ impl State for Due {
     fn take(&mut self, _: &(), does: &Does) -> Came {
         let times = match (does, self.set) {
             (Does::Takes, SetTo::Comes { every, .. }) if every.is_zero() => {
-                self.set = SetTo::Off { every };
+                if !wrong!(OnceIsReadAgain) {
+                    self.set = SetTo::Off { every }
+                }
                 TimerCount::ONCE
             }
             (Does::Takes, SetTo::Comes { then, every }) => {
@@ -176,13 +178,25 @@ impl<S: Sys> Bell<S> {
         kernel: &Kernel<S>,
         until: Option<Until>,
     ) -> Result<Option<TimerCount>, Ended> {
+        if wrong!(TheNextReadSetsTheClock) {
+            Self::follows(this, at, kernel, |_| ())
+        }
         let now = kernel.moment_after(Duration::ZERO);
         this.due.with(at, |due, _| due.is(now));
         let got = match until {
-            Some(until) => Some(this.due.wait(at, me, Does::Takes, until)?),
+            Some(until) => {
+                let got = this.due.wait(at, me, Does::Takes, until);
+                if wrong!(AKilledReaderTakesATimeAlong) && got.is_err() {
+                    let _ = this.due.try_now(at, &Does::Takes);
+                }
+                Some(got?)
+            }
             None => this.due.try_now(at, &Does::Takes),
         };
         let Some(got) = got else { return Ok(None) };
+        if wrong!(TheNextReadSetsTheClock) {
+            return Ok(Some(got.times));
+        }
         // The clock may have let it go long before it has a CPU. What has come since then belongs to this read too, unless somebody has set it
         // meanwhile: that throws away what nobody has read, and the new setting's times are for the next read.
         let more = Self::follows(this, at, kernel, |due| {
@@ -208,8 +222,14 @@ impl<S: Sys> Bell<S> {
         let now = kernel.moment_after(Duration::ZERO);
         this.asked.with(at, |asked, at| {
             let (does, next) = this.due.with(at, |due, _| {
+                #[cfg(carrick_planted)]
+                let before = due.now;
                 due.is(now);
                 let does = does(due);
+                #[cfg(carrick_planted)]
+                if wrong!(ATimeThatIsOverWakesNobody) && due.has_come() {
+                    due.now = before
+                }
                 let next = match due.set {
                     SetTo::Comes { then, .. } if !due.has_come() => Some(then),
                     SetTo::Comes { .. } | SetTo::Off { .. } => None,
