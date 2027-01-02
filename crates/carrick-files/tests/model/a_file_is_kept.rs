@@ -1,15 +1,20 @@
 //! Who keeps a file of the image, and who finds which record of it.
 use super::{
     layers::{FileNr, Image, Kind, Made, No, Use, What},
-    machine::{Files, Root, on_another_cpu},
+    machine::{Root, on_another_cpu},
+    real::{Real, finishes},
 };
 use carrick_kernel::model::platform::{drain, top, whole};
+use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::Arc;
 
 carrick_kernel::scenarios! {
     a_last_user_beside_the_next_one = a_last_user_beside_the_next_one::<SHIPS>, Some(3), Some(3);
     a_refused_one_beside_a_last_user = a_refused_one_beside_a_last_user::<SHIPS>, Some(3), Some(3);
-    it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, None, None;
-    a_look_up_beside_a_write_and_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(3), Some(3);
+    it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, Some(3), Some(3);
+    a_look_up_beside_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(2), Some(2);
+    a_name_goes_and_comes_again = a_name_goes_and_comes_again::<SHIPS>, Some(3), Some(3);
+    a_look_up_beside_a_write_and_a_remove = a_look_up_beside_a_write::<SHIPS>, Some(3), Some(3);
     a_write_beside_a_last_user = a_write_beside_a_last_user::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_its_rights_change = somebody_waits_and_it_changes::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_it_gets_another_name = somebody_waits_and_it_moves::<SHIPS>, Some(3), Some(3);
@@ -29,34 +34,36 @@ const ONE_FILE: Image<char> = Image(&[(ROOT, 'f', FileNr(2), Kind::File)]);
 
 /// One user goes as another one comes, and that one asks for it once more. Each time it's the same record. When all have gone, there is none.
 fn a_last_user_beside_the_next_one<const SHIPS: bool>() {
-    Files::<SHIPS>::with(|files| {
-        let first = files.keeps(Use::Reads).expect("it's there");
+    Real::<SHIPS>::with(ONE_FILE, |files| {
+        let first = files.keeps(What::Name(F), Use::Reads).expect("it's there");
         let _other = on_another_cpu(files, |files| {
-            let one = files.keeps(Use::Reads).expect("it's there");
-            let again = files.keeps(Use::Reads).expect("it's there");
+            let one = files.keeps(What::Name(F), Use::Reads).expect("it's there");
+            let again = files.keeps(What::Name(F), Use::Reads).expect("it's there");
             assert!(
                 core::ptr::addr_eq(&raw const *one.note, &raw const *again.note),
                 "somebody keeps it, and nobody finds its record"
             );
         });
         drop(first);
-        drain()
+        finishes::<SHIPS>()
     })
 }
 /// The look refuses somebody, as another user of the file goes. Whoever is refused goes the same way as the other one, and the record goes with the last of
 /// them.
 fn a_refused_one_beside_a_last_user<const SHIPS: bool>() {
-    Files::<SHIPS>::with(|files| {
-        let reads = files.keeps(Use::Reads).expect("it's there");
-        let other = on_another_cpu(files, |files| files.keeps(Use::Refused).err());
+    Real::<SHIPS>::with(ONE_FILE, |files| {
+        let reads = files.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let other = on_another_cpu(files, |files| {
+            files.keeps(What::Name(F), Use::Refused).err()
+        });
         drop(reads);
-        drain();
+        finishes::<SHIPS>();
         assert_eq!(other.hears(), Some(No::Refused))
     })
 }
 /// Somebody looks up `f`, and then opens what they have found. Meanwhile somebody else writes to it, removes it and lets go. So the first one finds what
 /// was written, or nothing, or what the image has if they came before the write. They never find that once it has gone.
-fn a_look_up_beside_a_remove<const SHIPS: bool>() {
+fn a_look_up_beside_a_write<const SHIPS: bool>() {
     Root::<SHIPS>::with(ONE_FILE, |root| {
         let nr = root.layer.finds(&mut top(), F).expect("it's there");
         let other = on_another_cpu(root, move |root| {
@@ -92,9 +99,9 @@ fn a_write_beside_a_last_user<const SHIPS: bool>() {
 }
 /// Somebody starts `f` as a program, and somebody else opens it to write. At most one of them can, if neither has gone.
 fn it_runs_or_it_is_written<const SHIPS: bool>() {
-    Files::<SHIPS>::with(|files| {
-        let other = on_another_cpu(files, |files| files.keeps(Use::Runs));
-        let writes = files.keeps(Use::Writes);
+    Real::<SHIPS>::with(ONE_FILE, |files| {
+        let other = on_another_cpu(files, |files| files.keeps(What::Name(F), Use::Runs));
+        let writes = files.keeps(What::Name(F), Use::Writes);
         let runs = other.hears();
         let both = writes.is_ok() && runs.is_ok();
         assert!(!both, "it runs, and somebody writes to it");
@@ -213,14 +220,13 @@ fn a_look_up_beside_a_rename_over_it<const SHIPS: bool>() {
 }
 /// Somebody has looked up `f`, and somebody else keeps it as its name goes. Its record is there, and still nobody comes to it.
 fn nobody_finds_a_kept_file<const SHIPS: bool>() {
-    Root::<SHIPS>::with(ONE_FILE, |root| {
-        let has = root.keeps(What::Name(F), Use::Reads).expect("it's there");
-        assert_eq!(root.layer.removes(&mut top(), F), Ok(()));
-        let found = root.keeps(What::Looked(has.nr()), Use::Reads);
-        let found = found.map(|it| it.nr());
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let has = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+        assert_eq!(layer.removes(F), Ok(()));
+        let found = layer.keeps(What::Looked(has.nr()), Use::Reads);
         assert_eq!(
-            found,
-            Err(No::NotThere),
+            found.map(|it| it.nr()).err(),
+            Some(No::NotThere),
             "it has no name any more, and somebody finds it"
         );
         drop(has)
@@ -243,5 +249,51 @@ fn a_writer_goes_and_it_runs<const SHIPS: bool>() {
             drop(runs);
             drain()
         }
+    })
+}
+/// Somebody looks up `f`, and then opens what they have found. Meanwhile somebody else who has it open removes it, and lets go. Once that is over, nobody
+/// finds it.
+fn a_look_up_beside_a_remove<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let nr = layer.finds(F).expect("it's there");
+        let over = Arc::new(AtomicBool::new(false));
+        let was = over.clone();
+        let other = on_another_cpu(layer, move |layer| {
+            let before = was.load(SeqCst);
+            let found = layer.keeps(What::Looked(nr), Use::Reads);
+            (before, found.map(|it| it.nr()))
+        });
+        let has = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+        assert_eq!(layer.removes(F), Ok(()));
+        drop(has);
+        finishes::<SHIPS>();
+        over.store(true, SeqCst);
+        let (was_over, found) = other.hears();
+        let is_right = found == Err(No::NotThere) || !was_over && found == Ok(nr);
+        assert!(is_right, "it has gone, and somebody finds it: {found:?}")
+    })
+}
+/// The name of `f` goes while somebody has it open, and a new file gets that. Whoever had it goes on with the old one, and nobody comes to them any more. When
+/// they go, `f` is still gone.
+fn a_name_goes_and_comes_again<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let has = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let old = has.nr();
+        let other = on_another_cpu(layer, move |layer| {
+            assert_eq!(layer.removes(F), Ok(()));
+            let made = layer.makes(F, carrick_files::Kind::File);
+            assert!(matches!(made, Ok(Made::New(_))), "{made:?}");
+            let comes = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+            assert_ne!(comes.nr(), old, "who comes has the old file")
+        });
+        drop(has);
+        finishes::<SHIPS>();
+        other.hears();
+        let found = layer.keeps(What::Looked(old), Use::Reads);
+        assert_eq!(
+            found.map(|it| it.nr()).err(),
+            Some(No::NotThere),
+            "it has gone, and somebody finds it"
+        )
     })
 }

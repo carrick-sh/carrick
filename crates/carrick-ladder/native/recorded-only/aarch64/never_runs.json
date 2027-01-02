@@ -1,0 +1,37 @@
+{
+  "program": "never_runs",
+  "arch": "aarch64",
+  "program_sha256": "19ca407e26816e577d0299c37077b4a2d3e81c099c924031d5ab89a1b278600e",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2414,
+  "stdout_sha256": "eff6bc03bbdc7286261108046b3d8c57056baec1bdac62725f6cb1941898d773",
+  "stdout": "where no program may run:\n  execve of a file with the right to run -13\n  execve of one without -13\n  execve of a folder -13\n  access, to run it -13\n  access, to read it and run it -13\n  access, to read and write it 0\n  access, to run one without the right -13\n  access, to go into a folder 0\n  access, to run it, by its descriptor -13\n  mmap to read 1\n  mmap to run, private -1\n  mmap to run, shared -1\n  mmap to run a file without the right -1\n  mmap to run what is only open to write -13\n  mmap to write and run what is only open to read -13\n  mmap to run, from inside of a page -22\n  mmap to run, neither private nor shared -22\n  mmap of a folder to read -19\n  mmap of a folder to run -1\n  mprotect to run, private -13\n  mprotect to run, shared -13\n  mprotect to write, private 0\nwhere programs may run:\n  execve of a file with the right to run -8\n  execve of one without -13\n  execve of a folder -13\n  access, to run it 0\n  access, to read it and run it 0\n  access, to read and write it 0\n  access, to run one without the right -13\n  access, to go into a folder 0\n  access, to run it, by its descriptor 0\n  mmap to read 1\n  mmap to run, private 1\n  mmap to run, shared 1\n  mmap to run a file without the right 1\n  mmap to run what is only open to write -13\n  mmap to write and run what is only open to read -13\n  mmap to run, from inside of a page -22\n  mmap to run, neither private nor shared -22\n  mmap of a folder to read -19\n  mmap of a folder to run -19\n  mprotect to run, private 0\n  mprotect to run, shared 0\n  mprotect to write, private 0\n/dev/shm:\n  execve of a file with the right to run -13\n  execve of one without -13\n  execve of a folder -13\n  access, to run it -13\n  access, to read it and run it -13\n  access, to read and write it 0\n  access, to run one without the right -13\n  access, to go into a folder 0\n  access, to run it, by its descriptor -13\n  mmap to read 1\n  mmap to run, private -1\n  mmap to run, shared -1\n  mmap to run a file without the right -1\n  mmap to run what is only open to write -13\n  mmap to write and run what is only open to read -13\n  mmap to run, from inside of a page -22\n  mmap to run, neither private nor shared -22\n  mmap of a folder to read -19\n  mmap of a folder to run -1\n  mprotect to run, private -13\n  mprotect to run, shared -13\n  mprotect to write, private 0\n/proc:\n  execve of a text -13\n  access, to run it -13\n  mmap to read it -19\n  mmap to run it -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cc95622cb7e4785e0f3e039be48ad0450269485c4784f587acfa4ac6fadf96a7",
+    "noticed": [
+      34,
+      48,
+      53,
+      56,
+      57,
+      64,
+      215,
+      221,
+      222,
+      226,
+      439
+    ],
+    "unnoticed": []
+  }
+}

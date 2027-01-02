@@ -26,8 +26,8 @@ use carrick_linux_abi::{
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
 use carrick_wire::{
-    Count, End, HostError, How, News, PersonalityName, Request, StartError, Writer, bytes_of,
-    low_half,
+    Count, End, Event, HostError, How, News, PersonalityName, Request, StartError, Writer,
+    bytes_of, low_half,
     x86::{MxcsrBits, XSave},
 };
 use core::{
@@ -803,6 +803,13 @@ fn an_unwritten_case_is_counted() {
         assert_eq!(answers, want, "what isn't written");
         let counted = host.counts()[Count::UnknownCall as usize];
         assert_eq!(counted, unwritten.len() as u64);
+        let notes = host.trace().concat();
+        let noted = notes.iter().filter(|it| it.event == Event::UnknownCall);
+        let noted: Vec<_> = noted.map(|it| it.about).collect();
+        let calls = [SYS_POLL, SYS_POLL, SYS_PPOLL, SYS_PPOLL];
+        let fcntl = [SYS_FCNTL; 5];
+        let want: Vec<u64> = calls.iter().chain(&fcntl).map(|&nr| nr.into()).collect();
+        assert_eq!(noted, want, "which calls are missing");
         stop(host)
     })
 }

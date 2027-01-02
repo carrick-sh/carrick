@@ -86,6 +86,28 @@ impl FromArg for ChangeFlags {
         PathFlags::only(raw).map(ChangeFlags)
     }
 }
+/// What `linkat` takes. Without a flag a link at the end of the old path is meant itself, and `AT_SYMLINK_FOLLOW` asks for what it leads to. So it's the
+/// other way round than in the other calls, and their flag for it is none here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkFlags(pub PathFlags);
+impl LinkFlags {
+    pub const NONE: LinkFlags = LinkFlags(PathFlags {
+        follow: false,
+        may_be_empty: false,
+    });
+}
+impl OnlyHere for LinkFlags {}
+impl FromArg for LinkFlags {
+    fn from_arg(raw: u64) -> Option<LinkFlags> {
+        const FOLLOW: u32 = 0x400;
+        const EMPTY_PATH: u32 = 0x1000;
+        let flags = low_half(raw);
+        (flags & !(FOLLOW | EMPTY_PATH) == 0).then_some(LinkFlags(PathFlags {
+            follow: flags & FOLLOW != 0 || wrong!(ASecondNameFollowsALink),
+            may_be_empty: flags & EMPTY_PATH != 0,
+        }))
+    }
+}
 /// Which kind of file mknod(2) makes, and who may do what with it. Linux looks at 16 bits *(record: `makes_special`)*.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KindAndRights(u32);

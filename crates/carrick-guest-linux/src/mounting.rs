@@ -93,7 +93,11 @@ where
     let proc = tree.clone();
     let tree = Node::from_raw(Proc::root_node(tree));
     let name = must(Name::new(b"proc").ok(), "a name");
-    let (top, how) = (mounts.root(), (Writable::Yes, FileSystemKind::Proc));
+    let kind = MountKind {
+        is: FileSystemKind::Proc,
+        programs: Programs::NeverRun,
+    };
+    let (top, how) = (mounts.root(), (Writable::Yes, kind));
     let done = mounts.mount(&mut by.cx.at, top, name, None, tree, how);
     done.map(|_| proc).map_err(not_mounted)
 }
