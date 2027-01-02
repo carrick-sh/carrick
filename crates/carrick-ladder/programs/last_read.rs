@@ -39,9 +39,9 @@ const FOLDER: &CStr = c"folder";
 const LINK: &CStr = c"link";
 const FROM_THE_IMAGE: &CStr = c"/etc/passwd";
 
-/// Longer than one tick of any clock that a file's times are taken from, so that two moments are never the same.
+/// Longer than the longest tick, 10 ms, of any clock that a file's times are taken from, so that two moments are never the same.
 fn a_moment() {
-    let moment = [0u64, 30_000_000];
+    let moment = [0u64, 12_000_000];
     must(call(NANOSLEEP, [moment.as_ptr() as u64, 0]));
 }
 #[track_caller]
