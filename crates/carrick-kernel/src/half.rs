@@ -311,6 +311,31 @@ impl<S: Sys> Half<S> {
     }
 }
 
+/// What a reader does with the bytes that it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Them,
+    /// It only looks at them, and they stay for the next one.
+    ALook,
+    /// They go unseen, and nothing is written to the program.
+    ThemAway,
+    /// Only how many there are. They stay, and nothing is written.
+    ACount,
+}
+impl Takes {
+    fn copies(self) -> bool {
+        match self {
+            Takes::Them | Takes::ALook => true,
+            Takes::ThemAway | Takes::ACount => false,
+        }
+    }
+    fn leaves_them(self) -> bool {
+        match self {
+            Takes::ALook | Takes::ACount => !wrong!(ALookTakesThem),
+            Takes::Them | Takes::ThemAway => false,
+        }
+    }
+}
 /// One page of a pipe. It has bytes, or it isn't there.
 pub(crate) struct Page<S: Sys> {
     frame: Counted<S>,
@@ -522,7 +547,7 @@ impl<S: Sys> Ring<S> {
     /// How many are in it, in all pages.
     ///
     /// Bare: a count of bytes.
-    pub(crate) fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         let counted = if wrong!(OnlyTheFirstPageIsReady) {
             1
         } else {
@@ -546,14 +571,25 @@ impl<S: Sys> Ring<S> {
         at: &mut At<'_, SizeL>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        takes: Takes,
         done: &mut usize,
     ) -> Result<(), Stops> {
+        // How many it has only looked at.
+        let mut nth = 0;
         while to.left() > 0
-            && let Some(page) = self.slot(0)
+            && nth < self.len()
+            && let Some(page) = self.slot(nth)
         {
             let some = page.bytes.first(to.left());
-            let copied = to.put(at, me, &some.of(&page.frame));
-            if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
+            let copied = if takes.copies() {
+                to.put(at, me, &some.of(&page.frame))
+            } else {
+                to.skips(some.len());
+                Ok(())
+            };
+            if takes.leaves_them() {
+                nth = nth.saturating_add(1)
+            } else if copied.is_ok() || wrong!(BytesGoBeforeTheCopy) {
                 page.bytes.0.start = some.0.end
             }
             if page.bytes.len() == 0 {
