@@ -430,7 +430,10 @@ fn whoever_begins_may_find_no_memory() {
                     let from = (&quiet, &waits, &listens, &end);
                     let (made, refused) =
                         Refuse::From(n).during(|| makes_one(program, from, which, &mut stands));
-                    drop(stands);
+                    // Its operation has no memory, so nobody else takes it out of the door.
+                    if let Some((_face, stands)) = stands {
+                        stands.gives_up(&mut program.at.lend());
+                    }
                     program.goes_back();
                     if let Some(made) = made {
                         assert!(!refused, "it has all that it wants");
