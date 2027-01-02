@@ -324,6 +324,22 @@ fn has_behind<S: Sys>(
     Ok(usize::try_from(size.saturating_sub(at.get())).unwrap_or(usize::MAX))
 }
 
+/// The same of anything that gives bytes to sendfile(2). A device has no end.
+///
+/// Bare: a count of bytes.
+fn gives_still<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (open, is): (&OpenFile<S>, &Is<'_, S>),
+    at: Position,
+) -> Result<usize, Early> {
+    match is {
+        Is::File(file, _) => has_behind(cx, me, (open, file), at),
+        Is::Device(_) => Ok(usize::MAX),
+        Is::Text | Is::Folder | Is::Pipe(_) | Is::Stream | Is::Other => Ok(0),
+    }
+}
+
 arguments! {
     pub(crate) struct SendfileArgs {
         to: Fd | EBADF,
@@ -384,58 +400,72 @@ pub(crate) fn sendfile<S: Sys>(
         at: begins.at,
         len,
     };
-    let to = Is::of(&target);
-    let bytes = match &to {
-        Is::File(other, _) => {
-            let goes_to = Begins::of(cx, me, (&to, None), |at| {
-                let at = at.as_a_place().ok_or(Errno::EINVAL)?;
-                at.behind(len as u64).map(|_| at).ok_or(Errno::EINVAL)
-            })?;
-            let bytes = if len == 0 {
-                0
-            } else {
-                let longest = longest(cx, me);
-                let bytes = into_a_file(cx, me, &piece, (*other, goes_to.at), longest)?;
-                let (next, end) = (
-                    begins.at.behind(bytes as u64),
-                    goes_to.at.behind(bytes as u64),
-                );
-                if is_cut_short((bytes, len), end, longest) {
-                    let there_is_more = match (&from, next) {
-                        (Is::File(file, _), Some(next)) => {
-                            has_behind(cx, me, (&source, file), next)? > 0
-                        }
-                        _ => true,
-                    };
-                    if there_is_more {
-                        let _: Early = too_long(cx, me, longest);
-                    }
-                }
-                bytes
-            };
-            goes_to.goes_on(cx, me, bytes)?;
-            bytes
-        }
+    let bytes = sends(cx, me, &piece, (&source, &from), &target)?;
+    begins.goes_on(cx, me, bytes)?;
+    Ok(ByteCount::capped(bytes))
+}
+
+/// What the target is decides how they go there.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn sends<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    piece: &Piece<'_, S>,
+    from: (&OpenFile<S>, &Is<'_, S>),
+    target: &OpenFile<S>,
+) -> Result<usize, Early> {
+    let len = piece.len;
+    let to = Is::of(target);
+    Ok(match &to {
+        Is::File(other, _) => sends_into_a_file(cx, me, piece, from, (&to, other))?,
         Is::Pipe(_) if len == 0 => 0,
         Is::Pipe(ItsEnds {
             writes: Some(pipe), ..
-        }) => into_a_pipe(cx, me, &piece, |cx| (*pipe, target.waits(&mut cx.at)))?,
+        }) => into_a_pipe(cx, me, piece, |cx| (*pipe, target.waits(&mut cx.at)))?,
         Is::Device(_) if len == 0 => 0,
         // It looks at nothing, so nobody reads the file either.
         Is::Device(device) => {
             device.swallows()?;
-            match from {
-                Is::File(file, _) => has_behind(cx, me, (&source, file), begins.at)?.min(len),
-                _ => len,
-            }
+            gives_still(cx, me, from, piece.at)?.min(len)
         }
         // Nobody has asked Linux, or nobody has built it.
         Is::Text | Is::Folder | Is::Pipe(_) | Is::Stream | Is::Other => {
             return Err(Early::Unwritten);
         }
-    };
+    })
+}
+/// At the target's own position. That stays if nothing goes.
+///
+/// Bare: a count of bytes.
+#[inline(never)]
+fn sends_into_a_file<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    piece: &Piece<'_, S>,
+    from: (&OpenFile<S>, &Is<'_, S>),
+    (to, file): (&Is<'_, S>, &Place<S>),
+) -> Result<usize, Early> {
+    let len = piece.len;
+    let begins = Begins::of(cx, me, (to, None), |at| {
+        let at = at.as_a_place().ok_or(Errno::EINVAL)?;
+        at.behind(len as u64).map(|_| at).ok_or(Errno::EINVAL)
+    })?;
+    if len == 0 {
+        return Ok(0);
+    }
+    let longest = longest(cx, me);
+    let bytes = into_a_file(cx, me, piece, (file, begins.at), longest)?;
+    let end = begins.at.behind(bytes as u64);
+    if is_cut_short((bytes, len), end, longest) {
+        let next = piece.at.behind(bytes as u64).unwrap_or(piece.at);
+        if gives_still(cx, me, from, next)? > 0 {
+            let _: Early = too_long(cx, me, longest);
+        }
+    }
     begins.goes_on(cx, me, bytes)?;
-    Ok(ByteCount::capped(bytes))
+    Ok(bytes)
 }
 
 arguments! {
