@@ -2,10 +2,10 @@
 use carrick_linux_abi::{
     AcceptFlags, AddressLen, AnotherFamily, Backlog, CloseOnExec, EndIpv4, FromAnyArg, FromArg,
     Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, TimeVal, WaitLimit,
 };
 use carrick_wire::{Cursor, Record, Writer, bytes_of};
-use core::{net::Ipv4Addr, num::NonZeroU16};
+use core::{net::Ipv4Addr, num::NonZeroU16, time::Duration};
 
 /// The type is in the lowest four bits, and `SOCK_NONBLOCK` and `SOCK_CLOEXEC` stand beside it.
 #[test]
@@ -330,6 +330,52 @@ fn a_linger_keeps_its_seconds() {
         now = now.and_then(linger(set.0, set.1));
         let off = if is.0 == 0 { "off" } else { "on" };
         assert_eq!(now, linger(is.0, is.1), "{off}, after {set:?}");
+    }
+}
+/// With the answers of `tcp_time_limits`.
+#[test]
+fn a_limit_is_what_linux_makes_of_it() {
+    const A_HUNDRED_YEARS: i64 = 100 * 365 * 86_400;
+    let time = |secs: i64, micros: i64| {
+        let mut bytes = [0; 16];
+        let mut to = Writer::new(&mut bytes);
+        for number in [secs, micros] {
+            to.put(&number.cast_unsigned()).expect("there is room")
+        }
+        read::<TimeVal>(&bytes)
+    };
+    let until = |secs: i64, micros| {
+        let secs = Duration::from_secs(secs.unsigned_abs());
+        WaitLimit::Until(secs + Duration::from_micros(micros))
+    };
+    let (for_ever, not_at_all) = (WaitLimit::ForEver, WaitLimit::NotAtAll);
+    for (what, asked, is, shown) in [
+        (
+            "two seconds and a half",
+            (2, 500_000),
+            until(2, 500_000),
+            (2, 500_000),
+        ),
+        ("-1 second", (-1, 0), not_at_all, (0, 0)),
+        ("-1 second and a half", (-1, 500_000), not_at_all, (0, 0)),
+        ("as much as there is", (i64::MAX, 0), for_ever, (0, 0)),
+        (
+            "a hundred years",
+            (A_HUNDRED_YEARS, 0),
+            until(A_HUNDRED_YEARS, 0),
+            (A_HUNDRED_YEARS, 0),
+        ),
+        ("no time", (0, 0), for_ever, (0, 0)),
+    ] {
+        let limit = WaitLimit::new(time(asked.0, asked.1));
+        assert_eq!(limit, Some(is), "{what}");
+        assert_eq!(is.shown(), time(shown.0, shown.1), "{what}, as it's shown");
+    }
+    for (what, asked) in [
+        ("a million microseconds", (0, 1_000_000)),
+        ("-1 microsecond", (1, -1)),
+    ] {
+        assert_eq!(WaitLimit::new(time(asked.0, asked.1)), None, "{what}");
     }
 }
 #[test]

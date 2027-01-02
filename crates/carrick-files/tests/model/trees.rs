@@ -1,18 +1,19 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
+use super::attributes::Counts;
 use super::names::{
     Aim, Another, Begins, Called, Few, Files, Full, Inside, Left, Moves, Names, Opened, Shares, Was,
 };
 use super::wrong;
 use carrick_files::{
-    ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps,
-    TreeId, Whose,
+    AttributeName, Change, ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, Note, OwnerBytes,
+    PutIf, Refused, Seen, Stamps, TreeId, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
     platform::{Loom, World, top, whole},
 };
-use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Purse, Ref, Tally, as_dyn};
 use carrick_sync::{At, Drain, Ended, TreeL};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +32,9 @@ carrick_kernel::scenarios! {
     open_it_or_make_it = open_it_or_make_it::<SHIPS>, None, Some(3);
     an_open_file_goes_wherever_it_is = an_open_file_goes_wherever_it_is::<SHIPS>, None, None;
     a_tree_ends_in_parts = a_tree_ends_in_parts::<SHIPS>, None, None;
+    two_set_the_same_attribute = two_set_the_same_attribute::<SHIPS>, Some(3), Some(3);
+    two_set_the_first_attribute = two_set_the_first_attribute::<SHIPS>, Some(3), Some(3);
+    a_reader_beside_another_value = a_reader_beside_another_value::<SHIPS>, None, None;
 }
 
 /// Each hold is as short as can be, so that others come in between.
@@ -639,4 +643,128 @@ fn a_tree_ends_in_parts<const SHIPS: bool>() {
     assert_eq!(tree.goes(), 1, "how many folders go in one part");
     join_all::<SHIPS>();
     nothing_is_left::<SHIPS>()
+}
+
+/// A file and whose memory its attributes count for.
+struct WithAttributes<const SHIPS: bool> {
+    file: Ref<super::names::File<Loom<SHIPS>>>,
+    purse: Ref<Purse<Loom<SHIPS>>>,
+}
+impl<const SHIPS: bool> Clone for WithAttributes<SHIPS> {
+    fn clone(&self) -> Self {
+        WithAttributes {
+            file: self.file.clone(),
+            purse: self.purse.clone(),
+        }
+    }
+}
+fn called(name: &[u8]) -> AttributeName<'_> {
+    AttributeName::new(name).expect("a name")
+}
+impl<const SHIPS: bool> WithAttributes<SHIPS> {
+    fn new(tree: &Tree<SHIPS>) -> Self {
+        let (_, node) = tree
+            .makes((tree.root, 'f'), Kind::File)
+            .expect("there is room");
+        let file = node.file.clone();
+        drop(node);
+        let pool: &'static Pool<Purse<Loom<SHIPS>>> =
+            Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+        let by = Tally::new(&mut top()).expect("there is memory");
+        let purse = Ref::new(&mut top(), pool, Purse::new(by)).expect("there is memory");
+        WithAttributes { file, purse }
+    }
+    /// True if it did, and false if the name was taken.
+    fn sets(&self, tree: &Tree<SHIPS>, name: &[u8], value: &[u8], when: PutIf) -> bool {
+        let value = Bytes::new(&mut top(), value).expect("there is memory");
+        let counts = Counts {
+            purse: &self.purse,
+            most: usize::MAX,
+        };
+        let (of, new) = (
+            ((super::names::NO_ENTRY, &*self.file), WE),
+            (called(name), value, when),
+        );
+        let look = &mut |_: &mut At<'_, TreeL>, _: Seen<'_>| Ok(Change::default());
+        let done = (tree.names).puts_attribute(&mut top(), of, new, &counts, look);
+        drains::<SHIPS>();
+        match done {
+            Ok(()) => true,
+            Err(ChangeEnd::Taken) => false,
+            Err(why) => panic!("nobody expects this: {why:?}"),
+        }
+    }
+    fn gets(&self, tree: &Tree<SHIPS>, name: &[u8]) -> Option<Vec<u8>> {
+        let of = ((super::names::NO_ENTRY, &*self.file), WE);
+        let found = tree
+            .names
+            .attribute(&mut top(), of, called(name), &mut may)
+            .expect("it may");
+        // Somebody may take it away here, and what this one has stays as it is.
+        let is = found.as_ref().map(|it| it.bytes.to_vec());
+        drop(found);
+        drains::<SHIPS>();
+        is
+    }
+}
+/// Both want to be the first to set it. One of them is, and the other one hears that it's there. Nothing of the other one's stays.
+fn two_set_the_same_attribute<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let its = WithAttributes::new(tree);
+        let other = {
+            let its = its.clone();
+            on_another_cpu(tree, move |tree| its.sets(tree, b"a", b"2", PutIf::Free))
+        };
+        let one = its.sets(tree, b"a", b"1", PutIf::Free);
+        join_all::<SHIPS>();
+        let other = other.lock().unwrap().take().expect("it has stopped");
+        assert!(one != other, "both have set it, or nobody: {one} {other}");
+        let wins: &[u8] = if one { b"1" } else { b"2" };
+        let is = its.gets(tree, b"a");
+        assert_eq!(is.as_deref(), Some(wins), "whose value it is");
+        drop(its);
+        1
+    })
+}
+/// A file has none yet, and two set one each. Both make the file's record of them, and neither takes the place of the other.
+fn two_set_the_first_attribute<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let its = WithAttributes::new(tree);
+        let _other = {
+            let its = its.clone();
+            on_another_cpu(tree, move |tree| its.sets(tree, b"b", b"2", PutIf::Always))
+        };
+        its.sets(tree, b"a", b"1", PutIf::Always);
+        join_all::<SHIPS>();
+        let both = [&b"a"[..], b"b"].map(|name| its.gets(tree, name));
+        let both = both.map(|it| it.is_some());
+        assert_eq!(both, [true; 2], "both have set one");
+        drop(its);
+        1
+    })
+}
+/// Somebody reads a value while it gets another one, and then goes. They have all of one value, or none.
+fn a_reader_beside_another_value<const SHIPS: bool>() {
+    Tree::<SHIPS>::with(|tree| {
+        let its = WithAttributes::new(tree);
+        its.sets(tree, b"a", b"11", PutIf::Always);
+        let _other = {
+            let its = its.clone();
+            on_another_cpu(tree, move |tree| {
+                its.sets(tree, b"a", b"222", PutIf::Always);
+                let of = ((super::names::NO_ENTRY, &*its.file), WE);
+                let look = &mut |_: &mut At<'_, TreeL>, _: Seen<'_>| Ok(Change::default());
+                let gone = (tree.names).takes_attribute(&mut top(), of, called(b"a"), look);
+                gone.expect("it's there");
+                drains::<SHIPS>()
+            })
+        };
+        let read = its.gets(tree, b"a");
+        let is_one = [None, Some(&b"11"[..]), Some(b"222")].contains(&read.as_deref());
+        assert!(is_one, "a reader has {read:?}");
+        join_all::<SHIPS>();
+        assert_eq!(its.gets(tree, b"a"), None, "it has gone");
+        drop(its);
+        1
+    })
 }

@@ -3,7 +3,7 @@
 # too long. So each part is about as long as the others:
 #   checks.sh parts     the names of all parts, as CI wants them
 #   checks.sh PART      the tests of that part
-# Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
+# Six of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
 # have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
 # `split` has words that take some of the kernel's tests out of `kernel`, each with the part that gets them. A test goes with the first word
 # that is in its name. `guest-models` has those tests of `guests` that have the word of `models`.
@@ -19,11 +19,13 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs kernels ladder kernel waits pages pieces turns operations long-operations ends-of-operations models long-models guests guest-models net others"
-memory="fake_linux fake_memory habits beside slice3"
-native="linux native stumble frames stacks space only_builds"
+parts="memory slice3 native builds programs kernels ladder kernel waits pages pieces turns operations long-operations ends-of-operations models long-models guests guest-models net others"
+memory="fake_linux fake_memory space"
+slice3="slice3 frames stumble"
+native="native beside"
+builds="only_builds habits"
 programs="children embedder forms jobs ladder line streams"
-kernels="any_calls d_scripts elsewhere kernel reasons tiers whole_stacks"
+kernels="any_calls d_scripts elsewhere kernel reasons stacks tiers whole_stacks"
 kernel="carrick-kernel"
 models="::ships::"
 split="pages=model::memory:: pieces=model::pieces:: pieces=model::pockets:: long-models=model::sleeps:: turns=::turns::
@@ -49,7 +51,9 @@ files() {
 # In which part a file of the ladder's tests is.
 part_of() {
     case " $memory " in *" $1 "*) echo memory; return ;; esac
+    case " $slice3 " in *" $1 "*) echo slice3; return ;; esac
     case " $native " in *" $1 "*) echo native; return ;; esac
+    case " $builds " in *" $1 "*) echo builds; return ;; esac
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     case " $kernels " in *" $1 "*) echo kernels; return ;; esac
     echo ladder
@@ -85,9 +89,9 @@ parts)
     # ["one", "two"]
     printf '"%s"\n' $parts | paste -sd, - | sed 's/.*/[&]/'
     ;;
-memory | native | programs | kernels | ladder)
+memory | slice3 | native | builds | programs | kernels | ladder)
     all=$(files)
-    for name in $memory $native $programs $kernels; do
+    for name in $memory $slice3 $native $builds $programs $kernels; do
         echo "$all" | grep -qx "$name" || { echo "checks.sh has \"$name\", and the ladder has no such file of tests" >&2; exit 1; }
     done
     set -- -p carrick-ladder

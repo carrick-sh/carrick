@@ -158,6 +158,7 @@ calls! {
     Mremap,
     Madvise,
     Mincore,
+    Msync,
     // What a file is, and what a folder has in it.
     /// Only x86-64 has it.
     Stat,
@@ -317,6 +318,7 @@ pub mod x86_64 {
         SYS_SELECT = 23 => Select,
         SYS_SCHED_YIELD = 24 => SchedYield,
         SYS_MREMAP = 25 => Mremap,
+        SYS_MSYNC = 26 => Msync,
         SYS_MINCORE = 27 => Mincore,
         SYS_MADVISE = 28 => Madvise,
         SYS_DUP = 32 => Dup,
@@ -629,6 +631,7 @@ pub mod aarch64 {
         SYS_MMAP = 222 => Mmap,
         SYS_FADVISE64 = 223 => Fadvise64,
         SYS_MPROTECT = 226 => Mprotect,
+        SYS_MSYNC = 227 => Msync,
         SYS_MINCORE = 232 => Mincore,
         SYS_MADVISE = 233 => Madvise,
         SYS_RT_TGSIGQUEUEINFO = 240 => RtTgsigqueueinfo,

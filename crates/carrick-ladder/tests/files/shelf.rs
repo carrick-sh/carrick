@@ -4,12 +4,12 @@ use super::{ABOUT, WRITE, at as path, here, in_the_kernel, packed, range, root_o
 use carrick_arch::{PAGE, Pages, UserVa, VaRange};
 use carrick_files::{
     Asker, Asks, Attr, Can, Change, ChangeEnd, CopyEnd, Custody, Data, Each, EntryNr, FileEnd,
-    FileId, Finds, Gives, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link, ListedEnd, Look,
-    LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName, MayWrite, Move,
-    Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, Origin, OwnerBytes, Part,
-    ReadEnd, Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenEntry, SeenMove, SeenNode,
-    SeenThere, Source, Stamps, SyncLevel, Takes, TakesNotes, Target, Times, Tree, TreeId, TreeSize,
-    WallTime, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    FileId, Finds, Gives, HasAttributes, HasNames, Held, IfThere, Keeps, Key, Kind, Lasts, Link,
+    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark, MayGetAName,
+    MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node, Note, Notes, Origin,
+    OwnerBytes, Part, ReadEnd, Refused, Removes, RowNr, SaysTimes, Seen, SeenCut, SeenEntry,
+    SeenMove, SeenNode, SeenThere, Source, Stamps, SyncLevel, Takes, TakesNotes, Target, Times,
+    Tree, TreeId, TreeSize, WallTime, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_ladder::{fake_cpu::Fake, one_each::own_errands, toy::map_pages};
 use carrick_mem::{AccessError, Bytes, MemObject, Pool, Pooled, Ref, Space, Transfer, as_dyn};
@@ -241,6 +241,7 @@ impl Tree<Fake> for Shelf {
             },
             removes_now: Removes::Yes,
             finds: Finds::TheExactName,
+            attributes: HasAttributes::No,
         }
     }
     fn custody(&self) -> Custody {
@@ -1125,8 +1126,14 @@ fn a_file_without_a_name_may_get_one() {
             assert_eq!(file.attr(cx.at, by, until).expect("it's open").links, 0);
             let end = file.remove(cx.at, by, named, until, &mut may);
             assert!(matches!(end, Err(ChangeEnd::Missing)), "{end:?}");
-            let one = to(&root, b"one", IfThere::Refuse);
-            let end = file.link(cx.at, by, one, until, &mut may_move);
+            let one = || to(&root, b"one", IfThere::Refuse);
+            if later == MayGetAName::Yes {
+                // A name that the look refuses isn't its first one. It may still get that.
+                let refuses = &mut |_: &mut At<'_, TreeL>, _: SeenMove<'_>| Err(Refused);
+                let end = file.link(cx.at, by, one(), until, refuses);
+                assert!(matches!(end, Err(ChangeEnd::Refused(Refused))), "{end:?}");
+            }
+            let end = file.link(cx.at, by, one(), until, &mut may_move);
             match later {
                 MayGetAName::No => assert!(matches!(end, Err(ChangeEnd::Missing)), "{end:?}"),
                 MayGetAName::Yes => end.expect("it may get one"),
@@ -1227,7 +1234,19 @@ fn two_names_of_a_file_are_two_entries() {
         let named = (None, Stamps::default());
         let end = other.remove(cx.at, by, named, until, &mut may);
         assert!(matches!(end, Err(ChangeEnd::Missing)), "{end:?}");
+        // Another name is for the file, whatever entry it was opened by.
+        let three = to(&root, b"three", IfThere::Refuse);
+        other
+            .link(cx.at, by, three, until, &mut may_move)
+            .expect("the file has a name still");
+        assert_eq!(links(cx.at), 2);
         one.remove(cx.at, by, named, until, &mut may)
+            .expect("it's there");
+        let found = root.lookup(cx.at, by, name(b"three"), until);
+        let third = found.expect("a folder").expect("it's there");
+        assert!(third.same(&one), "it's one file");
+        third
+            .remove(cx.at, by, named, until, &mut may)
             .expect("it's there");
         assert_eq!(links(cx.at), 0);
     })
@@ -1355,6 +1374,16 @@ fn a_write_has_a_turn_and_a_cut_has_a_look() {
             assert_eq!(&there[..len.expect("it's a file")], should);
         };
         holds(cx.at, &should);
+        // A look gets the size as it is, like whoever asks for it.
+        let looks = |at: &mut At<'_, Top>, size| {
+            let refuses = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                assert_eq!(seen.node.expect("it's open").attr.size, size, "in a look");
+                Err(Refused)
+            };
+            let end = one.change(at, by, until, refuses);
+            assert!(matches!(end, Err(ChangeEnd::Refused(Refused))));
+        };
+        looks(cx.at, 240);
         let attr = one.attr(cx.at, by, until).expect("it's open");
         assert_eq!(attr.size, 240);
         assert_eq!(attr.times.written, WallTime(5));
@@ -1372,6 +1401,7 @@ fn a_write_has_a_turn_and_a_cut_has_a_look() {
             one.cut(cx.at, by, (to, &|| none), until, may)
                 .expect("it may");
             holds(cx.at, should);
+            looks(cx.at, to);
         }
         one.sync(cx.at, by, SyncLevel::Data, until)
             .expect("it's all here");

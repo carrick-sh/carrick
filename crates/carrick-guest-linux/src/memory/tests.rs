@@ -736,6 +736,37 @@ fn hears() -> [Step; 2] {
 /// A program that finds no memory for a page ends as after a SIGKILL.
 const NO_MEMORY: u64 = 9;
 
+/// The same answers as Linux's, but for the addresses *(record: `shared_writes`)*.
+#[test]
+fn a_sync_says_whether_there_is_a_hole() {
+    alone("memory::tests::a_sync_says_whether_there_is_a_hole", || {
+        const SYNC: u32 = 4;
+        let syncs = |at, len, flags| call(SYS_MSYNC, [at, len, flags]);
+        let steps = [
+            (
+                maps(PLACE, 4 * P, READ, PRIVATE | ANONYMOUS | FIXED, 0, 0),
+                PLACE.into(),
+            ),
+            (syncs(PLACE, 4 * P, SYNC), 0),
+            (syncs(PLACE + 1, P, SYNC), no(Errno::EINVAL)),
+            (syncs(PLACE, 4 * P, SYNC | 1), no(Errno::EINVAL)),
+            (call(SYS_MPROTECT, [PLACE + P, P, 0]), 0),
+            (syncs(PLACE, 4 * P, 0), 0),
+            (call(SYS_MUNMAP, [PLACE + 2 * P, P]), 0),
+            (syncs(PLACE, 2 * P, SYNC), 0),
+            (syncs(PLACE, 4 * P, SYNC), no(Errno::ENOMEM)),
+            (syncs(PLACE, 3 * P, 1), no(Errno::ENOMEM)),
+            // It begins in the middle of what is mapped.
+            (syncs(PLACE + P, 2 * P, SYNC), no(Errno::ENOMEM)),
+            (syncs(PLACE + 2 * P, P, SYNC), no(Errno::ENOMEM)),
+            (syncs(PLACE + 2 * P, 0, SYNC), 0),
+        ];
+        let mut host = boot_on(1);
+        let (_, answers) = runs(&mut host, 1, &program(&steps.map(|(step, _)| step), &[]));
+        stop(host);
+        assert_eq!(answers, steps.map(|(_, want)| want), "what `msync` says")
+    })
+}
 /// A page counts its owners up to a limit. One more is refused, as if there were no memory, and the count stays exact: once one owner
 /// goes, there is room for one, and not for two.
 #[test]
