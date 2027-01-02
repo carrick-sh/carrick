@@ -1,0 +1,36 @@
+{
+  "program": "unix_pair_signs",
+  "arch": "aarch64",
+  "program_sha256": "ab749d2c2c0fc4031c4f2e282c3831ed5935c3b001f74ae9435dbc1679c07602",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 282,
+  "stdout_sha256": "39f80e733c6420afba3f1e0f19e4b20ccc7378705200f479f4e0f2f28994bf93",
+  "stdout": "FIOASYNC and F_SETOWN SIGIO\n  FIONBIO 0\n  F_SETOWN 0\n  FIOASYNC 0\n  before anything 0\n  other writes 1\n      29\n  mine reads 0\n  mine writes 0\n  other reads 0\n  fill hit -11\n  after fill 0\n  other drains full 1\n      29\n  other closes 1\n      29\n  other shutdown SHUT_WR 1\n      29\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8aed6efa5e0dbcaf2499d48bad8b4df8632381ba4233db0752b83336eac8e8b0",
+    "noticed": [
+      25,
+      29,
+      57,
+      63,
+      64,
+      134,
+      135,
+      172,
+      199,
+      210
+    ],
+    "unnoticed": []
+  }
+}
