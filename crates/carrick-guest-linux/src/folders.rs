@@ -36,7 +36,7 @@ pub(crate) fn getdents64<S: Sys>(
     me: &LinuxThread<S>,
     args: Getdents64Args,
 ) -> Result<ByteCount, Early> {
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
     let (folder, next) = match file.what() {
         What::Folder(folder, next) => (folder, next),
         What::Place(_) => return Err(Errno::EBADF.into()),

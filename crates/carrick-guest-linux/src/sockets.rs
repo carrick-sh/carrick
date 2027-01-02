@@ -53,7 +53,7 @@ pub(crate) fn socket<S: Sys>(
     let numbers = files::from(cx, me, Fd::STDIN);
     let socket = Socket::new(cx, me)?;
     let Descriptor { file, closes } = file_of(cx, me, socket, kind.flags())?;
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     Ok(open.open(&mut cx.at, file, numbers, closes)?)
 }
 fn file_of<S: Sys>(
@@ -79,7 +79,7 @@ fn open_at<S: Sys>(
     me: &LinuxThread<S>,
     fd: Result<Fd, Errno>,
 ) -> Result<Ref<OpenFile<S>>, Errno> {
-    let file = me.process.files.open.get(&mut cx.at, fd?)?;
+    let file = me.files.table.open.get(&mut cx.at, fd?)?;
     // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH`.
     if let What::Place(_) = file.what()
         && !wrong!(APlaceIsNoSocketEither)
@@ -186,7 +186,7 @@ fn accepts<S: Sys>(
     let if_long = if_it_takes_long(cx, file);
     let numbers = files::from(cx, me, Fd::STDIN);
     let mut new = Fd::STDIN;
-    me.process.files.open.open_new(
+    me.files.table.open.open_new(
         cx,
         |cx| &mut cx.at,
         numbers,

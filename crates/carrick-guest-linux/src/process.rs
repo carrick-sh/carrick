@@ -363,7 +363,7 @@ where
     };
     let tid = new.tid();
     if wrong!(ANumberIsWrittenTooLate) {
-        member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?;
+        is_there(cx, me, ready, new)?;
         return tells(cx, to_its_parent, tid).map(|()| tid);
     }
     if let Err(why) = tells(cx, to_its_parent, tid) {
@@ -372,9 +372,21 @@ where
         return Err(why);
     }
     match descriptor {
-        None => Ok(member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?),
+        None => is_there(cx, me, ready, new),
         Some(place) => a_thread_with_a_descriptor(cx, me, (ready, new), place),
     }
+}
+/// Now there is a new thread, which uses its maker's table of files too, or it's refused.
+fn is_there<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    ready: SiblingReady<'_, S>,
+    new: Newcomer<S>,
+) -> Result<Tid, Early> {
+    let (member, maker) = (&me.process.family.member, me.family.called.nth());
+    let done =
+        (me.files.table).has_one_more(&mut cx.at, |at| member.has_a_thread(at, maker, ready, new));
+    Ok(done?)
 }
 /// The new thread is there, and so is a descriptor of it, or neither is.
 #[inline(never)]
@@ -384,7 +396,7 @@ fn a_thread_with_a_descriptor<S: Sys>(
     (ready, new): (SiblingReady<'_, S>, Newcomer<S>),
     place: Place<FdWord>,
 ) -> Result<Tid, Early> {
-    let (member, open) = (&me.process.family.member, &me.process.files.open);
+    let (member, open) = (&me.process.family.member, &me.files.table.open);
     let numbers = files::from(cx, me, Fd::STDIN);
     let (mut waits, mut tid) = (Some((ready, new)), None);
     let made = open.open_new(
@@ -396,7 +408,7 @@ fn a_thread_with_a_descriptor<S: Sys>(
             let its = member.opens_a_thread(&mut cx.at, new)?;
             let descriptor = pidfd::of_a_new_one(cx, me, its, (place, fd))?;
             let (ready, new) = must(waits.take(), "nobody has taken it yet");
-            tid = Some(member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?);
+            tid = Some(is_there(cx, me, ready, new)?);
             Ok::<_, Early>([descriptor])
         },
     );
@@ -685,7 +697,7 @@ fn a_child_with_a_descriptor<S: Sys>(
     parts: (ForkReady<'_, S>, Unborn<S>),
     place: Place<FdWord>,
 ) -> Result<Pid, Early> {
-    let (member, open) = (&me.process.family.member, &me.process.files.open);
+    let (member, open) = (&me.process.family.member, &me.files.table.open);
     let numbers = files::from(cx, me, Fd::STDIN);
     let (mut waits, mut pid) = (Some(parts), None);
     let made = open.open_new(
@@ -907,7 +919,7 @@ fn end_of_one<S: Sys>(
         WaitsFor::Children(whom) => (whom.into(), true),
         WaitsFor::Pidfd(_) if has_no_pidfds(me) => return Err(Errno::EINVAL.into()),
         WaitsFor::Pidfd(fd) => {
-            let file = me.process.files.open.get(&mut cx.at, fd)?;
+            let file = me.files.table.open.get(&mut cx.at, fd)?;
             let What::Somebody(one) = file.what() else {
                 return Err(Errno::EBADF.into());
             };

@@ -71,7 +71,7 @@ fn new<S: Sys>(
         }
     });
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     Ok(open.open(&mut cx.at, file, numbers, flags.closes())?)
 }
 

@@ -451,7 +451,7 @@ fn new_pipe<S: Sys>(
     both: FileFlags,
 ) -> Result<(), Early> {
     let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     open.open_new(
         cx,
         |cx| &mut cx.at,

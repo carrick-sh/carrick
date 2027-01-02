@@ -23,6 +23,7 @@ use crate::{
     regs::Heard,
     rseq, signal,
     streams::{self, Streams},
+    table::{Going, LastTable, Table},
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::AsTree;
@@ -40,6 +41,7 @@ pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
+    pub(crate) tables: Pool<Table<S>>,
     pub(crate) mounts: Pool<Mounts<S>>,
     /// What is mounted over an image.
     pub(crate) trees: &'static Trees<S>,
@@ -119,6 +121,7 @@ impl<S: Sys> Linux<S> {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
+            tables: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
             at_files: AtFiles::new(),
             stands: Pool::new::<S>(),
@@ -191,7 +194,8 @@ impl<S: Sys> LinuxThread<S> {
             linux,
             features,
             family: _,
-            files,
+            // The child's own, for its last thread.
+            files: _,
             pipe,
             paths,
             memory,
@@ -203,9 +207,13 @@ impl<S: Sys> LinuxThread<S> {
             *features
         };
         let files = if wrong!(AChildStartsWithThree) {
-            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
+            files::OfThread::first(
+                &mut cx.at,
+                (&linux.tables, &linux.files),
+                &[None, None, None],
+            )?
         } else {
-            files.copy(cx, self)?
+            self.files.copy(cx, self)?
         };
         let at = &mut cx.at;
         if wrong!(AChildOpensItsOwn) {
@@ -217,7 +225,7 @@ impl<S: Sys> LinuxThread<S> {
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files,
+            files: LastTable::new(),
             pipe: pipe.clone(),
             paths: paths.copy(at, &linux.stands, as_a.stands)?,
             memory: memory.clone(),
@@ -239,7 +247,7 @@ impl<S: Sys> LinuxThread<S> {
         let thread = |process| LinuxThread {
             process,
             family,
-            files: self.files.clone(),
+            files,
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
             signal,
@@ -275,7 +283,7 @@ impl<S: Sys> LinuxThread<S> {
         let thread = LinuxThread {
             process: process.clone(),
             family,
-            files: files.clone(),
+            files: files.beside(),
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.beside(at),
@@ -355,7 +363,7 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            files: LastTable::new(),
             pipe: Default::default(),
             paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
@@ -377,12 +385,13 @@ where
             payload.first().features
         };
         let process = self.first_process(at, what, features)?;
+        let files = files::OfThread::first(at, (&self.tables, &self.files), &what.stdio)?;
         let member = process.family.member.clone();
         let family = process::OfThread::of_the_first(&process.family.member);
         let thread = |process| LinuxThread {
             process,
             family,
-            files: Default::default(),
+            files,
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
@@ -418,7 +427,7 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
+            files: LastTable::new(),
             pipe: Default::default(),
             paths: paths::OfProcess::new(at, &self.stands, root)?,
             memory: Default::default(),
@@ -428,10 +437,11 @@ where
         let family = process::OfThread::of_the_first(&process.family.member);
         let process = Ref::new(at, &self.processes, process)?;
         process.paths.comes(at);
+        let files = files::OfThread::first(at, (&self.tables, &self.files), &[None, None, None])?;
         let thread = LinuxThread {
             process,
             family,
-            files: Default::default(),
+            files,
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
@@ -493,7 +503,7 @@ impl From<Errno> for Early {
 pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) process: Ref<LinuxProcess<S>>,
     pub(crate) family: process::OfThread<S>,
-    pub(crate) files: files::OfThread,
+    pub(crate) files: files::OfThread<S>,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
     pub(crate) signal: signal::OfThread<S>,
@@ -568,10 +578,18 @@ where
                 Goes::ItAlone
             };
             let mut place = exiting.place();
+            let mut going = Going::new(&self.files.table, &self.process.files);
             while let Err(before) =
-                member.thread_goes_with(&mut exiting.at(), called, who, &mut place, |_| ())
+                member.thread_goes_with(&mut exiting.at(), called, who, &mut place, |at| {
+                    going.is_the_last(at)
+                })
             {
                 sorts(exiting, before)
+            }
+            // If others of its process stay, but nobody else has this table.
+            let mut closing = going.closes(&mut exiting.at());
+            while closing.as_mut().is_some_and(Closing::goes_on) {
+                exiting.pauses()
             }
             sorts(exiting, called.row());
             if wrong!(ANumberOutlivesItsThread) {
@@ -612,7 +630,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
     pub(crate) family: process::OfProcess<S>,
-    pub(crate) files: files::OfProcess<S>,
+    /// Empty as long as it has a thread.
+    pub(crate) files: LastTable<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
@@ -656,8 +675,12 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             leaves(last)
         }
         // It may have half a million, and meanwhile an alarm rings, or somebody waits for a file that is closed already.
-        let files = &self.files.open;
-        let mut closing = (!wrong!(AnEndLeavesFilesOpen)).then(|| files.close_all(&mut last.at()));
+        // Another process may still use the table. Then nothing is closed here.
+        let mut closing = None;
+        if !wrong!(AnEndLeavesFilesOpen) {
+            let table = self.files.take(&mut last.at());
+            closing = table.one_less(&mut last.at())
+        }
         while closing.as_mut().is_some_and(Closing::goes_on) && !wrong!(AnEndStopsAtItsFirstPause) {
             if !wrong!(AnEndNeverPauses) {
                 last.pauses()
