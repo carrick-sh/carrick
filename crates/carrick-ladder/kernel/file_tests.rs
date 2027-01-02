@@ -106,7 +106,7 @@ pub fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
 pub fn cut(cx: &mut Cx, file: &File, to: u64) {
     let look = |_: &mut At<'_, PagesL>, _| Ok::<_, ()>(());
     let cut = file.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         to,
         Until::default(),
@@ -206,7 +206,7 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                 let refuses = cx.below(4) == 0;
                 let (from, to) = (len, if cx.below(5) == 0 { 0 } else { place });
                 let end = file.cut(
-                    &mut cx.at.lend(),
+                    &mut cx.at.lend::<PositionL>(),
                     &cx.me,
                     BEGINS + to as u64,
                     Until::default(),
@@ -342,7 +342,7 @@ fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {
     let look = |_: &mut At<'_, PagesL>, _| Err::<(), _>("it's asked");
     let never = |_: &mut At<'_, SizeL>| unreachable!("it isn't cut");
     let end = (one.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         u64::MAX,
         Until::default(),
@@ -756,7 +756,7 @@ fn a_wait_for_the_turn_ends(cx: &mut Cx) {
                         }
                     } else {
                         let end = file.cut(
-                            &mut cx.at.lend(),
+                            &mut cx.at.lend::<PositionL>(),
                             &cx.me,
                             9,
                             until,

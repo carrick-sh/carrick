@@ -63,8 +63,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_pselect6, "pselect6"),
     (libc::SYS_recvfrom, "recvfrom"),
     (libc::SYS_recvmsg, "recvmsg"),
-    (libc::SYS_renameat, "renameat"),
-    (libc::SYS_renameat2, "renameat2"),
     (libc::SYS_semget, "semget"),
     (libc::SYS_semop, "semop"),
     (libc::SYS_sendmsg, "sendmsg"),
@@ -85,7 +83,6 @@ const LATER: &[(libc::c_long, &str)] = &[
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[
     (libc::SYS_eventfd, "eventfd"),
     (libc::SYS_inotify_init, "inotify_init"),
-    (libc::SYS_rename, "rename"),
     (libc::SYS_select, "select"),
     (libc::SYS_signalfd, "signalfd"),
 ];

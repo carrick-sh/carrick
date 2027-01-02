@@ -397,6 +397,7 @@ impl<S: Sys> Crowded<S> {
                     object: all.zeros(at, pages.pages)?,
                     first: PageNr(0),
                     most: may,
+                    keeps: None,
                 };
                 let new = NewMapping {
                     rights: Some(may),

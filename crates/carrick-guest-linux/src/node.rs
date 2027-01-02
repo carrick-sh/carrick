@@ -5,8 +5,9 @@
 //! waiting on the host.
 use crate::{
     at_file::{AtAFile, AtFiles, Running, Writes, at_a_file},
+    fifo::Fifo,
     launch::no_file,
-    linux::{Early, LinuxThread},
+    linux::{Early, Linux, LinuxThread},
     load::{Loader, Steps},
     paths::WalkEnd,
     signal::{self, AtWait},
@@ -15,8 +16,8 @@ use crate::{
 use carrick_files::{
     Asker, Attr, BadImage, Can, ChangeEnd, CopyEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps,
     Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
-    MountWord, Name, New, Part, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Waits, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    MountWord, Name, New, NewTimes, Part, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps,
+    SyncLevel, TakesNotes, Target, TreeSize, Waits, Writable, WriteAt, WriteEnd, WriteTo, Written,
 };
 pub(crate) use carrick_files::{Piped, Shown};
 use carrick_kernel::{
@@ -51,6 +52,8 @@ impl<S: Sys> Clone for Node<S> {
         Node(self.0.clone())
     }
 }
+/// The pipe of one with a name, and its file.
+type PipeAt<S> = (Ref<Fifo<S>>, Node<S>);
 impl<S: Sys> Node<S> {
     /// Makes what a mount needs there: a folder, or a device in `/dev`. Only the launch does that, and nobody else can be in the tree yet.
     pub(crate) fn make_for_a_mount(
@@ -195,6 +198,10 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
+    /// Whether something there may go by itself, as what is told of a process.
+    pub(crate) fn may_go(&self) -> bool {
+        self.can().nodes == carrick_files::Lasts::MayGo
+    }
     /// What its tree can do.
     pub(crate) fn can(&self) -> Can {
         self.0.node().can()
@@ -265,6 +272,27 @@ impl<S: Sys> Place<S> {
             kept.link(tok, asker, to, until, look)
         })
     }
+    /// What has this name in this folder gets another one, there or in another folder of the same tree.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn rename<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        old: Name<'_>,
+        (folder, name, there, stamps): (&Place<S>, Name<'_>, IfThere, Stamps),
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            let to = Target {
+                folder: folder.0.node(),
+                name,
+                there,
+                stamps,
+            };
+            (self.0.node()).rename(tok, asker, Some(old), to, until, look)
+        })
+    }
     /// Changes what is known of this file, whatever names it has by now.
     ///
     /// Bare: `look` is the caller's own code, and nothing in it is a number.
@@ -277,6 +305,28 @@ impl<S: Sys> Place<S> {
         let kept = self.kept(at, me)?;
         wait_to_change(at, me, |tok, asker, until| {
             kept.change(tok, asker, until, look)
+        })
+    }
+    /// What a walk gives out may be only a number. This is the file itself, where it was found, and it can't end as long as somebody has it, whatever becomes of its
+    /// names.
+    pub(crate) fn is_kept<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Place<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.keeps(tok, asker, until).map(Place)
+        })
+    }
+    /// For somebody who keeps it and opens it for writing. The file has bytes then that may change. `times` are only for the first time.
+    pub(crate) fn for_writing<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        times: &dyn Fn() -> NewTimes,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.node().for_writing(tok, asker, times, until)
         })
     }
     /// The same for whoever changes more than one thing of it.
@@ -781,6 +831,19 @@ impl<S: Sys> Node<S> {
         Ok(Some(
             by.with(|at, _| Ref::new(at, &at_files.running, running))?,
         ))
+    }
+    /// Where a pipe with a name keeps its pipe, and the file, which whoever has it open keeps too. `None` where nobody can leave a note.
+    pub(crate) fn pipe(
+        &self,
+        by: &mut impl Loader<S>,
+        linux: &'static Linux<S>,
+    ) -> Result<Option<PipeAt<S>>, WalkEnd> {
+        let note = self.is_used(by, &linux.at_files.notes, |note| Ok(note.clone()))?;
+        let Some((note, file)) = note else {
+            return Ok(None);
+        };
+        let pipe = by.with(|at, _| note.pipe(at, &linux.fifos))?;
+        Ok(Some((pipe, Node(file))))
     }
     /// It's counted in the hold in which the tree shows the file, and whoever counts has the file that the tree keeps for them.
     #[inline(never)]

@@ -14,6 +14,8 @@ carrick_wire::mistakes! {
         "carrick-guest-linux between::tests::bytes_go_through_a_pipe" says "into a log"];
     /// `tee` of no bytes looks at nothing, and not even at a flag that nobody knows.
     ATeeOfNothingIsAlwaysFine => ["carrick-guest-linux between::tests::bytes_go_from_pipe_to_pipe" says "a flag that nobody knows"];
+    /// Somebody opens a pipe with a name to read and to write, and only the first counts.
+    APipeWithANameHasOneEnd => ["carrick-guest-linux between::tests::a_pipe_with_a_name_has_both_ends" says "two go in"];
     /// `SPLICE_F_NONBLOCK` says nothing, and the call sleeps at an empty pipe.
     ASpliceWaitsAnyway => ["carrick-guest-linux between::tests::nobody_has_to_wait" says "it waits, after [3, 0]"];
 }

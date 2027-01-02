@@ -8,8 +8,8 @@ use crate::{
     attributes, between, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
     links,
     linux::{Early, LinuxThread},
-    machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
-    signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
+    machine, memory, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq,
+    signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
 };
 use carrick_arch::Arch;
 use carrick_files::SyncLevel;
@@ -139,6 +139,9 @@ where
         | Call::Symlinkat
         | Call::Link
         | Call::Linkat
+        | Call::Rename
+        | Call::Renameat
+        | Call::Renameat2
         | Call::Chmod
         | Call::Fchmod
         | Call::Fchmodat
@@ -392,6 +395,9 @@ where
         Call::Symlinkat => passed.to(|args| links::symlinkat(cx, me, args)),
         Call::Link => passed.to(|args| links::link(cx, me, args)),
         Call::Linkat => passed.to(|args| links::linkat(cx, me, args)),
+        Call::Rename => passed.to(|args| moves::rename(cx, me, args)),
+        Call::Renameat => passed.to(|args| moves::renameat(cx, me, args)),
+        Call::Renameat2 => passed.to(|args| moves::renameat2(cx, me, args)),
         Call::Chmod => passed.to(|args| change::chmod(cx, me, args)),
         Call::Fchmod => passed.to(|args| change::fchmod(cx, me, args)),
         Call::Fchmodat => passed.to(|args| change::fchmodat(cx, me, args)),

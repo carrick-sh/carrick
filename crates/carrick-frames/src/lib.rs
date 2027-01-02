@@ -10,6 +10,7 @@
 //! made, such as those that write numbers, because nobody asked for their sizes when they were built.
 pub mod mistakes;
 pub mod objects;
+pub mod ways;
 
 use carrick_bare::target_dir;
 use carrick_elf::{Address, Elf, FileOffset, Machine};
@@ -251,12 +252,17 @@ impl<'a> Sections<'a> {
     }
     /// Each function's, by its address.
     fn names(&self) -> Option<BTreeMap<u64, String>> {
+        let named = self.functions()?.into_iter();
+        Some(named.map(|(name, its)| (its.address.0, name)).collect())
+    }
+    /// Each function with its name.
+    fn functions(&self) -> Option<Vec<(String, Symbol)>> {
         let table = self.named(".symtab")?;
         let mut left = self.contents(table)?;
         let symbols = iter::from_fn(|| left.take::<Symbol>());
         let functions = symbols.filter(Symbol::is_function).map(|symbol| {
             let name = self.text(table.link.try_into().ok()?, symbol.name)?;
-            Some((symbol.address.0, plain(name)))
+            Some((plain(name), symbol))
         });
         functions.collect()
     }

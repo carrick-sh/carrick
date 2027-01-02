@@ -213,6 +213,43 @@ fn bytes_go_through_a_pipe() {
     })
 }
 
+/// Whoever opens a pipe with a name for both has both of its ends, so it can be the source and the target. Two open files of it are still one pipe.
+#[test]
+fn a_pipe_with_a_name_has_both_ends() {
+    alone("between::tests::a_pipe_with_a_name_has_both_ends", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let paths = ["from", "to", "pipe", "abcdef"];
+        let [from, to, pipe, text] = paths.map(|text| texts.at(text));
+        const PIPE: u32 = THREE;
+        const AGAIN: u32 = FOUR;
+        // Nobody sleeps here, whatever goes wrong before.
+        let goes = |from, to, len| moves(SYS_SPLICE, [from, 0], [to, 0], len, DOESNT_WAIT);
+        let refused = no(Errno::EINVAL);
+        let rows = [
+            &[
+                opens(from, O_CREAT | RDWR, ONE),
+                opens(to, O_CREAT | RDWR, TWO),
+                ("mknod", call(SYS_MKNOD, [pipe, 0o10_600, 0]), 0),
+                opens(pipe, RDWR, PIPE),
+                opens(pipe, RDWR, AGAIN),
+                writes("six bytes", ONE, text, 6),
+                goes_to(ONE, 0),
+                ("two go in", goes(ONE, PIPE, 2), 2),
+                ("one is sent", call(SYS_SENDFILE, [AGAIN, ONE, 0, 1]), 1),
+                ("into itself", goes(PIPE, PIPE, 9), refused),
+                ("into itself, opened again", goes(PIPE, AGAIN, 9), refused),
+                ("all that is in goes out", goes(AGAIN, TWO, 9), 3),
+            ][..],
+            &shows(TWO, 3),
+        ]
+        .concat();
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        assert_eq!(said, b"abc", "what is in");
+        stop(host)
+    })
+}
+
 /// A call that mustn't wait says EAGAIN at an empty pipe. Where nobody reads any more it's EPIPE, and SIGPIPE waits for whoever holds it back.
 #[test]
 fn nobody_has_to_wait() {
