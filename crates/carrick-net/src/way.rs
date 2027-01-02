@@ -24,7 +24,9 @@ use super::{BrokenBy, Direction, Face, Faces, Gone, OneLife, Phase, Shows, Unhea
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait},
+    half::{
+        self, Begins, Goes, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait,
+    },
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
@@ -382,6 +384,10 @@ impl<S: Sys> Connected<S> {
     pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
         self.own().looks(at)
     }
+    /// Its socket is something else by now, such as connected anew.
+    pub fn has_a_successor<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.own().is_over(at)
+    }
     /// What has gone wrong with this connection, if nobody has heard it yet: [`Face::hears_what_went_wrong`].
     pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
         self.own().hears_what_went_wrong(at)
@@ -467,7 +473,7 @@ impl<S: Sys> Connected<S> {
             } else {
                 UNTIL_A_PAUSE
             };
-            ring.write(at, me, from, (begins, most), &mut bytes)?;
+            ring.write(at, me, from, (begins, Goes::AsBytes, most), &mut bytes)?;
             if from.left() == 0 {
                 return Ok(Turn::Over(Why::Done));
             }
@@ -477,7 +483,13 @@ impl<S: Sys> Connected<S> {
             let until = *asked.get_or_insert_with(|| until(at));
             if until.is_none() && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
-                ring.write(at, me, from, (begins, usize::MAX), &mut bytes)?;
+                ring.write(
+                    at,
+                    me,
+                    from,
+                    (begins, Goes::AsBytes, usize::MAX),
+                    &mut bytes,
+                )?;
                 if from.left() == 0 {
                     return Ok(Turn::Over(Why::Done));
                 }

@@ -130,11 +130,6 @@ fn basics(base: &CStr, other_mount: &CStr) {
 
     say(b"  missing parent ", rename_as(c"no/a", c"g", 0));
     say(b"  non-dir parent ", rename_as(c"f2/a", c"g", 0));
-    dir(c"nosearch", 0, 0o600);
-    file(c"nosearch/x", 0);
-    as_user(|| {
-        say(b"  unsearchable parent ", rename_as(c"nosearch/x", c"g", 0));
-    });
 
     say(b"  cross-mount file ", rename_as(c"f2", other_mount, 0));
     say(
@@ -737,7 +732,21 @@ fn mount_pairs() {
     });
     rmdir(c"p/a");
     rmdir(c"p");
-
+}
+fn unsearchable_parent(base: &CStr) {
+    title(b"unsearchable parent (as uid 1000):");
+    must(call(CHDIR, [at(base)]));
+    dir(c"u", 0, 0o777);
+    must(call(CHDIR, [at(c"u")]));
+    dir(c"nosearch", 0, 0o600);
+    file(c"nosearch/x", 0);
+    as_user(|| {
+        say(b"  unsearchable parent ", rename_as(c"nosearch/x", c"g", 0));
+    });
+    must(call(CHDIR, [at(base)]));
+}
+fn folder_above_mount() {
+    title(b"folder above mount:");
     must(call(CHDIR, [at(c"/a")]));
     say(
         b"  folder above mount moves ",
@@ -812,6 +821,18 @@ fn times_and_links(base: &CStr) {
 }
 
 pub fn main(start: Start) {
+    if start.part == b"as-another-user" {
+        unsearchable_parent(c"/a");
+        pairs_unprivileged(c"/a");
+        mount_pairs();
+        return;
+    }
+    if start.part == b"root-as-another-user" {
+        mkdir(c"/renames_dir", 0o777);
+        unsearchable_parent(c"/renames_dir");
+        pairs_unprivileged(c"/renames_dir");
+        return;
+    }
     let (base, other_mount, has_submount) = match start.part {
         b"" => (c"/a", c"/a/sub/m/cross", true),
         b"root" => {
@@ -821,9 +842,8 @@ pub fn main(start: Start) {
         _ => no_such_part(),
     };
     basics(base, other_mount);
-    pairs_unprivileged(base);
     if has_submount {
-        mount_pairs();
+        folder_above_mount();
     }
     times_and_links(base);
 }
