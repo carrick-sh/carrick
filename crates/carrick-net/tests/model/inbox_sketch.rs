@@ -581,7 +581,8 @@ impl Net {
             let mut next = self.clone();
             next.goes(who, shape);
             nexts.push(next);
-            // With two changes beside it, a send may miss twice.
+            // With two changes beside it, a send may miss twice. This is a bit too kind: it may also say so if both changes come after the send has
+            // gone in. `a_connect_hides_no_socket` checks the case with one change, and there nothing may be lost.
             if shape == Shape::Whole
                 && self.changes > 1
                 && matches!(self.programs[who].step, Step::Enters(..))

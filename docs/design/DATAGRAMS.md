@@ -88,4 +88,6 @@
 - a `connect` beside a `bind` of the same address that is refused without the `connect`: it always is;
 - two messages and two sleeping readers (nobody sleeps beside one), a peek beside a receive (both have all of it, and it counts until both let go), an error beside a message (told once, and the message stays).
 
+**Not in the sketch:** a reader that sleeps while its socket is shut down, or while its last handle is closed. D1's code wakes every reader of an inbox that is over, with a loom scenario for it. What the program hears then is part of D2 on Linux (`shutdown`) and of D4 on Windows (`closesocket` with a read under way).
+
 **Least sure:** 16 MiB and 256; turns between inbox and ring. **Stop and decide first** if a send in the machine has to wait for a reader, or if somebody needs two short locks at once.
