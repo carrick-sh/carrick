@@ -646,16 +646,22 @@ fn clippy_batches_multiple_touched_crates_and_covers_all_roles() {
         &[],
     );
     assert!(ok, "{said}");
-    // All touched crates batched into one host --all-targets call.
+    // All touched crates (plus carrick-guest-linux because carrick-kernel changed) batched into one host --all-targets call.
     assert!(
         calls.contains(
-            "-p carrick-kernel -p carrick-wire -p carrick-cpu-x86 -p carrick -p carrick-oci --all-targets"
+            "-p carrick-kernel -p carrick-wire -p carrick-cpu-x86 -p carrick -p carrick-oci -p carrick-guest-linux --all-targets"
         ),
         "expected batched host clippy call: {calls}"
     );
-    // kernel role (carrick-kernel)
+    // kernel role (carrick-kernel + carrick-guest-linux)
     assert!(
-        calls.contains("--target x86_64-unknown-none -p carrick-kernel -- -D warnings"),
+        calls.contains("--target x86_64-unknown-none -p carrick-kernel -- -D warnings")
+            || calls.contains(
+                "--target x86_64-unknown-none -p carrick-kernel -p carrick-guest-linux -- -D warnings"
+            )
+            || calls.contains(
+                "--target x86_64-unknown-none -p carrick-guest-linux -p carrick-kernel -- -D warnings"
+            ),
         "missing kernel role: {calls}"
     );
     // guest role (carrick-wire)
@@ -777,5 +783,37 @@ fn unrelated_crate_skips_any_calls_and_native_early_checks() {
     assert!(
         !calls.contains("--test any_calls") && !calls.contains("--test native"),
         "unrelated crate should skip both checks: {calls}"
+    );
+}
+
+#[test]
+fn clippy_includes_guest_linux_when_core_kernel_crate_changes() {
+    for core in [
+        "carrick-mem",
+        "carrick-files",
+        "carrick-net",
+        "carrick-kernel",
+    ] {
+        let diff = format!("M\tcrates/{core}/src/lib.rs");
+        let (ok, said, calls) = ran(&[("FAKE_DIFF", &diff)], &[]);
+        assert!(ok, "{core}: {said}");
+        assert!(
+            calls.contains("-p carrick-guest-linux --all-targets"),
+            "{core} change must also clippy carrick-guest-linux: {calls}"
+        );
+        assert!(
+            calls.lines().any(|line| {
+                line.contains("--target x86_64-unknown-none")
+                    && line.contains("-p carrick-guest-linux")
+            }),
+            "{core} change must clippy carrick-guest-linux on bare-metal targets: {calls}"
+        );
+    }
+    // Touching an unrelated crate (e.g. carrick-ladder) does not pull in carrick-guest-linux.
+    let (ok, said, calls) = ran(&[("FAKE_DIFF", "M\tcrates/carrick-ladder/src/lib.rs")], &[]);
+    assert!(ok, "{said}");
+    assert!(
+        !calls.contains("-p carrick-guest-linux"),
+        "carrick-ladder-only change must not clippy carrick-guest-linux: {calls}"
     );
 }

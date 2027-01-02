@@ -184,6 +184,16 @@ for crate in $touched_crates; do
         clippy_crates="$clippy_crates $crate"
     fi
 done
+# A type growing in a core kernel crate can push a frame in carrick-guest-linux over clippy's
+# frame-size lints even when carrick-guest-linux itself wasn't touched.
+case " $clippy_crates " in
+*" carrick-mem "* | *" carrick-files "* | *" carrick-net "* | *" carrick-kernel "*)
+    case " $clippy_crates " in
+    *" carrick-guest-linux "*) ;;
+    *) clippy_crates="$clippy_crates carrick-guest-linux" ;;
+    esac
+    ;;
+esac
 
 workspace_lint_files=$(
     printf '%s\n' "$files_list" | tr '\t' '\n' | awk '
