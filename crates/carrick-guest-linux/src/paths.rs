@@ -494,8 +494,6 @@ fn walk_inner<S: Sys>(
 }
 /// How many [steps](Loader::step) a name takes. In a container's own root each one is looked up in the layer, and kept: 128 of them took 76 µs there and 22 µs in an image
 /// (fake CPU, x86-64, the best of 200). So a stretch has 64 names, in less than 40 µs.
-///
-/// Bare: a count of steps.
 const A_NAME_COSTS: usize = 2;
 /// As much as eight names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8 * A_NAME_COSTS;
