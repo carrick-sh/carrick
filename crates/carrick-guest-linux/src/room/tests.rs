@@ -8,6 +8,7 @@ use crate::{
 };
 use carrick_ladder::{alone::alone, hosted::stop};
 use carrick_linux_abi::{Errno, x86_64::*};
+use carrick_wire::bytes_of;
 
 const O_CREAT: u32 = 0o100;
 const O_RDWR: u32 = 2;
@@ -88,11 +89,7 @@ fn room_comes_before_its_bytes() {
         ];
         let said = each_says(&mut host, (image(), 1), &rows, &texts);
         // Five pages: of the nine thousand bytes three, one behind the end by then, and the last one.
-        let pages = said
-            .try_into()
-            .map(u64::from_ne_bytes)
-            .map(|blocks| blocks / 8);
-        assert_eq!(pages, Ok(5), "a hole has no blocks");
+        assert_eq!(said, bytes_of(&(5 * 8u64)), "a hole has no blocks");
         stop(host)
     })
 }
