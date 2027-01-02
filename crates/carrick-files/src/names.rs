@@ -441,6 +441,8 @@ impl From<Full> for ChangeEnd {
         ChangeEnd::NoRoom
     }
 }
+/// Whether there is room for a new name in the place of this one.
+pub type RoomFor<'a, N> = dyn Fn(&N) -> Result<(), Full> + 'a;
 /// What one hold goes over.
 #[derive(Clone, Copy)]
 pub struct Few {
@@ -998,16 +1000,18 @@ impl<N: Called, S: Sys> Names<N, S> {
 
     /// The file gets another name, and what has that one goes. In one hold, so nobody finds neither name, or a folder below itself. If it's
     /// its own name already, nothing happens after the look.
+    ///
+    /// `room` is asked last of all, in the hold, and with the old name.
     pub fn rename<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
-        what: &Moves<'_, N>,
+        (what, room): (&Moves<'_, N>, &RoomFor<'_, N>),
         until: Until,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
         // Most often it's a file, and needs nobody's turn.
-        match self.moves(at, what, Turn::IsNobodys, look) {
+        match self.moves(at, (what, room), Turn::IsNobodys, look) {
             Ok(()) => return Ok(()),
             Err(Stays::Because(why)) => return Err(why),
             Err(Stays::NeedsTheTurn) => {}
@@ -1023,14 +1027,14 @@ impl<N: Called, S: Sys> Names<N, S> {
             }
             // If the name means something else by now, that's no folder that was there as we climbed: such a one would have needed the turn. A newer
             // one isn't above anything that is older.
-            self.moves(at, what, Turn::IsTheirs, look)
+            self.moves(at, (what, room), Turn::IsTheirs, look)
                 .map_err(|why| match why {
                     Stays::Because(why) => why,
                     Stays::NeedsTheTurn => stop("the turn is theirs"),
                 })
         });
         if done.is_err() && wrong!(AKilledOneMovesItsFolder) {
-            let moved = self.moves(at, what, Turn::IsTheirs, look);
+            let moved = self.moves(at, (what, room), Turn::IsTheirs, look);
             return moved.map_err(|_| ChangeEnd::NotThisKind);
         }
         done.map_err(FileEnd::Ended)?
@@ -1072,7 +1076,7 @@ impl<N: Called, S: Sys> Names<N, S> {
     fn moves<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        what: &Moves<'_, N>,
+        (what, room): (&Moves<'_, N>, &RoomFor<'_, N>),
         turn: Turn,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), Stays> {
@@ -1082,6 +1086,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let from = match self.may_move(all, at, what, turn, look)? {
                 Goes::Nowhere => return Ok(None),
                 Goes::IntoOtherLetters(place) => {
+                    room(&place.1)?;
                     let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
                     if !wrong!(OtherLettersLeaveTheFilesTimes) {
                         entry.is.file.links(at, Links::Same, what.stamps.node);
@@ -1094,6 +1099,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 }
                 Goes::From(place) => place,
             };
+            room(&from.1)?;
             let taken = all.takes(&from).ok_or(ChangeEnd::Missing)?;
             all.loses(at, from.0, taken.1.is.file.kind, what.stamps.folder);
             if wrong!(ARenameIsTwoHolds) {

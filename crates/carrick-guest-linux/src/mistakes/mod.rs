@@ -30,6 +30,7 @@ mod load;
 mod machine;
 mod memory;
 mod mounting;
+mod moves;
 mod names;
 mod node;
 mod open;
@@ -87,6 +88,7 @@ carrick_wire::mistakes_of!(
     machine,
     memory,
     mounting,
+    moves,
     names,
     node,
     open,

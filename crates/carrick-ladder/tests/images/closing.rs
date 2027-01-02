@@ -830,9 +830,10 @@ const COSTS: [Line; 8] = [
         }),
     },
     Line {
+        // Three of them are its read of `/dev/urandom`, as on Linux. Without that file it would ask for the time and its number instead.
         does: "PERL_HASH_SEED=0 perl -e 1",
         x86_64: Some(Cost {
-            calls: 173,
+            calls: 174,
             faults: 513,
             flushes: 10,
             rights: Some(0),
@@ -840,7 +841,7 @@ const COSTS: [Line; 8] = [
             frames: 124,
         }),
         aarch64: Some(Cost {
-            calls: 176,
+            calls: 177,
             faults: 463,
             flushes: 15,
             rights: None,
