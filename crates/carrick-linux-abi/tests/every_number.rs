@@ -110,7 +110,7 @@ mod libcs {
             SYS_SCHED_SETAFFINITY SYS_sched_setaffinity, SYS_SCHED_GETAFFINITY SYS_sched_getaffinity,
             SYS_GETCPU SYS_getcpu, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo, SYS_GETRUSAGE SYS_getrusage,
-            SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_GETGROUPS SYS_getgroups,
+            SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_MSYNC SYS_msync, SYS_GETGROUPS SYS_getgroups,
             SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
             SYS_CONNECT SYS_connect, SYS_ACCEPT SYS_accept, SYS_ACCEPT4 SYS_accept4, SYS_BIND SYS_bind,
             SYS_LISTEN SYS_listen, SYS_GETSOCKNAME SYS_getsockname, SYS_SETSOCKOPT SYS_setsockopt,

@@ -761,17 +761,11 @@ fn source_of<S: Sys, C: Cpu>(
     Ok(source)
 }
 /// There is nothing wrong with this mapping, and maybe nobody has written it yet.
-fn is_written<S: Sys, C: Cpu>(
-    source: Option<&Source<S>>,
-    (flags, kind): (MapFlags<C>, MapKind),
-) -> Result<(), Early> {
-    // No file of an image is open for writing. Slice 6 has others.
-    let writes_to_a_file =
-        source.is_some_and(|source| kind == MapKind::Shared && source.most.write);
+fn is_written<C: Cpu>(flags: MapFlags<C>, kind: MapKind) -> Result<(), Early> {
     // There are no large pages, low or not.
     let is_large = flags.page_size() != PageSize::Ordinary;
     let has_to_be_low = flags.has_to_be_low() && (!is_large || wrong!(LargePagesMayBeLow));
-    if flags.grows_down() || kind == MapKind::Droppable || has_to_be_low || writes_to_a_file {
+    if flags.grows_down() || kind == MapKind::Droppable || has_to_be_low {
         return Err(Early::Unwritten);
     }
     Ok(())
@@ -859,8 +853,7 @@ impl<E: Into<Early>> From<E> for Denied {
         Denied::Early(why.into())
     }
 }
-/// mmap(2), for memory of the program's own, for memory that it shares with its children, and for the files of an image. A shared
-/// mapping of a file that somebody writes comes in slice 6.
+/// mmap(2), for memory of the program's own, for memory that it shares with its children, and for files.
 ///
 /// Linux's order *(records of `maps`, `orders` and `mmap`)*: an offset inside a page (EINVAL), the descriptor (EBADF) unless the flags
 /// say that there is none, a large page of an unknown size or of a file (EINVAL), then the length (EINVAL if it's 0, ENOMEM if
@@ -940,7 +933,7 @@ where
         if is_new_code {
             return Err(Errno::EACCES.into());
         }
-        is_written(source.as_ref(), (flags, kind))?;
+        is_written(flags, kind)?;
         let promise = if flags.is_unreserved() {
             Promise::Waived
         } else {
@@ -1533,6 +1526,7 @@ where
 
 pub(crate) mod advice;
 pub(crate) mod mincore;
+pub(crate) mod msync;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
