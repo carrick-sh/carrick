@@ -2,6 +2,7 @@
 //!
 //! **A limit is for the whole call, and counts from its beginning,** however often bytes come in between. If it's over, the call answers with the part that
 //! it has done, or with its error. Whoever sleeps already doesn't hear of a new one *(record: `tcp_time_limits`)*.
+//! On Linux only the time counts in which the call waits: `docs/linux.md` has that difference.
 //!
 //! **Less than no time is not at all,** and then a call is as with `O_NONBLOCK`. Linux shows such a limit as if there were none *(record:
 //! `tcp_time_limits`)*.
