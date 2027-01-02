@@ -71,6 +71,7 @@ errors! {
     ENOSYS = 38,
     ENOTEMPTY = 39,
     ELOOP = 40,
+    ENODATA = 61,
     EOVERFLOW = 75,
     ELIBBAD = 80,
     ENOTSOCK = 88,

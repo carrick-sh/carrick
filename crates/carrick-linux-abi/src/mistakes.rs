@@ -21,6 +21,10 @@ carrick_wire::mistakes! {
     ASignalfdForgetsTheValue => ["carrick-linux-abi what_a_signalfd_says" says "SIGUSR1, -60"];
     /// `eventfd2` takes a flag that nobody has given a meaning.
     EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
+    /// `setxattr` takes a flag that nobody has given a meaning.
+    AnyFlagPutsAnAttribute => ["carrick-linux-abi only_two_flags_mean_something" says "Some((false, false)), Some((true, false))]"];
+    /// `user.` is as good as `user.name`.
+    AnAttributeNeedsNoName => ["carrick-linux-abi a_name_says_whose_it_is" says "user."];
     /// `timerfd_create` takes a flag that nobody has given a meaning.
     TimerfdTakesAnyFlag => ["carrick-linux-abi what_a_timerfd_takes" says "0x1"];
     /// A container's program begins at the root, whatever the image says.
