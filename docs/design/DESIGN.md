@@ -381,7 +381,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 | Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock. It gets the result if `granted` hasn't |
 | The idle check asks | not ready, no alert waiting | not ready, and no drain list holds one |
 
-**Operations that go on after their call** (`operations.rs` in `carrick-kernel`) are such objects too, and a hidden thread of their program goes on with them. What they are at has a trait, `OpEnd`. It says what is there, makes one try, and closes. Pipes are the only ones so far (`PipeEnd`), and connections come with N7 (`NETWORK.md`). A personality has one type for all that its programs have operations at, because an entry has its node for that inside.
+**Operations that go on after their call** (`operations.rs` in `carrick-kernel`) are such objects too, and a hidden thread of their program goes on with them. What they are at has a trait, `OpEnd`. It says what is there, makes one try, hears that an operation is over, and closes. Pipes have it (`PipeEnd`), and so have a connection, a listener and a connect (`NetEnd` in `carrick-net`, `NETWORK.md`, N7). An operation has memory and a count. What else it brings along or gets, such as the connection of an accept, is in `OpEnd::Asks`, and goes to whoever hears of its end. A personality has one type for all that its programs have operations at, because an entry has its node for that inside.
 
 **What a grant says may be over.** `granted` holds no lock. If the gate's `take` only looked, whoever goes by the answer takes its own lock first, and looks again. If `take` handed something over, such as a slot of a channel, that belongs to the object and needs no second look.
 

@@ -25,6 +25,8 @@ carrick_wire::mistakes! {
     NobodyAsksForTheNext => [
         "carrick-kernel model::operations::many::two_reads_and_bytes_for_one" says "a thread sleeps for ever",
         "carrick-kernel model::operations::ships::two_reads_and_bytes_for_one" says "a thread sleeps for ever",
+        "carrick-net operations::many::two_want_to_hear_of_one_byte" says "a thread sleeps for ever",
+        "carrick-net operations::ships::two_want_to_hear_of_one_byte" says "a thread sleeps for ever",
         "carrick-ladder an_operation_goes_on_after_its_call" says "every thread sleeps, and the row isn't over"];
     /// The first try of a call is enough. Meanwhile another one has lined up behind it, and nobody asks for that.
     TheCallForgetsTheNext => [
@@ -135,4 +137,8 @@ carrick_wire::mistakes! {
         "carrick-ladder half_a_write_says_what_ended_it" says "what ended half a write",
         "carrick-kernel model::operations::many::a_cancel_of_half_a_write" says "how much is in",
         "carrick-kernel model::operations::ships::a_cancel_of_half_a_write" says "how much is in"];
+    /// A program goes beside its own try. That says as it ends that the last handle has gone, and another program still has one.
+    AGoingProgramCutsOff => [
+        "carrick-net operations::many::a_program_goes_beside_its_try" says "another program had it still",
+        "carrick-net operations::ships::a_program_goes_beside_its_try" says "another program had it still"];
 }

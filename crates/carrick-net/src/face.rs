@@ -14,7 +14,7 @@ use super::wrong;
 use carrick_kernel::{
     Board,
     half::{Left, Of},
-    lookout::{There, Times},
+    lookout::{Awaits, Sight, There, Times},
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError};
 use carrick_sync::{
@@ -169,7 +169,22 @@ impl Shows {
                 let has_an_opinion = self.phase == Phase::New && wrong!(ANewOneKeepsItsWatcher);
                 question.is_answered(self) && !has_an_opinion && !wrong!(AWatcherNeverFindsAnything)
             }
+            Waits::Until(wish, awaits) => awaits.is_met(self.sight(wish)),
         }
+    }
+    /// What an operation finds that goes on after its call. Whoever looks and whoever waits for it go by this one.
+    pub(crate) fn sight(&self, wish: Wish) -> Sight {
+        let (is_there, news) = match wish {
+            Wish::ToRead(since) => (self.has(Waits::ToRead(since)), self.came),
+            Wish::ToWrite(since) => (self.has(Waits::ToWrite(since)), self.room_came),
+            Wish::SomebodySince(change) => (self.has(Waits::SomebodySince(change)), self.came),
+            Wish::AnAnswer(connect) => {
+                let is_another = self.began != connect && !wrong!(AConnectWaitsForTheNextOne);
+                (is_another || self.has(Waits::AnAnswer), self.room_came)
+            }
+        };
+        let there = is_there.into();
+        Sight { there, news }
     }
     /// No more bytes come, or this end wants none.
     pub fn reads_to_an_end(&self) -> bool {
@@ -286,6 +301,20 @@ pub enum Waits {
     News { came: Times, room_came: Times },
     /// A look finds something of what was asked.
     For(Question),
+    /// The same for an operation of this kind that goes on after its call.
+    Until(Wish, Awaits),
+}
+/// What an operation waits for that goes on after its call.
+#[derive(Clone, Copy, Debug)]
+pub enum Wish {
+    /// As [`Waits::ToRead`].
+    ToRead(Change),
+    /// As [`Waits::ToWrite`].
+    ToWrite(Change),
+    /// As [`Waits::SomebodySince`].
+    SomebodySince(Change),
+    /// The connect that began with this change has its answer, or is long over.
+    AnAnswer(Change),
 }
 /// What somebody looks for who waits for several things at once. **Whoever looks and whoever waits ask the very same,** so nobody sleeps beside something
 /// that a look finds, or wakes for something that it doesn't.
@@ -546,6 +575,22 @@ impl<S: Sys> OneLife<S> {
             }
         }
         heard
+    }
+    /// As [`waits`](Self::waits), for an operation that goes on after its call.
+    pub(crate) fn wish(&self, of: Of) -> Wish {
+        match of {
+            Of::Readers => Wish::ToRead(self.since),
+            Of::Writers => Wish::ToWrite(self.since),
+        }
+    }
+    /// The same for one that wants the answer of this connect.
+    pub(crate) fn an_answer(&self) -> Wish {
+        Wish::AnAnswer(self.since)
+    }
+    /// What the socket shows, if this life still lasts. For a connect it isn't enough that an earlier one was broken: it may never have been connected.
+    pub(crate) fn shows_if_it_lasts<H: Level>(&self, at: &mut At<'_, H>) -> Option<Shows> {
+        Some(self.face.looks(at))
+            .filter(|face| face.began == self.since || wrong!(AnOldConnectGetsTheNextAnswer))
     }
     /// Both in one hold: is it this life still, and the word.
     fn word(&self, says: impl FnOnce(&mut Shows)) -> impl FnOnce(&mut Shows) {

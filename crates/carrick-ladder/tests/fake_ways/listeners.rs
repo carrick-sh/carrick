@@ -10,29 +10,29 @@ use carrick_net::{
 static FACES: LazyLock<Faces<Fake>> = LazyLock::new(Faces::default);
 static LISTENERS: LazyLock<Listeners<Fake>> = LazyLock::new(Listeners::default);
 static NETWORKS: Pool<Net<Fake>> = Pool::new::<Fake>();
-type Its = Ref<Net<Fake>>;
-type Server = Ref<Listening<Fake>>;
+pub(super) type Its = Ref<Net<Fake>>;
+pub(super) type Server = Ref<Listening<Fake>>;
 
-fn to() -> (Ours, Port) {
+pub(super) fn to() -> (Ours, Port) {
     let ours = Ours::new([127, 0, 0, 1].into());
     (ours.expect("it's ours"), Port::new(80).expect("a port"))
 }
 /// Whoever comes says its number with the port that it comes from.
-fn from(nr: u16) -> Place {
+pub(super) fn from(nr: u16) -> Place {
     Place {
         ip: to().0.ip(),
         port: Port::new(nr).expect("a port"),
     }
 }
-fn most(most: u32) -> Most {
+pub(super) fn most(most: u32) -> Most {
     Most::new(most).expect("at least one")
 }
 /// Its first container has the clients, and the second one the servers.
 impl Program<'_, '_> {
-    fn network(&mut self) -> Its {
+    pub(super) fn network(&mut self) -> Its {
         Ref::new(self.at, &NETWORKS, Network::default()).expect("there is memory")
     }
-    fn face(&mut self) -> Face<Fake> {
+    pub(super) fn face(&mut self) -> Face<Fake> {
         FACES.new_one(self.at).expect("there is memory")
     }
     fn claims(&mut self, net: &Its) -> Option<ItsClaim<Fake>> {
@@ -47,7 +47,12 @@ impl Program<'_, '_> {
         };
         Some(Network::claims(net, self.at, wants, room).unwrap_or_else(|_| panic!("it's free")))
     }
-    fn tries_to_listen(&mut self, net: &Its, face: &Face<Fake>, many: u32) -> Option<Server> {
+    pub(super) fn tries_to_listen(
+        &mut self,
+        net: &Its,
+        face: &Face<Fake>,
+        many: u32,
+    ) -> Option<Server> {
         let claim = self.claims(net)?;
         let by = By {
             bytes: &self.tallies[1],
@@ -66,12 +71,12 @@ impl Program<'_, '_> {
         );
         Some(new)
     }
-    fn listens(&mut self, net: &Its, many: u32) -> Server {
+    pub(super) fn listens(&mut self, net: &Its, many: u32) -> Server {
         let face = self.face();
         let new = self.tries_to_listen(net, &face, many);
         new.expect("there is memory")
     }
-    fn tries_to_reach(
+    pub(super) fn tries_to_reach(
         &mut self,
         net: &Its,
         face: &Face<Fake>,
@@ -126,7 +131,7 @@ impl Program<'_, '_> {
         self.goes_back();
         it.expect("somebody comes")
     }
-    fn lets_all_go(&mut self, all: impl Sized) {
+    pub(super) fn lets_all_go(&mut self, all: impl Sized) {
         drop(all);
         self.goes_back()
     }

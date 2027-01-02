@@ -71,7 +71,7 @@ So the first piece takes the turn and the lines out of `Pipe`, and lets a small 
 
 ### Where it lives
 
-`carrick-net`, above the kernel, as the list of crates in `DESIGN.md` has it. It is `no_std`, and names neither Linux nor NT. What moves out of `Pipe` stays in `carrick-kernel`. The operations that end later (`operations.rs`) know only pipes today *(code)*. They learn a trait for an end, because the kernel may not name `carrick-net`.
+`carrick-net`, above the kernel, as the list of crates in `DESIGN.md` has it. It is `no_std`, and names neither Linux nor NT. What moves out of `Pipe` stays in `carrick-kernel`. The operations that end later (`operations.rs`) know a trait for an end, `OpEnd`, because the kernel may not name `carrick-net`.
 
 ## 4. What a face shows
 
@@ -277,6 +277,8 @@ Each is a sketch that loom runs in every order, first without the kernel's types
 | `a_close_beside_a_sleeper` | a close, a reader that sleeps, bytes from the other end | the reader gets them, and only then the connection ends. If the close is to end the waits, the reader comes back once, and no byte is lost in silence |
 | `who_has_the_port` | two binds, a listen, a close, a connect that still looks | at most one gets it. After the close the next bind gets it, always |
 | `a_watcher_from_before` | `epoll` on a new socket; then a connect that is let in, and bytes, or a `listen`, and whoever comes | it hears of each change, or sees it when it looks |
+| `operations` | a receive, a send, a byte, a break, a cancel, the last handle | each operation ends once and says how much it has moved, no byte is lost or comes twice, and the other end hears a break only if somebody was cut off |
+| `operations` | an accept or a connect, a client, a cancel, the end of the program or of the listener | whoever was let in is told to the program or hears a break, and a socket whose connect was cancelled shows no connection |
 
 ## 11. The pieces
 
@@ -318,7 +320,14 @@ Each is a pull request or two, with its models first. Each is right by itself.
 - An operation says when it is made whether it wants the bytes before a break, because the break may come long after.
 - The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side if an operation still waited, if bytes are unread, or if the personality breaks off.
 
-It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *Planted:* an operation that ends with its handle and not with the socket; only the first receive of 0 bytes hears of a byte.
+**How it is built** (`crates/carrick-net/src/ends.rs`):
+
+- **A side has the socket's face, and no connection.** Each operation has a count of its own on the connection or the listener, and lets go of it as it leaves its row (`OpEnd::is_left_by`). So a program that hears of its end late keeps nothing open.
+- **What an accept or a connect gets belongs to the operation** until whoever hears of its end takes it. If nobody does, because the program has gone, it goes too: the client hears a break, and its port is free. A connect at the door is called off.
+- **The rows of `operations.rs` stay as they are.** Who is next, who is cancelled and who is told is the same for a pipe and a socket.
+- **Nobody new wakes anybody.** All news comes at the face.
+
+*Planted:* a receive that is over and keeps its connection; a break that nobody tells the other end; a program that goes and cuts off what another one still has; an accept that waits for the next client beside one who has come; a connection that is lost with its accept; a connect that stays at the door without its program, or that takes the next connect's answer for its own; a cancelled connect whose socket says "connected"; an accept that forgets that it has found nobody.
 
 **N8. Done when** the programs of N5 pass over `::1`, and IPv4 reaches a listener at `::` unless it says `IPV6_V6ONLY`. *Planted:* `IPV6_V6ONLY` that is only remembered.
 

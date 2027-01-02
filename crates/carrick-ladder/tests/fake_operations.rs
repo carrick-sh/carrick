@@ -478,9 +478,11 @@ fn half_a_write_says_what_ended_it() {
                     assert!(all.cancels(&mut program.here(), &side, nr), "it waits")
                 }
                 Why::TheLastHandleHasGone => program.goes(side.clone()),
-                Why::NobodyIsThere | Why::Done | Why::Failed(_) => {
-                    other.close(&mut program.at.lend())
-                }
+                Why::NobodyIsThere
+                | Why::Done
+                | Why::Broken
+                | Why::ItsOwnSideIsOver
+                | Why::Failed(_) => other.close(&mut program.at.lend()),
             }
             program.drains();
             assert!(all.a_round(&mut program.here()));
@@ -692,6 +694,7 @@ impl<K: Kind<Fake>, W: Way<K, Fake, AnyPlaces>> Way<K, Fake, OfThePipe> for ToTh
 }
 impl OpEnd<Fake> for AnyEnd {
     type Places = AnyPlaces;
+    type Asks = ();
     fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight {
         let AnyEnd::OfAPipe(end) = self;
         end.looks(at)

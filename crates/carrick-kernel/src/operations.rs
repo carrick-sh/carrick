@@ -83,10 +83,10 @@ impl<S: Sys, E: OpEnd<S>> Clone for Watches<S, E> {
 }
 /// An entry waits at one of these two.
 pub struct Places<S: Sys, E: OpEnd<S>> {
-    ended: Node<List<S>, ObjectL, S>,
+    ended: Node<List<S, E>, ObjectL, S>,
     /// At the end of its side.
     pub end: E::Places,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "model"))]
     was_at: std::sync::OnceLock<Watches<S, E>>,
 }
 impl<S: Sys, E: OpEnd<S>> Default for Places<S, E> {
@@ -94,14 +94,14 @@ impl<S: Sys, E: OpEnd<S>> Default for Places<S, E> {
         Places {
             ended: Node::new(),
             end: E::Places::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "model"))]
             was_at: std::sync::OnceLock::new(),
         }
     }
 }
 /// Whoever drops the last count on an entry sees what the others did with its nodes, because a [`Ref`] goes with `Release` and `Acquire`. But that
 /// count isn't loom's. So in the model it looks once more under the locks that the others had, and loom knows it too. This changes nothing.
-#[cfg(test)]
+#[cfg(any(test, feature = "model"))]
 impl<S: Sys, E: OpEnd<S>> Drop for Places<S, E> {
     fn drop(&mut self) {
         let mut at = crate::model::platform::top();
@@ -137,7 +137,7 @@ impl<S: Sys, E: OpEnd<S>> Thing<Ops<E>, S> for Watches<S, E> {
         Saw { sight, signs }
     }
     fn enrols(entry: &Ref<One<S, E>>, _: Nth, at: &mut At<'_, WatchL>, (): (), awaits: Awaits) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "model"))]
         entry.places.was_at.get_or_init(|| entry.thing.clone());
         match &entry.thing {
             Watches::Ended(ended) => {
@@ -191,12 +191,17 @@ impl<'c, S: Sys> Cx<'c, S> {
 }
 
 /// What a personality wants to do at the end of an operation.
-pub trait Ends<S: Sys>: Send + Sync + 'static {
+pub trait Ends<S: Sys, A = ()>: Send + Sync + 'static {
     /// The operation is over. **It's told once, or never:** a program that goes hears of nothing any more. Then this is only dropped.
     ///
     /// Nobody holds a lock here. It may write into the program's memory, and wait for that, and wakes somebody afterwards. The call itself may
     /// be the one that tells, before it returns. As long as this takes, the program's other operations wait.
     fn ends(&self, here: &mut Here<'_, '_, S>, how: HowItEnds);
+    /// This is what is called, with all that the operation [had along](OpEnd::Asks) and has got. Whoever wants something of that has this one too.
+    fn ends_with(&self, here: &mut Here<'_, '_, S>, how: HowItEnds, asks: A) {
+        drop(asks);
+        self.ends(here, how)
+    }
 }
 /// How an operation has ended: what has moved, and why there is no more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,8 +222,12 @@ pub enum Why {
     Cancelled,
     /// The last handle on its own side has gone.
     TheLastHandleHasGone,
-    /// The other side has gone.
+    /// The other side has gone. Or nobody listens where a connect wanted to go.
     NobodyIsThere,
+    /// The connection has broken, and something may be lost.
+    Broken,
+    /// This side itself has ended that: it sends no more, or it doesn't listen.
+    ItsOwnSideIsOver,
     Failed(Failed),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,14 +334,16 @@ impl From<Unwanted> for Why {
     }
 }
 /// One operation, before it [begins](Operations::begins) and until it's over.
-pub struct Operation<S: Sys> {
+pub struct Operation<S: Sys, E: OpEnd<S>> {
     nr: OpNr,
     memory: Ref<Pieces<S>>,
     /// Bare: a count of bytes.
     done: usize,
     stands: Stands,
     /// Always there: only a mistake lets go of it.
-    ends: Option<Ref<dyn Ends<S>>>,
+    ends: Option<Ref<dyn Ends<S, E::Asks>>>,
+    /// Whoever tries it has this meanwhile.
+    asks: Option<E::Asks>,
     /// It's one of so many that its program may have.
     _one: Share<S>,
     /// The model may let a try wait here.
@@ -340,16 +351,16 @@ pub struct Operation<S: Sys> {
     page: Option<crate::model::operations::NeedsPage<S>>,
 }
 /// It takes the room for its place along, from its row to those that are over.
-struct Placed<S: Sys> {
-    room: Room<S>,
-    op: Operation<S>,
+struct Placed<S: Sys, E: OpEnd<S>> {
+    room: Room<S, E>,
+    op: Operation<S, E>,
 }
-type Room<S> = Vacant<OpNr, Operation<S>, S>;
+type Room<S, E> = Vacant<OpNr, Operation<S, E>, S>;
 /// Memory for a side in one of the two maps that find it.
 type RowRoom<S, E> = Vacant<Nr, Ref<Row<S, E>>, S>;
 /// An operation that hasn't begun, with all that it will need.
-pub struct NewOperation<S: Sys>(Placed<S>);
-impl<S: Sys> NewOperation<S> {
+pub struct NewOperation<S: Sys, E: OpEnd<S> = PipeEnd<S>>(Placed<S, E>);
+impl<S: Sys, E: OpEnd<S>> NewOperation<S, E> {
     /// By this [`Operations::cancels`] finds it.
     pub fn nr(&self) -> OpNr {
         self.0.op.nr
@@ -414,19 +425,23 @@ impl From<NoFork> for NotBegun {
     }
 }
 /// One that is over, and nobody has told it yet.
-struct Over<S: Sys> {
-    of: Operation<S>,
+struct Over<S: Sys, E: OpEnd<S>> {
+    of: Operation<S, E>,
     how: HowItEnds,
 }
-impl<S: Sys> Operation<S> {
-    /// It ends without another try. Bytes that have moved before are no less moved. Only a write that waits can have some.
-    fn ends_here(self) -> Over<S> {
+impl<S: Sys, E: OpEnd<S>> Operation<S, E> {
+    /// What has ended it, as it waited.
+    fn ended_by(&self) -> Why {
         let Stands::IsOver(why) = self.stands else {
             stop("whoever left its row says why")
         };
+        why.into()
+    }
+    /// It ends without another try. Bytes that have moved before are no less moved. Only a write that waits can have some.
+    fn ends_here(self) -> Over<S, E> {
         let why = match self.done {
             1.. if wrong!(AHalfWriteSaysDone) => Why::Done,
-            _ => why.into(),
+            _ => self.ended_by(),
         };
         let bytes = if wrong!(ACancelForgetsTheBytes) {
             0
@@ -446,8 +461,9 @@ impl<S: Sys> Operation<S> {
             self.stands = Stands::IsBeingDoneAndUnwanted(why)
         }
     }
-    fn a_try(&self) -> Try<S> {
+    fn a_try(&mut self) -> Try<S, E> {
         Try {
+            asks: must(self.asks.take(), IT_ASKS),
             nr: self.nr,
             memory: self.memory.clone(),
             done: self.done,
@@ -456,11 +472,12 @@ impl<S: Sys> Operation<S> {
         }
     }
 }
-impl<S: Sys> Over<S> {
+impl<S: Sys, E: OpEnd<S>> Over<S, E> {
     /// Once for each, and with no lock held.
     fn tells(self, here: &mut Here<'_, '_, S>) {
+        let asks = must(self.of.asks, IT_ASKS);
         if let Some(ends) = &self.of.ends {
-            ends.ends(here, self.how)
+            ends.ends_with(here, self.how, asks)
         }
     }
 }
@@ -469,13 +486,13 @@ impl<S: Sys> Over<S> {
 
 /// What all rows of a program share: the list of them, and the operations that didn't end in a call of their own. The hidden thread tells those.
 pub struct Ended<S: Sys, E: OpEnd<S>> {
-    list: Gate<List<S>, ObjectL, S>,
+    list: Gate<List<S, E>, ObjectL, S>,
     /// A row is here for as long as its side has a handle. **Its last one takes it out,** and not only the program's end: whoever starts many
     /// programs opens and closes pipes for each.
     rows: Locked<Rows<S, E>, ObjectL, S>,
 }
-pub struct List<S: Sys> {
-    all: Map<OpNr, Operation<S>, S>,
+pub struct List<S: Sys, E: OpEnd<S>> {
+    all: Map<OpNr, Operation<S, E>, S>,
     came: Times,
     /// The program's operations are over. Whatever still comes goes without a word.
     is_over: bool,
@@ -490,7 +507,7 @@ impl<S: Sys, E: OpEnd<S>> Law for Rows<S, E> {
 impl<S: Sys, E: OpEnd<S>> Pooled for Ended<S, E> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl<S: Sys> List<S> {
+impl<S: Sys, E: OpEnd<S>> List<S, E> {
     fn sight(&self) -> Sight {
         let is_there = self.all.first().is_some() && !wrong!(ACancelIsNoNewsForTheThread);
         Sight {
@@ -499,7 +516,7 @@ impl<S: Sys> List<S> {
         }
     }
 }
-impl<S: Sys> State for List<S> {
+impl<S: Sys, E: OpEnd<S>> State for List<S, E> {
     type Shared = ();
     type Want = Awaits;
     type Got = ();
@@ -510,7 +527,7 @@ impl<S: Sys> State for List<S> {
     fn take(&mut self, _: &(), _: &Awaits) {}
 }
 impl<S: Sys, E: OpEnd<S>> Ended<S, E> {
-    fn gets<H: Level>(&self, at: &mut At<'_, H>, over: Placed<S>) {
+    fn gets<H: Level>(&self, at: &mut At<'_, H>, over: Placed<S, E>) {
         // It's dropped after the hold, if nobody wants it.
         let _late = self.list.with(at, |list, _| {
             if list.is_over {
@@ -535,7 +552,7 @@ impl<S: Sys, E: OpEnd<S>> Ended<S, E> {
         });
     }
     /// The next one to be told.
-    fn next(&self, at: &mut At<'_, Top>) -> Option<Over<S>> {
+    fn next(&self, at: &mut At<'_, Top>) -> Option<Over<S, E>> {
         let next = self.list.with(at, |list, _| {
             let first = *list.all.first()?.0;
             list.all.remove(&first)
@@ -549,16 +566,16 @@ impl<S: Sys, E: OpEnd<S>> Ended<S, E> {
 /// What one program wants of one side of one object. Its lock is `ObjectL`, and whoever has it takes no other.
 pub struct Row<S: Sys, E: OpEnd<S>> {
     nr: Nr,
-    line: Locked<Line<S>, ObjectL, S>,
+    line: Locked<Line<S, E>, ObjectL, S>,
     side: Ref<Side<S, E>>,
     ended: Ref<Ended<S, E>>,
     _counts: Share<S>,
 }
-struct Line<S: Sys> {
+struct Line<S: Sys, E: OpEnd<S>> {
     /// The only one that is ever tried. It stays here until it's over, also if only a part of it is done. So nobody's bytes come into the middle.
-    first: Option<Placed<S>>,
+    first: Option<Placed<S, E>>,
     /// Without a first one there are none here either.
-    others: Map<OpNr, Operation<S>, S>,
+    others: Map<OpNr, Operation<S, E>, S>,
     /// The last handle has gone, or the program. Nobody comes here any more.
     is_closed: bool,
     /// The program goes, and its hidden thread has let go of this row. Nobody is told any more.
@@ -567,23 +584,24 @@ struct Line<S: Sys> {
     #[cfg(carrick_planted)]
     heard: Times,
 }
-impl<S: Sys> Law for Line<S> {
+impl<S: Sys, E: OpEnd<S>> Law for Line<S, E> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys, E: OpEnd<S>> Pooled for Row<S, E> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 /// Where a new operation stands.
-enum Comes<S: Sys> {
+enum Comes<S: Sys, E: OpEnd<S>> {
     /// It's the first one, and stands there as *is being done*. Whoever has brought it tries.
-    First,
+    First(Try<S, E>),
     Behind,
-    Refused(Placed<S>, Closes),
+    Refused(Placed<S, E>, Closes),
 }
 /// What a try needs of its operation. The operation itself stays in the row.
-struct Try<S: Sys> {
+struct Try<S: Sys, E: OpEnd<S>> {
     nr: OpNr,
     memory: Ref<Pieces<S>>,
+    asks: E::Asks,
     /// Bare: a count of bytes.
     done: usize,
     #[cfg(test)]
@@ -609,24 +627,25 @@ impl From<Closes> for NotBegun {
     }
 }
 /// What comes of a try, for whoever has made it.
-struct Then<S: Sys> {
-    over: Option<Over<S>>,
+struct Then<S: Sys, E: OpEnd<S>> {
+    over: Option<Over<S, E>>,
     /// The program goes, so nobody hears of it.
     is_told: bool,
     /// Somebody waits in this row, so the entry has to be asked anew.
     asks: bool,
 }
-impl<S: Sys> Line<S> {
+impl<S: Sys, E: OpEnd<S>> Line<S, E> {
     /// The first one leaves, and the next one takes its place.
-    fn loses_the_first(&mut self) -> Option<Placed<S>> {
+    fn loses_the_first(&mut self) -> Option<Placed<S, E>> {
         let next = self.others.first().map(|(nr, _)| *nr);
         let next = next.and_then(|nr| self.others.take(&nr));
         replace(&mut self.first, next.map(|(room, op)| Placed { room, op }))
     }
-    fn first_if_it_waits(&self) -> Option<&Placed<S>> {
+    fn first_if_it_waits(&self) -> Option<&Placed<S, E>> {
         (self.first.as_ref()).filter(|first| first.op.stands == Stands::Waits)
     }
 }
+const IT_ASKS: &str = "whoever has tried gives back what the operation asks for";
 const STAYS: &str = "whoever is being done stays in the row";
 impl<S: Sys, E: OpEnd<S>> Row<S, E> {
     fn sight(&self, at: &mut At<'_, WatchL>) -> Sight {
@@ -648,7 +667,7 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
         }
         awaits
     }
-    fn comes(&self, at: &mut At<'_, Top>, new: Placed<S>) -> Comes<S> {
+    fn comes(&self, at: &mut At<'_, Top>, new: Placed<S, E>) -> Comes<S, E> {
         self.line.with(at, |line, _| {
             let Placed { room, mut op } = new;
             if line.is_closed && !wrong!(ALateOneIsntRefused) {
@@ -665,12 +684,13 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
                 return Comes::Behind;
             }
             op.stands = Stands::IsBeingDone;
+            let what = op.a_try();
             line.first = Some(Placed { room, op });
-            Comes::First
+            Comes::First(what)
         })
     }
     /// The first one, if it waits. It's being done from now on.
-    fn takes_the_first(&self, at: &mut At<'_, Top>) -> Option<Try<S>> {
+    fn takes_the_first(&self, at: &mut At<'_, Top>) -> Option<Try<S, E>> {
         self.line.with(at, |line, _| {
             if wrong!(TheSecondIsTriedFirst)
                 && let Some(second) = line.others.first().map(|(nr, _)| *nr)
@@ -688,11 +708,18 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
             Some(first.op.a_try())
         })
     }
-    /// A try is over. `None` if nobody made it, because the last handle had gone by then.
-    fn after(&self, at: &mut At<'_, Top>, nr: OpNr, tried: Option<Tried>, by: By) -> Then<S> {
+    /// A try is over, and the operation has back what it asks for. `None` if nobody made it, because the last handle had gone by then.
+    fn after(
+        &self,
+        at: &mut At<'_, Top>,
+        (nr, asks): (OpNr, E::Asks),
+        tried: Option<Tried>,
+        by: By,
+    ) -> Then<S, E> {
         self.line.with(at, |line, _| {
             let first = line.first.as_mut().filter(|first| first.op.nr == nr);
             let op = &mut must(first, STAYS).op;
+            op.asks = Some(asks);
             let unwanted = match op.stands {
                 Stands::IsBeingDoneAndUnwanted(why) => Some(why),
                 Stands::Waits | Stands::IsBeingDone | Stands::IsOver(_) => {
@@ -766,12 +793,24 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
             (over.is_some(), over)
         });
         if let Some(over) = over {
-            self.ended.gets(at, over)
+            self.is_left_waiting(at, over)
         }
         is_here
     }
+    /// The operation has left, and this row is still its program's. Nobody has told the end yet, and nobody has a lock.
+    fn is_left_by<H: Level>(&self, at: &mut At<'_, H>, op: &mut Operation<S, E>, why: Why) {
+        if let Some(asks) = &mut op.asks {
+            self.side.end.is_left_by(&mut at.lend(), asks, why)
+        }
+    }
+    /// The same for one that has waited, whoever has ended it. Then its end can be told.
+    fn is_left_waiting<H: Level>(&self, at: &mut At<'_, H>, mut over: Placed<S, E>) {
+        let why = over.op.ended_by();
+        self.is_left_by(at, &mut over.op, why);
+        self.ended.gets(at, over)
+    }
     /// Nobody comes any more, and one that waits goes. `None` if none does.
-    fn closes<H: Level>(&self, at: &mut At<'_, H>, why: Closes) -> Option<Placed<S>> {
+    fn closes<H: Level>(&self, at: &mut At<'_, H>, why: Closes) -> Option<Placed<S, E>> {
         self.line.with(at, |line, _| {
             line.is_over |= why == Closes::TheProgramGoes;
             line.is_closed = true;
@@ -813,10 +852,16 @@ impl<S: Sys, E: OpEnd<S>> Row<S, E> {
 /// It's a type and no `dyn`: an entry has its [`Places`](Self::Places) inside, and those know the gate that they are for. A program has one hidden
 /// thread, so its personality has one such type, whatever its programs have operations at. If that is more than pipes, it's an enum of them, and
 /// hands each call on.
-/// **All this is for moving bytes:** an operation has memory and a count. To accept or to connect is no such move, and stays out.
+/// **An operation has memory and a count,** for the bytes that it moves. What else it needs or gets, such as the connection of an accept, is in its
+/// [`Asks`](Self::Asks).
 pub trait OpEnd<S: Sys>: Sized + Send + Sync + 'static {
     /// Where an entry waits for this end.
     type Places: Default + Send + Sync;
+    /// What an operation brings along beside its memory. A try may put in there what it has got, and it goes to [`Ends::ends_with`]. A pipe needs
+    /// nothing.
+    ///
+    /// Nobody else has it. If the program goes, it's only dropped, as the operation is.
+    type Asks: Send + Sync + 'static;
     /// Is there something to be had? The end of the other side counts too.
     fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight;
     /// The entry waits here from now on, in the place to which `W` leads. It looks in the same hold, and goes by what [`looks`](Self::looks) says.
@@ -834,7 +879,13 @@ pub trait OpEnd<S: Sys>: Sized + Send + Sync + 'static {
     /// What a part of an operation is worth if no more comes. It's enough for a read, and nothing for a write.
     fn a_part(&self) -> APart;
     /// One try, like that of a new call that mustn't wait. It may wait for a page of the program, and never for whoever has the other side.
-    fn tries(&self, here: &mut Here<'_, '_, S>, what: What<'_, S>) -> Tried;
+    fn tries(&self, here: &mut Here<'_, '_, S>, what: What<'_, S, Self::Asks>) -> Tried;
+    /// An operation is over for this reason, and has left its row. **Here it lets go of whatever it has kept open,** because it may take long until
+    /// somebody is told of the end. If its last handle has cut it off, and the other side is to hear of that, this is the place to say so.
+    ///
+    /// It comes once for each, before its end is told, and it may come after [`closes`](Self::closes). Not if the program goes: another one may have
+    /// this end too.
+    fn is_left_by(&self, _: &mut At<'_, Drain>, _: &mut Self::Asks, _: Why) {}
     /// The last handle has gone, nobody tries, and nobody will. It's said once.
     fn closes(&self, at: &mut At<'_, Drain>);
 }
@@ -859,14 +910,16 @@ pub enum APart {
     IsNothing,
 }
 /// What an operation wants from its next try.
-pub struct What<'a, S: Sys> {
+pub struct What<'a, S: Sys, A = ()> {
+    /// What the operation [brings along](OpEnd::Asks).
+    pub asks: &'a mut A,
     memory: &'a Pieces<S>,
     /// Bare: a count of bytes.
     done: usize,
     #[cfg_attr(not(carrick_planted), expect(dead_code, reason = "for a mistake"))]
     by: By,
 }
-impl<'a, S: Sys> What<'a, S> {
+impl<'a, S: Sys, A> What<'a, S, A> {
     /// It waits for bytes, and wants none.
     pub fn wants_nothing(&self) -> bool {
         self.memory.len == 0
@@ -875,7 +928,7 @@ impl<'a, S: Sys> What<'a, S> {
     pub fn rest<'s>(
         &self,
         space: &'s Space<S>,
-    ) -> Transfer<'s, S, impl Iterator<Item = UserRange> + use<'a, S>> {
+    ) -> Transfer<'s, S, impl Iterator<Item = UserRange> + use<'a, S, A>> {
         let left = must(self.memory.len.checked_sub(self.done), "no more than it is");
         Transfer::of_pieces(space, self.memory.behind(self.done), left)
     }
@@ -895,6 +948,8 @@ pub enum SoFar {
     NotYet,
     /// Nobody is at the other side: it has gone, or nobody has come there yet.
     NobodyIsThere,
+    Broken,
+    ItsOwnSideIsOver,
     Failed(Failed),
     /// The thread that has tried has to go.
     IsKilled,
@@ -911,6 +966,8 @@ impl SoFar {
                 Some(unwanted.unwrap_or(Unwanted::IsCancelled).into())
             }
             SoFar::NobodyIsThere => Some(Why::NobodyIsThere),
+            SoFar::Broken => Some(Why::Broken),
+            SoFar::ItsOwnSideIsOver => Some(Why::ItsOwnSideIsOver),
             SoFar::Failed(why) => Some(Why::Failed(why)),
         }
     }
@@ -1007,13 +1064,18 @@ impl<S: Sys, E: OpEnd<S>> Side<S, E> {
         ends_in_parts(this, at)
     }
     /// The whole call or try, once.
-    fn tries_once(&self, here: &mut Here<'_, '_, S>, what: &Try<S>, by: By) -> Tried {
+    fn tries_once(&self, here: &mut Here<'_, '_, S>, what: &mut Try<S, E>, by: By) -> Tried {
         #[cfg(test)]
         if let Some(why) = crate::model::operations::waits_for(what.page.as_ref(), here, by) {
             return why.into();
         }
-        let (memory, done) = (&*what.memory, what.done);
-        self.end.tries(here, What { memory, done, by })
+        let what = What {
+            asks: &mut what.asks,
+            memory: &what.memory,
+            done: what.done,
+            by,
+        };
+        self.end.tries(here, what)
     }
 }
 impl<S: Sys, E: OpEnd<S>> InParts<S> for Side<S, E> {
@@ -1033,7 +1095,7 @@ impl<S: Sys, E: OpEnd<S>> InParts<S> for Side<S, E> {
                 return false;
             };
             match row.closes(at, Closes::TheLastHandleGoes) {
-                Some(over) => row.ended.gets(at, over),
+                Some(over) => row.is_left_waiting(at, over),
                 None => {
                     if !wrong!(ARowOutlivesItsSide) {
                         row.ended.forgets(at, &row)
@@ -1224,7 +1286,20 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         at: &mut At<'_, Top>,
         memory: Pieces<S>,
         ends: Ref<dyn Ends<S>>,
-    ) -> Result<NewOperation<S>, NotBegun> {
+    ) -> Result<NewOperation<S, E>, NotBegun>
+    where
+        E: OpEnd<S, Asks = ()>,
+    {
+        self.operation_with(at, memory, (), ends)
+    }
+    /// The same for one that [brings something along](OpEnd::Asks). If it's refused, that is dropped.
+    pub fn operation_with(
+        &self,
+        at: &mut At<'_, Top>,
+        memory: Pieces<S>,
+        asks: E::Asks,
+        ends: Ref<dyn Ends<S, E::Asks>>,
+    ) -> Result<NewOperation<S, E>, NotBegun> {
         // Its room is taken, whatever is in it.
         let parts = if wrong!(AnEmptyListCountsForNothing) {
             Parts(u32::try_from(memory.all.len()).unwrap_or(u32::MAX))
@@ -1232,7 +1307,7 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
             memory.room
         };
         let list = index(parts.0.into()).saturating_mul(size_of::<UserRange>());
-        let bytes = Room::<S>::LEN
+        let bytes = Room::<S, E>::LEN
             .saturating_add(size_of::<Pieces<S>>())
             .saturating_add(list);
         let bytes = if wrong!(AnOperationCountsForNobody) {
@@ -1249,6 +1324,7 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
             done: 0,
             stands: Stands::IsBeingDone,
             ends: Some(ends),
+            asks: Some(asks),
             _one: one,
             #[cfg(test)]
             page: None,
@@ -1319,7 +1395,11 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
                 self.ended.forgets(at, &new);
                 // Somebody of this program may have found it meanwhile.
                 while let Some(over) = new.closes(at, why) {
-                    self.ended.gets(at, over)
+                    match why {
+                        Closes::TheLastHandleGoes => new.is_left_waiting(at, over),
+                        // Nobody hears of it.
+                        Closes::TheProgramGoes => drop(over),
+                    }
                 }
                 return Err(why.into());
             }
@@ -1360,7 +1440,7 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         &self,
         here: &mut Here<'_, '_, S>,
         side: &Ref<Side<S, E>>,
-        new: NewOperation<S>,
+        new: NewOperation<S, E>,
     ) -> Result<(), NotBegun> {
         let NewOperation(new) = new;
         let row = self.row(here, side)?;
@@ -1369,9 +1449,8 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
             self.tries_before_it_comes(here, &row, new);
             return Ok(());
         }
-        let what = new.op.a_try();
         match row.comes(here.at, new) {
-            Comes::First => self.tries(here, &row, what, By::ItsCall),
+            Comes::First(what) => self.tries(here, &row, what, By::ItsCall),
             Comes::Behind => {}
             Comes::Refused(late, why) => {
                 drop(late);
@@ -1386,9 +1465,11 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         &self,
         here: &mut Here<'_, '_, S>,
         row: &Ref<Row<S, E>>,
-        mut new: Placed<S>,
+        mut new: Placed<S, E>,
     ) {
-        let Tried { bytes, so_far } = row.side.tries_once(here, &new.op.a_try(), By::ItsCall);
+        let mut what = new.op.a_try();
+        let Tried { bytes, so_far } = row.side.tries_once(here, &mut what, By::ItsCall);
+        new.op.asks = Some(what.asks);
         new.op.done += bytes;
         if so_far != SoFar::NotYet {
             let (bytes, why) = (new.op.done, Why::Done);
@@ -1406,17 +1487,22 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         self.asks(here, row)
     }
     /// One try, whoever makes it. No lock is held, and the operation stands in the row as *is being done*.
-    fn tries(&self, here: &mut Here<'_, '_, S>, row: &Ref<Row<S, E>>, what: Try<S>, by: By) {
+    fn tries(&self, here: &mut Here<'_, '_, S>, row: &Ref<Row<S, E>>, mut what: Try<S, E>, by: By) {
         let tried = row.side.begins_a_try(here.at).then(|| {
-            let tried = row.side.tries_once(here, &what, by);
+            let tried = row.side.tries_once(here, &mut what, by);
             row.side.a_try_is_over(here.at);
             tried
         });
         let Then {
-            over,
+            mut over,
             is_told,
             asks,
-        } = row.after(here.at, what.nr, tried, by);
+        } = row.after(here.at, (what.nr, what.asks), tried, by);
+        if let Some(over) = &mut over
+            && (is_told || wrong!(AGoingProgramCutsOff))
+        {
+            row.is_left_by(here.at, &mut over.of, over.how.why)
+        }
         if asks {
             self.asks(here, row)
         }
@@ -1573,7 +1659,7 @@ fn a_stopped_program_goes_on() -> bool {
     true
 }
 /// Whoever is on its way out tells nobody.
-fn tells<S: Sys>(here: &mut Here<'_, '_, S>, over: Over<S>) {
+fn tells<S: Sys, E: OpEnd<S>>(here: &mut Here<'_, '_, S>, over: Over<S, E>) {
     if here.me.word().alive().is_ok() || wrong!(ItTellsAfterTheEnd) {
         over.tells(here)
     }

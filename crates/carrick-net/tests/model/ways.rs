@@ -45,19 +45,19 @@ carrick_kernel::scenarios! {
     a_writer_beside_the_next_connect = || a_call_beside_the_next_connect::<SHIPS>(Of::Writers), Some(3), Some(3);
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
-type End<const SHIPS: bool> = Ref<Connected<S<SHIPS>>>;
+pub type End<const SHIPS: bool> = Ref<Connected<S<SHIPS>>>;
 
 fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
     Some(Until::default())
 }
 /// A thread with two pages of its own, which it has touched. So no copy waits for memory.
-struct Program<const SHIPS: bool> {
-    me: Current<'static, S<SHIPS>>,
-    space: Ref<Space<S<SHIPS>>>,
+pub struct Program<const SHIPS: bool> {
+    pub me: Current<'static, S<SHIPS>>,
+    pub space: Ref<Space<S<SHIPS>>>,
 }
-const HERE: u64 = 1 << 21;
+pub const HERE: u64 = 1 << 21;
 impl<const SHIPS: bool> Program<SHIPS> {
-    fn new(world: &'static World<SHIPS>, n: usize) -> Self {
+    pub fn new(world: &'static World<SHIPS>, n: usize) -> Self {
         let me = world.me(n);
         let space = Space::<S<SHIPS>>::new(&mut top()).expect("there is memory");
         let new = NewMapping {
@@ -89,17 +89,17 @@ impl<const SHIPS: bool> Program<SHIPS> {
         clippy::disallowed_methods,
         reason = "a test says itself where its bytes are"
     )]
-    fn memory(&self, from: usize, len: usize) -> Transfer<'_, S<SHIPS>> {
+    pub fn memory(&self, from: usize, len: usize) -> Transfer<'_, S<SHIPS>> {
         let range = UserRange::new(HERE + from as u64, len);
         Transfer::new(&self.space, range.expect("a program's address"))
     }
-    fn reads(&self, end: &End<SHIPS>) -> Moved {
+    pub fn reads(&self, end: &End<SHIPS>) -> Moved {
         let to = &mut self.memory(0, PAGE);
         let how = (Begins::New, BeforeABreak::CanBeRead, Takes::Them);
         end.reads(&mut top(), &self.me, to, how, forever)
     }
     /// All of it, with as many pauses as it takes. Or why not.
-    fn writes(&self, end: &End<SHIPS>, len: usize) -> Why {
+    pub fn writes(&self, end: &End<SHIPS>, len: usize) -> Why {
         let (mut done, mut begins) = (0, Begins::New);
         loop {
             let from = &mut self.memory(done, len - done);
