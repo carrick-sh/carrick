@@ -65,7 +65,7 @@
 
 **Linux, both CPUs:** `udp_echo` (sizes, 0 bytes, cut, peek, bad memory, `FIONREAD`), `udp_refused`, `udp_binds` (each pair, also after a `connect`, and who gets it), `udp_connects` (again, to nothing, port 0, what was there before), `udp_full` (who is lost, and no number of the machine), `udp_sleepers` (also `SO_RCVTIMEO`, a signal, `MSG_DONTWAIT`), `udp_signs` (`poll`, and what an edge is), `udp_many` (`sendmmsg`, `recvmmsg`, an error in the middle), `udp_to_all` (broadcast, multicast), `udp_six`.
 
-**Windows:** 83 short buffers, 0 bytes and peeks, as a call and as an operation; 84 nobody is there, and the switch for it; 85 connects again, and shared ports; 86 a full queue, and a close or cancel under a receive. How libuv calls Windows is that side's business.
+**Windows,** four programs: short buffers, 0 bytes and peeks, as a call and as an operation; nobody is there, and the switch for it; connects again, and shared ports; a full queue, and a close or cancel under a receive. How libuv calls Windows is that side's business.
 
 ## 6. The pieces
 
