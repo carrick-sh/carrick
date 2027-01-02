@@ -1,0 +1,35 @@
+{
+  "program": "packets_between",
+  "arch": "x86_64",
+  "program_sha256": "f9e9def5c1d3bb263296375ce8210e1a1f6152411c01257a46966548acd057ed",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5346,
+  "stdout_sha256": "0ed65dc732b71e477d728e1c637055b5aa5b6f6ecde45d2db65cee3fc961146c",
+  "stdout": "splice:\n from packets to bytes:\n  all of `abcd` and `efg`:\n    it says 7\n    the first one:\n      for one byte 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 567\n      for all 9\n      for all -11\n  only `abcd`:\n    it says 4\n    the first one:\n      for one byte 5\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  a part, `ab`:\n    it says 2\n    the first one:\n      for one byte 3\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  `abcd` and a part, `e`:\n    it says 5\n    the first one:\n      for one byte 6\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 5\n      for all 9\n      for all -11\n from bytes to packets:\n  all of `abcd` and `efg`:\n    it says 7\n    the first one:\n      for one byte 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 2345679\n      for all -11\n  only `abcd`:\n    it says 4\n    the first one:\n      for one byte 5\n      for all 678\n      for all -11\n    the second one:\n      for one byte 1\n      for all 2349\n      for all -11\n  a part, `ab`:\n    it says 2\n    the first one:\n      for one byte 3\n      for all 45678\n      for all -11\n    the second one:\n      for one byte 1\n      for all 29\n      for all -11\n  `abcd` and a part, `e`:\n    it says 5\n    the first one:\n      for one byte 6\n      for all 78\n      for all -11\n    the second one:\n      for one byte 1\n      for all 23459\n      for all -11\n from packets to packets:\n  all of `abcd` and `efg`:\n    it says 7\n    the first one:\n      for one byte 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 567\n      for all 9\n      for all -11\n  only `abcd`:\n    it says 4\n    the first one:\n      for one byte 5\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  a part, `ab`:\n    it says 2\n    the first one:\n      for one byte 3\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  `abcd` and a part, `e`:\n    it says 5\n    the first one:\n      for one byte 6\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 5\n      for all 9\n      for all -11\ntee:\n from packets to bytes:\n  all of `abcd` and `efg`:\n    it says 7\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 567\n      for all 9\n      for all -11\n  only `abcd`:\n    it says 4\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  a part, `ab`:\n    it says 2\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  `abcd` and a part, `e`:\n    it says 5\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 5\n      for all 9\n      for all -11\n from bytes to packets:\n  all of `abcd` and `efg`:\n    it says 7\n    the first one:\n      for one byte 1\n      for all 2345678\n      for all -11\n    the second one:\n      for one byte 1\n      for all 2345679\n      for all -11\n  only `abcd`:\n    it says 4\n    the first one:\n      for one byte 1\n      for all 2345678\n      for all -11\n    the second one:\n      for one byte 1\n      for all 2349\n      for all -11\n  a part, `ab`:\n    it says 2\n    the first one:\n      for one byte 1\n      for all 2345678\n      for all -11\n    the second one:\n      for one byte 1\n      for all 29\n      for all -11\n  `abcd` and a part, `e`:\n    it says 5\n    the first one:\n      for one byte 1\n      for all 2345678\n      for all -11\n    the second one:\n      for one byte 1\n      for all 23459\n      for all -11\n from packets to packets:\n  all of `abcd` and `efg`:\n    it says 7\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 567\n      for all 9\n      for all -11\n  only `abcd`:\n    it says 4\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  a part, `ab`:\n    it says 2\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 9\n      for all -11\n  `abcd` and a part, `e`:\n    it says 5\n    the first one:\n      for one byte 1\n      for all 567\n      for all 8\n      for all -11\n    the second one:\n      for one byte 1\n      for all 5\n      for all 9\n      for all -11\nfrom a file to packets:\n  splice 4\n    and again 3\n    the pipe:\n      for one byte 1\n      for all 2345678\n      for all -11\n  sendfile 4\n    and again 3\n    the pipe:\n      for one byte 1\n      for all 2345678\n      for all -11\nfrom packets to a file:\n  splice of all 7\n    the file has 1234567\n    the pipe:\n      for one byte -11\n      for all -11\n  of a part 5\n    the file has 12345\n    the pipe:\n      for one byte 6\n      for all -11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a2ccf3f5d963ab63d4dd008f05c2d568489a026fd34ffe4e036a6264291ad062",
+    "noticed": [
+      0,
+      1,
+      3,
+      8,
+      40,
+      257,
+      275,
+      276,
+      293
+    ],
+    "unnoticed": []
+  }
+}
