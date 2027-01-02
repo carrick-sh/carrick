@@ -359,7 +359,9 @@ fn holes() {
     must(byte_at(file, hole));
     finds(b"  from there on", file, hole);
     title(b"  somebody reads it in a mapping");
-    let at = must(call(MMAP, [0, ONE, PROT_READ, MAP_SHARED, file, hole]));
+    // Nobody could write through this one.
+    let reads = must(open(FILE, 0));
+    let at = must(call(MMAP, [0, ONE, PROT_READ, MAP_SHARED, reads, hole]));
     // SAFETY: the page is there, and it's only looked at.
     unsafe { (at as *const u8).read_volatile() };
     finds(b"  from there on", file, hole);

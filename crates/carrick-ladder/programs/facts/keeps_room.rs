@@ -3,7 +3,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "keeps_room",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         container: Some(Container::WithMounts(
             &[Mounted::new("/a", Mib(1))],
             "it keeps room for files of a tree in memory with 1 MiB, and asks for more than there is",

@@ -1,7 +1,7 @@
 {
   "program": "keeps_room",
   "arch": "x86_64",
-  "program_sha256": "249d303e7dcb527d8ca935803c1c87905c5e609fc6722168d15cddbd1a5e943c",
+  "program_sha256": "c0aa2e47a7ed05c8635c035439605c6ce4da721e3dee4276a1ddb8fcce8da20f",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c7c279e95c1e3f8124341da9fe78c13014208a660c7b5af46f220b6616d581a3",
+    "by_sha256": "65e6d3e47a183281b77e56d0bfe50dbe94bb4c7724fd6a1e41cb5d0476d8f5ee",
     "noticed": [
       1,
       3,
