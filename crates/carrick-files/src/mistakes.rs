@@ -108,6 +108,8 @@ carrick_wire::mistakes! {
     TheTimesComeAtTheEnd => ["carrick-ladder bytes::times_come_before_the_first_byte" says "the time while a write goes on"];
     /// A write, or a cut, asks the clock and waits for the file's turn then. Whoever was faster has a later time, and the file's goes backwards.
     TheTimeIsFromBeforeTheTurn => ["carrick-ladder bytes::whoever_is_later_brings_a_later_time" says "the time of whoever came last"];
+    /// Somebody sets a file's times by hand, and a write through a mapping from before that comes back at the next look.
+    ATimeByHandForgetsTheTouch => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the one that was set last"];
     /// A file gets longer than whoever writes to it may make it.
     AWriteForgetsItsEnd => ["carrick-ladder bytes::what_cant_be_written" says "up to the end that it may have"];
     /// A limit that isn't a whole number of pages gives less than somebody asked for.
@@ -524,7 +526,7 @@ carrick_wire::mistakes! {
         "carrick-files a_file_is_kept::many::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened",
         "carrick-files a_file_is_kept::ships::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened"];
     /// Nobody keeps what a walk finds. Somebody removes it before the next step, and the program hears ESRCH: no such process.
-    AWalkFindsOnlyANumber => ["carrick-guest-linux paths::tests::a_name_goes_while_somebody_walks" says "it has gone, and the walk says"];
+    AWalkFindsOnlyANumber => ["carrick-ladder layer::what_was_found_can_be_opened" says "was found, and nobody can ask about it"];
     /// A folder moves deep down in a container's root, and somebody kills the program. It climbs to the top all the same.
     AClimbInALayerIsDeaf => ["carrick-ladder layer::moves::a_climb_in_a_layer_hears_a_kill" says "a climb goes on after a kill"];
     /// A name of the image goes, comes again and goes once more, and its folder counts that it has gone twice. So a folder that is empty says it isn't, or the other way round.
