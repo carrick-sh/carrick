@@ -57,7 +57,7 @@ pub(crate) fn mounted(
         features: Features::default(),
         mounts: MountList::write(mounts, &mut bytes).expect("there is room"),
     };
-    let program = file_with(steps, &texts.0, 2 * PAGE);
+    let program = file_with(steps, &texts.0, texts.0.len().max(2 * PAGE));
     linux_first(&first, &[c"it"], &[], &[File::unnamed(&program)])
 }
 /// [`tree`], and links to folders and a folder with names in it.

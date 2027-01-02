@@ -134,6 +134,7 @@ fn cannot_read<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Counter(_)
         | What::Timer(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_) => false,
@@ -244,6 +245,8 @@ fn take<S: Sys>(
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
         What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
+        // Bytes come with the next piece (#5840).
+        What::Socket(_) => Err(Early::Unwritten),
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
@@ -562,6 +565,7 @@ where
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
+        | What::Socket(_)
         | What::Signals(_) => (file.access(), None),
         What::Somebody(one) => (file.access(), one.flag()),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
@@ -606,6 +610,7 @@ fn set_flags<S: Sys, C: Cpu>(
         | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
+        | What::Socket(_)
         | What::Signals(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
@@ -711,6 +716,7 @@ pub(crate) fn ioctl<S: Sys>(
                 | What::Timer(_)
                 | What::Set(_)
                 | What::Somebody(_)
+                | What::Socket(_)
                 | What::Signals(_) => {
                     return Err(Early::Unwritten);
                 }
@@ -792,7 +798,12 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Named(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::Counter(_) | What::Timer(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
+        What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Socket(_)
+        | What::Signals(_) => {
             return Err(Early::Unwritten);
         }
     }

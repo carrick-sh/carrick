@@ -1,4 +1,4 @@
-//! write(2) and writev(2), into a pipe or into nothing.
+//! write(2) and writev(2). What goes into a file is in `write_file.rs`.
 //!
 //! They find a program's mistakes in Linux's order: first the descriptor, then whether the file can be written to,
 //! then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes.
@@ -6,11 +6,12 @@ use crate::{
     NotCopied, PieceList, ReadOrWriteBuffer,
     args::{Pieces, list_of_pieces},
     arguments,
-    descriptors::{OpenFile, What},
+    descriptors::{OpenFile, Reads, What},
     devices, eventfd,
     linux::{Early, LinuxThread},
     pieces_of, pipe,
     signal::{self, Cut, NotYet, waits},
+    write_file::{self, Where},
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
@@ -57,10 +58,19 @@ pub(crate) fn write<S: Sys>(
     if let What::Counter(counter) = file.what() {
         return eventfd::write(cx, me, (&file, counter), all);
     }
+    let asked = all.len();
     let (all, _) = split(all, ByteCount::MAX);
-    if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
-        let limit = place.write_limit().ok_or(Errno::EINVAL)?;
-        return write_made_up_one(cx, me, place, all, limit);
+    if let What::File(place, reads) = file.what() {
+        return match reads {
+            Reads::Text(_) => {
+                let limit = place.write_limit().ok_or(Errno::EINVAL)?;
+                write_made_up_one(cx, me, place, all, limit)
+            }
+            Reads::InPlace(next) => {
+                let (to, lens) = ((&*file, place, next), (asked, all.len()));
+                write_file::bytes(cx, me, to, Where::Next, lens, iter::once(all))
+            }
+        };
     }
     send_all(cx, me, &file, all.len(), iter::once(all))
 }
@@ -72,7 +82,7 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
         // A timerfd is open for writing too, and has nothing that anybody could write *(record: `timerfd_create`)*.
         What::Signals(_) | What::Timer(_) | What::Somebody(_) | What::Set(_) => true,
-        What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
+        What::File(place, Reads::Text(_)) => place.write_limit().is_none(),
         What::Device(..)
         | What::Input(_)
         | What::Output(_)
@@ -80,6 +90,7 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Writing(_)
         | What::Named(_)
         | What::Counter(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_) => false,
@@ -114,7 +125,7 @@ fn send_list<S: Sys>(
     if let What::Counter(counter) = file.what() {
         return eventfd::writev(cx, me, (file, counter), pieces_of(all)?);
     }
-    if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
+    if let What::File(place, Reads::Text(_)) = file.what() {
         return writev_made_up(cx, me, place, all);
     }
     if wrong!(EachPieceIsAWrite) {
@@ -132,6 +143,10 @@ fn send_list<S: Sys>(
     // `/dev/full` has room for no pieces, and none for a `write` of nothing.
     if let (0, What::Device(..)) = (len, file.what()) {
         return Ok(ByteCount::capped(0));
+    }
+    if let What::File(place, Reads::InPlace(next)) = file.what() {
+        let to = (file, place, next);
+        return write_file::bytes(cx, me, to, Where::Next, (len, len), pieces_of(all)?);
     }
     send_all(cx, me, file, len, pieces_of(all)?)
 }
@@ -222,12 +237,13 @@ fn send_all<S: Sys>(
         What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
             return Err(Errno::EINVAL.into());
         }
-        // Made-up text files are handled directly in `write` and `send_list`; none of the rest is open for writing.
+        // Files are handled directly in `write` and `send_list`; none of the rest is open for writing.
         What::Input(_)
         | What::Reading(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
+        | What::Socket(_)
         | What::Counter(_) => {
             return Err(Early::Unwritten);
         }
