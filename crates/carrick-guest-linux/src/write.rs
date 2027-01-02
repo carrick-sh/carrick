@@ -79,6 +79,7 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_) => false,
@@ -214,6 +215,7 @@ fn send_all<S: Sys>(
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
+        | What::Socket(_)
         | What::Counter(_) => {
             return Err(Early::Unwritten);
         }
