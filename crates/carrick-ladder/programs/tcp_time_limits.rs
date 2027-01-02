@@ -21,6 +21,7 @@ use shared::*;
 use shared_caught::*;
 use shared_cpus::takes_cpu;
 use shared_in_call::InCall;
+use shared_proc::sleeps_in;
 use shared_signals::{
     Action, KILL, MONOTONIC, SA_RESTORER, SIGCONT, SIGKILL, SIGUSR1, back, time_by,
 };
@@ -236,40 +237,57 @@ fn sleeps(nanoseconds: u64) {
     must(call(NANOSLEEP, [&raw const time as u64]));
 }
 
-/// Somebody does a part again and again, and the limit is half a second. Before each part the call has slept for a fifth of a second, so it has waited longer
-/// than its limit long before all of it is done. Whoever never has to wait has nothing that could end, so nobody here may be slow at that.
-fn for_the_whole_call() {
+/// A child makes this call, which has a limit of half a second and would have all of it after many parts. Each part comes once the child has slept for a
+/// fifth of a second, so its waits are longer than its limit long before the last one. Whether it has got some of it, and not all.
+///
+/// A slow machine changes nothing. If nobody sees the child asleep in time, its limit ends the call with what there was at its beginning.
+#[track_caller]
+fn is_cut_short(number: u64, args: [u64; 4], part: impl Fn()) -> bool {
     const PAUSE: u64 = 200_000_000;
-    const ALL: u64 = 10;
+    const WNOHANG: u64 = 1;
+    let child = fork();
+    if child == 0 {
+        let done = must(call(number, args));
+        exit((done > 0 && done < args[2]).into())
+    }
+    let mut status = 0u32;
+    loop {
+        let sleeps_there = sleeps_in(child, child) == Ok(Some(number));
+        if must(call(WAIT4, [child, &raw mut status as u64, WNOHANG, 0])) != 0 {
+            return status == 1 << 8;
+        }
+        if sleeps_there {
+            sleeps(PAUSE);
+            part()
+        } else {
+            // It may need this CPU.
+            sleeps(1_000_000)
+        }
+    }
+}
+fn for_the_whole_call() {
     title(b"a byte comes again and again, and it wants ten:");
     let [here, there] = Tcp::pair();
     limits(here, SO_RCVTIMEO, [0, 500_000]);
     must(there.sends(b"a"));
+    here.has_come(1);
     let mut at = [0u8; 64];
-    let to = [here.0, at.as_mut_ptr() as u64, ALL, MSG_WAITALL];
-    let one = InCall::new(RECVFROM, to);
-    while one.waits() {
-        sleeps(PAUSE);
+    let args = [here.0, at.as_mut_ptr() as u64, 10, MSG_WAITALL];
+    let has_some = is_cut_short(RECVFROM, args, || {
         must(there.sends(b"a"));
-    }
-    let got = must(one.answer());
-    say(b"  it has got some of them ", (got > 0 && got < ALL).into());
+    });
+    say(b"  it has got some of them ", has_some.into());
     here.close();
     there.close();
     title(b"somebody reads a part again and again:");
     let [here, there] = Tcp::pair();
     limits(here, SO_SNDTIMEO, [0, 500_000]);
-    let one = InCall::new(SENDTO, [here.0, zeros(), A_LOT, MSG_NOSIGNAL]);
-    while one.waits() {
-        sleeps(PAUSE);
+    let args = [here.0, zeros(), A_LOT, MSG_NOSIGNAL];
+    let has_some = is_cut_short(SENDTO, args, || {
         const MSG_TRUNC: u64 = 0x20;
         must(call(RECVFROM, [there.0, 0, 4 << 20, MSG_TRUNC]));
-    }
-    let sent = must(one.answer());
-    say(
-        b"  it has sent some of it ",
-        (sent > 0 && sent < A_LOT).into(),
-    );
+    });
+    say(b"  it has sent some of it ", has_some.into());
     here.close();
     there.close()
 }
