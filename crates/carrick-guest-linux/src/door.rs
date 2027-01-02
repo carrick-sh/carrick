@@ -8,9 +8,10 @@ use crate::{
     attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
     machine, memory, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq,
-    signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write,
+    signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
 };
 use carrick_arch::Arch;
+use carrick_files::SyncLevel;
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{Answer, Call, Errno, Feature};
 use carrick_mem::Sys;
@@ -152,6 +153,11 @@ where
         | Call::Utimes
         | Call::Futimesat
         | Call::Utimensat
+        | Call::Pwrite64
+        | Call::Truncate
+        | Call::Ftruncate
+        | Call::Fsync
+        | Call::Fdatasync
         | Call::Sync
         | Call::Listxattr
         | Call::Llistxattr
@@ -402,6 +408,13 @@ where
         Call::Utimes => passed.to(|args| change::utimes(cx, me, args)),
         Call::Futimesat => passed.to(|args| change::futimesat(cx, me, args)),
         Call::Utimensat => passed.to(|args| change::utimensat(cx, me, args)),
+        Call::Pwrite64 => passed.to(|args| write_file::pwrite64(cx, me, args)),
+        Call::Truncate => passed.to(|args| write_file::truncate(cx, me, args)),
+        Call::Ftruncate => passed.to(|args| write_file::ftruncate(cx, me, args)),
+        Call::Fsync => {
+            passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
+        }
+        Call::Fdatasync => passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::Data)),
         Call::Sync => answer(change::sync()),
         Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
         Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),
