@@ -168,4 +168,5 @@ fn both_cpus_say_the_same() {
 ==== tests/children.rs
 fn cases_that_run_already_a_m() {}
 fn cases_that_run_already_n_r() {}
-fn cases_that_run_already_s_z() {}
+fn cases_that_run_already_s() {}
+fn cases_that_run_already_t_z() {}

@@ -17,12 +17,13 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        LONGER, Machines, OwnFiles, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
-        UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check, check_healthy,
-        check_planted_rustflags, check_scheduled, every_mistake, forgotten, git_head,
-        left_to_nobody, limit_of, listed, load_manifest, long_no_more, missing_from_compiled,
-        parts_missing, read_own_files, required_prebuilt_extras, resolve_prebuilt_mode, run_built,
-        save_manifest, share, slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
+        LONGER, Machines, OwnFiles, PrebuiltMode, PrebuiltScope, Ran, Report, SLOW, Schedule,
+        Signer, Told, Took, UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check,
+        check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
+        git_head, left_to_nobody, limit_of, listed, load_manifests, long_no_more,
+        missing_from_compiled, parts_missing, read_own_files, required_prebuilt_extras,
+        resolve_prebuilt_mode, run_built, save_manifest, share, slow_no_more, test_uses_vm,
+        undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
@@ -108,7 +109,19 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // Why each of them is tried, if somebody wants to know what a change can reach.
+    let prebuilt_scope =
+        match PrebuiltScope::parse(env::var_os("CARRICK_MISTAKES_PREBUILT_SCOPE").as_deref()) {
+            Ok(scope) => scope,
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        };
+    if prebuilt_scope != PrebuiltScope::All && !matches!(prebuilt_mode, PrebuiltMode::Write { .. })
+    {
+        eprintln!("CARRICK_MISTAKES_PREBUILT_SCOPE requires CARRICK_MISTAKES_PREBUILT_WRITE");
+        return ExitCode::FAILURE;
+    }
     let reached = since.as_deref().zip(tree.as_ref());
     let reached = reached.map(|(commit, tree)| -> Result<_, String> {
         let change = Change::since(commit, &root, &all)?;
@@ -348,7 +361,7 @@ fn main() -> ExitCode {
         "aarch64-unknown-none-softfloat"
     };
 
-    let (binaries, prep_took) = if let PrebuiltMode::Read(ref manifest_path) = prebuilt_mode {
+    let (binaries, prep_took) = if let PrebuiltMode::Read(ref manifest_paths) = prebuilt_mode {
         let verify_started = Instant::now();
         let commit = match git_head(&root) {
             Ok(commit) => commit,
@@ -358,12 +371,16 @@ fn main() -> ExitCode {
             }
         };
         let required = required_prebuilt_extras(host_target);
-        match load_manifest(&root, &commit, manifest_path, &required) {
+        match load_manifests(&root, &commit, manifest_paths, &required) {
             Ok(binaries) => {
+                let shown: Vec<String> = manifest_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
                 println!(
                     "verified {} prebuilt test binaries for commit {commit} from {}",
                     binaries.len(),
-                    manifest_path.display()
+                    shown.join(", ")
                 );
                 (binaries, verify_started.elapsed())
             }
@@ -373,8 +390,12 @@ fn main() -> ExitCode {
             }
         }
     } else {
+        let packages: BTreeSet<&str> = packages
+            .into_iter()
+            .filter(|pkg| prebuilt_scope.includes_package(pkg))
+            .collect();
         // A package has had this long to build and run a test since there is a runner. All of them build in one go.
-        let build_limit = LIMIT.time() * packages.len() as u32;
+        let build_limit = LIMIT.time() * packages.len().max(1) as u32;
         let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
         let (binaries, prep) = match built {
             Ok(built) => built,
@@ -405,10 +426,14 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let extra_paths: Vec<std::path::PathBuf> = required_prebuilt_extras(host_target)
-                .into_iter()
-                .map(|rel| root.join(rel))
-                .collect();
+            let extra_paths: Vec<std::path::PathBuf> = if prebuilt_scope.includes_extras() {
+                required_prebuilt_extras(host_target)
+                    .into_iter()
+                    .map(|rel| root.join(rel))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let extras: Vec<&Path> = extra_paths
                 .iter()
                 .map(std::path::PathBuf::as_path)
