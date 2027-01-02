@@ -1186,6 +1186,10 @@ carrick_wire::mistakes! {
         "carrick-ladder objects::whose_a_place_in_a_file_is" says "a file of another image"];
     /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
     LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
+    /// Two mappings go on in one file, and keep different things, such as two open files of Linux. They become one, and that keeps only the first.
+    WhatTheyKeepIsntCompared => ["carrick-ladder objects::what_two_keep_stays_apart" says "two mappings, and each keeps its own"];
+    /// What is left of a mapping after a cut, and a child's copy, don't keep what the whole one kept.
+    APartKeepsNothing => ["carrick-ladder objects::the_last_part_lets_go" says "a part is still mapped"];
     /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
     TheNextOnesLengthCounts => ["carrick-ladder objects::a_long_one_goes_on_behind_a_short_one" says "one mapping, from page 1"];
     /// A program may write to a shared mapping of an image. It gets a copy, and nobody else sees what it writes.

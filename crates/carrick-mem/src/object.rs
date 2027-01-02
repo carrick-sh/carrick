@@ -302,6 +302,10 @@ pub enum Whose {
     Shared(ObjectPlace),
 }
 
+/// What a personality keeps for as long as somebody has these pages mapped. On Linux it's the open file that they were mapped from. Nobody
+/// here looks into it, but two mappings that keep different ones never become one.
+pub trait KeptByAMapping: Send + Sync {}
+
 /// Pages of an object, one after the other.
 pub struct Source<S: Sys> {
     pub object: Ref<MemObject<S>>,
@@ -310,6 +314,8 @@ pub struct Source<S: Sys> {
     /// `write`, and one of an image never has it, whatever this says. A private one has all, because whoever writes gets a
     /// copy.
     pub most: Rights,
+    /// Each part of a mapping has a count of its own, and so has each copy in a child. It goes once no CPU uses the mapping any more.
+    pub keeps: Option<Ref<dyn KeptByAMapping>>,
 }
 impl<S: Sys> Clone for Source<S> {
     fn clone(&self) -> Source<S> {
@@ -327,6 +333,7 @@ impl<S: Sys> Source<S> {
             object: self.object.clone(),
             first: self.first.behind(skipped),
             most: self.most,
+            keeps: self.keeps.clone().filter(|_| !wrong!(APartKeepsNothing)),
         }
     }
     /// Whether the page behind so many of these is in memory.
@@ -365,10 +372,18 @@ impl<S: Sys> Source<S> {
             within: if wrong!(APageIsOnePlace) { 0 } else { at.bytes },
         }
     }
+    fn keeps_the_same(&self, next: &Source<S>) -> bool {
+        match (&self.keeps, &next.keeps) {
+            (Some(one), Some(other)) => ptr::addr_eq(&raw const **one, &raw const **other),
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
     fn goes_on_in(&self, pages: Pages, next: &Source<S>) -> bool {
         let is_next = self.first.behind(pages) == next.first
             && self.object.name() == next.object.name()
-            && (self.most == next.most || wrong!(LimitsArentCompared));
+            && (self.most == next.most || wrong!(LimitsArentCompared))
+            && (self.keeps_the_same(next) || wrong!(WhatTheyKeepIsntCompared));
         is_next || wrong!(StrangersAreJoined)
     }
 }

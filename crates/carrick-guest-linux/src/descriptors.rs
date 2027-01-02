@@ -22,7 +22,7 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
-use carrick_mem::{Apart, Array, Map, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Apart, Array, KeptByAMapping, Map, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, Mutex, ObjectL, PositionL, State,
     Top, Until,
@@ -154,6 +154,9 @@ impl Law for FileFlags {
     /// Any of them go together.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
+/// mmap(2): "closing the file descriptor does not unmap the region", and close(2) lets go of a lock only with the last one that has the open
+/// file. A mapping is one of them.
+impl<S: Sys> KeptByAMapping for OpenFile<S> {}
 impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {

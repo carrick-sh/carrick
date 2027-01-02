@@ -21,8 +21,8 @@ use carrick_linux_abi::{
     MoveFlags, NewCode, NewRights, PageSize, Programs, Rlimit, Stretch,
 };
 use carrick_mem::{
-    Allowed, Goes, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping, PageNr, Part,
-    Ref, Shows, Source, Space, Sys,
+    Allowed, Goes, KeptByAMapping, Leaves, MapError, Mapped, Mappings, Mark, MemObject, NewMapping,
+    PageNr, Part, Ref, Shows, Source, Space, Sys, as_dyn,
 };
 use carrick_sync::{At, ChangeL, Current, Killed, Level, Top};
 use carrick_wire::{must, wrong};
@@ -722,12 +722,15 @@ impl<S: Sys> Wanted<S> {
             return Err(Errno::EPERM.into());
         }
         let object = self.object.ok_or(Errno::ENODEV)?.map_err(Denied::File)?;
+        let file = (!wrong!(AMappingKeepsNoFile)).then_some(self.file);
+        let keeps = file.map(|file| as_dyn!(file, dyn KeptByAMapping));
         // `mprotect` goes by this later.
         let execute = may_run || wrong!(CodeComesLater);
         Ok(Source {
             object,
             first,
             most: Rights { execute, ..most },
+            keeps,
         })
     }
 }
@@ -804,6 +807,7 @@ fn shared<S: Sys>(
                 object,
                 first: PageNr(0),
                 most: ALL,
+                keeps: None,
             });
         }
         Some(Err(_)) if wrong!(NoObjectTakesNothingAway) => {}

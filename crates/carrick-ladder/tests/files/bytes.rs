@@ -427,6 +427,7 @@ fn a_look_says_whether_it_is_mapped() {
                 write: true,
                 execute: false,
             },
+            keeps: None,
         });
         let (rights, mark) = (None, Mark::default());
         let new = NewMapping { rights, mark, what };
