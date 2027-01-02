@@ -482,16 +482,16 @@ impl RoomLeft {
         self.puts(cx, value, RoomSaid::so_many)
     }
     /// An address says its whole length, also if only some of it has come: accept(2).
-    pub(crate) fn puts_address<S: Sys>(
+    pub(crate) fn puts_address<S: Sys, A: Record>(
         self,
         cx: &mut Cx<'_, S>,
-        address: impl Record,
+        address: A,
     ) -> Result<(), Early> {
         let says = |n| {
             if wrong!(AnAddressSaysOnlyWhatCame) {
                 RoomSaid::so_many(n)
             } else {
-                RoomSaid::AN_ADDRESS
+                RoomSaid::so_many(size_of::<A>())
             }
         };
         self.puts(cx, address, says)

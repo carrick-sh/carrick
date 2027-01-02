@@ -201,7 +201,7 @@ fn room_is_never_negative() {
     ] {
         assert_eq!(RoomFor::from(raw).of(16), fits, "room for {raw:#x}");
     }
-    assert_eq!(RoomFor::AN_ADDRESS, RoomFor::from(16));
+    assert_eq!(RoomFor::so_many(size_of::<SockaddrIn>()), RoomFor::from(16));
 }
 #[test]
 fn a_queue_has_room_for_one_more() {

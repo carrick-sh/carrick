@@ -285,11 +285,9 @@ record! {
     pub struct RoomFor(u32);
 }
 impl RoomFor {
-    /// Of an address of IPv4. An address says its whole length, also if only some of it fitted: accept(2).
-    pub const AN_ADDRESS: RoomFor = RoomFor(16);
     /// Nobody's address came: a stream has said who is there long ago.
     pub const NO_ADDRESS: RoomFor = RoomFor(0);
-    /// A value of an option says how much of it has come: getsockopt(2).
+    /// A value of an option says how much of it has come: getsockopt(2). An address says its whole length, also if only some of it fitted: accept(2).
     ///
     /// Bare: a count of bytes.
     pub fn so_many(bytes: usize) -> RoomFor {
