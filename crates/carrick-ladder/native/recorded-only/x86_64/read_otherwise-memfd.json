@@ -1,0 +1,37 @@
+{
+  "program": "read_otherwise",
+  "arch": "x86_64",
+  "program_sha256": "af98410f911ae864cc951f5ca93f0c3edbc0632c99bd00297d8f23b403125e8e",
+  "args": [
+    "memfd"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 90,
+  "stdout_sha256": "1b49f9c971db7bee0bf3084d459b5f40ac92fbeece682015ecc39812cf57be39",
+  "stdout": "a file of memfd_create:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ed862dc87717a9358a2f6190a9ca2c82fb3639bc4db406cbc70a4246b165a8b9",
+    "noticed": [
+      1,
+      3,
+      5,
+      17,
+      35,
+      228,
+      280,
+      319
+    ],
+    "unnoticed": []
+  }
+}

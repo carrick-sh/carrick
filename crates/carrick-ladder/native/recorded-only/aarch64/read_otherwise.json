@@ -1,0 +1,40 @@
+{
+  "program": "read_otherwise",
+  "arch": "aarch64",
+  "program_sha256": "bf021c72b4787f328f44ad41e4fd355928919968ea6134776fb3ab465bad8ca1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 796,
+  "stdout_sha256": "255cd74622a0686f0c4d10def27a4ae82d7ab6b6c2bfb63fc2faa09b6159c6e4",
+  "stdout": "a program that starts and ends:\n    it answers 7\n    and moves 1\n    it answers 7\n    and moves 0\na script, which its shell runs:\n    it answers 7\n    and moves 1\n    it answers 7\n    and moves 0\nwhat that does to its shell:\n    it answers 7\n    and moves 1\na file that is no program:\n    it answers 108\n    and moves 1\nan empty one:\n    it answers 108\n    and moves 1\na script without its shell:\n    it answers 102\n    and moves 1\na program that nobody may run:\n    it answers 113\n    and moves 0\na pipe with a name that is empty:\n    it answers -11\n    and moves 0\nno bytes go in:\n    it answers 0\n    and moves 0\ntwo bytes go in:\n    it answers 2\n    and moves 6\nno bytes come out:\n    it answers 0\n    and moves 0\nand two do:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "605aabd1d51287b5c912c86d7479020c7caeda0e6a40b550517309872b4f618c",
+    "noticed": [
+      33,
+      52,
+      53,
+      56,
+      57,
+      63,
+      64,
+      80,
+      88,
+      101,
+      113,
+      220,
+      221,
+      260
+    ],
+    "unnoticed": []
+  }
+}

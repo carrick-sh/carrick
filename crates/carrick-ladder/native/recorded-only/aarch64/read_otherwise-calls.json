@@ -1,0 +1,42 @@
+{
+  "program": "read_otherwise",
+  "arch": "aarch64",
+  "program_sha256": "bf021c72b4787f328f44ad41e4fd355928919968ea6134776fb3ab465bad8ca1",
+  "args": [
+    "calls"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 516,
+  "stdout_sha256": "109721a1d7e2f0560275f6e6b16f258e8df06b89919d884abea830f4ef04716a",
+  "stdout": "sendfile into a pipe:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nsendfile of no bytes:\n    it answers 0\n    and moves 0\n    it answers 0\n    and moves 0\nsplice into a pipe:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\ncopy_file_range:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\ncopy_file_range of no bytes:\n    it answers 0\n    and moves 0\n    it answers 0\n    and moves 0\nwhat that does to the file that gets them:\n    it answers 1\n    and moves 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "686d45c7010b8eedef6d7eb71e5f116bb9a64494acf9f7384ce0cedcddcc271e",
+    "noticed": [
+      52,
+      56,
+      57,
+      59,
+      63,
+      64,
+      71,
+      76,
+      80,
+      88,
+      101,
+      113,
+      285
+    ],
+    "unnoticed": []
+  }
+}
