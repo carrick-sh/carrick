@@ -1,7 +1,7 @@
 {
   "program": "filetopipe",
   "arch": "aarch64",
-  "program_sha256": "979223e34fcea1ad5f85f1c4367f9b9bfcbe078d76f18b5d18efa560de0e5c2b",
+  "program_sha256": "7a5fb78dc828a470ded90dfc2b0c5fad5be6c25ba2acd764d5082d153c72be7a",
   "args": [
     "root"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4a200a39426a946b9782a517c5a56d3ada358a3ceae9a631435de6b3f35c6448",
+    "by_sha256": "9dc44d366140d9ea0c9efde669d02ee3eca31e587a735759ddee5a185b0a1fc1",
     "noticed": [
       19,
       25,

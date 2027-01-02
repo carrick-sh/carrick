@@ -1,7 +1,7 @@
 {
   "program": "filetopipe",
   "arch": "aarch64",
-  "program_sha256": "979223e34fcea1ad5f85f1c4367f9b9bfcbe078d76f18b5d18efa560de0e5c2b",
+  "program_sha256": "7a5fb78dc828a470ded90dfc2b0c5fad5be6c25ba2acd764d5082d153c72be7a",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a848d9304784aa637ceb8ec26c886452834fa42f667639e4894e46dc12630b3a",
+    "by_sha256": "bfe61d00a811cea5fcdf52662e4e44c2b692269d6331fd7e8bdfa03abbf02e84",
     "noticed": [
       19,
       25,
