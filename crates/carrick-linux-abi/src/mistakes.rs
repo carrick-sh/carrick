@@ -23,6 +23,8 @@ carrick_wire::mistakes! {
     EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
     /// `timerfd_create` takes a flag that nobody has given a meaning.
     TimerfdTakesAnyFlag => ["carrick-linux-abi what_a_timerfd_takes" says "0x1"];
+    /// Somebody starts a container whose root nobody may change, and programs may.
+    EveryRootIsWritable => ["carrick-linux-abi a_payload_says_whether_the_root_stays" says "what programs may do with the root"];
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
@@ -408,6 +410,12 @@ carrick_wire::mistakes! {
     ALingerThatIsOffHasSeconds => ["carrick-linux-abi a_linger_keeps_its_seconds" says "off"];
     /// A program gives its close three seconds, and the close throws everything away.
     AnyLingerBreaksOff => ["carrick-linux-abi only_no_time_breaks_off" says "3 seconds"];
+    /// `SO_RCVTIMEO` with a million microseconds is a second, and no mistake.
+    ALimitHasAnyMicroseconds => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "a million microseconds"];
+    /// A program lets its reads wait for less than no time, and they wait for ever.
+    LessThanNoTimeIsForEver => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "-1 second"];
+    /// `SO_RCVTIMEO` with nothing but zeros takes a limit away. No read waits any more.
+    NoTimeIsALimit => ["carrick-linux-abi a_limit_is_what_linux_makes_of_it" says "no time"];
     /// A program hears that it could write to an image, and finds out otherwise.
     AnImageCanBeWritten => ["carrick-linux-abi a_file_system_says_what_it_is" says "Image with 0 bytes"];
     /// The size of a file system is in bytes, and Linux counts blocks.

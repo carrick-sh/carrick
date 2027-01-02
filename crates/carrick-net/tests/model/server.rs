@@ -2,7 +2,7 @@
 //!
 //! Each has its memory before the CPUs begin. Otherwise most of the orders would be those of the heap.
 use super::{
-    Direction, Face, Faces, OneLife, Phase, Shows,
+    Connected, Direction, Face, Faces, OneLife, Phase, Shows,
     face::{Question, Waits},
     listener::{
         self, Accepted, Began, CantListen, IfFull, Listeners, Listening, Most, Net, No, Ready,
@@ -51,9 +51,20 @@ pub fn all() -> Host {
 /// This thread's call goes back, and it has let go of these.
 pub fn goes_back<const SHIPS: bool>(all: impl Sized) {
     drop(all);
-    drain_here::<Lo<SHIPS>>(&mut top().lend());
-    finishes::<Lo<SHIPS>>(&mut top().lend());
-    drain_here::<Lo<SHIPS>>(&mut top().lend())
+    let drains = || {
+        drain_here::<Lo<SHIPS>>(&mut top().lend());
+        finishes::<Lo<SHIPS>>(&mut top().lend());
+        drain_here::<Lo<SHIPS>>(&mut top().lend())
+    };
+    drains();
+    while RESTS.get().is_some_and(|has_a_turn| has_a_turn()) {
+        drains()
+    }
+}
+std::thread_local! {
+    /// What the kernel's thread for the rests does in one turn. No scenario here has that thread, so whoever goes back does it: that's one of the
+    /// orders in which the thread might. Loom runs all of an execution on one thread of the host.
+    pub static RESTS: Cell<Option<&'static dyn Fn() -> bool>> = const { Cell::new(None) };
 }
 
 /// A client that hasn't connected yet.
@@ -162,16 +173,16 @@ impl<const SHIPS: bool> Clone for Pools<SHIPS> {
     }
 }
 impl<const SHIPS: bool> Copy for Pools<SHIPS> {}
-fn one<T: Default>() -> &'static T {
+pub fn one<T: Default>() -> &'static T {
     Box::leak(Box::default())
 }
-fn pool<T: Pooled, const SHIPS: bool>() -> &'static Pool<T> {
+pub fn pool<T: Pooled, const SHIPS: bool>() -> &'static Pool<T> {
     Box::leak(Box::new(Pool::new::<Lo<SHIPS>>()))
 }
 pub struct Here<const SHIPS: bool> {
-    net: Ref<Net<Lo<SHIPS>>>,
-    tally: Ref<Tally<Lo<SHIPS>>>,
-    purse: Ref<Purse<Lo<SHIPS>>>,
+    pub net: Ref<Net<Lo<SHIPS>>>,
+    pub tally: Ref<Tally<Lo<SHIPS>>>,
+    pub purse: Ref<Purse<Lo<SHIPS>>>,
     pub world: &'static World<SHIPS>,
     pools: Pools<SHIPS>,
     /// So many are beside the first thread.
@@ -232,6 +243,12 @@ impl<const SHIPS: bool> Here<SHIPS> {
             bytes: &self.tally,
             itself: &self.purse,
         }
+    }
+    /// Two ends that are connected, each with room for one page.
+    pub fn pair(&self) -> [Ref<Connected<Lo<SHIPS>>>; 2] {
+        let ends = (self.pools.ways).pair(&mut top(), Pages(1), [self.by(), self.by()]);
+        goes_back::<SHIPS>(());
+        ends.expect("there is memory")
     }
     pub fn face(&self) -> Face<Lo<SHIPS>> {
         let face = self.pools.faces.new_one(&mut top());

@@ -23,6 +23,8 @@ pub struct FileSystem {
 pub enum FileSystemKind {
     /// A packed image. Nobody can change it.
     Image,
+    /// The same with what a container has changed there: its root, if programs may write to it.
+    Layer,
     /// Where all pipes are. An input and an output are pipes too: pipe(7).
     Pipes,
     /// `/dev`, a tree in memory in which devices open. The null device that a program begins with is there too, as in Docker.
@@ -41,7 +43,7 @@ impl FileSystemKind {
     /// Bare: only a program reads it.
     const fn number(self) -> u64 {
         match self {
-            FileSystemKind::Image => 0x6361_7272,
+            FileSystemKind::Image | FileSystemKind::Layer => 0x6361_7272,
             FileSystemKind::Pipes => 0x5049_5045,
             FileSystemKind::Devices | FileSystemKind::Memory => 0x0102_1994,
             FileSystemKind::Proc => 0x9fa0,
@@ -50,7 +52,7 @@ impl FileSystemKind {
     /// What the lists of all mounts call it: filesystems(5). An image is no file system of Linux's, and so its name is nobody's either.
     pub const fn name(self) -> &'static CStr {
         match self {
-            FileSystemKind::Image => c"carrick",
+            FileSystemKind::Image | FileSystemKind::Layer => c"carrick",
             FileSystemKind::Pipes => c"pipefs",
             FileSystemKind::Devices | FileSystemKind::Memory => c"tmpfs",
             FileSystemKind::Proc => c"proc",
@@ -64,6 +66,7 @@ impl FileSystemKind {
             FileSystemKind::Image if !wrong!(AnImageCanBeWritten) => {
                 Statfs::READ_ONLY | Statfs::NO_ACCESS_TIMES
             }
+            FileSystemKind::Image | FileSystemKind::Layer => Statfs::NO_ACCESS_TIMES,
             // As Docker mounts one.
             FileSystemKind::Memory => {
                 let all = Statfs::NO_SUID | Statfs::NO_DEVICES | Statfs::ACCESS_TIMES_SOMETIMES;
@@ -76,7 +79,7 @@ impl FileSystemKind {
                 Statfs::NO_SUID | Statfs::ACCESS_TIMES_SOMETIMES
             }
             FileSystemKind::Devices => Statfs::NO_SUID | Statfs::NO_DEVICES,
-            FileSystemKind::Image | FileSystemKind::Pipes | FileSystemKind::Proc => 0,
+            FileSystemKind::Pipes | FileSystemKind::Proc => 0,
         }
     }
     /// The same flags as words, in the order in which Linux writes them: mount(8). Whether somebody may write there isn't among them.

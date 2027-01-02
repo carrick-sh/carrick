@@ -106,12 +106,14 @@ pub use itimer::{AlarmIn, AlarmLeft, Interval, IntervalTimer, ItimerVal};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
-    MoveFlags, NewRights, PageSize, Stretch,
+    MoveFlags, NewRights, PageSize, Stretch, SyncFlags,
 };
 pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
-pub use payload::{First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, Told, TreeLimit};
+pub use payload::{
+    First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, RootIs, Told, TreeLimit,
+};
 pub use pid::{
     ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
     WaitidOptions, WaitsFor, Whom,
@@ -132,7 +134,8 @@ pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{
     AcceptFlags, AddressLen, AddressOption, AnOption, AnotherFamily, Backlog, EndIpv4, Linger,
     MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WireIpv4, WirePort,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit, WireIpv4,
+    WirePort,
 };
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

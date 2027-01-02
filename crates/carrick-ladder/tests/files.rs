@@ -36,6 +36,8 @@ macro_rules! wrong {
     };
 }
 
+#[path = "files/attributes.rs"]
+mod attributes;
 #[path = "files/bytes.rs"]
 mod bytes;
 #[path = "files/layer.rs"]
@@ -894,12 +896,15 @@ fn another_kind_is_an_answer() {
             let of_a_folder = [
                 cx.lookup(&node, b"c").err(),
                 cx.parent(&node).err(),
-                cx.called(&node).err(),
                 cx.list(&node, Mark::default(), 9).err(),
             ];
             for end in of_a_folder.map(is_other) {
                 assert_eq!(end, kind != Kind::Folder, "only a folder has names: {path}");
             }
+            // An image knows a file only by its number. In a layer whoever has found one has its entry.
+            let knows = cx.called(&node).is_ok();
+            let should = kind == Kind::Folder || cx.through != Through::Nothing;
+            assert_eq!(knows, should, "who knows the name of {path}");
         }
     })
 }
@@ -3484,6 +3489,10 @@ fn an_image_hears_a_question_and_keeps_nothing() {
     in_the_kernel("an_image_hears_a_question_and_keeps_nothing", |cx| {
         let root = root_of(&packed(one_of_each));
         assert_eq!(root.can().notes, TakesNotes::No);
+        // Something of each kind is in there.
+        let folder = cx.lookup(&root, b"a").expect("a folder");
+        let root = folder.expect("it's there");
+        let mut kinds = Vec::new();
         let names: Vec<_> = {
             let mut names = Vec::new();
             let by = &carrick_files::Asker::nobody(cx.me);
@@ -3497,10 +3506,11 @@ fn an_image_hears_a_question_and_keeps_nothing() {
         let (by, until) = (&carrick_files::Asker::nobody(cx.me), Until::default());
         for (name, kind) in names {
             let name = Name::new(&name).expect("a name");
+            kinds.push(kind);
             let mut looked = false;
             let look = &mut |_: &mut At<'_, _>, seen: Seen<'_>| {
                 let node = seen.node.expect("it's there");
-                assert_eq!(node.attr.kind, kind);
+                assert_eq!(node.attr.kind, kind, "the look sees another node");
                 assert!(
                     node.notes.is_none() && node.entry.is_none(),
                     "nobody keeps one"
@@ -3521,7 +3531,8 @@ fn an_image_hears_a_question_and_keeps_nothing() {
             let writes = kept.object(cx.at, by, MayWrite::Yes, until).map(drop);
             match kind {
                 Kind::File => {
-                    assert!(matches!(writes, Err(ChangeEnd::ReadOnly)), "{writes:?}");
+                    let refused = matches!(writes, Err(ChangeEnd::ReadOnly));
+                    assert!(refused, "a file of an image is mapped to write: {writes:?}");
                     kept.object(cx.at, by, MayWrite::No, until).expect("a file");
                 }
                 Kind::Folder | Kind::Link | Kind::Special => {
@@ -3529,6 +3540,9 @@ fn an_image_hears_a_question_and_keeps_nothing() {
                     assert!(other, "{name:?}: {writes:?}");
                 }
             }
+        }
+        for kind in [Kind::Folder, Kind::File, Kind::Link, Kind::Special] {
+            assert!(kinds.contains(&kind), "nobody has asked for {kind:?}")
         }
     })
 }

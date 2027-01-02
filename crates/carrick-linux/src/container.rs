@@ -4,7 +4,7 @@ use crate::{
     mounts::{BadMount, Memory, Mount, in_order},
 };
 use carrick::{LaunchSpec, MostThreads};
-use carrick_linux_abi::{Features, First, HOST_NAME, LINUX, MountAt, MountList, Payload};
+use carrick_linux_abi::{Features, First, HOST_NAME, LINUX, MountAt, MountList, Payload, RootIs};
 use carrick_wire::wrong;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -45,8 +45,9 @@ pub struct Settings {
 ///
 /// The program is an ELF file for this CPU, or a script whose first line names one. Whatever it needs to run, such as `ld.so`,
 /// is in the image too. If its name has no slash, it's looked for in each folder of `PATH`, as Docker does it. If it isn't
-/// there, or there is no such folder to begin in, the launch ends with
-/// [`StartError::NotFound`](carrick::StartError::NotFound).
+/// there, the launch ends with [`StartError::NotFound`](carrick::StartError::NotFound).
+///
+/// The folder to begin in is made if it isn't there. In a [root that nobody can change](Container::read_only) the launch ends with `NotFound` instead.
 #[derive(Clone, Debug)]
 pub struct Container {
     /// All that the program can see of files.
@@ -70,6 +71,8 @@ pub struct Container {
     /// What it and all its children have of Linux. If one is off, they see a Linux that was built without it, and none of them
     /// can switch it on again.
     pub features: Features,
+    /// What its programs may do with the files of the image: [`read_only`](Container::read_only).
+    pub root: RootIs,
     /// What lies over the image: [`mount`](Container::mount) adds one. In whatever order they are here, `/a` never covers `/a/b`.
     pub mounts: Vec<Mount>,
     /// So many threads and processes may it have: [`most_threads`](Container::most_threads). `None` is no limit.
@@ -87,6 +90,7 @@ impl Container {
             folder: settings.folder.clone(),
             user: settings.user.clone(),
             features: Features::default(),
+            root: RootIs::Writable,
             mounts: Vec::new(),
             most_threads: None,
             image,
@@ -107,12 +111,22 @@ impl Container {
             ..self
         }
     }
+    /// Nobody can change its root then, as with Docker's `--read-only`: whoever tries hears EROFS. A [mount](Container::mount) can still be written.
+    ///
+    /// Without this, programs make, write and remove files there, also those that came with the image. Only this container sees that, and it goes with the
+    /// container: the image never changes. What they write is in the machine's memory, and counts for the container.
+    #[must_use]
+    pub fn read_only(self) -> Container {
+        Container {
+            root: RootIs::ReadOnly,
+            ..self
+        }
+    }
     /// An empty tree in memory lies at this path when the program starts, and covers what the image has there.
     ///
-    /// The folder has to be in the image, or else the launch ends with [`StartError::BadMount`](carrick::StartError::BadMount). In another mount
-    /// it's made, and belongs to root. The tree's own root belongs to root too, and gets the rights that the folder has.
-    ///
-    /// **No program can make a file there yet.**
+    /// If the folder isn't there, it's made, and belongs to root. In a [root that nobody can change](Container::read_only) it has to be in the image, or
+    /// else the launch ends with [`StartError::BadMount`](carrick::StartError::BadMount). The tree's own root belongs to root too, and gets the rights
+    /// that the folder has.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -182,6 +196,10 @@ impl Container {
             path,
             folder: &text(folder)?,
             features: self.features,
+            root: match wrong!(WhatItSaysOfItsRootStaysAtHome) {
+                false => self.root,
+                true => RootIs::default(),
+            },
             mounts: MountList::write(&told, &mut room).ok_or(BadContainer::TooLong)?,
         };
         let args = match wrong!(OnlyItsNameGoesAlong) {
@@ -350,6 +368,7 @@ mod tests {
             path: args[0],
             folder,
             features,
+            root: RootIs::Writable,
             mounts: MountList::default(),
         };
         let mut wanted = vec![0; Payload::len(&first, args, env).expect("it's short")];
@@ -386,6 +405,20 @@ mod tests {
         assert_eq!(most(one.clone()), None);
         assert_eq!(most(one.clone().most_threads(0)), None);
         assert_eq!(most(one.most_threads(7)), Some(7), "the limit goes along");
+    }
+    /// As with Docker, its programs can change their root, unless whoever starts it says that nobody can.
+    #[test]
+    #[cfg_attr(miri, ignore = "it needs a file")]
+    fn a_launch_says_whether_its_root_stays() {
+        let one = Container::new(empty()).command(["/it"]);
+        for (one, is) in [
+            (one.clone(), RootIs::Writable),
+            (one.read_only(), RootIs::ReadOnly),
+        ] {
+            let launch = one.launch().expect("a command");
+            let payload = Payload::read(&launch.payload).expect("a payload");
+            assert_eq!(payload.first().root, is, "what may happen to its root");
+        }
     }
     /// What the kernel gets, it can read, and it's what the container asked for.
     #[test]

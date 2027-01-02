@@ -390,11 +390,10 @@ fn have_to_pass_now(
     }
     now
 }
-/// It writes into its container's root, and carrick has an image there that nobody can change: #5916. **Whoever brings a root that can be written takes this
-/// away,** and then these cases have to pass.
-fn writes_into_its_root(case: &Case) -> bool {
-    let its = facts::cases().find(|its| its.case.name == case.name);
-    its.is_some_and(|its| matches!(its.container, Some(facts::Container::WithARootToWrite(_))))
+/// It gives files in its container's root other names, and a layer over an image can't do that yet (#5819). **Whoever brings that takes this away,** and then
+/// these cases have to pass.
+fn renames_in_its_root(case: &Case) -> bool {
+    ["debian-writes", "alpine-writes"].contains(&case.name)
 }
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
@@ -432,7 +431,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
             arch,
             &ours,
             calls_of,
-            writes_into_its_root,
+            renames_in_its_root,
         );
         assert!(
             have_to.is_empty(),

@@ -15,10 +15,11 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Layers,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
+    MountWord, Name, New, NewLayer, NewTimes, NoLayer, PlaceCalled, ReadEnd, Refused, SaysTimes,
+    Seen, Stamps, SyncLevel, TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo,
+    Written,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -101,10 +102,6 @@ impl<S: Sys> Place<S> {
     }
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
-    }
-    /// Whether something there may go by itself, as what is told of a process.
-    pub(crate) fn may_go(&self) -> bool {
-        self.can().nodes == carrick_files::Lasts::MayGo
     }
     /// What its tree can do.
     pub(crate) fn can(&self) -> Can {
@@ -211,17 +208,6 @@ impl<S: Sys> Place<S> {
             kept.change(tok, asker, until, look)
         })
     }
-    /// What a walk gives out may be only a number. This is the file itself, where it was found, and it can't end as long as somebody has it, whatever becomes of its
-    /// names.
-    pub(crate) fn is_kept<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-    ) -> Result<Place<S>, NodeStays> {
-        wait_to_change(at, me, |tok, asker, until| {
-            self.0.keeps(tok, asker, until).map(Place)
-        })
-    }
     /// For somebody who keeps it and opens it for writing. The file has bytes then that may change. `times` are only for the first time.
     pub(crate) fn for_writing<W: AtWait<S>>(
         &self,
@@ -232,14 +218,6 @@ impl<S: Sys> Place<S> {
         wait_to_change(at, me, |tok, asker, until| {
             self.0.node().for_writing(tok, asker, times, until)
         })
-    }
-    /// The same for whoever changes more than one thing of it.
-    pub(crate) fn keeps<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-    ) -> Result<Node<S>, NodeStays> {
-        self.kept(at, me).map(Node)
     }
     /// How its bytes are read.
     pub(crate) fn data(&self) -> Data {
@@ -350,8 +328,9 @@ impl<S: Sys> Place<S> {
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
+        writes: MayWrite,
     ) -> Result<Ref<MemObject<S>>, NodeEnd> {
-        self.node().object(at, me)
+        self.node().object(at, me, writes)
     }
     pub(crate) fn parent_in_tree<W: AtWait<S>>(
         &self,
@@ -395,8 +374,9 @@ impl<S: Sys> Place<S> {
 }
 
 /// What Linux mounts.
-const MOUNTED: [FileSystemKind; 4] = [
+const MOUNTED: [FileSystemKind; 5] = [
     FileSystemKind::Image,
+    FileSystemKind::Layer,
     FileSystemKind::Proc,
     FileSystemKind::Memory,
     FileSystemKind::Devices,
@@ -435,7 +415,11 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        let word = word_of(FileSystemKind::Image.into());
+        let is = match writable {
+            Writable::Yes => FileSystemKind::Layer,
+            Writable::No => FileSystemKind::Image,
+        };
+        let word = word_of(is.into());
         Mounts(carrick_files::Mounts::new(
             root.0,
             MountAs { writable, word },
@@ -682,31 +666,42 @@ impl<S: Sys> Node<S> {
     pub(crate) fn id(&self) -> FileId {
         self.0.id()
     }
+    /// The root of an empty [layer](Layers) over the tree of this one.
+    pub(crate) fn with_a_layer<H: carrick_sync::MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        layers: &'static Layers<S>,
+        new: NewLayer<S>,
+    ) -> Result<Node<S>, NoLayer> {
+        layers.over(at, &self.0, new).map(Node)
+    }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {
         Node(inner)
     }
-    /// For a mapping that only reads. No program can write to a file yet.
+    /// For a mapping. `writes` says whether its open file is open for that, and then the file has pages of its own already.
     pub(crate) fn object<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
+        writes: MayWrite,
     ) -> Result<Ref<MemObject<S>>, NodeEnd> {
         wait_file(at, me, |tok, asker, until| {
-            self.object_once(tok, asker, until)
+            self.object_once(tok, asker, writes, until)
         })
     }
     /// The same for a program that is being loaded.
     pub(crate) fn object_by(&self, by: &mut impl Loader<S>) -> Result<Ref<MemObject<S>>, FileEnd> {
-        by.file_wait(|at, me, until| self.object_once(at, me, until_for_file(until)))
+        by.file_wait(|at, me, until| self.object_once(at, me, MayWrite::No, until_for_file(until)))
     }
     fn object_once<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
+        writes: MayWrite,
         until: Until,
     ) -> Result<Ref<MemObject<S>>, FileEnd> {
-        let object = self.0.object(at, by, MayWrite::No, until);
+        let object = self.0.object(at, by, writes, until);
         object.map_err(|why| match why {
             ChangeEnd::File(why) => why,
             ChangeEnd::ReadOnly
@@ -720,7 +715,7 @@ impl<S: Sys> Node<S> {
             | ChangeEnd::NotThisKind
             | ChangeEnd::NoRoom
             | ChangeEnd::TooLarge
-            | ChangeEnd::Refused(_) => stop("a mapping that only reads changes nothing"),
+            | ChangeEnd::Refused(_) => stop("whoever has the file open to write could change it, and nobody else maps it to write"),
         })
     }
 
