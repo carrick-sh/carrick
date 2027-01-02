@@ -462,7 +462,8 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         member.takes_no_more(&mut exiting.at(), called.nth());
         let goes = who(exiting);
         let mut place = exiting.place();
-        while let Err(before) = member.thread_goes_with(&mut exiting.at(), called, goes, &mut place)
+        while let Err(before) =
+            member.thread_goes_with(&mut exiting.at(), called, goes, &mut place, |_| ())
         {
             while !member.sorts(&mut exiting.at(), before) {}
         }

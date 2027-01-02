@@ -48,6 +48,7 @@ mod sleep;
 mod sockets;
 mod start;
 mod streams;
+mod table;
 mod timers;
 mod told;
 mod turns;
@@ -105,6 +106,7 @@ carrick_wire::mistakes_of!(
     sockets,
     start,
     streams,
+    table,
     timers,
     told,
     turns,

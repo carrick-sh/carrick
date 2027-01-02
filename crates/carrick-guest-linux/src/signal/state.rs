@@ -1989,6 +1989,12 @@ impl<S: Sys> Signals<S> {
             from = oldest.after()?
         }
     }
+    /// Only a planted mistake asks. It also finds whoever has handed its children over, and has gone but for that.
+    fn nobody_has_state_but(&self, nth: Nth) -> bool {
+        let from = |from: Nth| self.each.starting_at(&from).map(|(&nth, _)| nth);
+        let other = from(Nth::FIRST).filter(|&first| first != nth);
+        other.or_else(|| nth.after().and_then(from)).is_none()
+    }
     /// All threads that there are now.
     fn everybody(&self) -> Ahead {
         Ahead {
@@ -3460,14 +3466,29 @@ impl<S: Sys> OfProcess<S> {
     /// This list says which threads there are. `leaves` hears of it before anybody else can look, and which is the oldest one that is left. It may say
     /// that the thread can't leave yet. Then nothing has happened. Or it says whether the thread's [place here goes](Self::thread_goes) too, in the
     /// caller's same hold of the family's lock.
+    ///
+    /// If nobody is left and the thread does leave, `is_the_last` hears of it in the same hold. So of two that go at once the first finds the second, and the
+    /// second finds nobody. The hold in which the thread's [state goes](Self::thread_goes) can't say that: it may come later, and then two find each
+    /// other still there.
     pub(crate) fn hands_over<E>(
         &self,
         at: &mut At<'_, FamilyL>,
         nth: Nth,
         leaves: impl FnOnce(&mut At<'_, SignalsL>, Option<Nth>) -> Result<ItsPlace, E>,
+        is_the_last: impl FnOnce(&mut At<'_, SignalsL>),
     ) -> Result<ItsPlace, E> {
         self.all.with(at, |all, at| {
-            let its_place = leaves(at, all.oldest_but(nth))?;
+            let oldest = all.oldest_but(nth);
+            let nobody_is_left = if wrong!(WhoeverStillHasItsStateIsLeft) {
+                all.nobody_has_state_but(nth)
+            } else {
+                oldest.is_none()
+            };
+            let its_place = leaves(at, oldest);
+            if nobody_is_left && (its_place.is_ok() || wrong!(ATableIsLeftTwice)) {
+                is_the_last(at)
+            }
+            let its_place = its_place?;
             if its_place == ItsPlace::Stays {
                 let one = all.one_mut(nth);
                 one.has_handed_over = true;

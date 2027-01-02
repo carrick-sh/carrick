@@ -91,6 +91,8 @@ mod sleep;
 mod sockets;
 mod start;
 mod streams;
+#[expect(dead_code, reason = "each thread gets one next (#5819)")]
+mod table;
 mod timers;
 mod turns;
 mod usage;

@@ -569,7 +569,7 @@ where
             };
             let mut place = exiting.place();
             while let Err(before) =
-                member.thread_goes_with(&mut exiting.at(), called, who, &mut place)
+                member.thread_goes_with(&mut exiting.at(), called, who, &mut place, |_| ())
             {
                 sorts(exiting, before)
             }
