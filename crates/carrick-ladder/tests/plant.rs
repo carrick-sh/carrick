@@ -1665,10 +1665,19 @@ fn a_mistyped_name_is_an_error() {
             format!("--exact {right}"),
             format!("--exact {right} --skip nobody --test-threads 1"),
             "--exact --include-ignored stand_in::always_passes".to_owned(),
+            // Substring filter without `--exact` that matches a test still passes.
+            right.to_owned(),
         ] {
             let (code, said) = by_cargo(alone, &args);
             assert_eq!(code, Some(0), "{alone}, {args}: {said}");
         }
+        // Substring filter without `--exact` that matches no test is red at once.
+        let (code, said) = by_cargo(alone, "a_filter_that_matches_nothing");
+        assert_eq!(code, Some(1), "{alone} empty filter: {said}");
+        assert!(
+            said.contains("has no test matching a_filter_that_matches_nothing, so nothing ran"),
+            "{alone}: {said}"
+        );
     }
     for several in [
         "test",

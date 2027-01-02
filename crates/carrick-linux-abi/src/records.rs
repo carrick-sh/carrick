@@ -493,6 +493,17 @@ impl BitOr for PollEvents {
         PollEvents(self.0 | other.0)
     }
 }
+impl PollEvents {
+    /// Bare: a wait in the core keeps them as a number, and gives that back to [`kept`](Self::kept).
+    pub fn to_keep(self) -> u32 {
+        self.0.into()
+    }
+    /// Bare: see [`to_keep`](Self::to_keep).
+    pub fn kept(number: u32) -> PollEvents {
+        let bits = u16::try_from(number).ok();
+        PollEvents(must(bits, "`to_keep` made it from as many"))
+    }
+}
 /// How long poll(2) and ppoll(2) wait if nothing is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Patience {

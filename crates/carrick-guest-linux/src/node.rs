@@ -4,6 +4,7 @@
 //! `carrick-guest-linux`, so no caller can pass `Until::default()` and miss a fatal signal while
 //! waiting on the host.
 use crate::{
+    at_file::{AtAFile, AtFiles, Running, Writes, at_a_file},
     launch::no_file,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
@@ -14,15 +15,15 @@ pub(crate) use carrick_files::Shown;
 use carrick_files::{
     Asker, Attr, AttributeName, AttributeNames, AttributeText, BadImage, Can, Change, ChangeEnd,
     Data, FileEnd, FileId, IfThere, Keeps, Listed, ListedEnd, Look, LookAtChange, LookAtMove, Made,
-    Mark, MayWrite, MountAs, MountWord, Name, New, NewAttribute, PlaceCalled, ReadEnd, Seen,
-    Stamps, Target, TreeSize, Writable,
+    Mark, MayWrite, MountAs, MountWord, Name, New, NewAttribute, PlaceCalled, ReadEnd, Refused,
+    Seen, Stamps, TakesNotes, Target, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
 use carrick_mem::{
-    AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
+    AccessError, Bytes, ImageBytes, MemObject, Pool, Pooled, Ref, Sys, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, Until};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, TreeL, Until};
 use carrick_wire::{StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
@@ -714,6 +715,73 @@ impl<S: Sys> Node<S> {
             | ChangeEnd::TooLarge
             | ChangeEnd::Refused(_) => stop("a mapping that only reads changes nothing"),
         })
+    }
+
+    /// Somebody has it open to write from now on. ETXTBSY if it runs. `None` where nobody can leave a note, and there nobody writes.
+    pub(crate) fn is_written(
+        &self,
+        by: &mut impl Loader<S>,
+        notes: &'static Pool<AtAFile<S>>,
+    ) -> Result<Option<Writes<S>>, WalkEnd> {
+        let used = self.is_used(by, notes, AtAFile::is_written)?;
+        Ok(used.map(|(writes, _)| writes))
+    }
+    /// Somebody runs it from now on. ETXTBSY if it's open to write. `None` where nobody can leave a note, and there nobody writes.
+    pub(crate) fn is_run(
+        &self,
+        by: &mut impl Loader<S>,
+        at_files: &'static AtFiles<S>,
+    ) -> Result<Option<Ref<Running<S>>>, WalkEnd> {
+        let Some((runs, file)) = self.is_used(by, &at_files.notes, AtAFile::is_run)? else {
+            return Ok(None);
+        };
+        let running = Running::new(runs, file);
+        Ok(Some(
+            by.with(|at, _| Ref::new(at, &at_files.running, running))?,
+        ))
+    }
+    /// It's counted in the hold in which the tree shows the file, and whoever counts has the file that the tree keeps for them.
+    #[inline(never)]
+    fn is_used<R>(
+        &self,
+        by: &mut impl Loader<S>,
+        notes: &'static Pool<AtAFile<S>>,
+        counts: fn(&Ref<AtAFile<S>>) -> Result<R, Errno>,
+    ) -> Result<Option<(R, carrick_files::Node<S>)>, WalkEnd> {
+        if self.0.can().notes == TakesNotes::No {
+            return Ok(None);
+        }
+        let new = by.with(|at, _| Ref::new(at, notes, AtAFile::new()))?;
+        let mut said = None;
+        let kept = by.file_wait(|at, asker, until| {
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                let note = seen.node.and_then(|mut node| at_a_file(&mut node, &new));
+                let got = counts(&must(note, "the tree has said that it takes notes"));
+                let may = got.is_ok().then_some(()).ok_or(Refused);
+                said = Some(got);
+                may
+            };
+            match self.0.ask(at, asker, None, Keeps::File, until, look) {
+                Ok(file) => Ok(Some(file)),
+                Err(ChangeEnd::File(why)) => Err(why),
+                Err(ChangeEnd::Refused(_)) => Ok(None),
+                Err(
+                    ChangeEnd::ReadOnly
+                    | ChangeEnd::Missing
+                    | ChangeEnd::Taken
+                    | ChangeEnd::FolderGone
+                    | ChangeEnd::NoFolder
+                    | ChangeEnd::NotEmpty
+                    | ChangeEnd::IntoItself
+                    | ChangeEnd::OtherTree
+                    | ChangeEnd::NotThisKind
+                    | ChangeEnd::NoRoom
+                    | ChangeEnd::TooLarge,
+                ) => stop("whoever only asks about a file changes nothing"),
+            }
+        })?;
+        let used = must(said, "the tree has asked the look")?;
+        Ok(kept.map(|file| (used, file)))
     }
 
     pub(crate) fn attr<W: AtWait<S>>(

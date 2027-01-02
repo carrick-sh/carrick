@@ -757,7 +757,10 @@ impl<N: Called, S: Sys> Names<N, S> {
                     *kept.owner(whose) = owner
                 }
             });
-            Ok((Was::Made, all.adds(at, folder, (new_one, name), new.stamps)))
+            Ok((
+                Was::Made,
+                all.adds(at, folder, (new_one, name), new.stamps.folder),
+            ))
         })
     }
     /// All memory for a new file.
@@ -1326,13 +1329,13 @@ impl<N: Called, S: Sys> Ends<S> for Names<N, S> {
     }
 }
 impl<N: Called, S: Sys> All<N, S> {
-    /// Something new. Its memory is there, and the name is free.
+    /// Something new. Its memory is there, and the name is free. `stamp` is for its folder.
     fn adds(
         &mut self,
         at: &mut At<'_, TreeL>,
         folder: FileNr,
         (new, its_place): (Needs<N, S>, Option<Share<S>>),
-        stamps: Stamps,
+        stamp: NewTimes,
     ) -> Opened<S> {
         let entry = self.next_entry;
         self.next_entry = EntryNr(entry.0.wrapping_add(1));
@@ -1349,7 +1352,7 @@ impl<N: Called, S: Sys> All<N, S> {
             let its = Folder::new(folder, is.clone());
             self.folders.insert(room, is.file.nr, its);
         }
-        self.gets(at, folder, is.file.kind, stamps.folder);
+        self.gets(at, folder, is.file.kind, stamp);
         // Its mark comes as it goes in.
         let (mark, is_new) = (Mark::FIRST, is.clone());
         let first = Entry {

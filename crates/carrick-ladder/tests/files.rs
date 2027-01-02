@@ -44,6 +44,8 @@ mod bytes;
 mod layer;
 #[path = "files/memory.rs"]
 mod memory;
+#[path = "files/piped.rs"]
+mod piped;
 #[path = "files/shelf.rs"]
 mod shelf;
 

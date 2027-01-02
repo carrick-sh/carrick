@@ -96,7 +96,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, `O_TMPFILE` is ENOSYS, and nobody can put a byte into a file yet. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, `O_TMPFILE` is ENOSYS, and nobody can put a byte into a file yet. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -246,9 +246,25 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`signalfd4`:** All of it, for `read`, `readv`, `poll`, `ppoll`, `select`, `dup`, `fcntl` and `close`. Whoever reads or polls there gets the signals of its own thread and process, whoever has made the descriptor. What waits is read lowest number first, as `rt_sigtimedwait` takes it. A signal that is read into a place without memory is gone. A `write` is EINVAL. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`. A child's signal says 0 for its times, as in a handler.
 
-- **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
+- **`socket`:** Streams of IPv4, with both flags. They go from one program of a container to another one, by any address of 127.0.0.0/8. ESOCKTNOSUPPORT for the other types of IPv4, such as datagrams, and EAFNOSUPPORT for every other family, also for IPv6 and Unix sockets. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know. Without the feature `internet` there is no IPv4 either. **No byte goes through a connection yet:** each call that reads from a socket or writes into it is ENOSYS, and counted, and so are `shutdown`, `send`, `recv` and `fstat`. `poll`, `ppoll`, `select` and `pselect6` wait for a socket, and `epoll_ctl` is ENOSYS.
 
-- **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
+- **`bind`:** An address of 127.0.0.0/8, or 0.0.0.0 for all of them, and a port or 0 for a free one. Who may have a port beside whom is as on Linux, also with `SO_REUSEADDR` *(record: `tcp_binds`)*. `connect` looks at the length of the address once it knows that the descriptor is open (EBADF), and before it asks whether that is a socket (ENOTSOCK). `bind` does so after both.
+
+- **`listen`:** All of it.
+
+- **`accept`:** All of it.
+
+- **`accept4`:** All of it. An unknown flag comes after the question whether the descriptor is open (EBADF), and before the one whether it's a socket (ENOTSOCK).
+
+- **`connect`:** To any address of 127.0.0.0/8, and to 0.0.0.0, which means 127.0.0.1. Any other address is ENETUNREACH. `AF_UNSPEC` is EAFNOSUPPORT: see "Different on purpose".
+
+- **`getsockname`:** All of it.
+
+- **`getpeername`:** All of it, but that it still names the other end when the connection is over. Linux 7.0 says ENOTCONN then.
+
+- **`setsockopt`:** `SO_REUSEADDR` and `SO_LINGER`. What a linger does comes with the bytes. Any other option is ENOPROTOOPT, as if Linux didn't know it, and nothing is counted.
+
+- **`getsockopt`:** The same two, and `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` is ENOSYS, and counted. Any other option is ENOPROTOOPT, as with `setsockopt`.
 
 - **`brk`:** All of it.
 
@@ -356,7 +372,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
-- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, a file that nobody may run, or one in a mount from which no program may, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
+- **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, a file that nobody may run, or one in a mount from which no program may, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. A file that somebody has open to write is ETXTBSY. A program counts as running until its memory goes, also if it has unmapped its own code, and its interpreter only until the program has started *(record: `busy_parts`)*. Different for now: whoever has closed a file and still has it mapped to write doesn't count, because nobody can write through a mapping of a file yet. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
 
 - **`clone`:** What `fork` does, also glibc's `fork()`, also with another stack for the child, and with any signal that the child sends its parent when it ends, or none. The signal does what it would if `kill` had sent it. It's SIGCHLD again once the child or its parent has become another program. The number 0 is no signal, and neither is one above 64. Linux 6.12 and 7.0 take those too, and 7.3 refuses them. Beside that `CLONE_CHILD_SETTID`, `CLONE_PARENT_SETTID` and `CLONE_CHILD_CLEARTID`. `CLONE_VM` with `CLONE_VFORK` is `vfork`, on a stack of its own too: so do musl's `posix_spawn`, `system` and `popen` ask. With `CLONE_VM` alone both run in one memory, and the child has no other stack for its handlers *(records: `clone-lends`, `clone-stack`, `lent`, `lent-numbers`)*. With `CLONE_VFORK` alone the child has a copy, and its parent waits all the same *(record: `clone-vfork`)*. **With `CLONE_FS` both have one folder and one umask:** what one changes with `chdir`, `fchdir` or `umask`, the other has too, also after one of them has run another program, and as long as either lives. `CLONE_VM` alone shares neither of the two *(record: `clone-folder`)*. With `CLONE_VM` the 0 of `CLONE_CHILD_CLEARTID` is there when the child ends or runs another program, before a parent in `CLONE_VFORK` goes on *(record: `lent-zero`)*. **`CLONE_THREAD` makes a thread,** if it shares the memory, the actions, the folders and the descriptors, as `pthread_create` asks. All four flags for its number and `CLONE_SETTLS` work with it, and `CLONE_SETTLS` for a process too *(record: `lent-register`)*. `CLONE_PIDFD` gives a descriptor of the new process or thread, which goes where `CLONE_PARENT_SETTID` would write. So both together are EINVAL, and if nothing can be written there it's EFAULT, and nobody is made *(record: `clone-pidfd`)*. EINVAL for flags that Linux doesn't take together. ENOSYS for every other flag.
 
@@ -438,6 +454,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `futex` that waits, without a time | It's made once more | EINTR |
 | `futex` that waits, with a time | EINTR | EINTR |
+| `accept`, `accept4`, `connect` *(record: `tcp_cut_short`)* | It's made once more | EINTR. What a `connect` has begun goes on |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `epoll_wait`, `epoll_pwait` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -1051,7 +1068,21 @@ Nobody has chosen these for good. Don't rely on them.
 - **Every program is only in root's group.**
   Docker also reads the image's `/etc/group`, and puts root into each group that names it. In Debian's image that is none, so `getgroups` says the same. In Alpine's image there are ten more, such as `bin` and `wheel`. A program can't tell by what it may do, because root may do it anyway.
 
-- **No sockets.**
+- **A socket can't forget its peer.**
+  On Linux a `connect` to an address of the family `AF_UNSPEC` takes a stream back to what it was before *(record: `tcp_forgets`)*. Here it's EAFNOSUPPORT, and nothing changes. No program that we know asks for it, and it would end a connection in the middle of other threads' calls.
+
+- **No socket meets itself.**
+  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. Nobody has asked real Linux yet.
+
+- **No stream waits at an address of many machines.**
+  Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
+
+- **A linger of less than no seconds** comes back from `getsockopt` as it was set. Linux gives another number then, which depends on how it was built.
+
+- **When the port of a refused client is free.**
+  A client that doesn't wait stands at a full queue, and the listener closes. The client hears that as on Linux. But its port is free only once a call has told the program, or once the socket is closed. If nobody has listened from the beginning, the port is free at once *(record: `tcp_refused`)*.
+
+- **No Unix sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
 
 - **What `getrusage` says of faults, of memory, of switches and of files.**
@@ -1155,6 +1186,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Writing to a program that runs.**
   Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written.
+
+- **A new file that somebody runs at once.**
+  If that happens right after `open` with `O_CREAT` has made it and before `open` is over, its maker hears ETXTBSY, and the file stays there, empty. Nobody has asked Linux what it does then.
 
 - **A damaged image.**
   Whatever leads into the damage answers EIO, also where Linux never does. If something is behind a file's end in its last page, a program that maps the file sees zeros there.

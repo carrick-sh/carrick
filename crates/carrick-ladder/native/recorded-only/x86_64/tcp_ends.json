@@ -1,0 +1,51 @@
+{
+  "program": "tcp_ends",
+  "arch": "x86_64",
+  "program_sha256": "58227c02698b27f7e622dfd762c5a8511905c0b8f067dc87569ab5175e64e923",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2504,
+  "stdout_sha256": "b6659bdd20a049b5e87b672d29fbe795ad5241c03d22c1d2d97f8775dc01e08c",
+  "stdout": "a thread sleeps in recv, and another one closes the socket, which then breaks off:\n  it sleeps on 1\n  poll at the other end 4\n  recv 5\n    poll 8221\n    read -104\n    write -32\n    SO_ERROR 0\nthe other one has ended its sending, and closes with something unread:\n  poll 8221\n    read 0\n      poll 8221\n    read 0\n      poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    read 0\n      poll 8221\n    SO_ERROR 32\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    SO_ERROR 32\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\nit has ended its sending, 2 bytes come, and the other one breaks off:\n  poll 8221\n    read 2\n      poll 8221\n    read -104\n      poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    read 2\n      poll 8221\n    SO_ERROR 104\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    write -104\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 2\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    SO_ERROR 104\n      poll 8213\n    write -32\n      poll 8213\n    read 2\n      poll 8213\n    read 0\n      poll 8213\nboth have ended their sending, and then the other one breaks off:\n  poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8213\n    read 0\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8213\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n  poll 8213\n    SO_ERROR 0\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\nthe other one has closed, and a byte has been written since:\n  poll 8221\n    read 0\n      poll 8221\n    read 0\n      poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n  poll 8221\n    read 0\n      poll 8221\n    SO_ERROR 32\n      poll 8213\n    read 0\n      poll 8213\n    write -32\n      poll 8213\n  poll 8221\n    write -32\n      poll 8213\n    SO_ERROR 0\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n  poll 8221\n    SO_ERROR 32\n      poll 8213\n    write -32\n      poll 8213\n    read 0\n      poll 8213\n    read 0\n      poll 8213\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6b6b5aea2c99531a790787eba376e4e3721e10cfb126ac3e5c7e70ff73c1a7af",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      16,
+      24,
+      39,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      54,
+      55,
+      56,
+      202,
+      203,
+      204,
+      257,
+      271,
+      288,
+      309
+    ],
+    "unnoticed": []
+  }
+}

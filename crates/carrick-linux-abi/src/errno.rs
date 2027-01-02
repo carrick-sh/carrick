@@ -61,6 +61,7 @@ errors! {
     EINVAL = 22,
     EMFILE = 24,
     ENOTTY = 25,
+    ETXTBSY = 26,
     EFBIG = 27,
     ENOSPC = 28,
     ESPIPE = 29,
@@ -75,9 +76,20 @@ errors! {
     EOVERFLOW = 75,
     ELIBBAD = 80,
     ENOTSOCK = 88,
+    ENOPROTOOPT = 92,
+    EPROTONOSUPPORT = 93,
+    ESOCKTNOSUPPORT = 94,
     EOPNOTSUPP = 95,
     EAFNOSUPPORT = 97,
+    EADDRINUSE = 98,
+    EADDRNOTAVAIL = 99,
+    ENETUNREACH = 101,
+    EISCONN = 106,
+    ENOTCONN = 107,
     ETIMEDOUT = 110,
+    ECONNREFUSED = 111,
+    EALREADY = 114,
+    EINPROGRESS = 115,
 }
 /// What a call answers to an argument that means nothing. The types in [`or`] are the only ones.
 pub trait Refusal {

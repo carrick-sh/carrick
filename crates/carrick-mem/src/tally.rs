@@ -268,6 +268,8 @@ pub struct Purse<S: Sys> {
     by: Ref<Tally<S>>,
     /// So many of those that have a limit.
     many: S::U64,
+    /// So many parts have all of those together.
+    parts: S::U64,
     /// So many bytes have all together.
     bytes: S::U64,
 }
@@ -278,6 +280,24 @@ pub struct Share<S: Sys> {
     bytes: usize,
     /// Bare: so much of what has a limit.
     many: usize,
+    parts: Parts,
+}
+/// Of so many parts is one thing that has a limit, such as an operation with its pieces. All of an owner's together have a limit of their own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Parts(pub u32);
+/// How many an owner may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Most {
+    /// Bare: a count of things.
+    pub things: usize,
+    /// In all of them together.
+    pub parts: Parts,
+}
+/// Why there is no more of something that has a limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoMore {
+    Things,
+    Parts,
 }
 impl<S: Sys> Pooled for Purse<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {
@@ -290,10 +310,15 @@ impl<S: Sys> Pooled for Purse<S> {
 impl<S: Sys> Purse<S> {
     /// It counts for `by`.
     pub fn new(by: Ref<Tally<S>>) -> Purse<S> {
-        let [many, bytes] = [0, 0].map(S::U64::new);
-        Purse { by, many, bytes }
+        let [many, parts, bytes] = [0, 0, 0].map(S::U64::new);
+        Purse {
+            by,
+            many,
+            parts,
+            bytes,
+        }
     }
-    /// One more of those that have a limit. `None` if there are `most` already. Two CPUs never get the last one both.
+    /// One more of those that have a limit, without parts. `None` if there are `most` already. Two CPUs never get the last one both.
     ///
     /// Bare: a count of bytes, and one of things.
     pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
@@ -303,19 +328,58 @@ impl<S: Sys> Purse<S> {
     ///
     /// Bare: a count of bytes, and two of things.
     pub fn some_more(this: &Ref<Self>, bytes: usize, many: usize, most: usize) -> Option<Share<S>> {
-        let most = if wrong!(APurseHasNoLimit) {
+        let (none, things) = (Parts(0), most);
+        let most = Most {
+            things,
+            parts: none,
+        };
+        Self::takes_all(this, bytes, (many, none), most).ok()
+    }
+    /// The same for one that has so many parts. It gets all that it needs, or nothing stays counted. For a moment it may count as one thing that is
+    /// then refused for its parts, so another CPU may hear of a full purse a little early, and never late. Whoever brings no parts is never refused for
+    /// them, whatever the others have.
+    ///
+    /// Bare: a count of bytes.
+    pub fn one_more_of(
+        this: &Ref<Self>,
+        bytes: usize,
+        parts: Parts,
+        most: Most,
+    ) -> Result<Share<S>, NoMore> {
+        Self::takes_all(this, bytes, (1, parts), most)
+    }
+    fn takes_all(
+        this: &Ref<Self>,
+        bytes: usize,
+        (many, parts): (usize, Parts),
+        most: Most,
+    ) -> Result<Share<S>, NoMore> {
+        let things = if wrong!(APurseHasNoLimit) {
             usize::MAX
         } else {
-            most
+            most.things
         };
-        if !takes::<S>(&this.many, many, most) {
-            return None;
+        let all_parts = if wrong!(PartsHaveNoLimit) {
+            usize::MAX
+        } else {
+            index(most.parts.0.into())
+        };
+        if !takes::<S>(&this.many, many, things) {
+            return Err(NoMore::Things);
+        }
+        let brings_some = parts != Parts(0) || wrong!(WhoBringsNoPartsAsksForThem);
+        if brings_some && !takes::<S>(&this.parts, index(parts.0.into()), all_parts) {
+            if !wrong!(WhoIsRefusedForItsPartsCounts) {
+                this.many.sub(many as u64, Relaxed);
+            }
+            return Err(NoMore::Parts);
         }
         this.more(bytes);
-        Some(Share {
+        Ok(Share {
             of: this.clone(),
             bytes,
             many,
+            parts,
         })
     }
     /// So many of those that have a limit.
@@ -333,6 +397,7 @@ impl<S: Sys> Purse<S> {
             of: this.clone(),
             bytes,
             many: 0,
+            parts: Parts(0),
         }
     }
     /// Each change counts just the frames that begin between the sum before it and the one after. So whatever CPUs do at once, all of them
@@ -384,6 +449,9 @@ impl<S: Sys> Drop for Share<S> {
         }
         if self.many != 0 {
             self.of.many.sub(self.many as u64, Relaxed);
+        }
+        if self.parts != Parts(0) && !wrong!(PartsStayCounted) {
+            self.of.parts.sub(self.parts.0.into(), Relaxed);
         }
         self.of.fewer(self.bytes)
     }
