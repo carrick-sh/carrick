@@ -1,0 +1,38 @@
+{
+  "program": "renames",
+  "arch": "aarch64",
+  "program_sha256": "aed373cad5c59b1002149c5a32876268fbddec93428e8394186417e9f262a937",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 770,
+  "stdout_sha256": "84ded4324bc5651b7d9442a4ef46f353d24252bcc51edf8d77afb7b284b46846",
+  "stdout": "flags and walk basics:\n  unknown flag -22\n  noreplace+exchange -22\n  missing parent -2\n  non-dir parent -20\n  cross-mount file -18\n  cross-mount missing -18\n  cross-mount target dot -18\n  dot source -16\n  dot target -16\n  dotdot target -16\n  dot target noreplace -17\n  dotdot target noreplace -17\n  root source -18\n  root target -18\n  missing source -2\n  noreplace onto self -17\n  symlink to dir with slash -20\n  dir onto non-empty dir -39\nfolder above mount:\n  folder above mount moves 0\ntimes and link counts:\n  rename onto self 0\n    ctime unchanged 1\n    mtime unchanged 1\n  rename replacing victim 0\n    file mtime stays 1\n    victim links now 1 1\n    old dir mtime newer 1\n    new dir mtime newer 1\n  move dir 0\n    old parent links -1 1\n    new parent links +1 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8206f7c477c401bb69ccd6c71bf1b2472b19b3349baff4201bd4b6ad96b90323",
+    "noticed": [
+      34,
+      36,
+      37,
+      49,
+      53,
+      54,
+      56,
+      57,
+      64,
+      79,
+      88,
+      276
+    ],
+    "unnoticed": []
+  }
+}
