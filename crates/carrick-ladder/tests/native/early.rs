@@ -676,6 +676,11 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
                     taken: Some(now.clone()),
                     ..record_from_run(case, arch, kernel.clone(), &run)?
                 };
+                if native::says_cant_go_on(&record) {
+                    return Err(RecordError::CantGoOn {
+                        case: case.name.to_owned(),
+                    });
+                }
                 let refused = if is_unheard(case.name) {
                     None
                 } else {

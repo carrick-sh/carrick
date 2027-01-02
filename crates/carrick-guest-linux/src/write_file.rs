@@ -308,31 +308,40 @@ pub(crate) fn truncate<S: Sys>(
         run: false,
     };
     may(Who::Root, &there.attr, wants)?;
-    // It writes for as long as it cuts. Linux says that somebody runs it before it looks at the limit *(asked once, 6.12)*.
+    // First it's kept, so that all the rest is about one file. Then it's written for as long as the cut takes. Linux says that somebody runs it before it
+    // looks at the limit *(asked once, 6.12)*.
+    let kept = kept(cx, me, &there.place)?;
     let notes = &me.process.linux.at_files.notes;
-    let node = there.place.node();
-    let writes = node.is_written(&mut Steps::new(cx, me), notes);
+    let writes = kept.is_written(&mut Steps::new(cx, me), notes);
     let writes = match writes.map_err(|why| walk_end(cx, me, why)) {
         Err(_) if wrong!(ATruncateAsksNobody) => None,
         writes => writes?,
     };
-    is_cut(cx, me, &there.place, len)?;
+    cut(cx, me, &kept, len)?;
     drop(writes);
     Ok(())
 }
-/// The same for a file that a walk has just found. Its last name may have gone since: ENOENT.
+/// A file that a walk has just found. If it can't be had any more, it's as if its name had gone a moment before: ENOENT.
+fn kept<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &Place<S>,
+) -> Result<Node<S>, Early> {
+    place.keeps(cx, me).map_err(|why| {
+        if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
+            return Errno::ENOENT.into();
+        }
+        why.into_early(None)
+    })
+}
+/// `O_TRUNC`. Whoever asks for it has the file open to write already.
 pub(crate) fn is_cut<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     place: &Place<S>,
     len: Position,
 ) -> Result<(), Early> {
-    let kept = place.keeps(cx, me).map_err(|why| {
-        if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
-            return Errno::ENOENT.into();
-        }
-        why.into_early(None)
-    })?;
+    let kept = kept(cx, me, place)?;
     cut(cx, me, &kept, len)
 }
 /// Also if it stays as long, its times are new *(record: `writes_files`)*.
