@@ -95,7 +95,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe`, only on x86-64:** All of it.
 
-- **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
+- **`pipe2`:** All of it. With `O_DIRECT` it's a pipe of packets, and only the writing end says so. A packet that goes in behind plain bytes, into their page, is part of them *(record: `pipe_packets`)*.
 
 - **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. `O_CREAT` and `O_TRUNC` work in the container's root and in a tree in memory, and `O_TMPFILE` is ENOSYS there. In a root that can only be read (`Container::read_only`, as with Docker's `--read-only`) a file can't be opened for writing, nor made: EROFS. A file that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in a root that can only be read. Everywhere else a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
@@ -201,7 +201,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`dup3`:** All of it.
 
-- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` and `O_DIRECT` on any pipe, for locks, and for the other commands that Linux knows.
+- **`fcntl`:** It duplicates, and reads and sets close-on-exec and the flags. `F_GETPIPE_SZ` and `F_SETPIPE_SZ` read and set the size of a pipe, from 4 KiB to 1 MiB. ENOSYS for the size of an output that is a pipe, for `O_NOATIME` on a pipe and on `/dev/null`, for `O_ASYNC` on any pipe, for `O_DIRECT` on a pipe with a name, for locks, and for the other commands that Linux knows.
 
 - **`stat`, only on x86-64:** All of it. "Different on purpose" has the few things that an image doesn't say.
 
@@ -279,7 +279,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`setsockopt`:** `SO_REUSEADDR`, `SO_LINGER`, `SO_KEEPALIVE` and `TCP_NODELAY`. The last two are remembered, and nothing else comes of them: no byte waits for another one, and nobody gets lost between two programs of one machine. Any other option is ENOPROTOOPT, as if Linux didn't know it. One that Linux may know is counted, which is every number below 1000, also of the level `IPPROTO_IP`.
 
-- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. Any other option is ENOPROTOOPT, as with `setsockopt`.
+- **`getsockopt`:** The same four, and `SO_ERROR`, `SO_TYPE`, `SO_PROTOCOL`, `SO_DOMAIN` and `SO_ACCEPTCONN`. `SO_ERROR` tells an error once, and another call that tells it takes it away. So does one whose answer can't be written, but not one without a length *(record: `tcp_after_a_break`)*. Any other option is ENOPROTOOPT, as with `setsockopt`.
 
 - **`sendto`:** For a stream, with `MSG_DONTWAIT` and `MSG_NOSIGNAL`. Any other flag is forgotten, as on Linux *(record: `tcp_messages`)*, but for `MSG_OOB`: see "Different on purpose". An address has to be there, and nobody looks at what it says.
 
@@ -1108,7 +1108,10 @@ Nobody has chosen these for good. Don't rely on them.
   On Linux a `connect` to an address of the family `AF_UNSPEC` takes a stream back to what it was before *(record: `tcp_forgets`)*. Here it's EAFNOSUPPORT, and nothing changes. No program that we know asks for it, and it would end a connection in the middle of other threads' calls.
 
 - **No socket meets itself.**
-  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. Nobody has asked real Linux yet.
+  A stream that is bound to a port and connects to that same port is ECONNREFUSED here, as with any other port at which nobody listens. By RFC 9293 both ends may open at once, and so a socket can be connected to itself. On Linux it can *(record: `tcp_next_connect`)*.
+
+- **A `connect` hears only of its own connection.**
+  A thread waits in `connect`, another one calls that off with `shutdown`, and has connected the socket to somebody else before the first one runs again. That one hears EPIPE here. On Linux it hears 0, which is the other connection's answer *(record: `tcp_next_connect`)*. It never asked for that one, and what it sends next would go to the wrong place.
 
 - **No stream waits at an address of many machines.**
   Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
@@ -1129,6 +1132,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **No Unix sockets.**
   A C library asks a Unix socket for a name service before it reads `/etc/passwd` or `/etc/group`. In Docker it gets the socket, and hears that nobody listens (ENOENT from `connect`). Here it doesn't get one (EAFNOSUPPORT). It goes on to the files either way, so `id` prints the same.
+
+- **An end of a pair that is on its way through another pair.**
+  There are no pairs yet. They come with step N5b of [NETWORK.md](design/NETWORK.md), and then a program can pass descriptors through them, as on Linux. Two things will be ETOOMANYREFS, and Linux lets both in *(record: `unix_ring`)*: to send an end that has other ends on their way to it, and to send an end to one that is on its way itself. Otherwise two ends could keep each other open for ever, after every program has closed them. Linux looks for such rings and clears them away. nginx sends neither, but browsers and systemd do. Slice 7 decides whether carrick clears rings away too.
 
 - **What `getrusage` says of faults, of memory, of switches and of files.**
   It says of each fault that nobody had to read a file for it (`ru_minflt`), and `ru_majflt` is always 0, because nobody counts which touch had to ask the host. Linux tells the two apart. The first touch of a page may bring more pages with it, so the number is another one than on Linux. A page that the kernel has to bring in the middle of a call, for a program's buffer, is no fault here. A forked child begins with as much memory as its parent has at that moment. But it has none of its copies yet, and each counts when it's made, as does what the child takes itself. `ru_maxrss` is the higher of the two numbers. On Linux the child has it all from the start, so what it takes comes on top. What a process still does after its files are closed, such as leaving its children to somebody else, is in nobody's time. Linux counts that too: a process that had 3,000 children took about 9 ms for its end, and its parent heard of them. Here the number has to be there before the process leaves its parent, and that leaving is what takes the time. Its clock stands still from there on, so it never shows more than the parent hears. A thread that moves another one with `sched_setaffinity` may have to wait until that one has left its CPU. Each such wait is a switch of its own accord (`ru_nvcsw`). Linux counts them so too, but waits less often: of 1,000 moves on Linux 7.0, between 50 and 71 were counted. `ru_inblock` and `ru_oublock` are 0: a machine has no block device of its own.

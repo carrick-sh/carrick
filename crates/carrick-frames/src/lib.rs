@@ -10,6 +10,7 @@
 //! made, such as those that write numbers, because nobody asked for their sizes when they were built.
 pub mod mistakes;
 pub mod objects;
+pub mod pointers;
 pub mod ways;
 
 use carrick_bare::target_dir;
