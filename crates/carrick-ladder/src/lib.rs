@@ -176,6 +176,47 @@ pub mod must_not_compile {
     /// ```
     pub mod a_pipes_turn_outside_of_a_files {}
 
+    /// Whoever has a pipe's turn never asks for another one's:
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(one: &Mutex<(), StreamL, Fake>, other: &Mutex<(), StreamL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = one.with(at, me, Until::default(), |_, at| other.with(at, me, Until::default(), |_, _| ()));
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    /// Both at once:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(one: &Mutex<(), StreamL, Fake>, other: &Mutex<(), StreamL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = one.with_both(other, at, me, Until::default(), |_, _, _| ());
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    pub mod a_pipes_turn_in_another_ones {}
+
+    /// And never for two at once:
+    /// ```compile_fail,E0080
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(one: &Mutex<(), StreamL, Fake>, other: &Mutex<(), StreamL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = one.with(at, me, Until::default(), |_, at| one.with_both(other, at, me, Until::default(), |_, _, _| ()));
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    /// After it:
+    /// ```
+    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_sync::*;
+    /// fn f(one: &Mutex<(), StreamL, Fake>, other: &Mutex<(), StreamL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     let _ = one.with(at, me, Until::default(), |_, _| ());
+    ///     let _ = one.with_both(other, at, me, Until::default(), |_, _, _| ());
+    /// }
+    /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
+    /// ```
+    pub mod two_turns_in_a_pipes {}
+
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
