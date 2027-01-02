@@ -1,0 +1,34 @@
+{
+  "program": "unix_rights_many",
+  "arch": "aarch64",
+  "program_sha256": "78dcf53b2f6e503f8191602d7360250fcf8895e7b75cab29788416c59a245259",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 465,
+  "stdout_sha256": "58f048d762f34395b4453e2b4f8dda628ba68593a918fe77068627b2350e99e4",
+  "stdout": "seven in each message:\n  so many messages 3\n  the next one -109\n  so many bytes wait 3\n  through another pair -109\n  without a descriptor 1\n  one is read 1\n  the next one 1\n  and one more -109\n  all go, and through the other pair 1\neleven in each message:\n  so many messages 2\n  the next one -109\n  so many bytes wait 2\n  through another pair -109\n  without a descriptor 1\n  one is read 1\n  the next one 1\n  and one more -109\n  all go, and through the other pair 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "29c92f8f6b9716061d5d0d3637f3a15008b0e7b7d8b0dc778f6f25245e0f7305",
+    "noticed": [
+      29,
+      57,
+      59,
+      63,
+      64,
+      199,
+      211,
+      261
+    ],
+    "unnoticed": []
+  }
+}

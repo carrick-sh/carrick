@@ -1,0 +1,39 @@
+{
+  "program": "unix_rights_many",
+  "arch": "aarch64",
+  "program_sha256": "78dcf53b2f6e503f8191602d7360250fcf8895e7b75cab29788416c59a245259",
+  "args": [
+    "one-by-one"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 232,
+  "stdout_sha256": "9f0e7748062e4a2637ee4e0f9e961650f8121ee1fa85c7f31dabac4328233ee2",
+  "stdout": "one in each message:\n  so many messages 21\n  the next one -109\n  so many bytes wait 21\n  through another pair -109\n  without a descriptor 1\n  one is read 1\n  the next one 1\n  and one more -109\n  all go, and through the other pair 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5b0ff2d1243a23b8ee77d47c33df12dd616985a77304bb9439ecb8e0006ba8d9",
+    "noticed": [
+      29,
+      57,
+      59,
+      63,
+      64,
+      146,
+      199,
+      211,
+      261,
+      278
+    ],
+    "unnoticed": []
+  }
+}
