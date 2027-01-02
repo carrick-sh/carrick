@@ -1,0 +1,32 @@
+{
+  "program": "list_dots",
+  "arch": "aarch64",
+  "program_sha256": "0074b035bd61e89a7aa8126ac95d11dfa4fe7255400b34153121cc4fe2873faa",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 274,
+  "stdout_sha256": "bad604ec4007661e9574353a6c08eb5c84f8456fc7f0bb8bef2e66a435bfd8b8",
+  "stdout": "a file is made in an empty folder, and the rest of its list shows it so often:\n  the folder is open 1\n  the list has shown . 1\n  . and .. 0\n  all 0\nthe same with two files in there:\n  the folder is open 1\n  the list has shown . 1\n  . and .. 0\n  the first name too 0\n  all 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5464a06de53dfbbba2e31bc4c45d1e960009ee6300026ba666d4ad9dc3867cba",
+    "noticed": [
+      34,
+      35,
+      56,
+      57,
+      61,
+      64
+    ],
+    "unnoticed": []
+  }
+}

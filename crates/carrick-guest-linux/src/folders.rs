@@ -213,7 +213,8 @@ impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {
 /// `last` is where the stretch before this one ended, if the call has had one. If the folder is somewhere else by now, the list ends
 /// there: whatever comes next, one answer of Linux has no name twice, and leaves none out.
 ///
-/// Its first read, and one from the beginning again, asks for the folder's last name. It shows none that came later *(record: `list_places`)*.
+/// Each read that begins before `..` asks for the folder's last name: the first one, one from the beginning again, and one that goes on behind `.` alone. The list
+/// shows no name that came later *(records: `list_places`, `list_dots`)*.
 ///
 /// Bare: a count of bytes.
 fn stretch<S: Sys>(

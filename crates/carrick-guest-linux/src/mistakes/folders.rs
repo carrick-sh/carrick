@@ -28,6 +28,7 @@ carrick_wire::mistakes! {
         says "a kill did not end the wait under the position"];
     /// `mv` of each file that a list shows, to a new name in the same folder, never comes to an end.
     AListShowsWhatIsNew => ["carrick-guest-linux folders::tests::what_is_new_comes_in_the_next_list" says "there is no new one"];
-    /// A program goes back to the beginning of a folder, and never sees what has come since it first looked.
-    ANewBeginningKeepsTheEnd => ["carrick-guest-linux folders::tests::what_is_new_comes_in_the_next_list" says "the new one too"];
+    /// A program goes back to the beginning of a folder, or has seen only `.`, and never sees what has come since it first looked.
+    ANewBeginningKeepsTheEnd => ["carrick-guest-linux folders::tests::what_is_new_comes_in_the_next_list" says "the new one too",
+        "carrick-ladder cases_that_run_already_f_m" says "list_dots: not as on Linux"];
 }
