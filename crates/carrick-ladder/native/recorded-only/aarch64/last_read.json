@@ -1,0 +1,45 @@
+{
+  "program": "last_read",
+  "arch": "aarch64",
+  "program_sha256": "50905adb3e25426ee4138d33b06a1c075b5a97bda91cee6f14815b73494900f0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2651,
+  "stdout_sha256": "234d246d8ec12e31d9d76456d12e9260399efc581079cd2c18b6d77e1ab1fa0d",
+  "stdout": "a read of one byte:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nof no bytes:\n    it answers 0\n    and moves 1\n    it answers 0\n    and moves 0\nat the end:\n    it answers 0\n    and moves 1\n    it answers 0\n    and moves 0\nfar behind the end:\n    it answers 0\n    and moves 1\n    it answers 0\n    and moves 0\nin an empty file:\n    it answers 0\n    and moves 1\n    it answers 0\n    and moves 0\ninto memory that isn't there:\n    it answers -14\n    and moves 1\n    it answers -14\n    and moves 0\nwith O_NOATIME:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nan open and a close:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\na mapping:\n    it answers 0\n    and moves 1\n    it answers 0\n    and moves 0\none for this program alone:\n    it answers 0\n    and moves 1\n    it answers 0\n    and moves 0\na look into one that is there:\n    it answers 102\n    and moves 0\n    it answers 102\n    and moves 0\na listing, and then one at its end:\n    it answers 1\n    and moves 1\n    it answers 0\n    and moves 0\nonly one at its end:\n    it answers 0\n    and moves 1\na listing without room for a name:\n    it answers -22\n    and moves 1\na walk through a folder:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nreadlink:\n    it answers 4\n    and moves 1\n    it answers 4\n    and moves 0\na walk through the link:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nwhat that does to its file:\n    it answers 1\n    and moves 0\nstat of the link itself:\n    it answers 0\n    and moves 0\n    it answers 0\n    and moves 0\na read after a read:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nafter a write:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nafter a write of nothing:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nafter a new length:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nafter a new mode:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nafter a second name:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nits last read is in the future, and its last write isn't:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nboth are at the same moment there:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 1\nthe read is one nanosecond later:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nthe read is one nanosecond earlier:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 1\nonly the last write is set by hand, to the future:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dba2c3f263df7694b4cd9765c03c69cd635a9fb525f540158dc8a0c12e52336a",
+    "noticed": [
+      34,
+      36,
+      37,
+      46,
+      49,
+      53,
+      56,
+      57,
+      61,
+      62,
+      64,
+      67,
+      78,
+      79,
+      88,
+      101,
+      113,
+      215,
+      222
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "program": "last_read",
+  "arch": "aarch64",
+  "program_sha256": "50905adb3e25426ee4138d33b06a1c075b5a97bda91cee6f14815b73494900f0",
+  "args": [
+    "root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 413,
+  "stdout_sha256": "7c602232967a3da3509a87b7ed9e813a19154ad8d7e80f85c0b5b2910406c3c5",
+  "stdout": "a file of the image:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nsomebody writes to it:\n    it answers 0\n    and moves 6\nwhoever had it open before:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nwhoever opens it now:\n    it answers 1\n    and moves 0\n    it answers 1\n    and moves 0\nafter one more write:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "09b82dea77e4580cafbcb742b597127c562ab5985c2d9cb2d840d25ba291b85d",
+    "noticed": [
+      56,
+      57,
+      64,
+      67,
+      79,
+      101,
+      113
+    ],
+    "unnoticed": []
+  }
+}
