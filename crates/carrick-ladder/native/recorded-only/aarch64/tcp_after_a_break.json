@@ -1,0 +1,37 @@
+{
+  "program": "tcp_after_a_break",
+  "arch": "aarch64",
+  "program_sha256": "6bb34d3d715c5579f962c3f03fefab67191d88f04e4613ead33ea3aff48457f9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 328,
+  "stdout_sha256": "efa9a50632257f2dcd51d2209aeb57f1a286e7f2ed27e439ad2d1a4f95a501d3",
+  "stdout": "SO_ERROR, and its answer can't be written:\n  there is no length -14\n  poll 8221\n  there is no place -14\n  poll 8213\n  its error 0\na program has named its port, and the connect breaks:\n  connect -104\n  it still says that port 1\n  and again -115\n  it still says that port 1\n  somebody else binds there -98\n  a bind of its own -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dd1b090e79ced0c1275e956b30b8853f751dc9fa93e9b0bc5eca3fbecfcc9b78",
+    "noticed": [
+      57,
+      64,
+      73,
+      198,
+      200,
+      201,
+      203,
+      204,
+      208,
+      209,
+      242
+    ],
+    "unnoticed": []
+  }
+}

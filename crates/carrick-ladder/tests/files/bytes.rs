@@ -575,74 +575,84 @@ fn says_whether_it_is_mapped(cx: &mut Cx<'_, '_, '_>, root: &Node) {
 /// touch, as on a tmpfs of Linux: one more write to a page that the program has already doesn't count.
 #[test]
 fn a_write_through_a_mapping_has_a_time() {
+    in_the_kernel("bytes::a_write_through_a_mapping_has_a_time", |cx| {
+        let tree = cx.tree();
+        let new = cx.file(&tree, "file");
+        a_write_through_a_mapping(cx, &new);
+        let image = root_of(&packed(|packer| {
+            let text = here(b"what the image has");
+            packer.file(&path("/file"), ABOUT, text).expect("new")
+        }));
+        let root = over(cx, &image);
+        let of_the_image = cx.keeps(&root, Some("file")).expect("it's there");
+        a_write_through_a_mapping(cx, &of_the_image)
+    })
+}
+fn a_write_through_a_mapping(cx: &mut Cx<'_, '_, '_>, file: &Node) {
     const PAGES: usize = 5;
     let hand = |written: i64| NewTimes {
         written: Some(WallTime(written)),
         changed: Some(WallTime(written)),
         ..NewTimes::default()
     };
-    in_the_kernel("bytes::a_write_through_a_mapping_has_a_time", |cx| {
-        let root = cx.tree();
-        let file = cx.file(&root, "file");
-        cx.cuts(&file, (PAGES * PAGE) as u64, hand(-5));
-        let shared = mapped(cx, &file, carrick_mem::Mapped::Shared, PAGES);
-        let own = mapped(
-            cx,
-            &file,
-            |source| carrick_mem::Mapped::Private(Some(source)),
-            PAGES,
-        );
-        let times = |cx: &mut Cx<'_, '_, '_>| {
-            let times = cx.attr(&file).expect("it's there").times;
-            (times.written, times.changed)
-        };
-        let both = |at: i64| (WallTime(at), WallTime(at));
-        // The clock stands still by itself. So each step has a time of its own only if the test sees to it.
-        FakeCpu::let_the_clock_run();
-        let later = || {
-            let Ticks(now) = FakeCpu::now();
-            FakeCpu::skip_to(Ticks(now + FakeCpu::HZ));
-            Fake::wall_at(FakeCpu::now())
-        };
+    cx.cuts(file, (PAGES * PAGE) as u64, hand(-5));
+    let shared = mapped(cx, file, carrick_mem::Mapped::Shared, PAGES);
+    let own = mapped(
+        cx,
+        file,
+        |source| carrick_mem::Mapped::Private(Some(source)),
+        PAGES,
+    );
+    let times = |cx: &mut Cx<'_, '_, '_>| {
+        let times = cx.attr(file).expect("it's there").times;
+        (times.written, times.changed)
+    };
+    let both = |at: i64| (WallTime(at), WallTime(at));
+    // The clock stands still by itself. So each step has a time of its own only if the test sees to it.
+    FakeCpu::let_the_clock_run();
+    let later = || {
+        let Ticks(now) = FakeCpu::now();
+        FakeCpu::skip_to(Ticks(now + FakeCpu::HZ));
+        Fake::wall_at(FakeCpu::now())
+    };
 
-        later();
-        writes_to(cx, &own, 0);
-        assert_eq!(times(cx), both(-5), "only its program sees that");
+    later();
+    writes_to(cx, &own, 0);
+    assert_eq!(times(cx), both(-5), "only its program sees that");
 
-        let before = later();
-        writes_to(cx, &shared, 0);
-        let after = later();
-        let (first, changed) = times(cx);
-        assert!(
-            (before..after).contains(&first) && changed == first,
-            "the first write to a page: {before:?}, {first:?}, {changed:?}, {after:?}"
-        );
-        writes_to(cx, &shared, 0);
-        assert_eq!(times(cx), (first, first), "one more to the same page");
-        reads_from(cx, &shared, 1);
-        later();
-        writes_to(cx, &shared, 1);
-        assert_eq!(times(cx), (first, first), "it has read that page before");
+    let before = later();
+    writes_to(cx, &shared, 0);
+    let after = later();
+    let (first, changed) = times(cx);
+    assert!(
+        (before..after).contains(&first) && changed == first,
+        "the first write to a page: {before:?}, {first:?}, {changed:?}, {after:?}"
+    );
+    writes_to(cx, &shared, 0);
+    assert_eq!(times(cx), (first, first), "one more to the same page");
+    reads_from(cx, &shared, 1);
+    later();
+    writes_to(cx, &shared, 1);
+    assert_eq!(times(cx), (first, first), "it has read that page before");
 
-        // Nobody looks in between. A cut doesn't either, and `change` does.
-        later();
-        writes_to(cx, &shared, 2);
-        cx.cuts(&file, (PAGES * PAGE) as u64, hand(7));
-        assert_eq!(times(cx), both(7), "the one that was set last");
-        let last = later();
-        writes_to(cx, &shared, 3);
-        let only_changed = NewTimes {
-            changed: Some(WallTime(9)),
-            ..NewTimes::default()
-        };
-        changes(cx, &file, only_changed);
-        let (written, changed) = times(cx);
-        assert!(written >= last, "the touch before that counts: {written:?}");
-        assert_eq!(changed, WallTime(9), "this one was set by hand");
+    // Nobody looks in between. A cut doesn't either, and `change` does.
+    later();
+    writes_to(cx, &shared, 2);
+    cx.cuts(file, (PAGES * PAGE) as u64, hand(7));
+    assert_eq!(times(cx), both(7), "the one that was set last");
+    let last = later();
+    writes_to(cx, &shared, 3);
+    let only_changed = NewTimes {
+        changed: Some(WallTime(9)),
+        ..NewTimes::default()
+    };
+    changes(cx, file, only_changed);
+    let (written, changed) = times(cx);
+    assert!(written >= last, "the touch before that counts: {written:?}");
+    assert_eq!(changed, WallTime(9), "this one was set by hand");
 
-        drop((shared, own));
-        cx.settles()
-    })
+    drop((shared, own));
+    cx.settles()
 }
 /// All of a file, for a program that may write there.
 fn mapped(

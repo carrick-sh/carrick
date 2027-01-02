@@ -227,6 +227,21 @@ fn what_the_flags_of_mremap_say() {
         assert_eq!(MoveFlags::from_arg(raw), says, "{raw:#x}")
     }
 }
+/// What msync(2) refuses, and the record of `shared_writes`.
+#[test]
+fn what_the_flags_of_msync_say() {
+    for (raw, says) in [
+        (0, Some(SyncFlags::Begins)),
+        (1, Some(SyncFlags::Begins)),
+        (2, Some(SyncFlags::Begins)),
+        (4, Some(SyncFlags::Waits)),
+        (5, None),
+        (6, Some(SyncFlags::Waits)),
+        (8, None),
+    ] {
+        assert_eq!(SyncFlags::from_arg(raw), says, "{raw:#x}")
+    }
+}
 /// madvise(2) has the names, and the `libc` crate the numbers. They stand here by themselves, because that crate has them only on
 /// Linux, and `libc_has_the_same_advice` compares them there. The record of `advice` says which are EINVAL.
 const ADVICE: [(&str, u64, Advice); 23] = {

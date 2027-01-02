@@ -71,7 +71,7 @@ So the first piece takes the turn and the lines out of `Pipe`, and lets a small 
 
 ### Where it lives
 
-`carrick-net`, above the kernel, as the list of crates in `DESIGN.md` has it. It is `no_std`, and names neither Linux nor NT. What moves out of `Pipe` stays in `carrick-kernel`. The operations that end later (`operations.rs`) know only pipes today *(code)*. They learn a trait for an end, because the kernel may not name `carrick-net`.
+`carrick-net`, above the kernel, as the list of crates in `DESIGN.md` has it. It is `no_std`, and names neither Linux nor NT. What moves out of `Pipe` stays in `carrick-kernel`. The operations that end later (`operations.rs`) know a trait for an end, `OpEnd`, because the kernel may not name `carrick-net`.
 
 ## 4. What a face shows
 
@@ -278,6 +278,8 @@ Each is a sketch that loom runs in every order, first without the kernel's types
 | `a_close_beside_a_sleeper` | a close, a reader that sleeps, bytes from the other end | the reader gets them, and only then the connection ends. If the close is to end the waits, the reader comes back once, and no byte is lost in silence |
 | `who_has_the_port` | two binds, a listen, a close, a connect that still looks | at most one gets it. After the close the next bind gets it, always |
 | `a_watcher_from_before` | `epoll` on a new socket; then a connect that is let in, and bytes, or a `listen`, and whoever comes | it hears of each change, or sees it when it looks |
+| `operations` | a receive, a send, a byte, a break, a cancel, the last handle | each operation ends once and says how much it has moved, no byte is lost or comes twice, and the other end hears a break only if somebody was cut off |
+| `operations` | an accept or a connect, a client, a cancel, the end of the program or of the listener | whoever was let in is told to the program or hears a break, and a socket whose connect was cancelled shows no connection |
 
 ## 11. The pieces
 
@@ -309,7 +311,7 @@ Each is a pull request or two, with its models first. Each is right by itself.
 
 **N5. Done when** `tcp_echo`, `tcp_breaks`, `tcp_halves`, `tcp_backlog`, `tcp_binds`, `tcp_connects` and `tcp_sleepers` agree with their records on both CPUs, and a round trip asks nothing of the host. *Planted:* an error that is told twice; bytes lost before a break; no SIGPIPE; an accepted socket that inherits `O_NONBLOCK`.
 
-**N5b. Done when,** in two steps. After N5: `unix_pair` and `unix_rights` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
+**N5b. Done when,** in two steps. After N5: `unix_pair_told`, `unix_rights`, `unix_rights_full` and `unix_pair_signs` agree with their records on both CPUs, and 2,000 pairs with a descriptor on its way leave as much as 1,000. `sendmsg` and `recvmsg` come with it, for these pairs, and N6 gives them to TCP. After N6, which has `epoll` and `TCP_NODELAY`: `unix_pair` agrees too, and nginx as it comes, with its master and with one worker and three, serves, loads its settings again and stops, as in Docker. *Planted:* a descriptor that is lost when its reader takes only bytes; one that stays open when both ends have closed; a ring that is let in; a read that goes on past a message with a descriptor; a descriptor that stays there after its message found no room; SIGIO for whoever reads. Section 13 has the page.
 
 **N6. Done when** `tcp_signs` and `epoll_edges` agree with their records. A byte to a process that waits at an `epoll` set, and back, costs the counts that a pipe has in the table of section 7 of `DESIGN.md`, or the difference is explained. *Planted:* room that is never news; a listener that shows nothing; a watcher from before the connect, or from before the `listen`, that hears nothing.
 
@@ -319,7 +321,14 @@ Each is a pull request or two, with its models first. Each is right by itself.
 - An operation says when it is made whether it wants the bytes before a break, because the break may come long after.
 - The close of a socket ends each operation that waits there, once. An accept that waits ends without a connection when its listener closes. That close is a break for the other side if an operation still waited, if bytes are unread, or if the personality breaks off.
 
-It adds no rule to `operations.rs`. If it needs one, stop: the trait is wrong. *Planted:* an operation that ends with its handle and not with the socket; only the first receive of 0 bytes hears of a byte.
+**How it is built** (`crates/carrick-net/src/ends.rs`):
+
+- **A side has the socket's face, and no connection.** Each operation has a count of its own on the connection or the listener, and lets go of it as it leaves its row (`OpEnd::is_left_by`). So a program that hears of its end late keeps nothing open.
+- **What an accept or a connect gets belongs to the operation** until whoever hears of its end takes it. If nobody does, because the program has gone, it goes too: the client hears a break, and its port is free. A connect at the door is called off.
+- **The rows of `operations.rs` stay as they are.** Who is next, who is cancelled and who is told is the same for a pipe and a socket.
+- **Nobody new wakes anybody.** All news comes at the face.
+
+*Planted:* a receive that is over and keeps its connection; a break that nobody tells the other end; a program that goes and cuts off what another one still has; an accept that waits for the next client beside one who has come; a connection that is lost with its accept; a connect that stays at the door without its program, or that takes the next connect's answer for its own; a cancelled connect whose socket says "connected"; an accept that forgets that it has found nobody.
 
 **N8. Done when** the programs of N5 pass over `::1`, and IPv4 reaches a listener at `::` unless it says `IPV6_V6ONLY`. *Planted:* `IPV6_V6ONLY` that is only remembered.
 
@@ -376,12 +385,12 @@ Traced with `bpftrace` in Docker, with `nginx:1.27` on Linux 6.12 on x86-64: sta
 
 **The file belongs to the bytes that it came with.** It stands in a short list beside that half of the way, with its place in the stream, and keeps the open file as a table would. The list has a short lock of its own. The turn of the half can't guard it, because an end that goes can't sleep, and so can't take a turn.
 
-1. **Somebody sends:** in their turn the files go into the list, then the bytes go in, and then it shows at the reader's face. If nobody is there any more, they take their own files out again. They do the same if not one byte found room or could be read from the program's memory: then nothing was sent, and the numbers below go back too.
+1. **Somebody sends:** in their turn they put bytes in first, and then the files into the list. A reader needs the turn too, so it finds both or nothing. If not one byte found room, or could be read from the program's memory, nothing was sent, and no file was ever in the list.
 2. **Somebody reads:** in their turn they take out what belongs to the bytes that they read. It goes into their table before the call ends. If the table is full or there is no room, it closes, and the bytes stay taken.
-3. **The reader's end goes:** it says so at its face first, and then takes the files out, a few at a time. The thread that runs finishes that, as for a listener's clients.
+3. **The reader's end goes:** in one hold of the list it says that this is over, and takes the first files out. Then it takes out the others, a few at a time. The thread that runs finishes that, as for a listener's clients. Whoever sends after the first hold finds the list over, and keeps its files.
 4. **The writer's end goes:** nothing changes for what is on its way.
 
-The sender and a reader's end that goes meet at the same face, so whoever comes second sees what the other one has left. It's the same argument as for bytes (section 6). Files are taken out in a hold, and closed after it.
+The list alone says whether it's over, so it doesn't matter when the face hears of that. Files are taken out in a hold, and closed after it.
 
 **A ring is never let in.** An end that lies in its own pair, or two that lie in each other's, would keep each other for ever. Linux looks for such rings and clears them away. We don't build that for nginx. Two rules keep every ring out:
 
@@ -392,7 +401,9 @@ So ends never lie more than one deep, and a ring would need two. Every other kin
 
 **One number at each end is enough for both rules.** An end is free, or so many are on their way to it, or it is on its way itself, so many times. It is never two of these at once. Whoever sends first says at the receiving end "one more is on its way to you", and then at each end in the message "you are on your way". Each is a short hold of that end alone. If one of them can't, those before it take back what they said. So no lock sees two pairs. Of two sends at once that would make a ring at most one gets through, and sometimes none.
 
-Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, so it goes into `docs/linux.md` with N5b. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
+All of this is in the turn, and after the look for room, so whoever is killed as it waits has marked nothing yet. The marks come before the files go into the list, because a reader's end may go at any moment, and it takes back the marks of what it finds there. Whoever takes files out of a list takes back their marks, and nobody else does. If no byte went in, or the list was over, the sender takes them back itself.
+
+Whoever breaks a rule hears `ETOOMANYREFS`, which Linux has for too many on their way. Linux lets all of it in *(record: `unix_ring`)*. nginx never does: what it passes on is the master's end, and no worker ever sends an end to that one. This is a difference on purpose, and it stands in `docs/linux.md`. Browsers and systemd do send such ends. Slice 7 decides whether it clears rings away, before it builds names.
 
 ### What is the core's, and what is Linux's
 
@@ -400,6 +411,6 @@ The core's half of a way learns one thing: something may stand beside its bytes,
 
 ### To settle before the code
 
-1. **The model comes first:** two sends that would make a ring together, a send beside a reader's end that goes, a send that finds no room, and a read beside all of them.
-2. **Who waits if a file's close has to ask the host?** It should be the same as at the end of a program.
+1. **The model comes first.** It's there: `files_sketch.rs` in the models of `carrick-net` has two sends that would make a ring together, a send beside a reader's end that goes, a send that finds no room, and a read beside all of them. It tries every order, and finds each of the wrong shapes in it.
+2. **Who waits if a file's close has to ask the host?** Nobody in here. The last user of an open file lets go of it at a drain point, where nobody can wait, and it's the same if that user is a list.
 3. **Records from real Linux 7.0 on both CPUs** for the whole table, and for how many may be on their way at once. The last rows of the table come from a second reader's questions, on the same Linux 6.12.

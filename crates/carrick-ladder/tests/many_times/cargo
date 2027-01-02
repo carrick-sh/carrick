@@ -2,7 +2,8 @@
 # Stands in for Cargo in `tests/many_times.rs`. The case says what comes of a round.
 case "$*" in
 "test --locked -p carrick-ladder --test slice3 --test children --no-run") exit 0 ;;
-"test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already_a_m") has="fine" ;;
+"test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already_a_e") has="fine" ;;
+"test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already_f_m") has="" ;;
 "test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already_n_r") has="nothing" ;;
 "test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already_s") has="nothing" ;;
 "test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already_t_z") has="slow second" ;;

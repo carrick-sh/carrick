@@ -1,0 +1,37 @@
+{
+  "program": "pipe_packets",
+  "arch": "aarch64",
+  "program_sha256": "641c69e819ed85e7636174b057dae25074e742b1d8ac579e267dca510dc5a5d7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3628,
+  "stdout_sha256": "9478d419b9e7ae6af5730b18d8d418d765db875242ff49e8ce7b953186590b50",
+  "stdout": "pipe2 with O_DIRECT:\n  the reader says so 0\n  the writer says so 1\n  with O_APPEND too -22\nfcntl sets it at both ends of another one:\n  before 0\n  it sets 0\n  after 1\n  before 0\n  it sets 0\n  after 1\npackets of 3 and 4 bytes:\n  so many are in it 7\n    poll to read 1\n    and to write 4\n  a read with room for more:\n    read 3\n    read 4\n    read -11\n  a read for 2 bytes of each:\n    read 2\n    so many are left 4\n    read 2\n    read -11\n  a read for none:\n    read 0\n    so many are left 3\n  into two places, of 2 bytes and of 100:\n    readv 3\n    readv 5\n  a write of nothing:\n    write 0\n    poll to read 0\n    and to write 4\n  a write from two places is one:\n    writev 6\n    read 6\n    read -11\na page:\n  write 4096\n  so many are in it 4096\n    read 4096\n    read -11\na page and 5 bytes:\n  write 4101\n  so many are in it 4101\n    read 4096\n    read 5\n    read -11\ntwo pages and 5 bytes:\n  write 8197\n  so many are in it 8197\n    read 4096\n    read 4096\n    read 5\n    read -11\na page and 5 bytes, read for 100:\n    read 100\n    read 5\n    read -11\nbytes, one by one:\n  so many fit 65536\n  and the next one -11\n    poll to read 1\n    and to write 0\n  one read for a byte:\n    poll to read 1\n    and to write 0\npackets of a byte:\n  so many fit 16\n  and the next one -11\n    poll to read 1\n    and to write 0\n  one read for a byte:\n    poll to read 1\n    and to write 4\na long write into a pipe with room for two more:\n  write of a page and a byte more than it 8192\n  so many are in it 8206\na smaller pipe:\n  with room for two -16\n  with room for four 16384\n    read 3\n    read 4\n    read 5\n    read -11\n2 bytes, and a packet of 3:\n  for all:\n    read 5\n    read -11\n  for 4 at most, once, and then for all:\n    read 4\n    so many are left 1\n    read 1\n    read -11\na packet of 3, and 4 bytes:\n  for all:\n    read 3\n    read 4\n    read -11\n  for 4 at most, once, and then for all:\n    read 3\n    so many are left 4\n    read 4\n    read -11\na packet of 3, 4 bytes, and a packet of 5:\n  for all:\n    read 3\n    read 9\n    read -11\n  for 4 at most, once, and then for all:\n    read 3\n    so many are left 9\n    read 9\n    read -11\na packet of 3, 4 bytes twice, and a packet of 5:\n  for all:\n    read 3\n    read 13\n    read -11\n  for 4 at most, once, and then for all:\n    read 3\n    so many are left 13\n    read 13\n    read -11\na page of bytes, a packet of 3, and 4 bytes:\n  for all:\n    read 4099\n    read 4\n    read -11\n  for 4 at most, once, and then for all:\n    read 4\n    so many are left 4099\n    read 4095\n    read 4\n    read -11\ntwo pages of bytes, and two packets of 3:\n  for all:\n    read 8195\n    read 3\n    read -11\n  for 4 at most, once, and then for all:\n    read 4\n    so many are left 8194\n    read 8191\n    read 3\n    read -11\n2 bytes, and a packet of a page and 5 bytes:\n  for all:\n    read 4103\n    read -11\n  for 4 at most, once, and then for all:\n    read 4\n    so many are left 4099\n    read 4099\n    read -11\n2 bytes, and a packet of a page:\n  for all:\n    read 4098\n    read -11\n  for 4 at most, once, and then for all:\n    read 4\n    so many are left 0\n    read -11\nonly the reader has it:\n    read 5\n    read -11\nthe writer had it, and has it no more as somebody reads:\n    read 2\n    read 3\n    read -11\na packet of 5 bytes, into memory\n  that isn't there:\n    read -14\n    so many are left 8\n    read 5\n    read 3\n    read -11\n  that ends after 2:\n    read -14\n    so many are left 8\n    read 5\n    read 3\n    read -11\n  that ends after 2, with a place before it:\n    readv -14\n    so many are left 8\n    read 5\n    read 3\n    read -11\nfrom memory that ends after 2:\n  write -14\n  so many are in it 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d77c478b07d711d296b0ba12899a0307f05b39addf4e4ec3b04eeb11af9a74cd",
+    "noticed": [
+      25,
+      29,
+      57,
+      59,
+      63,
+      64,
+      65,
+      66,
+      73,
+      215,
+      222
+    ],
+    "unnoticed": []
+  }
+}

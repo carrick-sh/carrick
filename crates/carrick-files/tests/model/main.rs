@@ -4,11 +4,12 @@
 //! | Meeting | Where |
 //! |---|---|
 //! | names of a tree in memory: a rename beside another one, a look, a list and a remove (#5439, plan 2) | `trees.rs` |
+//! | attributes of a file in memory: two who set one at once, and whoever reads it meanwhile (#5819, plan of 6.7) | `trees.rs` |
 //! | a container's root, a layer over an image (#5819, plan of 6.6): who keeps a file, and who may not | `a_file_is_kept.rs` |
 //! | folders of the image that go, come again and move, whoever works in one that goes, and lists | `a_folder_over_another.rs` |
 //! | the first write to a file of the image, and cuts | `a_first_write.rs` |
 //!
-//! **`trees.rs` runs the library's own code:** `names.rs` is compiled in here by its path, with names of one letter.
+//! **`trees.rs` runs the library's own code:** `names.rs` and `attributes.rs` are compiled in here by their paths, with names of one letter.
 //!
 //! **Of a container's root, what is built runs as it is:** `over.rs` comes in by its path too, and `real.rs` puts it over a small image. That's for making,
 //! moving and removing, lists, rights, second names, writes, and who keeps a file.
@@ -30,6 +31,9 @@ use instead::wrong;
 mod a_file_is_kept;
 mod a_first_write;
 mod a_folder_over_another;
+#[path = "../../src/attributes.rs"]
+#[expect(dead_code, reason = "the tree around it uses the rest")]
+mod attributes;
 mod machine;
 #[path = "../../src/names.rs"]
 #[expect(dead_code, reason = "the tree around it uses the rest")]

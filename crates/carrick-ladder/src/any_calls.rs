@@ -175,56 +175,125 @@ pub enum Takes {
     /// Its call says elsewhere what this is.
     Anything,
 }
+const TYPES_LIST: &str = include_str!("any_calls.types");
+
+fn parse_takes_kind(word: &str) -> Option<Takes> {
+    use Takes::*;
+    Some(match word {
+        "Descriptor" => Descriptor,
+        "Folder" => Folder,
+        "Whom" => Whom,
+        "Signal" => Signal,
+        "Record" => Record,
+        "Path" => Path,
+        "Texts" => Texts,
+        "Pages" => Pages,
+        "Length" => Length,
+        "Choice" => Choice,
+        "Anything" => Anything,
+        _ => return None,
+    })
+}
+
+fn takes_slice(rhs: &str) -> Option<&'static [Takes]> {
+    use Takes::*;
+    let mut parts = rhs.split(',').map(str::trim);
+    let first = parse_takes_kind(parts.next()?)?;
+    let second = match parts.next() {
+        None => None,
+        Some(word) => Some(parse_takes_kind(word)?),
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(match (first, second) {
+        (Descriptor, None) => &[Descriptor],
+        (Folder, None) => &[Folder],
+        (Whom, None) => &[Whom],
+        (Signal, None) => &[Signal],
+        (Record, None) => &[Record],
+        (Path, None) => &[Path],
+        (Texts, None) => &[Texts],
+        (Pages, None) => &[Pages],
+        (Length, None) => &[Length],
+        (Choice, None) => &[Choice],
+        (Anything, None) => &[Anything],
+        (Record, Some(Length)) => &[Record, Length],
+        (Length, Some(Record)) => &[Length, Record],
+        (Descriptor, Some(Descriptor)) => &[Descriptor, Descriptor],
+        (Choice, Some(Whom)) => &[Choice, Whom],
+        (Whom, Some(Whom)) => &[Whom, Whom],
+        _ => return None,
+    })
+}
+
+/// Verifies that a types list (like `any_calls.types`) has one valid `Name = Takes[, Takes]` entry
+/// per non-comment line, is strictly sorted, and has no duplicate names.
+///
+/// # Errors
+/// Returns a message naming the first malformed, out-of-order, or duplicate line.
+pub fn check_types_list(text: &str) -> Result<usize, String> {
+    let mut prev: Option<&str> = None;
+    let mut count = 0usize;
+    for (idx, raw) in text.lines().enumerate() {
+        let no = idx + 1;
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, rhs)) = line.split_once('=') else {
+            return Err(format!("line {no}: expected `Name = Takes`, got `{line}`"));
+        };
+        let name = name.trim();
+        let rhs = rhs.trim();
+        if name.is_empty() {
+            return Err(format!("line {no}: empty type name"));
+        }
+        if takes_slice(rhs).is_none() {
+            return Err(format!("line {no}: unknown Takes `{rhs}` for `{name}`"));
+        }
+        if let Some(before) = prev {
+            if name == before {
+                return Err(format!("line {no}: duplicate type `{name}`"));
+            }
+            if name < before {
+                return Err(format!(
+                    "line {no}: `{name}` is out of order after `{before}` (keep sorted)"
+                ));
+            }
+        }
+        prev = Some(name);
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Verifies the built-in `any_calls.types` file.
+///
+/// # Errors
+/// Returns an error if `any_calls.types` is malformed, unsorted, or has duplicates.
+pub fn check_builtin_types_list() -> Result<usize, String> {
+    check_types_list(TYPES_LIST)
+}
+
 impl Takes {
     /// By the name of its type in the kernel's source. Most have one register, and some have two. `None` for one that nobody has put here
     /// yet.
     fn of(name: &str) -> Option<&'static [Takes]> {
-        use Takes::*;
         let (outer, _) = name.split_once('<').unwrap_or((name, ""));
-        Some(match outer {
-            "Place" | "PlaceOrNull" | "PlaceInTheChild" | "RoomForPages" => &[Record],
-            "Option" => match name {
-                "Option<Tid>" => &[Whom],
-                "Option<Signal>" => &[Signal],
-                "Option<UserVa>" => &[Pages],
-                _ => return None,
-            },
-            // `select` wants one more than the last descriptor, and `signalfd` one that is there, or none.
-            "Fd" | "SelectBelow" | "SignalFdOf" => &[Descriptor],
-            "RelativeTo" => &[Folder],
-            "Tid" | "Whom" => &[Whom],
-            "Signal" => &[Signal],
-            "Text" => &[Path],
-            "TextList" => &[Texts],
-            "MarkedVa" => &[Pages],
-            "ChildStack" | "Word" => &[Record],
-            "Length" | "LengthOf" | "RoomFor" | "RoomForGroups" | "RoomForCpus" | "RseqLen"
-            | "Offset" | "MapOffset" | "EpollSize" | "FirstCount" | "AlarmIn" => &[Length],
-            "Arg" | "Undecided" => &[Anything],
-            "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
-            | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
-            | "PlaceOfCloneRecord" | "NamedAddress" | "AddressForNobody" | "RoomThatIsSaid"
-            | "ValueOfAnOption" => &[Record, Length],
-            "MaskBytes" => &[Length, Record],
-            "Dup3Fds" | "FdRange" => &[Descriptor, Descriptor],
-            "WaitsFor" => &[Choice, Whom],
-            "ToGroup" => &[Whom, Whom],
-            "Wanted" | "ArchPrctl" | "ClockId" | "SleepTime" | "CloneFlags" | "CloseRangeFlags"
-            | "Dup3Flags" | "ExitCode" | "AccessFlags" | "FileAdvice" | "FileCommand"
-            | "FutexOperation" | "GetrandomFlags" | "WhoseUsage" | "Control" | "Whence"
-            | "Advice" | "MapRights" | "MapFlags" | "NewRights" | "MoveFlags" | "StatFlags"
-            | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource" | "RseqAsks"
-            | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily" | "SocketKind"
-            | "Protocol" | "AcceptFlags" | "Backlog" | "OptionLevel" | "SocketOption"
-            | "MessageFlags" | "Shutdown" | "StatxFlags" | "StatxMask" | "Umask"
-            | "WaitOptions" | "WaitidOptions" | "EpollFlags" | "EpollChange" | "EventFdFlags"
-            | "PidfdFlags" | "PidfdSignalFlags" | "SignalFdFlags" | "IntervalTimer"
-            | "TimerFdFlags" | "TimerFdTime" | "Rights" | "Removes" | "KindAndRights"
-            | "NewDevice" | "ChangeFlags" | "LinkFlags" | "MayReplace" | "NewUser" | "NewGroup" => {
-                &[Choice]
+        let key = if outer == "Option" { name } else { outer };
+        for raw in TYPES_LIST.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
             }
-            _ => return None,
-        })
+            if let Some((entry, rhs)) = line.split_once('=')
+                && entry.trim() == key
+            {
+                return takes_slice(rhs.trim());
+            }
+        }
+        None
     }
 }
 

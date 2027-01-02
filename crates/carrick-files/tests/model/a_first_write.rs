@@ -36,6 +36,7 @@ use carrick_kernel::model::{
 };
 use carrick_mem::TakeError;
 use carrick_sync::{At, Ended, Law, Level, Locked, Mutex, NameL, PagesL, SizeL, Until};
+use carrick_wire::Ticks;
 use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use real::Has as Keeps;
 use std::sync::Arc;
@@ -154,6 +155,9 @@ impl<const SHIPS: bool> ItsBytes for Bytes<SHIPS> {
     }
     fn mapped(&self) -> Mapped {
         Mapped::No
+    }
+    fn last_touch(&self) -> Ticks {
+        Ticks(0)
     }
 }
 

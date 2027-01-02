@@ -20,7 +20,7 @@ carrick_wire::mistakes! {
     /// A stream goes to 127.255.255.255, which is everybody, and somebody listens there.
     SomebodyListensForEverybody => ["carrick-ladder cases_that_run_already_t_z" says "tcp_meets: not as on Linux"];
     /// A server has let Linux choose its port, and stops. The port stays taken, and nobody listens there.
-    AStoppedOneKeepsAnyPort => ["carrick-ladder cases_that_run_already_a_m" says "a_port_after_a_stop: not as on Linux"];
+    AStoppedOneKeepsAnyPort => ["carrick-ladder cases_that_run_already_a_e" says "a_port_after_a_stop: not as on Linux"];
     /// A connection is over, and `getpeername` still names the other end.
     WhoeverHasGoneHasAName => ["carrick-ladder cases_that_run_already_t_z" says "tcp_told: not as on Linux"];
     /// A program has asked with `SO_ERROR` why its connect was refused. The next connect says it once more.
@@ -41,8 +41,24 @@ carrick_wire::mistakes! {
     /// A thread sleeps in a connect, which another thread calls off, and connects anew. The first one asks only then which connect is its own. So it takes what
     /// comes of the next one, and who asks for that hears nothing.
     AConnectAsksTooLateWhoseItIs => ["carrick-guest-linux calls::a_connect_from_before_hears_nothing_of_the_next_one" says "its own connect was called off"];
+    /// A thread reads, its connection breaks, and the socket has a new one before the thread runs again. It hears the end, as if the other side had said all.
+    AnOldReadComesToAnEnd => ["carrick-guest-linux calls::a_read_from_before_ends_beside_the_next_connection" says "its own connection is over"];
+    /// A program names a port and connects, and the connection breaks before it has asked how that went. Anybody gets the port by that.
+    ABreakIsARefusal => ["carrick-ladder cases_that_run_already_t_z" says "tcp_after_a_break: not as on Linux"];
     /// `recv` with `MSG_PEEK` and `MSG_TRUNC` asks how much there is, and by that it's gone.
     ACountTakesThem => ["carrick-guest-linux calls::a_count_leaves_the_bytes" says "asked twice"];
+    /// A program says with `SO_RCVTIMEO` how long a read may wait. Nothing comes, and it sleeps for ever.
+    ALimitIsForgotten => ["carrick-guest-linux calls::a_call_with_a_limit_comes_back" says "it waits, after"];
+    /// The limit of a write counts for a read.
+    BothWaysHaveOneLimit => ["carrick-ladder cases_that_run_already_t_z" says "tcp_time_limits: not as on Linux"];
+    /// A byte comes now and then, and each gives the call its whole time again.
+    EachByteGivesTimeAgain => ["carrick-ladder cases_that_run_already_t_z" says "tcp_time_limits: not as on Linux"];
+    /// A handler asks with `SA_RESTART` to go on, and the call begins once more with all of its time.
+    ACallWithALimitIsMadeAgain => ["carrick-ladder cases_that_run_already_t_z" says "tcp_time_limits: not as on Linux"];
+    /// A process stops and goes on, and a call with a limit sleeps on.
+    AStopLeavesALimitAlone => ["carrick-ladder cases_that_run_already_t_z" says "tcp_time_limits: not as on Linux"];
+    /// A connect takes too long, and its program hears that it should try again. But it goes on, and `poll` says how.
+    AConnectTriesAgainLater => ["carrick-guest-linux calls::a_call_with_a_limit_comes_back" says "left: [3, 0, 0, 0, -11, 4, 0, 0, -11, 5, 0, -11, -11]"];
     /// `recv` with `MSG_WAITALL` comes back with the first bytes that are there.
     SomeOfItIsAll => ["carrick-guest-linux calls::a_read_that_wants_all_waits_for_the_rest" says "three are there, and five come later"];
     /// A program writes where nobody reads any more, and doesn't get SIGPIPE. A pipeline never ends.

@@ -102,7 +102,7 @@ fn a_call_is_its_features_on_both_cpus() {
 /// The first two rows are those of slices 1 and 2 in DESIGN.md, D7. The table hasn't got the first four of the third
 /// row, but #4438 has them. The last has a place because it belongs to a feature: it comes in slice 4. The fourth row is
 /// #4698's.
-const SLICE: [&str; 20] = [
+const SLICE: [&str; 21] = [
     "write exit_group",
     "read close brk mmap munmap mprotect arch_prctl set_tid_address set_robust_list prlimit64 getrandom uname \
      fstat writev clone wait4 waitid exit getpid getppid gettid pipe2 dup dup2 dup3 fcntl rt_sigaction \
@@ -143,6 +143,8 @@ const SLICE: [&str; 20] = [
     "pwrite64 truncate ftruncate fsync fdatasync",
     // Slice 6: links, and more than one name (#5819, 6.5).
     "symlink symlinkat link linkat rename renameat renameat2",
+    // Slice 6: shared mappings of a file that write (#5819, 6.4).
+    "msync",
     // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
     "bind listen accept accept4 connect getsockname setsockopt getsockopt sendto recvfrom shutdown",
 ];
@@ -605,4 +607,103 @@ fn the_cpu_has_the_name_that_linux_gives_it() {
         [platform, uname.machine.as_ptr()].map(|name| CStr::from_ptr(name))
     };
     assert_eq!(names, [Ours::PLATFORM; 2]);
+}
+
+/// Checks that `door.rs` keeps one `use crate::...;` per line (sorted) and keeps `Call::*` arms
+/// strictly sorted inside each `door_dispatch!` group so concurrent PRs adding calls do not clash.
+fn check_door_order(source: &str) -> Result<usize, String> {
+    let mut prev_use: Option<&str> = None;
+    for (idx, line) in source.lines().enumerate() {
+        let no = idx + 1;
+        if let Some(rest) = line.strip_prefix("use crate::") {
+            if rest.contains('{') {
+                return Err(format!(
+                    "line {no}: keep one `use crate::...;` per line: {line}"
+                ));
+            }
+            if let Some(before) = prev_use
+                && rest <= before
+            {
+                return Err(format!(
+                    "line {no}: `use crate::{rest}` is out of order after `use crate::{before}`"
+                ));
+            }
+            prev_use = Some(rest);
+        }
+    }
+    let Some((_, body)) = source.split_once("\ndoor_dispatch! {\n") else {
+        return Err("door.rs has no `door_dispatch!` block".to_owned());
+    };
+    let mut cur_group: Option<&str> = None;
+    let mut prev_call: Option<&str> = None;
+    let mut calls = 0usize;
+    let mut depth = 1usize;
+    for (idx, line) in body.lines().enumerate() {
+        let no = idx + 1;
+        let trimmed = line.trim();
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        if depth == 1 && cur_group.is_none() && trimmed.ends_with('{') {
+            cur_group = Some(trimmed);
+            prev_call = None;
+            depth = depth + opens - closes;
+            continue;
+        }
+        if depth == 2
+            && let Some(group) = cur_group
+            && let Some(rest) = trimmed.strip_prefix("Call::")
+        {
+            let name = rest
+                .split(|c: char| !c.is_alphanumeric())
+                .next()
+                .unwrap_or("");
+            if let Some(before) = prev_call
+                && name <= before
+            {
+                return Err(format!(
+                    "door_dispatch! line {no} in `{group}`: `Call::{name}` is out of order after `Call::{before}`"
+                ));
+            }
+            prev_call = Some(name);
+            calls += 1;
+        }
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if depth <= 1 {
+            cur_group = None;
+            prev_call = None;
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    Ok(calls)
+}
+
+#[test]
+fn door_imports_and_groups_are_sorted() {
+    let source = include_str!("../src/door.rs");
+    let count = check_door_order(source).expect("door.rs must stay sorted");
+    assert!(count >= 160, "expected full call list, got {count}");
+    assert!(
+        check_door_order("use crate::b;\nuse crate::a;\ndoor_dispatch! {\n}\n").is_err(),
+        "unsorted imports must be refused"
+    );
+    assert!(
+        check_door_order("use crate::{a, b};\ndoor_dispatch! {\n}\n").is_err(),
+        "grouped crate imports must be refused"
+    );
+    assert!(
+        check_door_order(
+            "\ndoor_dispatch! {\n    direct(cx, me, passed) {\n        Call::Write => x,\n        Call::Read => y,\n    }\n}\n"
+        )
+        .is_err(),
+        "unsorted call arms must be refused"
+    );
+    assert_eq!(
+        check_door_order(
+            "\ndoor_dispatch! {\n    group g(cx, me, passed) {\n        Call::A => {\n            x\n        }\n        Call::B => y,\n    }\n}\n"
+        ),
+        Ok(2),
+        "multi-line block arm must not close its group"
+    );
 }

@@ -23,7 +23,7 @@ use crate::{
 };
 use carrick_kernel::{Cx, lookout::There};
 use carrick_linux_abi::{
-    Backlog, EndIpv4, Errno, Linger, OptionNumber, PollEvent, PollEvents, SocketOption,
+    Backlog, EndIpv4, Errno, Linger, OptionNumber, PollEvent, PollEvents, SocketOption, WaitLimit,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Sys, TakeError, Tally};
 use carrick_net::{
@@ -40,6 +40,8 @@ use core::{
 };
 
 pub(crate) mod bytes;
+mod time;
+pub(crate) use time::LimitOf;
 
 /// Where everything here comes from.
 pub(crate) struct Streams<S: Sys> {
@@ -164,6 +166,9 @@ struct Options {
     keeps_alive: bool,
     has_no_delay: bool,
     linger: Linger,
+    /// `SO_RCVTIMEO` and `SO_SNDTIMEO`.
+    reads: WaitLimit,
+    writes: WaitLimit,
 }
 impl Law for Options {
     /// Any of them go together.
@@ -176,6 +181,8 @@ impl Options {
         keeps_alive: false,
         has_no_delay: false,
         linger: Linger::OFF,
+        reads: WaitLimit::ForEver,
+        writes: WaitLimit::ForEver,
     };
     /// Whom it lets have the same address, as long as it doesn't listen: whoever has the option too *(record: `tcp_binds`)*.
     fn lets(self) -> Lets {
@@ -243,7 +250,7 @@ impl<S: Sys> Place<S> {
         drop(claim.closes(at));
         Place::Had(had)
     }
-    /// It listened or connected, and its program has ended that.
+    /// It listened or connected, and its program has ended that, or the connection has broken.
     fn is_left(claim: ItsClaim<S>, named: Named, had: Had, at: &mut At<'_, NameL>) -> Place<S> {
         if named == Named::ByTheProgram || wrong!(AStoppedOneKeepsAnyPort) {
             return Place::Has(claim, named);
@@ -546,13 +553,16 @@ impl<S: Sys> Socket<S> {
             }
         }
     }
-    /// accept(2): a socket for whoever has come, and who that is. It has the option of the one that listens *(record: `tcp_binds`)*.
+    /// accept(2): a socket for whoever has come, and who that is. It has the options of the one that listens *(records: `tcp_binds`,
+    /// `tcp_time_limits`)*.
     pub(crate) fn accepts(
         &self,
         cx: &mut Cx<'_, S>,
         me: &LinuxThread<S>,
         if_long: IfItTakesLong,
     ) -> Result<(Ref<Self>, EndIpv4), Early> {
+        let time = self.its_time(cx, LimitOf::Reads);
+        let if_long = time.or_says_so(if_long);
         let listening = self.in_turn(cx, me, |is, _| match is {
             Is::Listens { its, .. } => Ok(its.clone()),
             Is::Free(_) | Is::Connects { .. } | Is::Refused(_) | Is::Connected { .. } => {
@@ -560,12 +570,11 @@ impl<S: Sys> Socket<S> {
             }
         })??;
         let room = Room::new(&mut cx.at, &self.belongs.itself)?;
-        let accepted = signal::waits(cx, me, signal::Cut::Restarts, |cx| {
+        let accepted = time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
             let got = match if_long {
-                IfItTakesLong::Sleeps => {
-                    let until = signal::until_a_signal();
-                    listening.accepts(&mut cx.at, &cx.me, until).map(Some)
-                }
+                IfItTakesLong::Sleeps => listening
+                    .accepts(&mut cx.at, &cx.me, time.until())
+                    .map(Some),
                 IfItTakesLong::SaysSo => listening.accepts_at_once(&mut cx.at).map(Result::ok),
             };
             match got {
@@ -651,6 +660,8 @@ impl<S: Sys> Socket<S> {
         to: EndIpv4,
         if_long: IfItTakesLong,
     ) -> Result<(), Early> {
+        let time = self.its_time(cx, LimitOf::Writes);
+        let if_long = time.or_says_so(if_long);
         let (step, its) = self.in_turn(cx, me, |is, at| {
             let step = self.begins(at, is, to, if_long)?;
             Ok::<_, Early>((step, self.face.now(at)))
@@ -661,8 +672,14 @@ impl<S: Sys> Socket<S> {
             (Step::GoesOn, IfItTakesLong::SaysSo) => return Err(Errno::EALREADY.into()),
             (Step::HasBegun | Step::GoesOn, IfItTakesLong::Sleeps) => {}
         }
-        let shows = signal::waits(cx, me, signal::Cut::Restarts, |cx| {
-            let until = signal::until_a_signal();
+        // It goes on behind this, and says so as if it hadn't waited *(record: `tcp_connects`)*.
+        let over = match step {
+            _ if wrong!(AConnectTriesAgainLater) => Errno::EAGAIN,
+            Step::GoesOn => Errno::EALREADY,
+            Step::HasBegun | Step::IsIn => Errno::EINPROGRESS,
+        };
+        let shows = time::waits(cx, me, (time, over), |cx| {
+            let until = time.until();
             let shows = its.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
             Ok(shows)
         });
@@ -721,11 +738,22 @@ impl<S: Sys> Socket<S> {
                 claim,
             },
             Is::Connects {
-                claim, who, bound, ..
+                claim,
+                who,
+                bound,
+                named,
+                ..
             } => {
                 self.face.is_new_again(at);
                 let from = who.from;
-                Is::Free(Place::is_refused(claim, Had { bound, from }, at))
+                let had = Had { bound, from };
+                // It was in, and has broken: that is no refusal *(record: `tcp_after_a_break`)*.
+                let was_in = phase == Phase::Connected && !wrong!(ABreakIsARefusal);
+                Is::Free(if was_in {
+                    Place::is_left(claim, named, had, at)
+                } else {
+                    Place::is_refused(claim, had, at)
+                })
             }
             Is::Refused(place) => {
                 self.face.is_new_again(at);
@@ -799,10 +827,12 @@ impl<S: Sys> Socket<S> {
             Place::Nowhere => Before(None),
             Place::Had(had) => Before(Some(*had)),
         };
+        Ok((self.new_port(at, bound)?, Named::ByUs, Some(before)))
+    }
+    fn new_port(&self, at: &mut At<'_, NameL>, bound: IpAddr) -> Result<ItsClaim<S>, Early> {
         let ours = must(Ours::new(or_here(bound)).ok(), "a socket is at one of ours");
         let claim = self.claims(at, (Host::One(ours), Which::AnyOf(FREE)))?;
-        let claim = claim.or(Err(Errno::EADDRNOTAVAIL))?;
-        Ok((claim, Named::ByUs, Some(before)))
+        Ok(claim.or(Err(Errno::EADDRNOTAVAIL))?)
     }
     fn reaches(
         &self,
@@ -900,6 +930,8 @@ impl<S: Sys> Socket<S> {
                 Ok(())
             }
             SocketOption::Linger
+            | SocketOption::ReceiveLimit
+            | SocketOption::SendLimit
             | SocketOption::Error
             | SocketOption::Kind
             | SocketOption::Listens
