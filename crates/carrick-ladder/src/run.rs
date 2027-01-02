@@ -362,13 +362,21 @@ pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
 
 /// A case as [`native`] runs it on real Linux: each program is at `/` and its name. Its image is kept for the next time.
 pub fn launch_case(case: &Case) -> LaunchSpec {
-    case_with(case, |runs| kept(runs.name, runs.form, || image_for(runs)))
+    launch_case_on(its_mounts(case), case)
+}
+/// The same with these trees in memory. Whoever plays a program with other words than its cases have says which: the facts know only those. A case with
+/// another name has an image of its own.
+pub fn launch_case_on(trees: &[Mounted], case: &Case) -> LaunchSpec {
+    case_with(trees, case, |runs| {
+        kept(runs.name, runs.form, || image_for(trees, runs))
+    })
 }
 /// The same for whoever runs each case once. Its image goes with its machine: each one is an open file, and a Mac allows 256.
 pub fn launch_case_once(case: &Case) -> LaunchSpec {
-    case_with(case, image_for)
+    let trees = its_mounts(case);
+    case_with(trees, case, |runs| image_for(trees, runs))
 }
-fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
+fn case_with(trees: &[Mounted], case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     if wrong!(OneNeverEnds) {
         match case.name {
             "first_child" => return launch(named("toy_spins"), &[]),
@@ -382,13 +390,7 @@ fn case_with(case: &Case, image: impl FnOnce(&Case) -> Image) -> LaunchSpec {
     with_output(LaunchSpec {
         stdin: case.input.bytes().map_or(Stdin::Null, Stdin::Bytes),
         most_threads: its_limit(case).and_then(Tasks::most),
-        ..with_trees(
-            its_mounts(case),
-            Features::default(),
-            image(&runs),
-            &args,
-            &env,
-        )
+        ..with_trees(trees, Features::default(), image(&runs), &args, &env)
     })
 }
 /// The form in which it really runs.
@@ -403,12 +405,12 @@ fn runs_as(case: &Case) -> Case {
     runs
 }
 /// All that its image has then.
-fn image_for(runs: &Case) -> Image {
+fn image_for(trees: &[Mounted], runs: &Case) -> Image {
     let mut all = match runs.files {
         Files::NotAsked => Packer::new(),
         Files::Of(image) => tree(image, host()).expect("its files are committed").0,
     };
-    places_for(its_mounts(runs), &mut all);
+    places_for(trees, &mut all);
     packed(all, files(runs))
 }
 /// What lies at `/` then. Its own file comes first.

@@ -1,12 +1,12 @@
 //! The threaded process stress on carrick: `docs/design/SLICE5.md`, 1.1 and 5.12. `programs/stress.rs` says what it does, and what Linux may
-//! answer. If anything else comes, it ends with 1 and says seed, scenario, group and round.
+//! answer. `programs/stress_files.rs` does the same for files: `docs/design/SLICE6.md`, 6.10. If anything else comes, it ends with 1 and says seed, scenario, group and round.
 //!
 //! A pull request plays a few hundred rounds. For longer, and to see how often what is meant has met:
 //!
 //! `CARRICK_MINUTES=30 cargo test --release -p carrick-ladder --test stress -- --ignored --nocapture --exact for_many_minutes`
 //!
 //! `CARRICK_STRESS='7 1000 8 S2/1/17'` gives the program these arguments instead, once on each number of CPUs. So a round that was wrong is
-//! played again.
+//! played again. With files it's the same: the test `files_for_many_minutes`, and a folder among the words, as in `'7 1000 8 F2/1/17 /plays alone'`.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -15,15 +15,17 @@
 use carrick::{Machine, System};
 use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_ladder::{
+    facts::{Mib, Mounted},
     native::RecordStatus,
     programs::Case,
-    run::{ANSWERS, launch_case, status, until, watched, within},
+    run::{ANSWERS, launch_case_on, status, until, watched, within},
 };
 use carrick_wire::Count;
 use std::{
     collections::BTreeMap,
     env,
     io::{self, Write},
+    iter,
     sync::{LazyLock, mpsc::channel},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -112,6 +114,56 @@ fn n12_ends_as_on_linux() {
 fn n13_ends_as_on_linux() {
     alone("N13", 500)
 }
+/// A scenario with files, each kind of it, in a tree in memory for it alone. With one CPU nobody meets but by turns.
+fn with_files(scenario: &'static str, rounds: u32) {
+    in_a_tree(&FILES, [scenario, "/plays"], [rounds, 4])
+}
+fn in_a_tree(plays: &'static Plays, words: [&'static str; 2], [rounds, threads]: [u32; 2]) {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(HANGS * 2, move || {
+        for cpus in [1, 2, 4] {
+            let machine = Stressed::playing(plays, cpus);
+            let numbers = [1, rounds, threads].map(|n| n.to_string());
+            let words = [words[0], words[1], "alone"].map(String::from);
+            machine.plays(&[numbers, words].concat());
+            machine.has_all_back();
+            machine.ends()
+        }
+    })
+}
+#[test]
+fn f1_ends_as_on_linux() {
+    with_files("F1", 12)
+}
+#[test]
+fn f2_ends_as_on_linux() {
+    with_files("F2", 12)
+}
+#[test]
+fn f3_ends_as_on_linux() {
+    with_files("F3", 12)
+}
+#[test]
+fn f4_ends_as_on_linux() {
+    with_files("F4", 12)
+}
+#[test]
+fn f5_ends_as_on_linux() {
+    with_files("F5", 12)
+}
+#[test]
+fn f6_ends_as_on_linux() {
+    with_files("F6", 12)
+}
+/// One group in a tree of 8 MiB, which it fills until there is no room.
+#[test]
+fn f8_ends_as_on_linux() {
+    in_a_tree(&A_FULL_TREE, ["F8", "/small"], [6, 3])
+}
+#[test]
+fn f9_ends_as_on_linux() {
+    with_files("F9", 12)
+}
 /// One child ends too early and says nothing, and its parent ignores its children. So nobody hears of its end by itself.
 #[test]
 fn a_child_that_nobody_waits_for_is_missed() {
@@ -185,6 +237,18 @@ fn only_its_own_lines_are_fine() {
 #[test]
 #[ignore = "it takes as long as you like, and 30 minutes if you don't say"]
 fn for_many_minutes() {
+    many_minutes(&THREADS, &[])
+}
+/// The same with files, but for `F8`, which wants a tree for itself. `F7` comes later.
+#[test]
+#[ignore = "it takes as long as you like, and 30 minutes if you don't say"]
+fn files_for_many_minutes() {
+    many_minutes(
+        &FILES,
+        &["F1", "F2", "F3", "F4", "F5", "F6", "F9", "/plays", "alone"],
+    )
+}
+fn many_minutes(plays: &'static Plays, words: &'static [&'static str]) {
     LazyLock::force(&KERNEL);
     let minutes = env::var("CARRICK_MINUTES").map_or(30, |n| n.parse().expect("a number"));
     let asked = env::var("CARRICK_STRESS").ok();
@@ -193,13 +257,17 @@ fn for_many_minutes() {
         if let Some(asked) = asked {
             let args: Vec<_> = asked.split_whitespace().map(String::from).collect();
             for cpus in CPUS {
-                let machine = Stressed::new(cpus);
+                let machine = Stressed::playing(plays, cpus);
                 machine.plays(&args);
                 machine.has_all_back();
                 machine.ends()
             }
             return;
         }
+        let words: Vec<_> = iter::once(&"counts")
+            .chain(words)
+            .map(|word| word.to_string())
+            .collect();
         const ROUNDS: u64 = 500;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let first = now.expect("it's after 1970").as_secs();
@@ -207,12 +275,12 @@ fn for_many_minutes() {
         let mut seeds = first..;
         let mut counts = BTreeMap::new();
         for cpus in CPUS {
-            let machine = Stressed::new(cpus);
+            let machine = Stressed::playing(plays, cpus);
             let until = Instant::now() + time / CPUS.len() as u32;
             while Instant::now() < until {
                 let seed = seeds.next().expect("there are many");
                 let numbers = [seed, ROUNDS, u64::from(cpus) * 2].map(|n| n.to_string());
-                let said = machine.plays(&[&numbers[..], &["counts".into()]].concat());
+                let said = machine.plays(&[&numbers[..], &words].concat());
                 // Here, so that whoever reads a failure knows the seed that has left something.
                 machine.has_all_back();
                 for (what, count) in said.lines().filter_map(a_count) {
@@ -240,7 +308,26 @@ fn for_many_minutes() {
     })
 }
 
+/// A program, and the trees in memory that it finds.
+type Plays = (Case, &'static [Mounted]);
+const THREADS: Plays = (of("stress", &["stress"]), &[]);
+const FILES: Plays = (
+    of("stress_files", &["stress_files"]),
+    &[Mounted::new("/plays", Mib(64)).may_run()],
+);
+const A_FULL_TREE: Plays = (
+    of("stress_files-full", &["stress_files"]),
+    &[Mounted::new("/small", Mib(8))],
+);
+const fn of(name: &'static str, brings: &'static [&'static str]) -> Case {
+    Case {
+        name,
+        brings,
+        ..Case::plain(brings[0])
+    }
+}
 struct Stressed {
+    plays: &'static Plays,
     machine: Machine,
     cpus: u32,
     /// The frames, pieces and stacks that it had in use before any program.
@@ -248,11 +335,15 @@ struct Stressed {
 }
 impl Stressed {
     fn new(cpus: u32) -> Stressed {
+        Stressed::playing(&THREADS, cpus)
+    }
+    fn playing(plays: &'static Plays, cpus: u32) -> Stressed {
         let kernel = System::from_kernel_file(KERNEL.clone());
         let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
         let machine = watched(machine.start(HANGS.time()).expect("a machine"));
         let itself = used(&machine.counts());
         Stressed {
+            plays,
             machine,
             cpus,
             itself,
@@ -269,7 +360,8 @@ impl Stressed {
         };
         if let Err(why) = is_right {
             panic!(
-                "`stress {}` on {} CPUs: {why}\n{}",
+                "`{} {}` on {} CPUs: {why}\n{}",
+                self.plays.0.name,
                 args.join(" "),
                 self.cpus,
                 last_lines(&said)
@@ -290,16 +382,19 @@ impl Stressed {
         );
         let case = Case {
             args,
-            brings: &["stress"],
-            ..Case::plain("stress")
+            ..self.plays.0
         };
-        let running = self.machine.run(launch_case(&case)).expect("a launch");
+        let running = self
+            .machine
+            .run(launch_case_on(self.plays.1, &case))
+            .expect("a launch");
         let (tell, ended) = channel();
         thread::spawn(move || tell.send(running.wait_with_output()));
         let Ok(output) = ended.recv_timeout(HANGS.time()) else {
             let says = self.machine.give_up(ANSWERS.time());
             panic!(
-                "`stress {}` on {} CPUs hangs\n{says}",
+                "`{} {}` on {} CPUs hangs\n{says}",
+                self.plays.0.name,
                 words.join(" "),
                 self.cpus
             )
@@ -344,8 +439,9 @@ fn is_as_on_linux(args: &[String], said: &str) -> Result<(), String> {
         return Err("it needs three numbers".into());
     };
     let rounds: u64 = rounds.parse().expect("a number");
-    // `S2/1/17` plays round 17 each time.
-    let again = words.iter().find_map(|word| word.rsplit_once('/'));
+    // `S2/1/17` plays round 17 each time, and `/plays` is a folder.
+    let mut scenarios = words.iter().filter(|word| !word.starts_with('/'));
+    let again = scenarios.find_map(|word| word.rsplit_once('/'));
     let turns = (0..rounds).map(|turn| {
         let round = again.map_or(turn.to_string(), |(_, round)| round.into());
         format!("seed {seed}, round {round}")
@@ -372,7 +468,7 @@ fn is_as_on_linux(args: &[String], said: &str) -> Result<(), String> {
 fn a_count(line: &str) -> Option<(&str, u64)> {
     let its = line
         .strip_prefix("  ")
-        .filter(|its| its.starts_with(['S', 'N']));
+        .filter(|its| its.starts_with(['S', 'N', 'F']));
     let (what, count) = its?.rsplit_once(": ")?;
     Some((what, count.parse().ok()?))
 }
