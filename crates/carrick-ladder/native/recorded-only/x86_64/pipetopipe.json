@@ -1,0 +1,35 @@
+{
+  "program": "pipetopipe",
+  "arch": "x86_64",
+  "program_sha256": "18c7267c5dd4faa7e519c89e00fa30962a0bac03c3c8342e50364433e9d58c25",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1786,
+  "stdout_sha256": "2ed3909330a2b07f7c6ab9c4ef4eae76e4a610fb50a189724091c51afdd512b8",
+  "stdout": "splice:\n  all four bytes 4\n    single bytes that the first one still takes 65536\n    and the second one 65532\n    the first one begins with 0\n    and the second one 1234\n  two of four 2\n    single bytes that the first one still takes 65532\n    and the second one 61440\n    the first one begins with 3400\n    and the second one 1200\n  no bytes, and nobody is there 0\n    and a flag that nobody knows 0\n  such a flag, and nobody is there -22\n  out of nobody -9\n  into nobody -9\n  into the same pipe -22\n    by the wrong ends -9\n  out of a writing end -9\n  into a reading end -9\n  into a file that is open to read -9\n  from file to file -9\n  out of an eventfd -22\n  into an eventfd -22\n  both are empty -11\n  nobody reads the second one, and the first is empty -11\n    and with two bytes -32\n    they are still there 2\n    nobody writes either, and nothing is in -32\n  the first one has ended 0\ntee:\n  all four bytes 4\n    single bytes that the first one still takes 65532\n    and the second one 61440\n    the first one begins with 1234\n    and the second one 1234\n  two of four 2\n    single bytes that the first one still takes 65532\n    and the second one 61440\n    the first one begins with 1234\n    and the second one 1200\n  no bytes, and nobody is there 0\n    and a flag that nobody knows -22\n  such a flag, and nobody is there -22\n  out of nobody -9\n  into nobody -9\n  into the same pipe -22\n    by the wrong ends -9\n  out of a writing end -9\n  into a reading end -9\n  into a file that is open to read -9\n  from file to file -9\n  out of an eventfd -22\n  into an eventfd -22\n  both are empty -11\n  nobody reads the second one, and the first is empty -11\n    and with two bytes -32\n    they are still there 2\n    nobody writes either, and nothing is in -32\n  the first one has ended 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e5365bf790dc7145351119a433cb940a59758c8970c4234ca3f08f9bff784d30",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      257,
+      275,
+      276,
+      290,
+      293
+    ],
+    "unnoticed": []
+  }
+}
