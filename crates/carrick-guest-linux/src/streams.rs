@@ -27,10 +27,10 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Sys, TakeError, Tally};
 use carrick_net::{
-    Accepted, Began, By, CantListen, Connected, Direction, End, Face, Faces, Host, IfFull, Its,
-    ItsClaim, Lets, Listeners, Listening, Most, Net, Network, No, NoPort, Ours, Phase, Port,
-    PortRange, Question, ROOM, Ready, Room, Shows, Stands, Takes, Waits, Wants, Ways, Which, Who,
-    connects,
+    Accepted, Began, By, CantListen, Connected, End, Face, Faces, Host, IfFull, Its, ItsClaim,
+    Lets, Listeners, Listening, Most, Net, Network, No, NoPort, Ours, Phase, Port, PortRange,
+    Question, ROOM, Ready, Room, Shows, Stands, Stood, Takes, Unheard, Waits, Wants, Ways, Which,
+    Who, connects,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, Mutex, NameL, ObjectL, Top, Watched};
 use carrick_wire::{must, stop, wrong};
@@ -38,6 +38,8 @@ use core::{
     mem::replace,
     net::{IpAddr, Ipv4Addr},
 };
+
+pub(crate) mod bytes;
 
 /// Where everything here comes from.
 pub(crate) struct Streams<S: Sys> {
@@ -158,6 +160,9 @@ impl<S: Sys> Belongs<S> {
 struct Options {
     /// `SO_REUSEADDR`.
     shares: bool,
+    /// `SO_KEEPALIVE`, and `TCP_NODELAY` of tcp(7). Both are only remembered.
+    keeps_alive: bool,
+    has_no_delay: bool,
     linger: Linger,
 }
 impl Law for Options {
@@ -165,6 +170,13 @@ impl Law for Options {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl Options {
+    /// Of a new socket.
+    const AT_FIRST: Options = Options {
+        shares: false,
+        keeps_alive: false,
+        has_no_delay: false,
+        linger: Linger::OFF,
+    };
     /// Whom it lets have the same address, as long as it doesn't listen: whoever has the option too *(record: `tcp_binds`)*.
     fn lets(self) -> Lets {
         if self.shares && !wrong!(NobodySharesAnAddress) {
@@ -189,10 +201,17 @@ const FREE: PortRange = {
 /// The address that a socket has before it listens or connects.
 enum Place<S: Sys> {
     Nowhere,
-    Has(ItsClaim<S>),
+    Has(ItsClaim<S>, Named),
     /// Nobody listened where it wanted to go. Its port is free for everybody by that, also one that it had bound, and only its name still says it
     /// *(record: `tcp_refused`)*.
     Had(Had),
+}
+/// Who has chosen its port. Linux keeps one that the program has named, and lets go of its own once the socket neither listens nor connects any more
+/// *(record: `a_port_after_a_stop`)*.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Named {
+    ByTheProgram,
+    ByUs,
 }
 #[derive(Clone, Copy)]
 struct Had {
@@ -206,20 +225,28 @@ struct Before(Option<Had>);
 impl<S: Sys> Place<S> {
     fn claim(&mut self) -> Option<&mut ItsClaim<S>> {
         match self {
-            Place::Has(claim) => Some(claim),
+            Place::Has(claim, _) => Some(claim),
             Place::Nowhere | Place::Had(_) => None,
         }
     }
     fn closes(self, at: &mut At<'_, Drain>) {
         match self {
-            Place::Has(claim) => drop(claim.closes(at)),
+            Place::Has(claim, _) => drop(claim.closes(at)),
             Place::Nowhere | Place::Had(_) => {}
         }
     }
     /// The refusal of a connect that came from there.
     fn is_refused(claim: ItsClaim<S>, had: Had, at: &mut At<'_, NameL>) -> Place<S> {
         if wrong!(ARefusedOneKeepsItsPort) {
-            return Place::Has(claim);
+            return Place::Has(claim, Named::ByUs);
+        }
+        drop(claim.closes(at));
+        Place::Had(had)
+    }
+    /// It listened or connected, and its program has ended that, or the connection has broken.
+    fn is_left(claim: ItsClaim<S>, named: Named, had: Had, at: &mut At<'_, NameL>) -> Place<S> {
+        if named == Named::ByTheProgram || wrong!(AStoppedOneKeepsAnyPort) {
+            return Place::Has(claim, named);
         }
         drop(claim.closes(at));
         Place::Had(had)
@@ -231,6 +258,7 @@ enum Is<S: Sys> {
     Listens {
         its: Ref<Listening<S>>,
         at: End,
+        named: Named,
     },
     /// The face says how far it is. It stays this until a connect has said that it's in: only the one after that is EISCONN.
     Connects {
@@ -239,6 +267,7 @@ enum Is<S: Sys> {
         claim: ItsClaim<S>,
         /// Where its bind had put it, or nowhere.
         bound: IpAddr,
+        named: Named,
     },
     /// Nobody has listened, and no call has said so yet.
     Refused(Place<S>),
@@ -262,18 +291,26 @@ impl<S: Sys> Pooled for Socket<S> {
         let was = self
             .is
             .last_look(|is| replace(is, Is::Free(Place::Nowhere)));
+        // With everything read and sent, too: socket(7), `SO_LINGER`.
+        let breaks_off =
+            self.options_now(at).linger.breaks_off() && !wrong!(ALingerOfNoTimeIsForgotten);
         let claim = match was {
             Is::Free(place) | Is::Refused(place) => return place.closes(at),
             // Its own end closes the port.
-            Is::Listens { its, at: _ } => {
+            Is::Listens { its, .. } => {
                 drop(its);
                 None
             }
             Is::Connects { stands, claim, .. } => {
-                stands.gives_up(at);
+                if stands.gives_up(at) == Stood::NotThere && breaks_off {
+                    stands.its_end().breaks_off_when_it_goes(at)
+                }
                 Some(claim)
             }
             Is::Connected { end, claim, .. } => {
+                if breaks_off {
+                    end.breaks_off_when_it_goes(at)
+                }
                 drop(end);
                 Some(claim)
             }
@@ -318,10 +355,7 @@ impl<S: Sys> Socket<S> {
         let from = me.process.linux.streams;
         let belongs = me.process.streams.belongs(cx, from)?;
         let face = from.faces.new_one(&mut cx.at)?;
-        let options = Options {
-            shares: false,
-            linger: Linger::OFF,
-        };
+        let options = Options::AT_FIRST;
         Self::with(&mut cx.at, belongs, face, options, Is::Free(Place::Nowhere))
     }
     fn with(
@@ -389,10 +423,14 @@ impl<S: Sys> Socket<S> {
             };
             match place {
                 Place::Nowhere | Place::Had(_) => {}
-                Place::Has(_) if wrong!(ASecondBindIsTaken) => return Ok(()),
-                Place::Has(_) => return Err(Errno::EINVAL.into()),
+                Place::Has(..) if wrong!(ASecondBindIsTaken) => return Ok(()),
+                Place::Has(..) => return Err(Errno::EINVAL.into()),
             }
-            *place = Place::Has(self.claims(at, (host, which))??);
+            let named = match which {
+                Which::This(_) => Named::ByTheProgram,
+                Which::AnyOf(_) => Named::ByUs,
+            };
+            *place = Place::Has(self.claims(at, (host, which))??, named);
             Ok(())
         })?
     }
@@ -400,7 +438,7 @@ impl<S: Sys> Socket<S> {
     pub(crate) fn name(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<EndIpv4, Early> {
         let end = self.in_turn(cx, me, |is, _| match is {
             Is::Free(Place::Nowhere) | Is::Refused(Place::Nowhere) => None,
-            Is::Free(Place::Has(claim)) | Is::Refused(Place::Has(claim)) => Some(claim.end()),
+            Is::Free(Place::Has(claim, _)) | Is::Refused(Place::Has(claim, _)) => Some(claim.end()),
             Is::Free(Place::Had(Had { bound: ip, from })) => Some(End {
                 ip: *ip,
                 port: from.port,
@@ -412,14 +450,18 @@ impl<S: Sys> Socket<S> {
         })?;
         Ok(end.map_or(NOWHERE, ipv4))
     }
-    /// getpeername(2). ENOTCONN as long as nobody has let it in.
+    /// getpeername(2). ENOTCONN as long as nobody has let it in, and once nothing is open there any more *(record: `tcp_told`)*.
     pub(crate) fn peer(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<EndIpv4, Early> {
-        let end = self.in_turn(cx, me, |is, at| match is {
-            Is::Connects { who, .. } if self.face.looks(at).phase == Phase::Connected => {
-                Some(who.to)
+        let end = self.in_turn(cx, me, |is, at| {
+            let shows = self.face.looks(at);
+            if bytes::is_over(&shows) && !wrong!(WhoeverHasGoneHasAName) {
+                return None;
             }
-            Is::Connected { there, .. } => Some(*there),
-            Is::Free(_) | Is::Listens { .. } | Is::Connects { .. } | Is::Refused(_) => None,
+            match is {
+                Is::Connects { who, .. } if shows.phase == Phase::Connected => Some(who.to),
+                Is::Connected { there, .. } => Some(*there),
+                Is::Free(_) | Is::Listens { .. } | Is::Connects { .. } | Is::Refused(_) => None,
+            }
         })?;
         Ok(ipv4(end.ok_or(Errno::ENOTCONN)?))
     }
@@ -442,7 +484,7 @@ impl<S: Sys> Socket<S> {
                 let listeners = &self.belongs.from.listeners;
                 let its = listeners.new_one(at, &self.face, most, self.belongs.by())?;
                 let claim = self.port_to_listen(at, place)?;
-                self.begins_to_listen(at, is, (its, claim))
+                self.begins_to_listen(at, is, its, claim)
             }
             Is::Listens { its, .. } => {
                 if !wrong!(ALongerQueueIsForgotten) {
@@ -459,23 +501,25 @@ impl<S: Sys> Socket<S> {
         &self,
         at: &mut At<'_, NameL>,
         place: &mut Place<S>,
-    ) -> Result<ItsClaim<S>, Early> {
+    ) -> Result<(ItsClaim<S>, Named), Early> {
         let ip = match place {
-            Place::Has(_) => match replace(place, Place::Nowhere) {
-                Place::Has(claim) => return Ok(claim),
+            Place::Has(..) => match replace(place, Place::Nowhere) {
+                Place::Has(claim, named) => return Ok((claim, named)),
                 Place::Nowhere | Place::Had(_) => stop("it has just had one"),
             },
             Place::Nowhere => Ipv4Addr::UNSPECIFIED.into(),
             Place::Had(had) => had.bound,
         };
         let host = must(Host::new(ip, Takes::ItsFamily).ok(), "the address is ours");
-        Ok(self.claims(at, (host, Which::AnyOf(FREE)))??)
+        let claim = self.claims(at, (host, Which::AnyOf(FREE)))??;
+        Ok((claim, Named::ByUs))
     }
     fn begins_to_listen(
         &self,
         at: &mut At<'_, NameL>,
         is: &mut Is<S>,
-        (its, claim): (Ref<Listening<S>>, ItsClaim<S>),
+        its: Ref<Listening<S>>,
+        (claim, named): (ItsClaim<S>, Named),
     ) -> Result<(), Early> {
         let end = claim.end();
         // While it listens nobody gets its address, whatever its option says.
@@ -486,14 +530,18 @@ impl<S: Sys> Socket<S> {
         };
         match its.listens(at, (claim, lets)) {
             Ok(Began::Listens) => {
-                *is = Is::Listens { its, at: end };
+                *is = Is::Listens {
+                    its,
+                    at: end,
+                    named,
+                };
                 Ok(())
             }
             Ok(Began::Stopped(_) | Began::Closed) | Err((CantListen::Already(_), _)) => {
                 stop("whoever has a socket's turn is the only one who makes it listen")
             }
             Err((CantListen::Taken, claim)) => {
-                *is = Is::Free(Place::Has(claim));
+                *is = Is::Free(Place::Has(claim, named));
                 Err(Errno::EADDRINUSE.into())
             }
         }
@@ -518,7 +566,7 @@ impl<S: Sys> Socket<S> {
                     let until = signal::until_a_signal();
                     listening.accepts(&mut cx.at, &cx.me, until).map(Some)
                 }
-                IfItTakesLong::SaysSo => listening.accepts_at_once(&mut cx.at),
+                IfItTakesLong::SaysSo => listening.accepts_at_once(&mut cx.at).map(Result::ok),
             };
             match got {
                 Ok(Some(it)) => Ok(it),
@@ -545,10 +593,7 @@ impl<S: Sys> Socket<S> {
         let (here, there) = (who.to, who.from);
         let ours = must(Ours::new(here.ip).ok(), "a client comes to one of ours");
         let options = if wrong!(AnAcceptedOneForgetsTheOption) {
-            Options {
-                shares: false,
-                linger: Linger::OFF,
-            }
+            Options::AT_FIRST
         } else {
             self.options_now(&mut cx.at)
         };
@@ -606,25 +651,49 @@ impl<S: Sys> Socket<S> {
         to: EndIpv4,
         if_long: IfItTakesLong,
     ) -> Result<(), Early> {
-        let step = self.in_turn(cx, me, |is, at| self.begins(at, is, to, if_long))??;
+        let (step, its) = self.in_turn(cx, me, |is, at| {
+            let step = self.begins(at, is, to, if_long)?;
+            Ok::<_, Early>((step, self.face.now(at)))
+        })??;
         match (step, if_long) {
             (Step::IsIn, _) => return Ok(()),
             (Step::HasBegun, IfItTakesLong::SaysSo) => return Err(Errno::EINPROGRESS.into()),
             (Step::GoesOn, IfItTakesLong::SaysSo) => return Err(Errno::EALREADY.into()),
             (Step::HasBegun | Step::GoesOn, IfItTakesLong::Sleeps) => {}
         }
-        signal::waits(cx, me, signal::Cut::Restarts, |cx| {
+        let shows = signal::waits(cx, me, signal::Cut::Restarts, |cx| {
             let until = signal::until_a_signal();
-            let shows = self.face.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
+            let shows = its.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
             Ok(shows)
+        });
+        let shows = shows?;
+        let heard = self.in_turn(cx, me, |is, at| {
+            // As it was in the turn that found its connect.
+            let its = if wrong!(AConnectAsksTooLateWhoseItIs) {
+                self.face.now(at)
+            } else {
+                its
+            };
+            // Another thread was faster, and has begun the next connect. What comes of that is for others.
+            let Some(shows) = shows.filter(|_| !its.is_over(at)) else {
+                return Err(Errno::EPIPE);
+            };
+            let heard = self.hears(at, is);
+            heard.unwrap_or_else(|| {
+                if shows.phase == Phase::Connected || wrong!(ASecondSleeperIsIn) {
+                    return Ok(());
+                }
+                // Whoever has called it off leaves the error to one who sleeps, and to the others it's EPIPE. So it is if another one has heard of a
+                // refusal before *(record: `tcp_at_once`)*.
+                Err(self.hears_its_error(at).unwrap_or(Errno::EPIPE))
+            })
         })?;
-        self.in_turn(cx, me, |is, at| self.hears(at, is))?
-            .unwrap_or(Ok(()))
-            .map_err(Early::from)
+        Ok(heard?)
     }
     /// What has come of an earlier connect, if nobody has said that yet. By this it's said. `None` if it still connects, or doesn't.
     fn hears(&self, at: &mut At<'_, NameL>, is: &mut Is<S>) -> Option<Result<(), Errno>> {
-        let phase = self.face.looks(at).phase;
+        let shows = self.face.looks(at);
+        let phase = shows.phase;
         match is {
             Is::Connects { .. } | Is::Refused(_) => {}
             Is::Free(_) | Is::Listens { .. } | Is::Connected { .. } => return None,
@@ -632,21 +701,42 @@ impl<S: Sys> Socket<S> {
         if phase == Phase::Connecting {
             return None;
         }
+        // It may have broken already. Then nothing has come of it either, and whatever had arrived is gone *(record: `tcp_before_it_hears`)*.
+        let is_in =
+            phase == Phase::Connected && (!shows.is_broken() || wrong!(ABrokenConnectHasWorked));
+        let heard = if is_in && bytes::is_over(&shows) {
+            Err(Errno::EISCONN)
+        } else if is_in {
+            Ok(())
+        } else {
+            Err(self.why_it_isnt_in(at))
+        };
         *is = match replace(is, Is::Free(Place::Nowhere)) {
             Is::Connects {
                 stands, who, claim, ..
-            } if phase == Phase::Connected => Is::Connected {
+            } if is_in => Is::Connected {
                 end: stands.end(),
                 here: who.from,
                 there: who.to,
                 claim,
             },
             Is::Connects {
-                claim, who, bound, ..
+                claim,
+                who,
+                bound,
+                named,
+                ..
             } => {
                 self.face.is_new_again(at);
                 let from = who.from;
-                Is::Free(Place::is_refused(claim, Had { bound, from }, at))
+                let had = Had { bound, from };
+                // It was in, and has broken: that is no refusal *(record: `tcp_after_a_break`)*.
+                let was_in = phase == Phase::Connected && !wrong!(ABreakIsARefusal);
+                Is::Free(if was_in {
+                    Place::is_left(claim, named, had, at)
+                } else {
+                    Place::is_refused(claim, had, at)
+                })
             }
             Is::Refused(place) => {
                 self.face.is_new_again(at);
@@ -654,11 +744,16 @@ impl<S: Sys> Socket<S> {
             }
             Is::Free(_) | Is::Listens { .. } | Is::Connected { .. } => stop("it was one of two"),
         };
-        Some(if phase == Phase::Connected {
-            Ok(())
+        Some(heard)
+    }
+    /// If a read has told it already, or `SO_ERROR`, all that a connect can say is that this one came to nothing *(record: `tcp_told`)*.
+    fn why_it_isnt_in(&self, at: &mut At<'_, NameL>) -> Errno {
+        let told = if wrong!(AConnectTellsItAgain) {
+            Errno::ECONNREFUSED
         } else {
-            Err(Errno::ECONNREFUSED)
-        })
+            Errno::ECONNABORTED
+        };
+        self.hears_its_error(at).unwrap_or(told)
     }
     fn begins(
         &self,
@@ -675,10 +770,10 @@ impl<S: Sys> Socket<S> {
                 let to = way_to(to)?;
                 let bound = match &*place {
                     Place::Nowhere => Ipv4Addr::UNSPECIFIED.into(),
-                    Place::Has(claim) => claim.end().ip,
+                    Place::Has(claim, _) => claim.end().ip,
                     Place::Had(had) => had.bound,
                 };
-                let (claim, before) = self.port_to_connect(at, place, bound)?;
+                let (claim, named, before) = self.port_to_connect(at, place, bound)?;
                 let ip = or_here(bound);
                 let port = claim.end().port;
                 let had = Had {
@@ -687,10 +782,12 @@ impl<S: Sys> Socket<S> {
                 };
                 match self.reaches(at, had.from, to) {
                     Ok(stands) => {
-                        *is = connecting(stands, claim, had, to);
+                        *is = connecting(stands, (claim, named), had, to);
                         Ok(Step::HasBegun)
                     }
-                    Err(why) => self.reaches_nobody(at, is, why, (claim, had, before), if_long),
+                    Err(why) => {
+                        self.reaches_nobody(at, is, why, (claim, named, had, before), if_long)
+                    }
                 }
             }
             Is::Connects { .. } => Ok(Step::GoesOn),
@@ -704,10 +801,10 @@ impl<S: Sys> Socket<S> {
         at: &mut At<'_, NameL>,
         place: &mut Place<S>,
         bound: IpAddr,
-    ) -> Result<(ItsClaim<S>, Option<Before>), Early> {
+    ) -> Result<(ItsClaim<S>, Named, Option<Before>), Early> {
         let before = match place {
-            Place::Has(_) => match replace(place, Place::Nowhere) {
-                Place::Has(claim) => return Ok((claim, None)),
+            Place::Has(..) => match replace(place, Place::Nowhere) {
+                Place::Has(claim, named) => return Ok((claim, named, None)),
                 Place::Nowhere | Place::Had(_) => stop("it has just had one"),
             },
             Place::Nowhere => Before(None),
@@ -715,7 +812,8 @@ impl<S: Sys> Socket<S> {
         };
         let ours = must(Ours::new(or_here(bound)).ok(), "a socket is at one of ours");
         let claim = self.claims(at, (Host::One(ours), Which::AnyOf(FREE)))?;
-        Ok((claim.or(Err(Errno::EADDRNOTAVAIL))?, Some(before)))
+        let claim = claim.or(Err(Errno::EADDRNOTAVAIL))?;
+        Ok((claim, Named::ByUs, Some(before)))
     }
     fn reaches(
         &self,
@@ -748,7 +846,7 @@ impl<S: Sys> Socket<S> {
         at: &mut At<'_, NameL>,
         is: &mut Is<S>,
         why: No,
-        (claim, had, before): (ItsClaim<S>, Had, Option<Before>),
+        (claim, named, had, before): (ItsClaim<S>, Named, Had, Option<Before>),
         if_long: IfItTakesLong,
     ) -> Result<Step, Early> {
         match why {
@@ -764,7 +862,7 @@ impl<S: Sys> Socket<S> {
             }
             No::OutOfMemory(why) => {
                 *is = Is::Free(match before {
-                    None => Place::Has(claim),
+                    None => Place::Has(claim, named),
                     Some(Before(had)) => {
                         drop(claim.closes(at));
                         had.map_or(Place::Nowhere, Place::Had)
@@ -807,6 +905,11 @@ impl<S: Sys> Socket<S> {
                     claim.has_rules(at, lets)
                 }
             }),
+            SocketOption::KeepAlive => {
+                self.options
+                    .with(&mut cx.at, |options, _| options.keeps_alive = to.is_on());
+                Ok(())
+            }
             SocketOption::Linger
             | SocketOption::Error
             | SocketOption::Kind
@@ -822,6 +925,16 @@ impl<S: Sys> Socket<S> {
     }
     pub(crate) fn linger<H: Level>(&self, at: &mut At<'_, H>) -> Linger {
         self.options_now(at).linger
+    }
+    pub(crate) fn sets_no_delay<H: Level>(&self, at: &mut At<'_, H>, to: OptionNumber) {
+        self.options
+            .with(at, |options, _| options.has_no_delay = to.is_on())
+    }
+    pub(crate) fn has_no_delay<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.options_now(at).has_no_delay
+    }
+    pub(crate) fn keeps_alive<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.options_now(at).keeps_alive
     }
     pub(crate) fn shares<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.options_now(at).shares
@@ -872,7 +985,7 @@ fn or_here(bound: IpAddr) -> IpAddr {
 }
 fn connecting<S: Sys>(
     stands: Stands<S>,
-    claim: ItsClaim<S>,
+    (claim, named): (ItsClaim<S>, Named),
     Had { bound, from }: Had,
     (ours, port): (Ours, Port),
 ) -> Is<S> {
@@ -885,6 +998,7 @@ fn connecting<S: Sys>(
         },
         claim,
         bound,
+        named,
     }
 }
 fn not_accepted(why: No) -> NotYet {
@@ -899,17 +1013,23 @@ fn not_accepted(why: No) -> NotYet {
 fn says(shows: Shows) -> PollEvents {
     let bytes = PollEvent::IN.with(PollEvent::RDNORM);
     let room = PollEvent::OUT.with(PollEvent::WRNORM);
-    let nobody_is_there = room.with(PollEvent::HUP);
+    // An error that nobody has heard. Telling it takes the sign away.
+    let error = if shows.unheard != Unheard::Nothing || wrong!(AnErrorShowsForEver) {
+        PollEvents::NONE.with(PollEvent::ERR)
+    } else {
+        PollEvents::NONE
+    };
+    let nobody_is_there = room.with(PollEvent::HUP) | error;
+    let mut all = PollEvents::NONE;
     match shows.phase {
         Phase::New | Phase::Stopped => return nobody_is_there,
-        Phase::Refused => {
-            return nobody_is_there | bytes.with(PollEvent::RDHUP).with(PollEvent::ERR);
-        }
+        Phase::Refused => return nobody_is_there | bytes.with(PollEvent::RDHUP),
         Phase::Connecting => return PollEvents::NONE,
-        Phase::Listens | Phase::Connected => {}
+        // A listener never shows one *(record: `tcp_told`)*.
+        Phase::Listens => {}
+        Phase::Connected => all = error,
     }
     let (reads_to_an_end, sends_no_more) = (shows.reads_to_an_end(), shows.sends_no_more());
-    let mut all = PollEvents::NONE;
     if shows.bytes == There::Something || reads_to_an_end {
         all = all | bytes
     }
@@ -921,9 +1041,6 @@ fn says(shows: Shows) -> PollEvents {
     }
     if reads_to_an_end && sends_no_more {
         all = all.with(PollEvent::HUP)
-    }
-    if shows.comes == Direction::Broken || shows.goes == Direction::Broken {
-        all = all.with(PollEvent::ERR)
     }
     all
 }

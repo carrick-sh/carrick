@@ -20,11 +20,13 @@
 //! because each has the face for one connect only ([`OneLife`]).
 //!
 //! The model in `tests/model` runs this file, and `way_sketch.rs` there tries far more orders and programs.
-use super::{Direction, Face, Faces, OneLife, Phase, Shows, Waits, wrong};
+use super::{Direction, Face, Faces, OneLife, Phase, Shows, Unheard, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Turn, WouldWait},
+    half::{
+        self, Begins, Goes, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait,
+    },
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
@@ -253,12 +255,14 @@ impl<S: Sys> half::Shows<S> for Sends<'_, S> {
         of: Of,
         until: Until,
     ) -> Result<(), Ended> {
-        let waits = match of {
-            Of::Readers => Waits::ToRead,
-            Of::Writers => Waits::ToWrite,
+        let its = self.face(of);
+        let waits = if wrong!(ASleepAsksForWhateverLifeIsThere) {
+            its.face().now(at).waits(of)
+        } else {
+            its.waits(of)
         };
-        let face = self.face(of).face();
-        face.sleeps(at, me, waits, until).map(|_| ())
+        let slept = its.face().sleeps(at, me, waits, until);
+        slept.map(|_| ())
     }
 }
 
@@ -358,7 +362,7 @@ impl<S: Sys> Connected<S> {
     pub fn face(&self) -> &Face<S> {
         self.own().face()
     }
-    fn own(&self) -> &OneLife<S> {
+    pub(crate) fn own(&self) -> &OneLife<S> {
         self.way.faces.of(self.nth)
     }
     fn sends(&self, also: Also) -> Sends<'_, S> {
@@ -368,9 +372,17 @@ impl<S: Sys> Connected<S> {
             also,
         }
     }
-    /// What the socket shows that has this end.
+    /// What can be seen of this connection at this end. If its socket is something else by now, it's broken.
     pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
-        self.face().looks(at)
+        self.own().looks(at)
+    }
+    /// Its socket is something else by now, such as connected anew.
+    pub fn has_a_successor<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.own().is_over(at)
+    }
+    /// What has gone wrong with this connection, if nobody has heard it yet: [`Face::hears_what_went_wrong`].
+    pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
+        self.own().hears_what_went_wrong(at)
     }
     /// That of the client, which may not know yet that it's connected.
     pub(crate) fn client(&self) -> &OneLife<S> {
@@ -382,11 +394,6 @@ impl<S: Sys> Connected<S> {
         let server = self.way.faces.of(Nth::Second);
         server.says_at_a_drain(at, |face| face.phase = Phase::Refused)
     }
-    /// It was in, and nobody will ever accept it.
-    pub(crate) fn breaks_off_at_a_drain(&self, at: &mut At<'_, Drain>) {
-        self.own()
-            .says_at_a_drain(at, |face| face.breaks_off = true)
-    }
     /// Waits for bytes, and takes all that there are, if there's room for them. Once it finds nothing it asks how long it may wait. With `None` it
     /// mustn't.
     pub fn reads<H: MayWaitForever>(
@@ -394,7 +401,7 @@ impl<S: Sys> Connected<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        (begins, before): (Begins, BeforeABreak),
+        (begins, before, takes): (Begins, BeforeABreak, Takes),
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
@@ -414,7 +421,7 @@ impl<S: Sys> Connected<S> {
             let is_lost = face.comes == Direction::Broken && before == BeforeABreak::AreLost;
             let is_hidden = face.comes != Direction::Open && wrong!(TheEndHidesTheBytes);
             if !is_lost && !is_hidden {
-                ring.read(at, me, to, &mut bytes)?
+                ring.read(at, me, to, takes, &mut bytes)?
             }
             if bytes > 0 {
                 return Ok(Turn::Over(Why::Done));
@@ -458,7 +465,7 @@ impl<S: Sys> Connected<S> {
             } else {
                 UNTIL_A_PAUSE
             };
-            ring.write(at, me, from, (begins, most), &mut bytes)?;
+            ring.write(at, me, from, (begins, Goes::AsBytes, most), &mut bytes)?;
             if from.left() == 0 {
                 return Ok(Turn::Over(Why::Done));
             }
@@ -468,7 +475,13 @@ impl<S: Sys> Connected<S> {
             let until = *asked.get_or_insert_with(|| until(at));
             if until.is_none() && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
-                ring.write(at, me, from, (begins, usize::MAX), &mut bytes)?;
+                ring.write(
+                    at,
+                    me,
+                    from,
+                    (begins, Goes::AsBytes, usize::MAX),
+                    &mut bytes,
+                )?;
                 if from.left() == 0 {
                     return Ok(Turn::Over(Why::Done));
                 }
@@ -487,7 +500,7 @@ impl<S: Sys> Connected<S> {
     /// Bare: a count of bytes.
     fn leaves<H: MayAllocate>(&self, at: &mut At<'_, H>, bytes: usize, why: Why) -> Moved {
         if matches!(why, Why::Closed) && !wrong!(WhoeverIsSentAwayLeavesInSilence) {
-            self.breaks_off_when_it_goes(at)
+            self.breaks_off_when_it_goes(&mut at.lend())
         }
         Moved { bytes, why }
     }
@@ -517,12 +530,32 @@ impl<S: Sys> Connected<S> {
     /// Each call that waits here comes back, as [`Closed`](Why::Closed), and so does each that would have to wait from now on. If there is
     /// one, the connection breaks off. For a system where that
     /// comes with a close, and only with the one of the last number: nobody takes it back.
-    pub fn ends_waits<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.own().says(at, |face| face.ends_waits = true)
+    pub fn ends_waits(&self, at: &mut At<'_, Drain>) {
+        self.own()
+            .says_at_a_drain(at, |face| face.ends_waits = true)
     }
     /// Once nobody has this end any more, the connection is broken, also if everything was read, and whoever is the last one.
-    pub fn breaks_off_when_it_goes<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.own().says(at, |face| face.breaks_off = true)
+    pub fn breaks_off_when_it_goes(&self, at: &mut At<'_, Drain>) {
+        self.own()
+            .says_at_a_drain(at, |face| face.breaks_off = true)
+    }
+    /// How many bytes can be read here. It takes a turn, because only whoever has one may look.
+    ///
+    /// Bare: a count of bytes.
+    pub fn ready<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+    ) -> Result<usize, Ended> {
+        let writer = self.nth.other();
+        let sends = Sends {
+            way: &self.way,
+            writer,
+            also: Also::Nothing,
+        };
+        let count = |ring: &mut Ring<S>, _: &mut At<'_, StreamL>| Ok(ring.bytes());
+        let half = self.way.halves.of(writer);
+        half.turn(at, me, &sends, count)
     }
     /// For a test: as many pages as are on their way from here. The kernel that ships hasn't got this.
     #[cfg(not(target_os = "none"))]
