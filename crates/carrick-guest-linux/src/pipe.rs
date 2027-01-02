@@ -39,7 +39,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, Node as Waiting, ObjectL,
-    Observer, SizeL, Top, Until, Watch, WatchL,
+    Observer, StreamL, Top, Until, Watch, WatchL,
 };
 use carrick_wire::{check, must, wrong};
 
@@ -239,7 +239,7 @@ impl<'a, S: Sys> Takes<'a, S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Result<usize, PipeEnd> {
         so_far(self.0.read(at, me, to, Begins::New, until))
     }
@@ -305,7 +305,7 @@ impl<'a, S: Sys> Puts<'a, S> {
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         done: &mut usize,
-        until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
         nobody_reads: impl Fn(&mut At<'_, H>),
     ) -> Result<Option<usize>, PipeEnd> {
         let begins = if *done == 0 || wrong!(ABreathGoesPast) {
