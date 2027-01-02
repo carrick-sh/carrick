@@ -1147,7 +1147,8 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         let room = Some(Vacant::new(at)?);
         Ok(ToFind { keeper, room })
     }
-    /// One hold: whoever finds something keeps it from there on.
+    /// One hold: whoever finds something keeps it from there on. Its room on the stack is its own, because [`find`](Self::find) waits for memory before it.
+    #[inline(never)]
     pub fn looks_up<H: Level>(
         &self,
         at: &mut At<'_, H>,
