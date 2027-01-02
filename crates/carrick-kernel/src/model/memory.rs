@@ -1302,11 +1302,11 @@ fn pocket_refill_in_middle<const SHIPS: bool>() {
         register_wake();
         fn pause_mid_refill() {
             reach::<true>(1);
-            loom::thread::yield_now();
+            loom::thread::give_way();
         }
         fn pause_mid_refill_many() {
             reach::<false>(1);
-            loom::thread::yield_now();
+            loom::thread::give_way();
         }
         on_before_pocket_fill(Some(if SHIPS {
             pause_mid_refill

@@ -25,7 +25,7 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, Change, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look,
-    LookAtChange, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps,
+    LookAtChange, Mapped, Mark, Name, NewTimes, Notes, OwnerBytes, Seen, SeenNew, SeenNode, Stamps,
     Times, TreeId, WallTime, Whose,
     names::{Begins, Called, Few, Left, NO_ENTRY, Was, behind},
     wrong,
@@ -47,6 +47,10 @@ pub trait Below: Send + Sync + 'static {
     fn free_numbers(&self) -> Found;
     /// Bare: how many names a folder has.
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd>;
+    /// What an entry of the image is called, for a [look](SeenNode::name). `None` is for the names of a model, which have no bytes.
+    fn called(&self, _: EntryNr) -> Option<Name<'_>> {
+        None
+    }
 }
 /// The bytes that a file has of its own. They have locks of their own, and nobody asks for one of those here.
 pub trait ItsBytes: Clone + Send + Sync + 'static {
@@ -408,21 +412,31 @@ struct Here<N> {
     file: FileNr,
 }
 /// What a look sees.
-struct Sees {
+struct Sees<N> {
     folder: Option<Attr>,
     attr: Attr,
     entry: Option<EntryNr>,
+    /// As in [`Here`].
+    name: Option<N>,
     names: HasNames,
     mapped: Mapped,
 }
-impl Sees {
+impl<N> Sees<N> {
     fn file(&self) -> FileNr {
         FileNr(self.attr.id.nr)
     }
-    fn node<'a>(&'a self, notes: &'a mut Notes) -> SeenNode<'a> {
+    fn node<'a>(&'a self, below: &'a impl Below, notes: &'a mut Notes) -> SeenNode<'a>
+    where
+        N: Called,
+    {
         SeenNode {
             attr: &self.attr,
             entry: self.entry,
+            name: match &self.name {
+                Some(own) => own.shown(),
+                None if wrong!(ALookSeesNoNameOfTheImage) => None,
+                None => self.entry.and_then(|entry| below.called(entry)),
+            },
             names: self.names,
             mapped: self.mapped,
             notes: Some(notes),
@@ -1134,11 +1148,11 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     fn sees(
         &self,
         all: &All<N, B, S>,
-        (file, entry): (FileNr, Option<EntryNr>),
+        (file, entry): (FileNr, Option<(EntryNr, Option<N>)>),
         below: Option<&Attr>,
         folder: Option<(FileNr, Option<&Attr>)>,
         whose: Whose,
-    ) -> Result<Sees, FileEnd> {
+    ) -> Result<Sees<N>, FileEnd> {
         let attr = all.attr(self.id, file, below, whose);
         let mut folder = folder.map(|(nr, its)| all.attr(self.id, nr, its, whose));
         if let Some(folder) = &mut folder
@@ -1146,9 +1160,11 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         {
             folder.id.tree = TreeId::new(1)
         }
+        let (entry, name) = entry.unzip();
         Ok(Sees {
             folder: folder.filter(|_| !wrong!(ALookSeesNoFolder)),
             entry,
+            name: name.flatten(),
             names: match attr.kind {
                 Kind::Folder => all.has_names(&self.below, file)?,
                 Kind::File | Kind::Link | Kind::Special => HasNames::No,
@@ -1163,26 +1179,27 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         here: &Here<N>,
         place: Option<&Place<'_, N>>,
         whose: Whose,
-    ) -> Result<Sees, FileEnd> {
+    ) -> Result<Sees<N>, FileEnd> {
         let below = of_this(here, place);
         let its = place.and_then(|place| place.its);
         self.sees(
             all,
-            (here.file, Some(here.entry)),
+            (here.file, Some((here.entry, here.name.clone()))),
             below,
             Some((here.folder, its)),
             whose,
         )
     }
     fn shows(
+        &self,
         at: &mut At<'_, TreeL>,
-        sees: &Sees,
+        sees: &Sees<N>,
         notes: &mut Notes,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         let seen = Seen {
             folder: sees.folder.as_ref(),
-            node: Some(sees.node(notes)),
+            node: Some(sees.node(&self.below, notes)),
             new: None,
         };
         Ok(look(at, seen)?)
@@ -1192,7 +1209,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         all: &All<N, B, S>,
         what: &Wants<'_, N>,
         whose: Whose,
-    ) -> Result<Sees, ChangeEnd> {
+    ) -> Result<Sees<N>, ChangeEnd> {
         match what {
             Wants::Name(place) => self.finds_by_name(all, place, whose),
             Wants::Looked(file, below) => Ok(self.finds_by_number(all, (*file, *below), whose)?),
@@ -1204,7 +1221,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         all: &All<N, B, S>,
         place: &Place<'_, N>,
         whose: Whose,
-    ) -> Result<Sees, ChangeEnd> {
+    ) -> Result<Sees<N>, ChangeEnd> {
         all.is_a_folder(place.folder)?;
         let here = match all.at(place) {
             Err(ChangeEnd::Missing) if wrong!(AMissingNameIsReadOnly) => {
@@ -1220,7 +1237,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         all: &All<N, B, S>,
         (file, below): (FileNr, Option<&Attr>),
         whose: Whose,
-    ) -> Result<Sees, FileEnd> {
+    ) -> Result<Sees<N>, FileEnd> {
         let has_a_name =
             all.is_there(file) || wrong!(ANamelessFileIsFound) && all.own.get(&file).is_some();
         if !has_a_name {
@@ -1250,7 +1267,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         let entry = this.all.with(at, |all, at| {
             let sees = this.finds(all, what, whose)?;
             all.counts(sees.file(), &keeper, &mut room);
-            Self::shows(at, &sees, &mut all.known(sees.file()).notes, look)?;
+            this.shows(at, &sees, &mut all.known(sees.file()).notes, look)?;
             Ok::<_, ChangeEnd>(sees.entry)
         })?;
         Ok((entry.unwrap_or(NO_ENTRY), keeper))
@@ -1273,14 +1290,14 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 notes = core::mem::take(&mut all.known(file).notes)
             } else {
                 all.has_a_record(file, &mut room);
-                Self::shows(at, &sees, &mut all.known(file).notes, look)?
+                self.shows(at, &sees, &mut all.known(file).notes, look)?
             }
             Ok::<_, ChangeEnd>(sees)
         })?;
         let file = sees.file();
         if wrong!(TheNoteComesInALaterHold) {
             let alone = Locked::<_, TreeL, S>::new(Later::<N, B, S>(Array::new()));
-            alone.with(at, |_, at| Self::shows(at, &sees, &mut notes, look))?;
+            alone.with(at, |_, at| self.shows(at, &sees, &mut notes, look))?;
             let _before = self.all.with(at, |all, _| {
                 core::mem::replace(&mut all.known(file).notes, notes)
             });
@@ -1302,12 +1319,12 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         self.all.with(at, |all, at| {
-            let entry = all.aimed(aim).ok().map(|here| here.entry);
+            let entry = all.aimed(aim).ok().map(|here| (here.entry, here.name));
             let sees = self.sees(all, (file, entry), below, None, whose)?;
             if wrong!(AnOpenFileShowsNoNotes) {
-                return Self::shows(at, &sees, &mut Notes::new(), look);
+                return self.shows(at, &sees, &mut Notes::new(), look);
             }
-            Self::shows(at, &sees, &mut all.known(file).notes, look)
+            self.shows(at, &sees, &mut all.known(file).notes, look)
         })
     }
     /// Changes what is known of a file that somebody keeps, also if it has no name any more. It copies no bytes: the file gets a record here, and that says
@@ -1353,11 +1370,11 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     ) -> Result<Change, ChangeEnd> {
         let here = all.aimed(aim).ok();
         let here = here.filter(|_| !wrong!(AChangeHearsOfNoEntry));
-        let entry = here.map(|here| here.entry);
+        let entry = here.map(|here| (here.entry, here.name));
         let sees = self.sees(all, (file, entry), below, None, whose)?;
         let seen = Seen {
             folder: None,
-            node: Some(sees.node(&mut all.known(file).notes)),
+            node: Some(sees.node(&self.below, &mut all.known(file).notes)),
             new: None,
         };
         Ok(look(at, seen)?)
@@ -1413,7 +1430,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 Ok(here) => {
                     let sees = this.sees_here(all, &here, Some(place), whose)?;
                     all.counts(here.file, &keeper, &mut known);
-                    Self::shows(at, &sees, &mut all.known(here.file).notes, look)?;
+                    this.shows(at, &sees, &mut all.known(here.file).notes, look)?;
                     return Ok::<_, ChangeEnd>((Was::There, here.entry));
                 }
                 Err(ChangeEnd::Missing) => {}
@@ -1584,7 +1601,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             Some(known) => &mut known.notes,
             None => &mut none,
         };
-        Self::shows(at, &sees, notes, look)?;
+        self.shows(at, &sees, notes, look)?;
         if sees.names == HasNames::Yes {
             return Err(ChangeEnd::NotEmpty);
         }
