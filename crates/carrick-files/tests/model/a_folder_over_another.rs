@@ -16,6 +16,7 @@ carrick_kernel::scenarios! {
     a_list_beside_a_name_that_is_taken = a_list_beside_a_name_that_is_taken::<SHIPS>, None, None;
     two_folders_of_the_image_move_into_each_other = two_folders_move::<SHIPS>, Some(2), Some(2);
     a_folder_of_the_image_moves = a_folder_moves::<SHIPS>, None, None;
+    a_folder_of_the_image_moves_beside_a_walk = a_folder_moves_beside_a_walk::<SHIPS>, Some(3), Some(3);
     a_list_that_renames_what_it_gets = a_list_that_renames::<SHIPS>, Some(3), Some(3);
     a_rename_into_a_folder_that_goes = a_rename_into_a_folder_that_goes::<SHIPS>, Some(3), Some(3);
     a_rename_over_a_folder_that_gets_a_name = a_rename_over_a_folder::<SHIPS>, Some(3), Some(3);
@@ -177,19 +178,18 @@ fn two_folders_move<const SHIPS: bool>() {
         assert!(one_does, "what both hear: {both:?}")
     })
 }
-/// `a` moves into `b`. Somebody goes from `a` to the folder above it meanwhile.
-fn a_folder_moves<const SHIPS: bool>() {
+/// `a` moves into `b`. Somebody asks meanwhile, with `asks`, which folder is above `a`.
+fn a_folder_moves_beside<const SHIPS: bool>(
+    asks: impl FnOnce(&Real<SHIPS>) -> Result<FileNr, No> + 'static,
+) {
     Real::<SHIPS>::with(TWO_FOLDERS, |layer| {
         let over = Arc::new(AtomicBool::new(false));
         let was = over.clone();
-        let other = on_another_cpu(layer, move |layer| {
-            let was_over = was.load(SeqCst);
-            let above = layer.above(A);
-            (was_over, above.expect("it's there"))
-        });
+        let other = on_another_cpu(layer, move |layer| (was.load(SeqCst), asks(layer)));
         assert_eq!(layer.renames(0, at_the_top('a'), (B, 'a')), Ok(()));
         over.store(true, SeqCst);
         let (was_over, above) = other.hears();
+        let above = above.expect("it's there");
         let is_right = above == B || !was_over && above == ROOT;
         assert!(is_right, "`..` leads to where the image has it: {above:?}");
         assert_eq!(
@@ -198,6 +198,14 @@ fn a_folder_moves<const SHIPS: bool>() {
             "`..` leads to where the image has it"
         )
     })
+}
+/// Whoever asks has one hold here, and no memory to ask for.
+fn a_folder_moves<const SHIPS: bool>() {
+    a_folder_moves_beside::<SHIPS>(|layer| layer.says_where(A))
+}
+/// The same as a walk does it, which keeps the folder that it gets to.
+fn a_folder_moves_beside_a_walk<const SHIPS: bool>() {
+    a_folder_moves_beside::<SHIPS>(|layer| layer.above(A))
 }
 /// `c` has gone. Somebody lists the folder and gives each name that comes another one, and the first of them gets `c`, which the image has further on. Meanwhile
 /// somebody makes `d`. The list has what was there, perhaps `d`, and nothing that it has named itself.

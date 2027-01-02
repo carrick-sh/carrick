@@ -419,6 +419,15 @@ impl<const SHIPS: bool> Real<SHIPS> {
         finishes::<SHIPS>();
         Ok(above)
     }
+    /// Which folder it's in, in one hold. Nobody keeps that one.
+    pub fn says_where(&self, folder: FileNr) -> Result<FileNr, No> {
+        let called = self.0.called(&mut top(), folder).map_err(gone)?;
+        let above = match called {
+            Some((above, _)) => Ok(above),
+            None => self.0.below().folder_above(folder),
+        };
+        above.map_err(gone)
+    }
     pub fn last_mark(&self, folder: FileNr) -> Result<Mark, No> {
         self.0.last_mark(&mut top(), folder).map_err(gone)
     }
