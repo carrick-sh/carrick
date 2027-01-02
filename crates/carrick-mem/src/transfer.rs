@@ -173,6 +173,24 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
     pub fn left(&self) -> usize {
         self.left
     }
+    /// The program gets nothing for the next `n` bytes, and its memory stays as it is. Nobody looks whether it's there.
+    ///
+    /// Bare: a count of bytes.
+    pub fn skips(&mut self, n: usize) {
+        let mut skipped = 0;
+        while skipped < n {
+            if self.piece.is_empty() {
+                self.piece = must(self.later.next(), "the pieces are shorter than they say");
+                continue;
+            }
+            let some = self.piece.len.min(n - skipped);
+            self.piece.start += some as u64;
+            self.piece.len -= some;
+            self.left -= some;
+            self.done += some;
+            skipped += some
+        }
+    }
     /// Writes all of `from` to the program.
     pub fn put<H: MayWaitForever>(
         &mut self,

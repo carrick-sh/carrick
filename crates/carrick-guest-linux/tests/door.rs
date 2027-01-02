@@ -144,7 +144,7 @@ const SLICE: [&str; 20] = [
     // Slice 6: links, and more than one name (#5819, 6.5).
     "symlink symlinkat link linkat rename renameat renameat2",
     // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).
-    "bind listen accept accept4 connect getsockname setsockopt getsockopt",
+    "bind listen accept accept4 connect getsockname setsockopt getsockopt sendto recvfrom shutdown",
 ];
 /// syscalls(2) says of each that arm64 hasn't got it.
 const ONLY_X86: [&str; 34] = [
@@ -635,24 +635,20 @@ fn check_door_order(source: &str) -> Result<usize, String> {
     let mut cur_group: Option<&str> = None;
     let mut prev_call: Option<&str> = None;
     let mut calls = 0usize;
+    let mut depth = 1usize;
     for (idx, line) in body.lines().enumerate() {
         let no = idx + 1;
         let trimmed = line.trim();
-        if trimmed == "}" {
-            if cur_group.is_some() {
-                cur_group = None;
-                prev_call = None;
-            } else {
-                break;
-            }
-            continue;
-        }
-        if cur_group.is_none() && trimmed.ends_with('{') {
+        let opens = trimmed.bytes().filter(|&b| b == b'{').count();
+        let closes = trimmed.bytes().filter(|&b| b == b'}').count();
+        if depth == 1 && cur_group.is_none() && trimmed.ends_with('{') {
             cur_group = Some(trimmed);
             prev_call = None;
+            depth = depth + opens - closes;
             continue;
         }
-        if let Some(group) = cur_group
+        if depth == 2
+            && let Some(group) = cur_group
             && let Some(rest) = trimmed.strip_prefix("Call::")
         {
             let name = rest
@@ -669,6 +665,14 @@ fn check_door_order(source: &str) -> Result<usize, String> {
             prev_call = Some(name);
             calls += 1;
         }
+        depth = depth.saturating_add(opens).saturating_sub(closes);
+        if depth <= 1 {
+            cur_group = None;
+            prev_call = None;
+        }
+        if depth == 0 {
+            break;
+        }
     }
     Ok(calls)
 }
@@ -677,7 +681,7 @@ fn check_door_order(source: &str) -> Result<usize, String> {
 fn door_imports_and_groups_are_sorted() {
     let source = include_str!("../src/door.rs");
     let count = check_door_order(source).expect("door.rs must stay sorted");
-    assert!(count >= 120, "expected full call list, got {count}");
+    assert!(count >= 160, "expected full call list, got {count}");
     assert!(
         check_door_order("use crate::b;\nuse crate::a;\ndoor_dispatch! {\n}\n").is_err(),
         "unsorted imports must be refused"
@@ -692,5 +696,12 @@ fn door_imports_and_groups_are_sorted() {
         )
         .is_err(),
         "unsorted call arms must be refused"
+    );
+    assert_eq!(
+        check_door_order(
+            "\ndoor_dispatch! {\n    group g(cx, me, passed) {\n        Call::A => {\n            x\n        }\n        Call::B => y,\n    }\n}\n"
+        ),
+        Ok(2),
+        "multi-line block arm must not close its group"
     );
 }

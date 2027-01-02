@@ -329,7 +329,10 @@ door_dispatch! {
         Call::Getsockname => passed.to(|args| sockets::getsockname(cx, me, args)),
         Call::Getsockopt => passed.to(|args| sockets::getsockopt(cx, me, args)),
         Call::Listen => passed.to(|args| sockets::listen(cx, me, args)),
+        Call::Recvfrom => passed.to(|args| sockets::recvfrom(cx, me, args)),
+        Call::Sendto => passed.to(|args| sockets::sendto(cx, me, args)),
         Call::Setsockopt => passed.to(|args| sockets::setsockopt(cx, me, args)),
+        Call::Shutdown => passed.to(|args| sockets::shutdown(cx, me, args)),
         Call::Socket => passed.to(|args| sockets::socket(cx, me, args)),
     }
 
