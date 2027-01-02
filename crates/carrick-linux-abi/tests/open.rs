@@ -91,9 +91,21 @@ fn a_file_without_a_name_wants_a_folder_and_to_be_written() {
             )
         };
         let (nameless, folder) = (OpenFlag::NAMELESS, OpenFlag::DIRECTORY);
-        let both = Some(How::Nameless { follow: true });
-        assert_eq!(how(Access::Write, &[nameless, folder]), both);
-        assert_eq!(how(Access::Both, &[nameless, folder]), both);
+        let without_a_name = |access, never_named| {
+            Some(How::Nameless {
+                access,
+                follow: true,
+                never_named,
+            })
+        };
+        for access in [Access::Write, Access::Both] {
+            assert_eq!(
+                how(access, &[nameless, folder]),
+                without_a_name(access, false)
+            );
+            let all = [nameless, folder, OpenFlag::EXCL];
+            assert_eq!(how(access, &all), without_a_name(access, true));
+        }
         assert_eq!(how(Access::Read, &[nameless, folder]), None);
         assert_eq!(how(Access::Write, &[nameless]), None);
     }
