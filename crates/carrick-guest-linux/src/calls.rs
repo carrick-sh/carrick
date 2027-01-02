@@ -1042,6 +1042,57 @@ fn files_through_a_pair_leave_nothing_behind() {
         stop(host)
     })
 }
+/// The reader's end goes while a message with files is on its way in: its sender stands at the byte, and has the turn. Nobody would ever read them, so they are
+/// closed at once, and not only once the sender's end goes too. The sender sees that: nobody else can write to the pipe then.
+#[test]
+fn files_for_an_end_that_has_gone_are_closed() {
+    alone("calls::files_for_an_end_that_has_gone_are_closed", || {
+        let (gate, byte) = (DATA + PAGE as u32, DATA + 2 * PAGE as u32);
+        let [sender, reader, from_the_pipe, to_the_pipe] = [3, 4, 5, 6];
+        let close = |which| call(SYS_CLOSE, [which]);
+        let pair_and_pipe = [
+            call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]),
+            call(SYS_PIPE, [NO_MESSAGE]),
+        ];
+        let child = [
+            close(reader),
+            sends_files(sender, 0),
+            close(to_the_pipe),
+            call(SYS_READ, [from_the_pipe, NO_MESSAGE, 1]),
+        ];
+        let parent = [
+            close(to_the_pipe),
+            Step::Load(gate.into()),
+            close(reader),
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+        ];
+        let steps = [&pair_and_pipe[..], &forks(&child, &parent)].concat();
+        let mut data = message_with(0, [to_the_pipe, to_the_pipe]);
+        // Its byte has a page of its own.
+        data.splice(56..64, bytes_of(&[u64::from(byte)]).iter().copied());
+        data.resize(3 * PAGE, 0);
+
+        let mut host = boot();
+        host.hold(gate.into());
+        host.hold(byte.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux(&mut host, 1, [0, 1, 0], &program(&steps, &data));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 2, "the sender is at its byte");
+        host.let_go(gate.into());
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, byte.into());
+        host.let_go(byte.into());
+        slow.serve(&mut host, |_, _| ());
+        let end = Some(&(1, ENDED));
+        assert_eq!(slow.news.last(), end, "the pipe has nobody who writes");
+        let mut answers = core::mem::take(&mut *ANSWERS.lock().unwrap());
+        answers.sort_unstable();
+        // The fork says 0 and 2, and the parent waits for 2. The message has gone. All else is 0.
+        assert_eq!(answers, [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2]);
+        stop(host)
+    })
+}
 /// An end of a pair goes through another pair, and never more than one deep: `docs/linux.md`. Once it has arrived, or its message has gone, it's free again.
 #[test]
 fn no_ring_of_ends_comes_about() {

@@ -246,7 +246,7 @@ impl<S: Sys> Ends<S> for Incoming<S> {
     /// One message at a time. The first time it says that no more may come, in the same hold.
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
         let out = self.0.with(at, |it, _| {
-            it.is_over = true;
+            it.is_over = !wrong!(AListForgetsThatItIsOver);
             it.takes_out()
         });
         let Some((_place, message)) = out else {

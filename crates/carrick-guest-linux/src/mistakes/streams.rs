@@ -91,6 +91,8 @@ carrick_wire::mistakes! {
     NoRoomKeepsItsMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "there is no room for a message"];
     /// The end of a pair goes with a message in it. An end in there says for ever that it's on its way.
     AnEndThatGoesForgetsTheMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "the reader's end goes with a message in it"];
+    /// Files that come after the reader's end has gone stay in its list until the sender's goes too.
+    AListForgetsThatItIsOver => ["carrick-guest-linux calls::files_for_an_end_that_has_gone_are_closed" says "the pipe has nobody who writes"];
     /// A read takes the bytes of two messages, and the files of the first one seem to belong to both.
     AReadGoesPastItsFiles => ["carrick-guest-linux calls::files_through_a_pair_leave_nothing_behind" says "three messages"];
     /// A program sends files and never reads them. They are as many as there is memory for.
