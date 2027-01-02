@@ -28,4 +28,9 @@ carrick_wire::mistakes! {
     FchdirSkipsAliveCheck => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "fchdir gone /proc/2"];
     /// A device opens with `O_DIRECT`, and Linux says EINVAL.
     ADeviceTakesODirect => ["carrick-guest-linux devices::tests::what_doesnt_open" says "O_DIRECT"];
+    /// open(2) empties the file, and then there is no memory for its record. The program hears ENOMEM, and what was in the file has gone.
+    TheRecordComesLast => ["carrick-guest-linux open::tests::a_refused_open_empties_nothing" says "a refused open changes nothing"];
+    /// A program empties a file and only reads it. It counts as a writer until it begins to cut, and then somebody can start the file and has it emptied.
+    WhoeverEmptiesStopsCountingFirst => ["carrick-guest-linux write_file::tests::whoever_empties_a_file_counts_until_its_empty"
+        says "somebody is about to empty it"];
 }

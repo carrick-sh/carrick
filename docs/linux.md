@@ -917,6 +917,18 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
   *Why:* A file has one content.
 
+- **Opening a file of the image for writing with a low `RLIMIT_FSIZE`,** as soon as programs can write files (#5819).
+  It will just open. In Docker the open copies the file, and if that is longer than the limit allows, the program gets SIGXFSZ and the open says EFBIG *(record: `copyup-limited`)*.
+  *Why:* The program writes nothing by that open. On no other file system does an open hear of this limit.
+
+- **A file of the image that a program has open for reading, and that then loses its name,** as soon as programs can write files (#5819).
+  `fstat` will say 0 links, and the file can be opened for writing through `/proc/self/fd/N`. In Docker `fstat` still says 1 link, and that open says EEXIST *(record: `copyup-nameless`)*.
+  *Why:* It's the same as on a tmpfs, and the name has gone.
+
+- **Changing a file of the image when there is no room left,** as soon as programs can write files (#5819).
+  `chmod`, `rename`, `link` and a cut to nothing will copy none of the file's bytes, so they need no room for those. What they say in Docker on a full disk hasn't been asked.
+  *Why:* None of them needs the old bytes.
+
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
   *Why:* An image has only that one. So a program finds the same in each run.
