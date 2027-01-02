@@ -666,6 +666,8 @@ impl<S: Sys> Reader<S> {
         })
     }
     /// `takes` says how many bytes it has taken. Of none it has to be asked again.
+    ///
+    /// Bare: a count of bytes.
     fn moves<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
