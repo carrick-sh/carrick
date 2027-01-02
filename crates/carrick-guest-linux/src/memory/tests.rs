@@ -756,6 +756,8 @@ fn a_sync_says_whether_there_is_a_hole() {
             (syncs(PLACE, 2 * P, SYNC), 0),
             (syncs(PLACE, 4 * P, SYNC), no(Errno::ENOMEM)),
             (syncs(PLACE, 3 * P, 1), no(Errno::ENOMEM)),
+            // It begins in the middle of what is mapped.
+            (syncs(PLACE + P, 2 * P, SYNC), no(Errno::ENOMEM)),
             (syncs(PLACE + 2 * P, P, SYNC), no(Errno::ENOMEM)),
             (syncs(PLACE + 2 * P, 0, SYNC), 0),
         ];

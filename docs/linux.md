@@ -293,7 +293,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
 
-- **`msync`:** All of it. What a program writes to a shared mapping is in the file at once, and nothing else is left to do for a file in memory.
+- **`msync`:** All of it. What a program writes to a shared mapping is in the file at once, and nothing else is left to do for any file that a program can write.
 
 - **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it. The same goes for a page behind the end of an image's file: here it's there, and on Linux 6.12 whoever could write the file hears that it isn't.
 
