@@ -111,6 +111,10 @@ impl NameNr {
     pub fn next(self) -> Option<NameNr> {
         self.0.checked_add(1).map(NameNr)
     }
+    /// Bare: its place in the table, counted from 1. [`new`](NameNr::new) makes it a number of a name again.
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
     /// Bare: how many names come before it in the table.
     fn before(self) -> u32 {
         self.0.get().saturating_sub(1)
@@ -449,6 +453,10 @@ impl Tables {
     /// Bare: how many files, folders, links and devices there are.
     pub fn nodes(&self) -> u64 {
         self.nodes.many
+    }
+    /// Bare: how many names there are, in all folders together.
+    pub fn names(&self) -> u64 {
+        self.names.many
     }
     /// Where the [`PackedNode`] with this number is.
     pub fn node(&self, nr: NodeNr) -> Option<Piece> {

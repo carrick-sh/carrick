@@ -1,7 +1,7 @@
 //! `carrick-files` over packed images, as the kernel uses it. The machine is the fake CPU's, and its host maps the files.
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
-    Attr, Called, FileEnd, Kind, Mark, Name, OwnerBytes, ReadEnd, Times, TreeSize,
+    Attr, Called, FileEnd, FileNr, Kind, Mark, Name, OwnerBytes, ReadEnd, Times, TreeSize,
 };
 use carrick_ladder::{
     alone::alone,
@@ -430,6 +430,9 @@ fn each_way_says(cx: &mut Cx<'_, '_, '_>, image: ImageBytes) -> Option<Vec<Strin
         let root = cx.root(image).ok()?;
         let own = format!("{:?}", root.id().tree);
         let says = everything(cx, &root).into_iter();
+        // There are thousands of images, and each root goes before the next one comes.
+        drop(root);
+        cx.settles();
         Some(says.map(|line| line.replace(&own, "its own")).collect())
     });
     let first = all.next().expect("the image itself");
@@ -3523,5 +3526,60 @@ fn an_image_hears_a_question_and_keeps_nothing() {
                 }
             }
         }
+    })
+}
+/// What a layer over an image asks in a hold. It agrees with what everybody else hears.
+#[test]
+fn an_image_answers_whoever_lies_over_it() {
+    in_the_kernel("an_image_answers_whoever_lies_over_it", |cx| {
+        let root = root_of(&packed(|packer| {
+            one_of_each(packer);
+            (packer.same_file(&at("/a/other"), &at("/a/file"))).expect("new")
+        }));
+        let below = root.frozen().expect("nobody changes an image");
+        let name = |name: &'static str| Name::new(name.as_bytes()).expect("a name");
+        let nr = |node: &Node| FileNr(node.id().nr);
+        let free = below.free_numbers();
+        let a = nr(&cx.go(&root, "a"));
+        let [file, other] = ["file", "other"].map(|one| {
+            let found = below.entry(a, name(one)).expect("whole");
+            found.expect("it's there")
+        });
+        assert_eq!(file.file, other.file, "it's one file");
+        assert_ne!(file.entry, other.entry, "two names are two entries");
+        let mut entries = BTreeSet::new();
+        for folder in ["", "a", "a/b", "a/b/c", "z"] {
+            let folder = if folder.is_empty() {
+                root.clone()
+            } else {
+                cx.go(&root, folder)
+            };
+            let above = cx.parent(&folder).expect("it isn't damaged");
+            assert_eq!(below.folder_above(nr(&folder)).expect("whole"), nr(&above));
+            let (names, _) = cx.list(&folder, Mark::FIRST, usize::MAX).expect("whole");
+            assert_eq!(below.count(nr(&folder)).expect("whole"), names.len() as u64);
+            for (name, file, _) in names {
+                let name = Name::new(&name).expect("a name");
+                let found = below.entry(nr(&folder), name).expect("whole");
+                let found = found.expect("it's listed");
+                assert_eq!(found.file, FileNr(file));
+                assert!(found.file < free.file && found.entry < free.entry);
+                let is_new = entries.insert(found.entry);
+                assert!(is_new, "no two entries have one number");
+                assert_eq!(below.called(found.entry).expect("whole"), name);
+                let which =
+                    Node::id(&cx.go(&folder, str::from_utf8(name.bytes()).expect("letters")));
+                assert_eq!(which.nr, file)
+            }
+        }
+        assert!(below.entry(a, name("nobody")).expect("whole").is_none());
+        for end in [
+            below.count(file.file),
+            below.count(free.file),
+            below.count(FileNr(1 << 32 | 1)),
+        ] {
+            assert!(end.is_err(), "it has no names: {end:?}")
+        }
+        assert!(below.called(free.entry).is_err(), "nobody has that entry")
     })
 }

@@ -74,4 +74,8 @@ carrick_wire::mistakes! {
         says "it doesn't reach [0, 2, 0, 0, 12, 1], only {"];
     /// Two threads that spin take turns for ever.
     NobodyIsFair => ["loom acq_rel" says "Model exceeded maximum number of branches"];
+    /// A step that no order has made before counts as one of the last order's. So nobody notes what the others have to do earlier.
+    ANewStepIsTakenForAnOldOne => ["loom loads_and_stores_are_seen_in_the_usual_ways" says "the model doesn't reach [[1, 0, 1], [1, 1, 1]], and reaches []"];
+    /// A store is known to come after another one, and nobody works out what that means for the values that were taken at once.
+    NobodyAsksWhatFollows => ["loom a_store_beside_a_read_modify_write_is_not_lost" says "store, fetch_add: the model doesn't reach []"];
 }
