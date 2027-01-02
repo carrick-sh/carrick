@@ -251,7 +251,7 @@ fn take<S: Sys>(
         }
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
-        What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
+        What::Folder(_, list) => Err(read::of_a_folder(cx, me, list, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
             let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
             let got = match file.waits(&mut cx.at) {

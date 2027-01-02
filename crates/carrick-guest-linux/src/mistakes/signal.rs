@@ -82,15 +82,15 @@ carrick_wire::mistakes! {
     /// process at the second one.
     AFaultForgetsOneShot => ["carrick-ladder a_childs_mistake_runs_its_handler" says "how: Exited, code: 3"];
     /// The handler hears in which page the mistake is, and not where.
-    TheAddressIsThePages => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
+    TheAddressIsThePages => ["carrick-ladder cases_that_run_already_f_m" says "faults: not as on Linux"];
     /// A handler has mended a page, and the program goes on behind the instruction that needed it.
-    TheHandlerSkipsTheInstruction => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
+    TheHandlerSkipsTheInstruction => ["carrick-ladder cases_that_run_already_f_m" says "faults: not as on Linux"];
     /// A vector mistake that the program has masked, and that was noted before, is taken for the one that has just happened.
     MaskedMistakesCount => ["carrick-guest-linux regs::tests::an_older_mistake_that_is_masked_doesnt_count" says "which mistake"];
     /// On x86-64 a program runs data that nobody has touched yet, and the error code says that no page is there.
     DataIsNeverThere => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_x86" says "only data"];
     /// A signal comes later, and its frame doesn't say what the CPU said about the thread's last mistake.
-    NobodyKnowsTheLastFault => ["carrick-ladder cases_that_run_already_a_m" says "after_a_fault: not as on Linux"];
+    NobodyKnowsTheLastFault => ["carrick-ladder cases_that_run_already_a_e" says "after_a_fault: not as on Linux"];
     /// On x86-64 the error code of a mistake in the kernel's half says whether our kernel has something there.
     TheKernelsHalfIsEmpty => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_x86" says "the kernel's half"];
     /// On arm64 a breakpoint takes away what the CPU said about the thread's last mistake.
@@ -321,7 +321,7 @@ carrick_wire::mistakes! {
         says "how the parent ended"];
     /// A signal with a handler is taken on the way out, and the handler never runs.
     AHandlerNeverRuns => [
-        "carrick-ladder cases_that_run_already_a_m" says "bad_frames: not as on Linux",
+        "carrick-ladder cases_that_run_already_a_e" says "bad_frames: not as on Linux",
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
@@ -349,7 +349,7 @@ carrick_wire::mistakes! {
         "carrick-ladder handlers::a_shared_frame_changes_while_it_is_read" says "second read"];
     /// Handler delivery updates the thread's signal mask before writing the frame, corrupting the mask if the write fails.
     TheMaskChangesBeforeTheFrame => [
-        "carrick-ladder cases_that_run_already_a_m" says "bad_frames: not as on Linux"];
+        "carrick-ladder cases_that_run_already_a_e" says "bad_frames: not as on Linux"];
     /// `rt_sigreturn` allows `SIGKILL` or `SIGSTOP` to be placed in the restored signal mask.
     KillCanBeHeldBack => [
         "carrick-ladder handlers::a_handler_cannot_block_sigkill_on_return" says "SIGKILL"];
@@ -391,7 +391,7 @@ carrick_wire::mistakes! {
         says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
-        "carrick-ladder cases_that_run_already_a_m" says "moved_way_back: not as on Linux"] only_on "aarch64";
+        "carrick-ladder cases_that_run_already_f_m" says "moved_way_back: not as on Linux"] only_on "aarch64";
     /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
     ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
         says "how the parent ended"];

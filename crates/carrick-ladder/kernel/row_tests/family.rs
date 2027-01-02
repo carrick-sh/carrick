@@ -262,6 +262,9 @@ static HAS_CHILDREN: AtomicBool = AtomicBool::new(false);
 static ENDS_NOW: AtomicBool = AtomicBool::new(false);
 /// So many children it has ready. The end begins while it commits them, and one is hardly ever enough for that.
 const READY: usize = 16;
+/// So many of its children are there at most. It waits for the one before these, and that has gone by then on a machine that isn't busy. All that are ready
+/// at once have a place twice over, so it doesn't wait between two of those.
+const ALIVE: usize = 2 * READY;
 /// Why the last process has ended that forked for ever.
 static FORKER: AtomicU32 = AtomicU32::new(0);
 /// How many children have gone that were never to run.
@@ -704,6 +707,8 @@ impl KinThread {
     fn forks_for_ever(&self, cx: &mut Cx<'_, Machine>) {
         turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
         let too_late = too_late();
+        // Its last children. If the other CPU stands still for long, nobody there lets them go, and they would take all the memory.
+        let (mut alive, mut next) = ([const { None }; ALIVE], 0);
         loop {
             let late = COMMITS_LATE.load(Relaxed);
             let mut all = [const { None }; READY];
@@ -731,7 +736,13 @@ impl KinThread {
                 if made.is_err() && lived {
                     MET_IN_A_COMMIT[self.how as usize].fetch_add(1, Relaxed);
                 }
-                if made.is_err() {
+                let Ok(made) = made else { return };
+                // Not under that lock, and it hears its own end there.
+                let before: Option<Ref<Process<Machine>>> = alive[next].replace(made.process);
+                next = (next + 1) % ALIVE;
+                if let Some(child) = before
+                    && child.closed(&mut cx.at, &cx.me, Until::default()).is_err()
+                {
                     return;
                 }
             }
