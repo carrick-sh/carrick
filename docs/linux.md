@@ -80,6 +80,7 @@ is missing.
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
 | Entries in all `epoll` sets of a container together (`max_user_watches` in epoll(7)) | As many as fit into 4 % of the machine's memory |
+| All files in memory together, with their names and records: behind that it's ENOSPC | 7/8 of the machine's memory |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
@@ -96,7 +97,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -108,7 +109,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`mknod`, only on x86-64:** The same as `mknodat`, from the current folder.
 
-- **`mknodat`:** Pipes with a name, devices, sockets' names and files, in a tree in memory *(record: `makes_special`)*. Nobody can open such a pipe yet: ENXIO, and it's counted like a call without code. As in Docker, no device opens in a tree in memory but in `/dev`: EACCES. In `/dev` and in an image those open that are one of the five in `/dev`, and any other is ENXIO.
+- **`mknodat`:** Pipes with a name, devices, sockets' names and files, in a tree in memory *(record: `makes_special`)*. As in Docker, no device opens in a tree in memory but in `/dev`: EACCES. In `/dev` and in an image those open that are one of the five in `/dev`, and any other is ENXIO.
 
 - **`rmdir`, only on x86-64:** The same as `unlinkat` with `AT_REMOVEDIR`. A folder on which something is mounted keeps its name: EBUSY.
 
@@ -123,6 +124,12 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`link`, only on x86-64:** The same as `linkat` without a flag.
 
 - **`linkat`:** All of it, in a tree in memory. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
+
+- **`rename`, only on x86-64:** The same as `renameat`, from the current folder.
+
+- **`renameat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `moves_names`)*.
+
+- **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL. Linux's tmpfs can do both, and a tree in memory can't yet (#5826).
 
 - **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
 
@@ -904,6 +911,18 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
   *Why:* A file has one content.
 
+- **Opening a file of the image for writing with a low `RLIMIT_FSIZE`,** as soon as programs can write files (#5819).
+  It will just open. In Docker the open copies the file, and if that is longer than the limit allows, the program gets SIGXFSZ and the open says EFBIG *(record: `copyup-limited`)*.
+  *Why:* The program writes nothing by that open. On no other file system does an open hear of this limit.
+
+- **A file of the image that a program has open for reading, and that then loses its name,** as soon as programs can write files (#5819).
+  `fstat` will say 0 links, and the file can be opened for writing through `/proc/self/fd/N`. In Docker `fstat` still says 1 link, and that open says EEXIST *(record: `copyup-nameless`)*.
+  *Why:* It's the same as on a tmpfs, and the name has gone.
+
+- **Changing a file of the image when there is no room left,** as soon as programs can write files (#5819).
+  `chmod`, `rename`, `link` and a cut to nothing will copy none of the file's bytes, so they need no room for those. What they say in Docker on a full disk hasn't been asked.
+  *Why:* None of them needs the old bytes.
+
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
   *Why:* An image has only that one. So a program finds the same in each run.
@@ -933,7 +952,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
-  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
+  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. Two of one file are alike only if both come from one open file, here as on Linux. But if the file is one of the image, Linux joins them only once their rights have changed *(record: `opened_twice`)*. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
 
 - **`MAP_HUGETLB` with a second mistake.**
@@ -1219,6 +1238,7 @@ Nobody has chosen these for good. Don't rely on them.
   - The source of a tree in memory is `tmpfs`. Docker writes `shm` for `/dev/shm`.
   - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
   - `/proc` is `rw` and nothing else, as `statfs` has it. No program runs from there all the same. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
+  - A mount inside a tree in memory keeps the path that it had at the container's start, also if a folder on the way has another name now.
   - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
 
   `poll` says nothing of a change, because none can happen yet: there is no `mount`.

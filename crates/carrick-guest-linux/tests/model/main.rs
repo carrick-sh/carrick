@@ -35,6 +35,9 @@ mod bells;
 mod counters;
 #[expect(dead_code, reason = "the scenarios of an exit use the rest")]
 mod family;
+#[path = "../../src/fifo.rs"]
+#[expect(dead_code, reason = "no scenario looks why there is no memory")]
+mod fifo;
 mod fifos;
 mod file_locks;
 mod futexes;

@@ -394,6 +394,8 @@ fn ask_cargo(command: Command, what: &str, limit: Duration) -> Result<String, St
     Ok(raw.said)
 }
 
+/// The kernel's tests are optimised everywhere but here. `scripts/mistakes.sh` says why, and says the same to cargo.
+const UNOPTIMISED: &str = "--config=profile.dev.package.carrick-kernel.opt-level=0";
 /// Builds all test binaries for `packages` in one Cargo invocation, signs each once if `sign` is given,
 /// and lists the tests in each binary. Neither may take longer than its limit: `build_limit` is for all packages
 /// together, `list_limit` for each binary.
@@ -423,6 +425,7 @@ pub fn build_tests(
         "--no-run",
         "--message-format=json",
     ])
+    .arg(UNOPTIMISED)
     .current_dir(root);
     for pkg in packages {
         cmd.args(["-p", pkg]);
@@ -2008,6 +2011,57 @@ pub fn check_tried_count(expected: usize, report: &Report) -> Result<(), String>
     Ok(())
 }
 
+/// Checks that every witness test scheduled for this CPU (plus any standalone healthy tests)
+/// exists in the compiled test binaries' listed tests, before running any slow test.
+pub fn missing_from_compiled(
+    binaries: &[TestBinary],
+    mistakes: &[Planted],
+    alone: &[&str],
+    new_tests: &[&str],
+    cpu: &str,
+) -> Vec<String> {
+    let exists = |test: &str| {
+        let Some((package, path)) = test.split_once(' ') else {
+            return false;
+        };
+        binaries
+            .iter()
+            .any(|bin| bin.package == package && bin.tests.contains(path))
+    };
+    let mut missing = Vec::new();
+    for mistake in mistakes {
+        if mistake.only_on.is_some_and(|only| only != cpu) {
+            continue;
+        }
+        for witness in mistake.tests {
+            if witness.only_on.is_some_and(|only| only != cpu) {
+                continue;
+            }
+            if !exists(witness.test) {
+                missing.push(format!(
+                    "{}: witness test `{}` not found in compiled test list",
+                    mistake.name, witness.test
+                ));
+            }
+        }
+    }
+    for &test in alone {
+        if !exists(test) {
+            missing.push(format!(
+                "healthy test `{test}` not found in compiled test list"
+            ));
+        }
+    }
+    for &test in new_tests {
+        if !exists(test) {
+            missing.push(format!(
+                "new-case test `{test}` not found in compiled test list"
+            ));
+        }
+    }
+    missing
+}
+
 /// Relative paths under `root` of all extras (host tools and kernels) that a prebuilt pack writes and verifies.
 pub fn required_prebuilt_extras(host_target: &str) -> [String; 10] {
     [
@@ -2435,6 +2489,67 @@ mod tests {
         assert!(
             err.contains("scripts"),
             "error should name the missing scripts folder, got: {err}"
+        );
+    }
+
+    #[test]
+    fn missing_from_compiled_catches_missing_witness_before_running() {
+        use carrick_wire::{Planted, Witness};
+        let bin = TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "fake_names".to_owned(),
+            exe: PathBuf::from("fake_names"),
+            manifest_dir: PathBuf::from("."),
+            manifest_path: PathBuf::from("Cargo.toml"),
+            tests: BTreeSet::from(["present_test".to_owned()]),
+            uses_vm: false,
+        };
+        let present = Planted {
+            name: "a::Present",
+            tests: &[Witness {
+                test: "carrick-ladder present_test",
+                says: "err",
+                only_on: None,
+            }],
+            only_on: None,
+            beside: None,
+            list: "",
+        };
+        let gone = Planted {
+            name: "a::Gone",
+            tests: &[Witness {
+                test: "carrick-ladder nonexistent_test",
+                says: "err",
+                only_on: None,
+            }],
+            only_on: None,
+            beside: None,
+            list: "",
+        };
+        let other_cpu = Planted {
+            name: "a::OtherCpu",
+            tests: &[Witness {
+                test: "carrick-ladder only_on_arm",
+                says: "err",
+                only_on: Some("aarch64"),
+            }],
+            only_on: None,
+            beside: None,
+            list: "",
+        };
+        let missing = missing_from_compiled(
+            std::slice::from_ref(&bin),
+            &[present, gone, other_cpu],
+            &["carrick-ladder missing_alone"],
+            &["carrick-ladder present_test"],
+            "x86_64",
+        );
+        assert_eq!(
+            missing,
+            vec![
+                "a::Gone: witness test `carrick-ladder nonexistent_test` not found in compiled test list",
+                "healthy test `carrick-ladder missing_alone` not found in compiled test list",
+            ]
         );
     }
 

@@ -1,5 +1,7 @@
 //! What can go wrong in `epoll.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// An open file has both ends of a pipe with a name, and its set waits only where bytes come.
+    OnlyOneEndIsWatched => ["carrick-guest-linux open::tests::a_pipe_with_a_name_has_the_ends_that_it_was_opened_for" says "there is some"];
     /// A file is closed, and its entries stay in their sets.
     AClosedFileIsStillWatched => ["carrick-ladder cases_that_run_already_a_m" says "epoll_numbers: not as on Linux"];
     /// `EPOLL_CTL_MOD` changes an entry that was added with `EPOLLEXCLUSIVE`.

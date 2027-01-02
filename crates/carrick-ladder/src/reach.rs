@@ -18,7 +18,7 @@ use crate::{
 use carrick_wire::{Planted, wrong};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, btree_map::Entry},
     env, fmt, fs, io,
     path::Path,
     process::Command,
@@ -32,7 +32,7 @@ pub struct Tree {
     files: BTreeMap<File, Source>,
     packages: Packages,
     /// Where each word is that could be the name of a mistake, but for the lists.
-    places: BTreeMap<String, BTreeSet<File>>,
+    places: HashMap<Box<str>, Vec<File>>,
     /// Those that are in a library or a program also when nobody tests it.
     product: BTreeSet<File>,
     borrowed: Vec<Borrowed>,
@@ -47,24 +47,105 @@ struct Borrowed {
 /// What a file names, in its code and not in its comments.
 struct Source {
     code: String,
-    words: BTreeSet<String>,
+    words: HashSet<Box<str>>,
     /// Longer ones, with a point or a hyphen in them: `rules.txt`, or `carrick-mem`.
-    names: BTreeSet<String>,
+    names: HashSet<Box<str>>,
 }
 impl Source {
-    fn of(text: &str) -> Source {
-        let code = text
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"));
-        let code: String = code.flat_map(|line| [line, "\n"]).collect();
-        let names = (code.split(|c| is_no_word(c) && !['.', '-'].contains(&c)))
-            .map(|name| name.trim_matches('.'))
-            .filter(|name| name.contains(['.', '-']));
-        Source {
-            words: words(&code).map(str::to_owned).collect(),
-            names: names.map(str::to_owned).collect(),
-            code,
+    /// Walks `text` once to build `code` (without `//` lines), `words`, `names`, and (when
+    /// `upper` is `Some`) the unique uppercase words in `text` (including comments, matching the
+    /// prior `words(text)` scan for `Tree::places`).
+    fn scan<'a>(text: &'a str, mut upper: Option<&mut HashSet<&'a str>>) -> Source {
+        let mut code = String::with_capacity(text.len() + 1);
+        let mut words: HashSet<Box<str>> = HashSet::new();
+        let mut names: HashSet<Box<str>> = HashSet::new();
+        for line in text.lines() {
+            let is_comment = line.trim_start().starts_with("//");
+            if !is_comment {
+                code.push_str(line);
+                code.push('\n');
+            } else if upper.is_none() {
+                continue;
+            }
+            let bytes = line.as_bytes();
+            let len = bytes.len();
+            let mut i = 0;
+            let mut word_start: Option<usize> = None;
+            let mut name_start: Option<usize> = None;
+            let mut name_has_punct = false;
+            while i < len {
+                let b = bytes[i];
+                let (step, is_word, is_punct) = if b < 0x80 {
+                    (
+                        1,
+                        b.is_ascii_alphanumeric() || b == b'_',
+                        b == b'.' || b == b'-',
+                    )
+                } else {
+                    let ch = line[i..].chars().next().expect("valid utf-8");
+                    (ch.len_utf8(), !is_no_word(ch), false)
+                };
+                if is_word {
+                    if word_start.is_none() {
+                        word_start = Some(i);
+                    }
+                    if !is_comment && name_start.is_none() {
+                        name_start = Some(i);
+                        name_has_punct = false;
+                    }
+                } else {
+                    if let Some(start) = word_start.take() {
+                        let w = &line[start..i];
+                        if let Some(seen) = upper.as_deref_mut()
+                            && starts_uppercase(w)
+                        {
+                            seen.insert(w);
+                        }
+                        if !is_comment && !words.contains(w) {
+                            words.insert(Box::from(w));
+                        }
+                    }
+                    if !is_comment {
+                        if is_punct {
+                            if name_start.is_none() {
+                                name_start = Some(i);
+                            }
+                            name_has_punct = true;
+                        } else if let Some(start) = name_start.take() {
+                            if name_has_punct {
+                                let n = line[start..i].trim_matches('.');
+                                if n.bytes().any(|c| c == b'.' || c == b'-') && !names.contains(n) {
+                                    names.insert(Box::from(n));
+                                }
+                            }
+                            name_has_punct = false;
+                        }
+                    }
+                }
+                i += step;
+            }
+            if let Some(start) = word_start {
+                let w = &line[start..len];
+                if let Some(seen) = upper.as_deref_mut()
+                    && starts_uppercase(w)
+                {
+                    seen.insert(w);
+                }
+                if !is_comment && !words.contains(w) {
+                    words.insert(Box::from(w));
+                }
+            }
+            if !is_comment
+                && name_has_punct
+                && let Some(start) = name_start
+            {
+                let n = line[start..len].trim_matches('.');
+                if n.bytes().any(|c| c == b'.' || c == b'-') && !names.contains(n) {
+                    names.insert(Box::from(n));
+                }
+            }
         }
+        Source { code, words, names }
     }
     /// Has it something that only tests have, besides a module of its own? Then any test of its package may use that.
     fn helps_tests(&self) -> bool {
@@ -232,8 +313,11 @@ impl Packages {
             let Some(uses) = uses(name, &file[package.folder.len()..]) else {
                 continue;
             };
-            let said = its.names.iter().filter(|name| self.0.contains_key(*name));
-            heard.extend(said.map(|word| (name.to_owned(), uses, word.clone())))
+            let said = its
+                .names
+                .iter()
+                .filter(|name| self.0.contains_key(name.as_ref()));
+            heard.extend(said.map(|word| (name.to_owned(), uses, word.to_string())))
         }
         for (name, uses, word) in heard {
             if let Some(package) = self.0.get_mut(&name) {
@@ -276,6 +360,48 @@ impl Packages {
     }
 }
 
+/// Inverted index over test files (`at.contains("/tests/")`) so `programs_with` walks edges in
+/// O(1) per word/name instead of scanning every file in `Tree::files` on every BFS step.
+struct TestIndex<'a> {
+    test_files: Vec<(&'a str, &'a Source)>,
+    by_pkg_word: HashMap<(&'a str, &'a str), Vec<&'a str>>,
+    by_name: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> TestIndex<'a> {
+    fn build(tree: &'a Tree) -> Self {
+        let mut test_files = Vec::new();
+        let mut by_pkg_word: HashMap<(&'a str, &'a str), Vec<&'a str>> = HashMap::new();
+        let mut by_name: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        for (at, its) in &tree.files {
+            if !at.contains("/tests/") {
+                continue;
+            }
+            let at_str = at.as_str();
+            test_files.push((at_str, its));
+            if let Some((pkg_name, pkg)) = tree.packages.of_file(at_str) {
+                let after_pkg = &at_str[pkg.folder.len()..];
+                if after_pkg.starts_with("tests/") {
+                    for word in &its.words {
+                        by_pkg_word
+                            .entry((pkg_name, word.as_ref()))
+                            .or_default()
+                            .push(at_str);
+                    }
+                }
+            }
+            for name in &its.names {
+                by_name.entry(name.as_ref()).or_default().push(at_str);
+            }
+        }
+        Self {
+            test_files,
+            by_pkg_word,
+            by_name,
+        }
+    }
+}
+
 impl Tree {
     /// # Errors
     /// If a file can't be read.
@@ -308,22 +434,30 @@ impl Tree {
         Ok(Tree::of(all, Packages::ask(root)?))
     }
     fn of(files: BTreeMap<File, String>, mut packages: Packages) -> Tree {
-        let mut places: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        for (file, text) in files.iter().filter(|(file, _)| !is_a_list(file)) {
-            for word in words(text).filter(|word| word.starts_with(char::is_uppercase)) {
-                let its = places.entry(word.to_owned()).or_default();
-                its.insert(file.clone());
-            }
+        let mut places: HashMap<Box<str>, Vec<File>> = HashMap::new();
+        let mut scanned = BTreeMap::new();
+        for (name, text) in files {
+            let source = if !is_a_list(&name) {
+                let mut upper: HashSet<&str> = HashSet::new();
+                let source = Source::scan(&text, Some(&mut upper));
+                for word in upper {
+                    if let Some(list) = places.get_mut(word) {
+                        list.push(name.clone());
+                    } else {
+                        places.insert(Box::from(word), vec![name.clone()]);
+                    }
+                }
+                source
+            } else {
+                Source::scan(&text, None)
+            };
+            scanned.insert(name, source);
         }
-        let files = files
-            .into_iter()
-            .map(|(name, text)| (name, Source::of(&text)));
-        let files = files.collect();
-        packages.hear(&files);
+        packages.hear(&scanned);
         Tree {
-            product: product(&files),
-            borrowed: borrowed(&files, &packages),
-            files,
+            product: product(&scanned),
+            borrowed: borrowed(&scanned, &packages),
+            files: scanned,
             packages,
             places,
         }
@@ -352,30 +486,53 @@ impl Tree {
     }
     /// The programs of tests that have this file of theirs in them, or one that names it, and so on.
     fn programs_with(&self, file: &str) -> BTreeSet<(String, String)> {
+        let index = TestIndex::build(self);
+        self.programs_with_index(file, &index)
+    }
+    fn programs_with_index<'a>(
+        &'a self,
+        file: &str,
+        index: &TestIndex<'a>,
+    ) -> BTreeSet<(String, String)> {
         let folder_of = |file: &str| match self.packages.of_file(file) {
             Some((_, package)) => format!("{}tests/", package.folder),
             None => String::new(),
         };
-        let mut all = BTreeSet::from([file.to_owned()]);
-        let mut next = vec![file.to_owned()];
-        while let Some(file) = next.pop() {
-            let (tests, stem, base) = (folder_of(&file), stem(&file), base(&file));
+        let mut all: HashSet<&str> = HashSet::from([file]);
+        let mut next: Vec<&str> = vec![file];
+        while let Some(cur) = next.pop() {
+            let (stem_cur, base_cur) = (stem(cur), base(cur));
             // A name like `rules.txt` may be put together from two.
-            let folder = file.rsplit('/').nth(1).filter(|it| *it != "tests");
-            let users = self.that(|at, its| {
-                let is_beside = at.starts_with(&tests);
-                let names = its.words.contains(stem)
-                    || folder.is_some_and(|folder| its.words.contains(folder));
-                at.contains("/tests/") && (is_beside && names || its.names.contains(base))
-            });
-            for user in users.collect::<Vec<_>>() {
-                if all.insert(user.clone()) {
-                    next.push(user)
+            let folder = cur.rsplit('/').nth(1).filter(|it| *it != "tests");
+            if let Some((pkg_name, _)) = self.packages.of_file(cur) {
+                for key in [Some(stem_cur), folder].into_iter().flatten() {
+                    if let Some(users) = index.by_pkg_word.get(&(pkg_name, key)) {
+                        for &user in users {
+                            if all.insert(user) {
+                                next.push(user);
+                            }
+                        }
+                    }
+                }
+                if let Some(users) = index.by_name.get(base_cur) {
+                    for &user in users {
+                        if all.insert(user) {
+                            next.push(user);
+                        }
+                    }
+                }
+            } else {
+                for &(at, its) in &index.test_files {
+                    let names = its.words.contains(stem_cur)
+                        || folder.is_some_and(|folder| its.words.contains(folder));
+                    if (names || its.names.contains(base_cur)) && all.insert(at) {
+                        next.push(at);
+                    }
                 }
             }
         }
         // `tests/native.rs`, `tests/native/mod.rs` and whatever else is in that folder are of `native`, if there is such a program.
-        let program = |file: &File| {
+        let program = |file: &&str| {
             let (name, _) = self.packages.of_file(file)?;
             let tests = folder_of(file);
             let first = file.strip_prefix(&tests)?.split('/').next()?;
@@ -662,11 +819,12 @@ impl<'a> Rule<'a> {
             by_name.entry(&test.name[..]).or_default().push(test)
         }
         let of_tests = tree.files.keys().filter(|file| file.contains("/tests/"));
+        let index = TestIndex::build(tree);
         Rule {
             tree,
             by_name,
             programs: of_tests
-                .map(|file| (&file[..], tree.programs_with(file)))
+                .map(|file| (&file[..], tree.programs_with_index(file, &index)))
                 .collect(),
             have_tests: tests.iter().map(file_of).collect(),
             ship: tree.packages.behind(SHIPS),
@@ -883,6 +1041,14 @@ fn is_a_document(file: &str) -> bool {
 fn is_no_word(c: char) -> bool {
     !c.is_alphanumeric() && c != '_'
 }
+fn starts_uppercase(word: &str) -> bool {
+    let first = word.as_bytes()[0];
+    if first < 0x80 {
+        first.is_ascii_uppercase()
+    } else {
+        word.starts_with(char::is_uppercase)
+    }
+}
 /// `a` for each `root::a` and for each in `root::{a, ..}`.
 fn first_of_paths<'a>(code: &'a str, root: &str) -> BTreeSet<&'a str> {
     let mut all = BTreeSet::new();
@@ -1062,7 +1228,7 @@ impl Asked {
             let lanes: Vec<_> = LANES.iter().map(|lane| lane.name).collect();
             let (apart, lanes) = (APART.join("`, `"), lanes.join(", "));
             return Err(format!(
-                "it knows `list`, `{apart}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {what:?}"
+                "it knows `list`, `check`, `{apart}`, a lane ({lanes}), a part as `1/8`, or nothing at all, and not {what:?}"
             ));
         }
         if asked.what.as_deref() == Some("miri") && asked.since.is_some() {
@@ -1076,7 +1242,7 @@ impl Asked {
 fn is_known(what: &str) -> bool {
     let is_a_part = matches!(Part::named(what), Some(Part::OneOf { .. }));
     let is_a_lane = LANES.iter().any(|lane| lane.name == what);
-    is_a_part || is_a_lane || what == "list" || APART.contains(&what)
+    is_a_part || is_a_lane || matches!(what, "list" | "check") || APART.contains(&what)
 }
 /// How a workflow calls the script.
 const CALL: &str = "scripts/mistakes.sh";

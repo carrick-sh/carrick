@@ -32,6 +32,14 @@ is the fair scheduler of Musuvathi and Qadeer, *Fair stateless model checking*, 
 A thread's stack is used again in the next order (`rt/scheduler.rs`). That changes no order, and a model
 takes about a quarter of the time.
 
+Four things are no longer done twice, and that changes no order either. A model takes about 30 % less time.
+
+- An order goes the same way as the one before it until the last branch. What others may have to do earlier
+  is noted there already, so nobody looks for it again (`rt/execution.rs`).
+- `rt/order.rs` works out what follows only from what is new.
+- An atomic has room for as many values as it has had, and not for 32 from the start (`rt/atomic.rs`).
+- What belongs to a thread is found by comparing addresses, without a hash (`rt/thread.rs`).
+
 `Builder::every_order` is new. It switches the search for short cuts off, so that a test can compare.
 
 ## What it still doesn't try

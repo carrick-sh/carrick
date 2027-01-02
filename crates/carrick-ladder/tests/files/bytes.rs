@@ -1,14 +1,15 @@
 //! What is in the files of a tree in memory. How one file's bytes, pages and turn go is in the kernel's `file_tests`. Here it's what the tree adds: names,
 //! times, its limit, and whose memory it is.
 use super::{
-    Cx, Node, Through, in_the_kernel,
+    ABOUT, Cx, Node, Through, at as path, here, in_the_kernel,
     memory::{NO_LIMIT, grows_for},
-    range,
+    packed, range, root_of,
 };
-use carrick_arch::{CpuId, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Arch, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Refused,
-    SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Change, ChangeEnd, CopyEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes,
+    Part, Refused, SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd,
+    WriteTo, Written,
 };
 use carrick_ladder::{
     alone::alone,
@@ -19,7 +20,7 @@ use carrick_ladder::{
 use carrick_mem::{
     AccessError, Maps, Mark, NewMapping, PageNr, Piece, Ref, Source, Space, Sys, Tally, Transfer,
 };
-use carrick_sync::{At, Current, PagesL, SizeL, Top, TreeL, Until};
+use carrick_sync::{At, Current, PagesL, StreamL, Ticks, Top, TreeL, Until};
 use carrick_wire::Racy;
 use std::{
     sync::{
@@ -31,12 +32,12 @@ use std::{
 
 const START: u64 = 1 << 21;
 /// A program's memory, from which bytes come.
-struct Program {
+pub struct Program {
     space: Ref<Space<Fake>>,
-    pages: Pages,
+    pub pages: Pages,
 }
 impl Program {
-    fn new(cx: &mut Cx<'_, '_, '_>, pages: Pages) -> Program {
+    pub fn new(cx: &mut Cx<'_, '_, '_>, pages: Pages) -> Program {
         let space = Space::new(cx.at).expect("there is memory");
         let all = VaRange {
             start: UserVa::new(START).expect("an address of a program"),
@@ -49,7 +50,7 @@ impl Program {
         map_pages(&space, cx.at, cx.me, all, rights).expect("there is memory");
         Program { space, pages }
     }
-    fn writes(
+    pub fn writes(
         &self,
         cx: &mut Cx<'_, '_, '_>,
         file: &Node,
@@ -81,13 +82,13 @@ impl Program {
     }
 }
 /// A new time for what is written.
-fn written(n: i64) -> NewTimes {
+pub fn written(n: i64) -> NewTimes {
     NewTimes {
         written: Some(WallTime(n)),
         ..NewTimes::default()
     }
 }
-const END: (WriteAt, NewTimes) = (
+pub const END: (WriteAt, NewTimes) = (
     WriteAt::End,
     NewTimes {
         made: None,
@@ -97,10 +98,10 @@ const END: (WriteAt, NewTimes) = (
     },
 );
 impl Cx<'_, '_, '_> {
-    fn cuts(&mut self, file: &Node, to: u64, times: NewTimes) -> (Option<SeenCut>, bool) {
+    pub fn cuts(&mut self, file: &Node, to: u64, times: NewTimes) -> (Option<SeenCut>, bool) {
         self.cuts_if(file, (to, times), Ok(()))
     }
-    fn cuts_if(
+    pub fn cuts_if(
         &mut self,
         file: &Node,
         to: (u64, NewTimes),
@@ -120,10 +121,10 @@ impl Cx<'_, '_, '_> {
             Err(why) => panic!("a cut: {why:?}"),
         }
     }
-    fn when_written(&mut self, file: &Node) -> WallTime {
+    pub fn when_written(&mut self, file: &Node) -> WallTime {
         self.attr(file).expect("it's there").times.written
     }
-    fn space(&mut self, tree: &Node) -> TreeSize {
+    pub fn space(&mut self, tree: &Node) -> TreeSize {
         let by = &Asker::nobody(self.me);
         tree.whole_tree(self.at, by, Until::default())
             .expect("it's there")
@@ -212,6 +213,106 @@ fn bytes_stay_with_the_file() {
     })
 }
 
+impl Cx<'_, '_, '_> {
+    /// Copies into `to`, from a place in `from` on.
+    fn copies(
+        &mut self,
+        (to, place, times): (&Node, WriteAt, NewTimes),
+        (file, at): (&Node, u64),
+        len: usize,
+    ) -> Result<Written, CopyEnd> {
+        let to_write = WriteTo {
+            at: place,
+            most: u64::MAX,
+            times: &|| times,
+        };
+        let by = &Asker::nobody(self.me);
+        let from = Part { file, at, len };
+        to.copies(self.at, by, to_write, from, Until::default())
+    }
+    fn holds(&mut self, file: &Node, want: &[u8]) {
+        let size = self.attr(file).expect("it's there").size;
+        assert_eq!(size, want.len() as u64, "how long it is");
+        let got = self.look_at(file, 0, want.len() + 9);
+        assert!(got.expect("it isn't damaged") == want, "other bytes")
+    }
+}
+/// From one tree to another, from a file to itself, and from an image. Real Linux's answers are in the record of `filetofile`.
+#[test]
+fn a_file_gets_another_ones_bytes() {
+    in_the_kernel("bytes::a_file_gets_another_ones_bytes", |cx| {
+        const LONG: usize = 10_000;
+        let program = Program::new(cx, Pages(3));
+        let [one, other] = [(); 2].map(|()| {
+            let by = Tally::new(cx.at).expect("there is memory");
+            grows_for(cx, by, NO_LIMIT).expect("there is memory")
+        });
+        let (from, to) = (cx.file(&one, "from"), cx.file(&other, "to"));
+        let text: Vec<u8> = (0..LONG).map(|n| (n % 251) as u8 + 1).collect();
+        let done = program.writes(cx, &from, END, &text);
+        assert_eq!(done.expect("there is room").count, LONG);
+
+        // More than there is, and not from a page's beginning on either side.
+        let place = WriteAt::Place(3);
+        let done = cx.copies((&to, place, written(7)), (&from, 5), LONG);
+        let all = Written {
+            end: LONG as u64 - 2,
+            count: LONG - 5,
+        };
+        assert_eq!(done.expect("there is room"), all, "up to the end");
+        let want = [&[0; 3][..], &text[5..]].concat();
+        cx.holds(&to, &want);
+        assert_eq!(cx.when_written(&to), WallTime(7), "the time after a copy");
+        for at in [LONG as u64, 50_000, u64::MAX] {
+            let done = cx.copies((&to, WriteAt::End, written(8)), (&from, at), 10);
+            assert_eq!(done.expect("nothing is in the way").count, 0);
+            let when = cx.when_written(&to);
+            assert_eq!(when, WallTime(7), "the time after a copy of nothing")
+        }
+        cx.holds(&to, &want);
+
+        // To its own end: it goes on through what it has just written.
+        let done = cx.copies((&from, END.0, END.1), (&from, 0), 3 * LONG);
+        assert_eq!(done.expect("there is room").count, 3 * LONG);
+        cx.holds(&from, &text.repeat(4));
+    })
+}
+/// An image's file is copied like any other. A folder is none, on either side, and whoever copies hears on which.
+#[test]
+fn a_copy_says_which_file_is_at_fault() {
+    in_the_kernel("bytes::a_copy_says_which_file_is_at_fault", |cx| {
+        let text: Vec<u8> = (0..PAGE + 9).map(|n| (n % 251) as u8 + 1).collect();
+        let image = root_of(&packed(|packer| {
+            (packer.file(&path("/file"), ABOUT, here(&text))).expect("a new name")
+        }));
+        let old = cx.go(&image, "file");
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by, NO_LIMIT).expect("there is memory");
+        let new = cx.file(&root, "new");
+        let to = (&new, WriteAt::End, END.1);
+        let done = cx.copies(to, (&old, 0), 3 * PAGE);
+        assert_eq!(done.expect("there is room").count, text.len());
+        cx.holds(&new, &text);
+
+        let end = cx.copies(to, (&root, 0), 10);
+        let is_source = matches!(end, Err(CopyEnd::Source(FileEnd::OtherKind)));
+        assert!(is_source, "a folder has no bytes: {end:?}");
+        let end = cx.copies((&root, WriteAt::End, END.1), (&old, 0), 10);
+        let other_kind = WriteEnd::Change(ChangeEnd::File(FileEnd::OtherKind));
+        let Err(CopyEnd::Target(why)) = end else {
+            panic!("a folder takes no bytes: {end:?}")
+        };
+        assert_eq!(format!("{why:?}"), format!("{other_kind:?}"));
+        let end = cx.copies((&old, WriteAt::End, END.1), (&new, 0), 10);
+        let read_only = matches!(
+            end,
+            Err(CopyEnd::Target(WriteEnd::Change(ChangeEnd::ReadOnly)))
+        );
+        assert!(read_only, "nobody writes to an image: {end:?}");
+        cx.holds(&new, &text);
+    })
+}
+
 /// A file has its new time as soon as a write to it begins, as on Linux.
 #[test]
 fn times_come_before_the_first_byte() {
@@ -231,7 +332,7 @@ fn times_come_before_the_first_byte() {
         )]
         fn gives(
             &mut self,
-            _: &mut At<'_, SizeL>,
+            _: &mut At<'_, StreamL>,
             me: &Current<'_, Fake>,
             to: &Racy<'_>,
         ) -> Result<(), AccessError> {
@@ -332,7 +433,7 @@ fn whoever_is_later_brings_a_later_time() {
         }
         fn gives(
             &mut self,
-            _: &mut At<'_, SizeL>,
+            _: &mut At<'_, StreamL>,
             _: &Current<'_, Fake>,
             to: &Racy<'_>,
         ) -> Result<(), AccessError> {
@@ -427,6 +528,7 @@ fn a_look_says_whether_it_is_mapped() {
                 write: true,
                 execute: false,
             },
+            keeps: None,
         });
         let (rights, mark) = (None, Mark::default());
         let new = NewMapping { rights, mark, what };
@@ -460,6 +562,138 @@ fn a_look_says_whether_it_is_mapped() {
         cx.settles();
         sees(cx, Mapped::No)
     })
+}
+
+/// A program touches a file's page through a mapping, to write there. So the file has been written, and whoever looks next knows when. It goes by the
+/// touch, as on a tmpfs of Linux: one more write to a page that the program has already doesn't count.
+#[test]
+fn a_write_through_a_mapping_has_a_time() {
+    const PAGES: usize = 5;
+    let hand = |written: i64| NewTimes {
+        written: Some(WallTime(written)),
+        changed: Some(WallTime(written)),
+        ..NewTimes::default()
+    };
+    in_the_kernel("bytes::a_write_through_a_mapping_has_a_time", |cx| {
+        let root = cx.tree();
+        let file = cx.file(&root, "file");
+        cx.cuts(&file, (PAGES * PAGE) as u64, hand(-5));
+        let shared = mapped(cx, &file, carrick_mem::Mapped::Shared, PAGES);
+        let own = mapped(
+            cx,
+            &file,
+            |source| carrick_mem::Mapped::Private(Some(source)),
+            PAGES,
+        );
+        let times = |cx: &mut Cx<'_, '_, '_>| {
+            let times = cx.attr(&file).expect("it's there").times;
+            (times.written, times.changed)
+        };
+        let both = |at: i64| (WallTime(at), WallTime(at));
+        // The clock stands still by itself. So each step has a time of its own only if the test sees to it.
+        FakeCpu::let_the_clock_run();
+        let later = || {
+            let Ticks(now) = FakeCpu::now();
+            FakeCpu::skip_to(Ticks(now + FakeCpu::HZ));
+            Fake::wall_at(FakeCpu::now())
+        };
+
+        later();
+        writes_to(cx, &own, 0);
+        assert_eq!(times(cx), both(-5), "only its program sees that");
+
+        let before = later();
+        writes_to(cx, &shared, 0);
+        let after = later();
+        let (first, changed) = times(cx);
+        assert!(
+            (before..after).contains(&first) && changed == first,
+            "the first write to a page: {before:?}, {first:?}, {changed:?}, {after:?}"
+        );
+        writes_to(cx, &shared, 0);
+        assert_eq!(times(cx), (first, first), "one more to the same page");
+        reads_from(cx, &shared, 1);
+        later();
+        writes_to(cx, &shared, 1);
+        assert_eq!(times(cx), (first, first), "it has read that page before");
+
+        // Nobody looks in between. A cut doesn't either, and `change` does.
+        later();
+        writes_to(cx, &shared, 2);
+        cx.cuts(&file, (PAGES * PAGE) as u64, hand(7));
+        assert_eq!(times(cx), both(7), "the one that was set last");
+        let last = later();
+        writes_to(cx, &shared, 3);
+        let only_changed = NewTimes {
+            changed: Some(WallTime(9)),
+            ..NewTimes::default()
+        };
+        changes(cx, &file, only_changed);
+        let (written, changed) = times(cx);
+        assert!(written >= last, "the touch before that counts: {written:?}");
+        assert_eq!(changed, WallTime(9), "this one was set by hand");
+
+        drop((shared, own));
+        cx.settles()
+    })
+}
+/// All of a file, for a program that may write there.
+fn mapped(
+    cx: &mut Cx<'_, '_, '_>,
+    file: &Node,
+    kind: impl FnOnce(Source<Fake>) -> carrick_mem::Mapped<Fake>,
+    pages: usize,
+) -> Ref<Space<Fake>> {
+    let by = &Asker::nobody(cx.me);
+    let object = file.object(cx.at, by, MayWrite::Yes, Until::default());
+    let most = Rights {
+        write: true,
+        execute: false,
+    };
+    let source = Source {
+        object: object.expect("a file can be mapped"),
+        first: PageNr(0),
+        most,
+        keeps: None,
+    };
+    let new = NewMapping {
+        rights: Some(most),
+        mark: Mark::default(),
+        what: kind(source),
+    };
+    let all = VaRange {
+        start: UserVa::new(START).expect("an address of a program"),
+        pages: Pages(pages),
+    };
+    let space = Space::<Fake>::new(cx.at).expect("there is memory");
+    let (at, me) = (&mut *cx.at, cx.me);
+    let done = space.change(at, me, |list, at| list.map(at, me, all, new));
+    done.expect("there is memory");
+    space
+}
+/// The first bytes of this page of the program's.
+fn of_page(
+    space: &Space<Fake>,
+    page: usize,
+) -> Transfer<'_, Fake, impl Iterator<Item = carrick_mem::UserRange>> {
+    Transfer::new(space, range(START + (page * PAGE) as u64, 1))
+}
+fn writes_to(cx: &mut Cx<'_, '_, '_>, space: &Space<Fake>, page: usize) {
+    let done = of_page(space, page).put(cx.at, cx.me, &Racy::of(&mut [1]));
+    done.expect("the program may write there")
+}
+fn reads_from(cx: &mut Cx<'_, '_, '_>, space: &Space<Fake>, page: usize) {
+    let done = of_page(space, page).get(cx.at, cx.me, &Racy::of(&mut [0]));
+    done.expect("the program may read there")
+}
+fn changes(cx: &mut Cx<'_, '_, '_>, file: &Node, times: NewTimes) {
+    let by = &Asker::nobody(cx.me);
+    let change = Change {
+        times,
+        ..Change::default()
+    };
+    let done = file.change(cx.at, by, Until::default(), &mut |_, _| Ok(change));
+    done.expect("nobody refuses")
 }
 
 /// A tree has so many pages and no more, and they are the memory of whoever it was made for.

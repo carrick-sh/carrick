@@ -121,11 +121,31 @@ mod around {
         pub(crate) struct PipeId(pub(crate) u64);
         /// The files of the scenarios. Each knows which one it is.
         pub(crate) struct Reading<S: Sys>(pub(crate) usize, pub(crate) PhantomData<fn() -> S>);
-        /// Nobody opens one here.
+        /// Nobody opens one here, and none with a name.
         pub(crate) struct Writing<S: Sys>(Reading<S>);
+        pub(crate) struct Named<S: Sys>(Reading<S>, super::node::Place<S>);
+        impl<S: Sys> Named<S> {
+            pub(crate) fn place(&self) -> &super::node::Place<S> {
+                &self.1
+            }
+            pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
+                self.0.look(at)
+            }
+            pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
+                self.0.close(at)
+            }
+        }
+        impl<S: Sys> Writing<S> {
+            pub(crate) fn puts(&self) -> &Reading<S> {
+                &self.0
+            }
+        }
         impl<S: Sys> Reading<S> {
             pub(crate) fn id(&self) -> PipeId {
                 PipeId(self.0 as u64)
+            }
+            pub(crate) fn takes(&self) -> &Self {
+                self
             }
             pub(crate) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvent::IN.into()

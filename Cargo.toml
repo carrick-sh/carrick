@@ -119,6 +119,12 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.carrick-sync]
 opt-level = 3
+# The kernel's models run for minutes too. Optimised they need a fifth to an eighth of the CPU time, and every check stays on (#5935).
+# What tells a debugger about them would take longer to build than they run. Whoever needs it gives cargo
+# `--config profile.dev.package.carrick-kernel.debug=true`.
+[profile.dev.package.carrick-kernel]
+opt-level = 3
+debug = false
 # Its ring misses a fence for a few nanoseconds only. Unoptimised, the receiver never came in time to show it.
 [profile.dev.package.carrick-wire]
 opt-level = 3
@@ -143,3 +149,14 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sha2]
 opt-level = 3
+
+# `Tree::read` parses every Rust file with `syn` in `mistakes` and `tests/plant.rs`, and `take_records` parses
+# every Linux record with `serde_json`. Unoptimised, those two took over 4 minutes on a warm tree.
+[profile.dev.package.syn]
+opt-level = 2
+[profile.dev.package.proc-macro2]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.serde_core]
+opt-level = 2

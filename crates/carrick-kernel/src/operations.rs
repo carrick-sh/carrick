@@ -27,8 +27,8 @@ use crate::{
 };
 mod pipes;
 use carrick_mem::{
-    Array, Map, NoFork, Nr, Pool, Pooled, Purse, Ref, Share, Space, Sys, TakeError, Tally,
-    Transfer, UserRange, Vacant, as_dyn,
+    Array, Map, Most, NoFork, NoMore, Nr, Parts, Pool, Pooled, Purse, Ref, Share, Space, Sys,
+    TakeError, Tally, Transfer, UserRange, Vacant, as_dyn,
 };
 use carrick_sync::{
     At, Current, Drain, Gate, Killed, Law, Level, Locked, MayAllocate, NextPart, Node, ObjectL,
@@ -355,14 +355,23 @@ impl<S: Sys> NewOperation<S> {
         self
     }
 }
+/// So many operations may a program have that nobody has told the end of, whatever they are at, and so many pieces may all of them have together. So
+/// whoever has as many operations as it may has one piece for each. Both are guesses, which the first user may change. Each of them is the kernel's
+/// memory, so there is an end to it.
+pub const A_PROGRAM_MAY_HAVE: Most = Most {
+    things: 65_536,
+    parts: Parts(65_536),
+};
 /// Nothing has begun, and nobody hears of an end.
 #[derive(Debug)]
 pub enum NotBegun {
     NoMemory,
-    /// The program has [as many](Operations::MOST) as it may.
+    /// The program has [as many](A_PROGRAM_MAY_HAVE) as it may.
     TooMany,
     /// See [`Pieces::MOST`].
     TooManyPieces,
+    /// All of the program's operations together would have [more pieces](A_PROGRAM_MAY_HAVE) than they may.
+    TooManyPiecesTogether,
     /// The container's programs have operations at as many sides as they may: [`AllOperations::new`].
     TooManySides,
     /// The last handle on that side has gone.
@@ -377,6 +386,14 @@ impl From<TakeError> for NotBegun {
         match why {
             TakeError::NoMemory => NotBegun::NoMemory,
             TakeError::Killed(why) => NotBegun::Killed(why),
+        }
+    }
+}
+impl From<NoMore> for NotBegun {
+    fn from(why: NoMore) -> Self {
+        match why {
+            NoMore::Things => NotBegun::TooMany,
+            NoMore::Parts => NotBegun::TooManyPiecesTogether,
         }
     }
 }
@@ -1138,11 +1155,6 @@ impl<S: Sys> Cx<'_, S> {
         Ok(its?)
     }
 }
-impl<S: Sys> Operations<S> {
-    /// So many operations may a program have that nobody has told the end of, whatever they are at. A guess, which the first user may change. Each of
-    /// them is the kernel's memory, so there is an end to it.
-    pub const MOST: usize = 65_536;
-}
 impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
     /// All that it needs, before anything has begun. It counts for `by`. Programs come here by [`Cx::operations`], and only a test without a
     /// process by itself.
@@ -1216,8 +1228,8 @@ impl<S: Sys, E: OpEnd<S>> Operations<S, E> {
         } else {
             bytes
         };
-        let one =
-            Purse::one_more(&self.purse, bytes, Operations::<S>::MOST).ok_or(NotBegun::TooMany)?;
+        let parts = u32::try_from(memory.all.len()).map_err(|_| NotBegun::TooManyPieces)?;
+        let one = Purse::one_more_of(&self.purse, bytes, Parts(parts), A_PROGRAM_MAY_HAVE)?;
         let memory = Ref::new(at, &self.from.pools.pieces, memory)?;
         let room = Vacant::new(at)?;
         let op = Operation {

@@ -1,0 +1,36 @@
+{
+  "program": "copyup",
+  "arch": "aarch64",
+  "program_sha256": "ef9621ada39a3254637405c374b1cc6baa811945e4230dace9aa9d04b2fec7c7",
+  "args": [
+    "limited"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 229,
+  "stdout_sha256": "6b1888604ece994147cbd71b2a5b8d1ea8a35fee2a3d884d2ab09cc20fb70f1c",
+  "stdout": "this program may make no file longer than 50 bytes, and the image has one:\n  it has so many 89\n  it opens that for writing -27\n  so many signals have come 1\n      25\n  it opens that and empties it 1\n  so many signals have come 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6d1f96db43e5a1510e9bfb32b7a11264b591e809cab5cd324590e8215a18e647",
+    "noticed": [
+      56,
+      57,
+      64,
+      79,
+      134,
+      135,
+      261
+    ],
+    "unnoticed": []
+  }
+}
