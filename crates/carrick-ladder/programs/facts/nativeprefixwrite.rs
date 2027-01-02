@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::old(
     "std-slice6-prep",
     "nativeprefixwrite",
     &[Facts {
-        due: Due::With(Slice(6)),
+        due: Due::AlreadyIn(Slice(6)),
         after: After::ends(
             &[exits(0), exits(1), exits(101), ABORTS],
             "without memory it exits 1, panics, or aborts, and else it prints what happened",
