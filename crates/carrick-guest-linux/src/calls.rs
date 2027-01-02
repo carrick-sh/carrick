@@ -1057,7 +1057,7 @@ fn no_ring_of_ends_comes_about() {
         ]
         .concat();
         let pairs = [call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]); 3];
-        let reads = |from| call(SYS_READ, [from, NO_MESSAGE, 100]);
+        let reads = |from| call(SYS_RECVFROM, [from, NO_MESSAGE, 100, NEVER_WAITS]);
         let (refused, goes) = (no(Errno::ETOOMANYREFS), 1);
         let cases: [(&str, &[(Step, i64)]); 4] = [
             (

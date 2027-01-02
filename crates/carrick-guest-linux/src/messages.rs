@@ -52,7 +52,8 @@ pub(crate) fn sendmsg<S: Sys>(
     let ready: Option<Ready<S>> = if files.is_empty() {
         None
     } else {
-        Some(socket.files_to_send(&mut cx.at, files)?)
+        let open = me.about().open_files(&mut cx.at).soft;
+        Some(socket.files_to_send(&mut cx.at, files, open)?)
     };
     let by = By::Message(args.flags.read());
     socket.sends(cx, me, Moves { file, by }, (len, pieces_of(&all)?), ready)

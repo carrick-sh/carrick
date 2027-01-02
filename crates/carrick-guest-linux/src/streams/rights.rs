@@ -12,21 +12,63 @@
 //!
 //! **Files are taken out in a hold, and let go of after it.** Whoever takes them out takes back their marks, and nobody else does.
 use super::Socket;
-use crate::descriptors::{OpenFile, What};
+use crate::{
+    descriptors::{OpenFile, What},
+    linux::Early,
+};
 use carrick_kernel::parts::{Ends, Portions};
-use carrick_mem::{Array, Map, Pooled, Purse, Ref, Share, Sys, TakeError, Vacant};
+use carrick_linux_abi::{Errno, Limit};
+use carrick_mem::{Array, Map, Pooled, Purse, Ref, Share, Sys, Vacant};
 use carrick_net::{Beside, Refused};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, StreamL, Top};
 use carrick_wire::{must, wrong};
 use core::num::NonZeroU32;
 
+/// How many files are on their way in a container, through all of its pairs. They count until a program has them, or until they are closed.
+pub(super) struct OnTheirWay<S: Sys>(Locked<Many, ObjectL, S>);
+/// Bare: a count of files.
+#[derive(Default)]
+struct Many(u64);
+impl Law for Many {
+    /// Each message adds its own, and takes the same away.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Default for OnTheirWay<S> {
+    fn default() -> Self {
+        OnTheirWay(Locked::new(Many::default()))
+    }
+}
+impl<S: Sys> Pooled for OnTheirWay<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> OnTheirWay<S> {
+    /// Linux says no once there are more than whoever sends may have open, and not as soon as there would be *(record: `unix_rights_many`)*.
+    fn more<H: Level>(&self, at: &mut At<'_, H>, files: usize, open: Limit) -> Result<(), Refused> {
+        self.0.with(at, |many, _| {
+            if many.0 > open.0 && !wrong!(AnyCountIsOnItsWay) {
+                return Err(Refused);
+            }
+            many.0 = many.0.saturating_add(files as u64);
+            Ok(())
+        })
+    }
+    fn fewer<H: Level>(&self, at: &mut At<'_, H>, files: usize) {
+        (self.0).with(at, |many, _| many.0 = many.0.saturating_sub(files as u64))
+    }
+}
 /// The files of one message, in its order. Whoever only looks has them as well as the list.
 pub(crate) struct Files<S: Sys> {
     all: Array<Ref<OpenFile<S>>, S>,
+    on_their_way: Ref<OnTheirWay<S>>,
     _share: Share<S>,
 }
 impl<S: Sys> Pooled for Files<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if wrong!(FilesAreOnTheirWayForEver) {
+            return;
+        }
+        self.on_their_way.fewer(at, self.all.len())
+    }
 }
 impl<S: Sys> Files<S> {
     pub(crate) fn all(&self) -> &[Ref<OpenFile<S>>] {
@@ -153,14 +195,26 @@ impl<S: Sys> Socket<S> {
         &self,
         at: &mut At<'_, Top>,
         all: Array<Ref<OpenFile<S>>, S>,
-    ) -> Result<Ready<S>, TakeError> {
+        open: Limit,
+    ) -> Result<Ready<S>, Early> {
         let len = (all.len())
             .saturating_mul(size_of::<Ref<OpenFile<S>>>())
             .saturating_add(Place::<S>::LEN)
             .saturating_add(size_of::<Files<S>>());
         let _share = Purse::also(&self.belongs.itself, len);
         let place = Place::new(at)?;
-        let files = Ref::new(at, &self.belongs.from.files, Files { all, _share })?;
+        let on_their_way = self.belongs.on_their_way.clone();
+        let (counts, many) = (on_their_way.clone(), all.len());
+        let more = counts.more(at, many, open);
+        more.map_err(|Refused| Errno::ETOOMANYREFS)?;
+        let files = Files {
+            all,
+            on_their_way,
+            _share,
+        };
+        // Only files that are there count for themselves.
+        let files = Ref::new(at, &self.belongs.from.files, files)
+            .inspect_err(|_| counts.fewer(at, many))?;
         Ok(Ready { place, files })
     }
 }

@@ -92,5 +92,9 @@ carrick_wire::mistakes! {
     /// The end of a pair goes with a message in it. An end in there says for ever that it's on its way.
     AnEndThatGoesForgetsTheMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "the reader's end goes with a message in it"];
     /// A read takes the bytes of two messages, and the files of the first one seem to belong to both.
-    AReadGoesPastItsFiles => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights: not as on Linux"];
+    AReadGoesPastItsFiles => ["carrick-guest-linux calls::files_through_a_pair_leave_nothing_behind" says "three messages"];
+    /// A program sends files and never reads them. They are as many as there is memory for.
+    AnyCountIsOnItsWay => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
+    /// Files have arrived, and count for ever. At some point nobody in the container can send any.
+    FilesAreOnTheirWayForEver => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights_many: not as on Linux"];
 }
