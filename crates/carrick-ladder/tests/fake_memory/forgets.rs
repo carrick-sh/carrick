@@ -343,8 +343,8 @@ fn a_copy_has_no_pages_of_some() {
                         Ok(copy) if !no => return (copy, refused),
                         Ok(_) => {}
                         Err(why) => {
-                            let is_memory = matches!(why, NoFork::NoMemory);
-                            assert!(is_memory, "a copy without frame {refused}: {why:?}");
+                            let lacks_memory = matches!(why, NoFork::NoMemory);
+                            assert!(lacks_memory, "a copy without frame {refused}: {why:?}");
                             cx.drain();
                             assert_eq!(out(), before, "a copy without frame {refused}");
                             keeps(cx, "after a copy without memory")
