@@ -131,6 +131,88 @@ fn not_every_file_gets_a_second_name() {
         },
     )
 }
+/// A file has two names in the image, and gets a third one. They go in any order, and the file goes with the last one: without memory, also if that one was its
+/// third.
+#[test]
+fn a_file_of_two_names_gets_a_third() {
+    in_the_kernel(
+        "layer::second_names::a_file_of_two_names_gets_a_third",
+        |cx| {
+            for order in [
+                ["twice", "again", "third"],
+                ["third", "again", "twice"],
+                ["again", "third", "twice"],
+            ] {
+                let root = over(cx, &image());
+                let all = files_in(cx, &root);
+                let file = cx.keeps(&root, Some("twice")).expect("it's there");
+                cx.links(&file, (&root, "third")).expect("it's free");
+                let mut left: Vec<_> = order.into();
+                for (gone, names) in order.into_iter().zip([3, 2, 1]) {
+                    assert_eq!(links(cx, &file), names, "each of its names counts once");
+                    for called in &left {
+                        assert!(cx.go(&root, called).same(&file), "{called} is another file")
+                    }
+                    left.remove(0);
+                    let (by, until) = (&Asker::nobody(cx.me), Until::default());
+                    let called = Some(name(gone.as_bytes()));
+                    let kept = root.ask(cx.at, by, called, Keeps::FileAndName, until, &mut may);
+                    let kept = kept.expect("it's there");
+                    let mut at = cx.at.lend();
+                    let what =
+                        || kept.remove_now(&mut at, Whose::First, Stamps::default(), &mut may);
+                    let (done, asked) = Refuse::nothing(what);
+                    done.expect("its name is there");
+                    assert_eq!(asked, 0, "a name asks for memory to go")
+                }
+                assert_eq!(links(cx, &file), 0);
+                let now = cx.look_at(&file, 0, 99).expect("somebody has it open");
+                assert_eq!(now, TEXT);
+                drop(file);
+                cx.settles();
+                assert_eq!(files_in(cx, &root), all - 1, "it goes with its last name")
+            }
+        },
+    )
+}
+/// Two programs have the same file open, each by another of its names. Whoever removes it takes the own name, and the other one stays, whether the image has it
+/// or the layer.
+#[test]
+fn each_name_goes_by_its_own_entry() {
+    in_the_kernel(
+        "layer::second_names::each_name_goes_by_its_own_entry",
+        |cx| {
+            for (one, other) in [("twice", "again"), ("third", "twice"), ("fourth", "third")] {
+                let root = over(cx, &image());
+                let file = cx.keeps(&root, Some("twice")).expect("it's there");
+                for called in ["third", "fourth"] {
+                    cx.links(&file, (&root, called)).expect("it's free")
+                }
+                drop(file);
+                let (by, until) = (&Asker::nobody(cx.me), Until::default());
+                let [first, second] = [one, other].map(|called| {
+                    let called = Some(name(called.as_bytes()));
+                    let kept = root.ask(cx.at, by, called, Keeps::FileAndName, until, &mut may);
+                    kept.expect("it's there")
+                });
+                assert!(first.same(&second));
+                for (kept, goes, left) in [(&first, one, 3), (&second, other, 2)] {
+                    let none = memory::at(20, 30);
+                    kept.remove(cx.at, by, (None, none), until, &mut may)
+                        .expect("its name is there");
+                    let found = cx.lookup(&root, goes.as_bytes()).expect("a folder");
+                    assert!(found.is_none(), "another name than {goes} has gone");
+                    assert_eq!(links(cx, kept), left);
+                    let again = kept.remove(cx.at, by, (None, none), until, &mut may);
+                    assert!(
+                        matches!(again, Err(ChangeEnd::Missing)),
+                        "{goes} goes twice: {again:?}"
+                    )
+                }
+            }
+        },
+    )
+}
 /// The image knows nothing of a second name. As a program ends, its removal asks for no memory all the same, whatever had changed about the file before.
 #[test]
 fn a_last_name_goes_without_memory() {
