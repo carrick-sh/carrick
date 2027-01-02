@@ -284,6 +284,7 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
         What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place.clone()),
+        What::Named(named) => Some(named.place().clone()),
         What::Device(..)
         | What::Input(_)
         | What::Output(_)
@@ -492,8 +493,8 @@ fn walk_inner<S: Sys>(
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
     let mut walk = Walk::begins(by, (mounts, from), path, last, step)?;
-    let end = walk.goes_on(by)?;
-    walk.ends(by, end)
+    let end = walk.arrives(by).map_err(|why| walk.has_gone(why))?;
+    Ok(walk.ends(end))
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -549,10 +550,7 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
     ///
     /// On a stack frame of its own: what it says is large, and the walk waits from deep enough without room for that (#6012).
     #[inline(never)]
-    fn ends(self, by: &mut impl Loader<S>, end: End<S>) -> Result<Found<S>, WalkEnd> {
-        if matches!(end, End::Here) {
-            (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
-        }
+    fn ends(self, end: End<S>) -> Found<S> {
         let writable = self.mounts.writable(&self.here.place);
         let makes_files = self.here.place.can().makes.files;
         let is = self.mounts.kind_of(&self.here.place).is;
@@ -569,13 +567,36 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             }),
             End::Nothing => To::Nothing,
         };
-        Ok(Found {
+        Found {
             to,
             writable,
             devices,
             makes_files,
             wants: self.wants,
-        })
+        }
+    }
+    /// Goes all of it.
+    #[inline(never)]
+    fn arrives(&mut self, by: &mut impl Loader<S>) -> Result<End<S>, WalkEnd> {
+        let end = self.goes_on(by)?;
+        if matches!(end, End::Here) {
+            (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
+        }
+        Ok(end)
+    }
+    /// A walk finds a name, and somebody removes it before the next step. That is as if it had never been there: ENOENT. Only where things
+    /// [go by themselves](carrick_files::Lasts::MayGo), as what is told of a process, it's ESRCH.
+    ///
+    /// A mount's folder and the root of what is mounted stay. So what has gone is in the tree where the walk is.
+    fn has_gone(&self, why: WalkEnd) -> WalkEnd {
+        match why {
+            WalkEnd::File(FileEnd::Gone)
+                if !self.here.place.may_go() && !wrong!(ANameThatGoesIsAProcess) =>
+            {
+                Errno::ENOENT.into()
+            }
+            WalkEnd::File(_) | WalkEnd::Refused(_) | WalkEnd::Killed => why,
+        }
     }
 }
 /// What is left of a text.
@@ -662,7 +683,6 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
     /// Until no name is left, or a last one that isn't there.
     ///
     /// A name and a link have a stack frame each, one after the other. Either may wait, and would have the other's room below it (#6012).
-    #[inline(never)]
     fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End<S>, WalkEnd> {
         loop {
             let cost = match self.one_name(by)? {
