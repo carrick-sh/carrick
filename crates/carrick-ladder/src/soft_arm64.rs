@@ -32,7 +32,8 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 15] = [
+pub const RUN: [Part; 23] = [
+    // 1
     Part {
         files: &[
             ladder("kernel"),
@@ -42,48 +43,40 @@ pub const RUN: [Part; 15] = [
             ladder("often"),
             ladder("stacks"),
         ],
-        long: &[
-            (ladder("children"), "storm"),
-            (ladder("children"), "a_storm_on_one_cpu_and_on_many"),
-            (ladder("children"), "two_parents_end_at_the_same_moment"),
-        ],
+        long: &[],
         libraries: &[],
     },
+    // 2
     Part {
         files: &[ladder("space")],
         long: &[],
         libraries: &[],
     },
+    // 3
     Part {
         files: &[ladder("children")],
-        long: &[(ladder("space"), "a_change_gets_what_came_along")],
+        long: &[],
         libraries: &[],
     },
+    // 4: copy-on-write shared-memory tests (`shared_objects` is in part 18).
     Part {
-        // It takes ten minutes by itself.
         files: &[ladder("shared")],
         long: &[],
         libraries: &[],
     },
+    // 5: `ladder` without its longest test (in part 19 with `images` and `machine`).
     Part {
-        files: &[
-            // Without the lines of a shell: nobody asks a registry there.
-            ladder("images"),
-            ladder("ladder"),
-            TestFile {
-                package: "carrick",
-                name: "machine",
-            },
-        ],
+        files: &[ladder("ladder")],
         long: &[],
-        libraries: &["carrick", "carrick-bare"],
+        libraries: &[],
     },
+    // 6: without its long ones, `forms` has only the programs as process 1.
     Part {
-        // Without its long ones, `forms` has only the programs as process 1.
         files: &[ladder("forms"), ladder("kernel_programs")],
         long: &[],
         libraries: &[],
     },
+    // 7: first half of the kernel-and-memory suite (second half is in part 20).
     Part {
         files: &[
             ladder("elsewhere"),
@@ -93,17 +86,11 @@ pub const RUN: [Part; 15] = [
             ladder("kernel_members"),
             ladder("kernel_operations"),
             ladder("kernel_threads"),
-            ladder("linux"),
-            ladder("looks"),
-            ladder("memory"),
-            ladder("moves"),
-            ladder("stumble"),
-            ladder("whole_stacks"),
         ],
-        long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
+        long: &[],
         libraries: &[],
     },
-    // With the rest of `children`, its long ones took it to its limit.
+    // 8: `beside` and the lighter `children` thread-cleanup tests (heavier ones are in part 21).
     Part {
         files: &[ladder("beside")],
         long: &[
@@ -122,22 +109,6 @@ pub const RUN: [Part; 15] = [
             ),
             (
                 ladder("children"),
-                "threads_leave_nothing::two_thousand_exit_group",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_are_killed",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_execve",
-            ),
-            (
-                ladder("children"),
-                "threads_leave_nothing::two_thousand_execve_other",
-            ),
-            (
-                ladder("children"),
                 "threads_leave_nothing::two_thousand_robust",
             ),
             (
@@ -147,13 +118,13 @@ pub const RUN: [Part; 15] = [
         ],
         libraries: &[],
     },
-    // `slice3` without the second and third parts of `restarts_is_right` (#5935).
+    // 9: `slice3` without the split `cases_that_run_already` and `restarts_is_right` parts (#5935).
     Part {
         files: &[ladder("slice3")],
         long: &[],
         libraries: &[],
     },
-    // They took the parts with `space` and with `linux` to their limit.
+    // 10
     Part {
         files: &[],
         long: &[
@@ -165,13 +136,10 @@ pub const RUN: [Part; 15] = [
                 ladder("children"),
                 "nothing_is_left_after_two_thousand_clones",
             ),
-            (
-                ladder("forms"),
-                "every_form_of_every_program::after_an_exec",
-            ),
         ],
         libraries: &[],
     },
+    // 11
     Part {
         files: &[],
         long: &[
@@ -180,18 +148,16 @@ pub const RUN: [Part; 15] = [
                 "nothing_is_left_of_a_crowd_beside_an_exec",
             ),
             (ladder("children"), "a_signal_at_any_moment"),
-            (ladder("children"), "programs_from_the_manuals"),
-            (ladder("children"), "programs_that_only_need_children"),
-            (ladder("space"), "a_long_change_is_one"),
         ],
         libraries: &[],
     },
+    // 12
     Part {
         files: &[ladder("code")],
         long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
         libraries: &[],
     },
-    // They took the parts with `shared` and with `slice3` to their limit.
+    // 13
     Part {
         files: &[
             ladder("asked"),
@@ -206,23 +172,124 @@ pub const RUN: [Part; 15] = [
                 name: "arm64",
             },
         ],
-        long: &[],
+        long: &[(ladder("children"), "each_timed_program_runs")],
         libraries: &[],
     },
-    // Split out of `slice3` so no part reaches 60% of its 15-minute limit on slower machines (#5935).
+    // 14: split out of `slice3` so no part reaches 60% of its 15-minute limit (#5935).
     Part {
         files: &[],
         long: &[
             (ladder("slice3"), "cases_that_run_already_n_r"),
+            (ladder("slice3"), "cases_that_run_already_t_z"),
             (ladder("slice3"), "restarts_is_right_second_17"),
         ],
         libraries: &[],
     },
+    // 15
     Part {
         files: &[],
         long: &[
-            (ladder("slice3"), "cases_that_run_already_s_z"),
+            (ladder("slice3"), "cases_that_run_already_s"),
             (ladder("slice3"), "restarts_is_right_third_16"),
+        ],
+        libraries: &[],
+    },
+    // 16: split out of part 1.
+    Part {
+        files: &[],
+        long: &[
+            (ladder("children"), "storm"),
+            (ladder("children"), "a_storm_on_one_cpu_and_on_many"),
+            (ladder("children"), "two_parents_end_at_the_same_moment"),
+        ],
+        libraries: &[],
+    },
+    // 17: split out of part 3 (`children`).
+    Part {
+        files: &[],
+        long: &[
+            (ladder("children"), "each_eight_cpu_program_runs"),
+            (ladder("children"), "each_measured_program_runs"),
+        ],
+        libraries: &[],
+    },
+    // 18: shared-object and file-in-memory tests split out of part 4 (`shared`).
+    Part {
+        files: &[ladder("shared_objects")],
+        long: &[],
+        libraries: &[],
+    },
+    // 19: split out of part 5.
+    Part {
+        files: &[
+            // Without the lines of a shell: nobody asks a registry there.
+            ladder("images"),
+            TestFile {
+                package: "carrick",
+                name: "machine",
+            },
+        ],
+        long: &[(
+            ladder("ladder"),
+            "whoever_wants_too_much_ends_and_not_its_parent",
+        )],
+        libraries: &["carrick", "carrick-bare"],
+    },
+    // 20: second half of part 7.
+    Part {
+        files: &[
+            ladder("linux"),
+            ladder("looks"),
+            ladder("memory"),
+            ladder("moves"),
+            ladder("stumble"),
+            ladder("whole_stacks"),
+        ],
+        long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
+        libraries: &[],
+    },
+    // 21: heavier `children` thread-cleanup tests split out of part 8.
+    Part {
+        files: &[],
+        long: &[
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_exit_group",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_are_killed",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve",
+            ),
+            (
+                ladder("children"),
+                "threads_leave_nothing::two_thousand_execve_other",
+            ),
+        ],
+        libraries: &[],
+    },
+    // 22: split out of parts 10 and 3.
+    Part {
+        files: &[],
+        long: &[
+            (
+                ladder("forms"),
+                "every_form_of_every_program::after_an_exec",
+            ),
+            (ladder("space"), "a_change_gets_what_came_along"),
+        ],
+        libraries: &[],
+    },
+    // 23: split out of part 11.
+    Part {
+        files: &[],
+        long: &[
+            (ladder("children"), "programs_from_the_manuals"),
+            (ladder("children"), "programs_that_only_need_children"),
+            (ladder("space"), "a_long_change_is_one"),
         ],
         libraries: &[],
     },
@@ -411,6 +478,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("reasons"),
     ladder("rebalance"),
     ladder("run_bg"),
+    ladder("shell_session"),
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),

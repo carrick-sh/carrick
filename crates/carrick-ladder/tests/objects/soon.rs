@@ -1,6 +1,7 @@
 //! The host hears which stretches of an image will be wanted soon: each once, whoever comes first.
 use super::*;
 use carrick_files::{Asker, Layers, NewLayer, NewTimes, Part, TreeId, WriteAt, WriteTo};
+use carrick_kernel::Secret;
 use carrick_mem::{Tally, Transfer};
 use carrick_wire::image::Soon;
 
@@ -145,6 +146,7 @@ fn a_file_under_a_layer_is_wanted_too() {
         let new = NewLayer {
             id: TreeId::new(9500),
             by: Tally::new(&mut cx.at).expect("there is memory"),
+            secret: Secret::new([1, 2]),
         };
         let root = LAYERS.over(&mut cx.at, &files.root, new);
         let root = root.expect("nobody changes an image");
