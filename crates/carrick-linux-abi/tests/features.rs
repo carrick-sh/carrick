@@ -113,6 +113,8 @@ fn each_call_is_its_features() {
         Call::Recvfrom,
         Call::Shutdown,
         Call::Socketpair,
+        Call::Sendmsg,
+        Call::Recvmsg,
         Call::Bind,
         Call::Listen,
         Call::Getsockname,

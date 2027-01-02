@@ -67,6 +67,7 @@ mod load;
 mod long_list;
 mod machine;
 mod memory;
+mod messages;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod mounting;

@@ -1,7 +1,9 @@
 //! What a program asks of a socket, and the records that go with it: an address, its length, the options, and the flags of a message.
 //!
 //! What Linux takes here is from `tcp_arguments`, where the man pages say nothing. Only IPv4 is here so far.
-use crate::{CloseOnExec, Errno, FromAnyArg, FromArg, TimeVal, call::only_here::OnlyHere};
+use crate::{
+    CloseOnExec, Errno, FdWord, FromAnyArg, FromArg, TimeVal, Word, call::only_here::OnlyHere,
+};
 use carrick_wire::{laid_out, low_half, record, wrong};
 use core::{
     mem::offset_of,
@@ -380,6 +382,7 @@ impl MessageFlags {
     const WAITALL: u32 = 0x100;
     const ERRQUEUE: u32 = 0x2000;
     const NOSIGNAL: u32 = 0x4000;
+    const CMSG_CLOEXEC: u32 = 0x4000_0000;
     /// `MSG_OOB`: urgent data. We have none.
     pub fn is_urgent(self) -> bool {
         self.0 & Self::OOB != 0
@@ -404,6 +407,10 @@ impl MessageFlags {
     pub fn wants_errors(self) -> bool {
         self.0 & Self::ERRQUEUE != 0
     }
+    /// `MSG_CMSG_CLOEXEC`: descriptors that come with a message close at an execve(2).
+    pub fn closes(self) -> CloseOnExec {
+        CloseOnExec(self.0 & Self::CMSG_CLOEXEC != 0)
+    }
     /// `MSG_NOSIGNAL`: no SIGPIPE.
     pub fn has_no_signal(self) -> bool {
         self.0 & Self::NOSIGNAL != 0
@@ -413,6 +420,105 @@ impl OnlyHere for MessageFlags {}
 impl FromAnyArg for MessageFlags {
     fn from_any_arg(raw: u64) -> MessageFlags {
         MessageFlags(low_half(raw))
+    }
+}
+
+// ---- sendmsg(2) and recvmsg(2) ----
+
+record! {
+    /// `struct msghdr`: where a message's bytes are, and what stands beside them. [`Word`]s are addresses and lengths, and a call reads them as if they
+    /// had come in registers.
+    ///
+    /// Bare: the gaps are nobody's.
+    pub struct MessageHeader {
+        pub name: Word,
+        pub name_len: RoomFor,
+        gap: u32,
+        pub pieces: Word,
+        pub count: Word,
+        pub beside: Word,
+        pub beside_len: Word,
+        pub says: MessageSays,
+        last_gap: u32,
+    }
+    /// `struct cmsghdr`, which is before each of the things beside a message's bytes: cmsg(3).
+    ///
+    /// Bare: `level` and `kind` are numbers of C, and [`what`](Self::what) says what they mean.
+    pub struct BesideHeader {
+        len: Word,
+        level: u32,
+        kind: u32,
+    }
+}
+record! {
+    /// `msg_flags`: what a receiver hears about its message.
+    pub struct MessageSays(u32);
+}
+const _: () = laid_out(size_of::<MessageHeader>() == 56 && size_of::<BesideHeader>() == 16);
+impl MessageSays {
+    const CTRUNC: u32 = 8;
+    /// `closes` is what the program has asked for, and it hears that again *(record: `unix_rights`)*. Then whether something beside the bytes had no room.
+    pub fn of(closes: CloseOnExec, is_cut: bool) -> MessageSays {
+        let closes = if closes.0 {
+            MessageFlags::CMSG_CLOEXEC
+        } else {
+            0
+        };
+        let cut = if is_cut && !wrong!(NobodyHearsOfLostFiles) {
+            Self::CTRUNC
+        } else {
+            0
+        };
+        MessageSays(closes | cut)
+    }
+}
+/// What stands beside the bytes of a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IsBeside {
+    /// `SCM_RIGHTS`: so many descriptors.
+    ///
+    /// Bare: a count.
+    Files(usize),
+    /// Nobody has written it yet.
+    Another,
+}
+impl BesideHeader {
+    /// So many files go with one message at most, and one more is EINVAL *(record: `unix_rights`)*.
+    pub const MOST_FILES: usize = 253;
+    const SOCKET: u32 = 1;
+    const RIGHTS: u32 = 1;
+    /// For so many files.
+    ///
+    /// Bare: a count.
+    pub fn of_files(many: usize) -> BesideHeader {
+        let bytes = many.saturating_mul(size_of::<FdWord>());
+        BesideHeader {
+            len: Word(size_of::<BesideHeader>().saturating_add(bytes) as u64),
+            level: Self::SOCKET,
+            kind: Self::RIGHTS,
+        }
+    }
+    /// How long it is without its header. `None` is EINVAL: it says less than its header has, or more than there is.
+    ///
+    /// Bare: counts of bytes.
+    pub fn bytes(self, left: usize) -> Option<usize> {
+        let len = usize::try_from(self.len.0).ok()?;
+        len.checked_sub(size_of::<BesideHeader>())
+            .filter(|bytes| *bytes <= left)
+    }
+    /// Bare: a count of bytes, from [`bytes`](Self::bytes).
+    pub fn what(self, bytes: usize) -> IsBeside {
+        if (self.level, self.kind) == (Self::SOCKET, Self::RIGHTS) {
+            IsBeside::Files(bytes / size_of::<FdWord>())
+        } else {
+            IsBeside::Another
+        }
+    }
+    /// The next one begins at a multiple of 8.
+    ///
+    /// Bare: counts of bytes.
+    pub fn with_its_gap(bytes: usize) -> usize {
+        bytes.next_multiple_of(size_of::<Word>())
     }
 }
 

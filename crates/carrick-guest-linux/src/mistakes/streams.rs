@@ -83,4 +83,14 @@ carrick_wire::mistakes! {
     AWriteToAPairTellsTheError => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
     /// The second `shutdown` of a pair is ENOTCONN, as on TCP.
     APairEndsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// An end goes through its own pair. Once both are closed, each keeps the other one open.
+    ARingIsLetIn => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "an end through its own pair"];
+    /// A message is refused because of its second end. The first one still says that it's on its way, and nobody can ever send it.
+    ARefusedSendKeepsItsMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "an end through its own pair"];
+    /// A message waits for room, or gives up, and its ends say meanwhile that they are on their way.
+    NoRoomKeepsItsMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "there is no room for a message"];
+    /// The end of a pair goes with a message in it. An end in there says for ever that it's on its way.
+    AnEndThatGoesForgetsTheMarks => ["carrick-guest-linux calls::no_ring_of_ends_comes_about" says "the reader's end goes with a message in it"];
+    /// A read takes the bytes of two messages, and the files of the first one seem to belong to both.
+    AReadGoesPastItsFiles => ["carrick-ladder cases_that_run_already_t_z" says "unix_rights: not as on Linux"];
 }

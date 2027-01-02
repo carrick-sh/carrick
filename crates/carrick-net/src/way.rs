@@ -301,6 +301,8 @@ pub enum Why {
     /// For a reader: all bytes are read, and no more come. For a writer: its own end has ended that.
     Ended,
     Broken,
+    /// What stands [beside](Beside) its bytes mustn't go this way.
+    Refused,
     /// Its number has closed, and that [ends the waits](Connected::ends_waits). The connection breaks off for that.
     Closed,
     /// There is no memory for one more page of it.
@@ -383,6 +385,36 @@ impl<S: Sys> Pooled for Connected<S> {
             })
     }
 }
+/// What stands beside the bytes of one direction, such as the files that a program sends with them. Nobody here knows what that is. All of it is asked in
+/// the turn, so whoever reads finds the bytes and what came with them, or neither.
+///
+/// Whoever uses it does so for each read and each write of that direction. It may count them.
+pub trait Beside<S: Sys> {
+    /// A read takes no more than so many, and then goes back to its program.
+    ///
+    /// Bare: a count of bytes.
+    fn most(&mut self, _: &mut At<'_, StreamL>) -> usize {
+        usize::MAX
+    }
+    /// So many have been read, or only looked at. Never none.
+    ///
+    /// Bare: a count of bytes.
+    fn are_read(&mut self, _: &mut At<'_, StreamL>, _bytes: usize) {}
+    /// A writer is about to put bytes in. `Err` if it mustn't, and then nothing goes in.
+    fn goes_in(&mut self, _: &mut At<'_, StreamL>) -> Result<(), Refused> {
+        Ok(())
+    }
+    /// So many have gone in since, which may be none.
+    ///
+    /// Bare: a count of bytes.
+    fn has_gone_in(&mut self, _: &mut At<'_, StreamL>, _bytes: usize) {}
+}
+/// What stands [beside](Beside) the bytes mustn't go this way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused;
+/// Nothing stands beside them.
+pub struct Nothing;
+impl<S: Sys> Beside<S> for Nothing {}
 impl<S: Sys> Connected<S> {
     /// For whoever watches the socket.
     pub fn face(&self) -> &Face<S> {
@@ -427,6 +459,20 @@ impl<S: Sys> Connected<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        how: (Begins, BeforeABreak, Takes),
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
+        self.reads_both(at, me, (to, &mut Nothing), how, until)
+    }
+    /// The same, and what stands beside the bytes.
+    pub fn reads_both<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (to, beside): (
+            &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+            &mut impl Beside<S>,
+        ),
         (begins, before, takes): (Begins, BeforeABreak, Takes),
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
@@ -447,7 +493,12 @@ impl<S: Sys> Connected<S> {
             let is_lost = face.comes == Direction::Broken && before == BeforeABreak::AreLost;
             let is_hidden = face.comes != Direction::Open && wrong!(TheEndHidesTheBytes);
             if !is_lost && !is_hidden {
-                ring.read(at, me, to, takes, &mut bytes)?
+                let most = beside.most(at);
+                let read = ring.read(at, me, to, (takes, most), &mut bytes);
+                if bytes > 0 {
+                    beside.are_read(at, bytes)
+                }
+                read?
             }
             if bytes > 0 {
                 return Ok(Turn::Over(Why::Done));
@@ -475,6 +526,20 @@ impl<S: Sys> Connected<S> {
         begins: Begins,
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Moved {
+        self.writes_both(at, me, (from, &mut Nothing), begins, until)
+    }
+    /// The same, and what stands beside the bytes. That goes in with the first of them.
+    pub fn writes_both<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (from, beside): (
+            &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+            &mut impl Beside<S>,
+        ),
+        begins: Begins,
+        until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
+    ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
         let sends = self.sends(Also::Nothing);
         let half = self.way.halves.of(self.nth);
@@ -485,27 +550,33 @@ impl<S: Sys> Connected<S> {
                 Direction::Ended => return Ok(Turn::Over(Why::Ended)),
                 Direction::Broken => return Ok(Turn::Over(Why::Broken)),
             }
+            if beside.goes_in(at).is_err() {
+                return Ok(Turn::Over(Why::Refused));
+            }
             let before = bytes;
             let most = if wrong!(AWriterNeverPauses) {
                 usize::MAX
             } else {
                 UNTIL_A_PAUSE
             };
-            ring.write(at, me, from, (begins, most), &mut bytes)?;
-            if from.left() == 0 {
-                return Ok(Turn::Over(Why::Done));
-            }
+            let mut wrote = ring.write(at, me, from, (begins, most), &mut bytes);
             if bytes > before {
                 asked = None
             }
-            let until = *asked.get_or_insert_with(|| until(at));
-            if until.is_none() && !wrong!(WhoeverMustntWaitPausesToo) {
+            let may_wait = match &wrote {
+                Ok(()) if from.left() > 0 => Some(*asked.get_or_insert_with(|| until(at))),
+                Ok(()) | Err(_) => None,
+            };
+            if matches!(may_wait, Some(None)) && !wrong!(WhoeverMustntWaitPausesToo) {
                 // It goes on in this turn. If it stopped although there is room, its program would wait for room that is there already.
-                ring.write(at, me, from, (begins, usize::MAX), &mut bytes)?;
-                if from.left() == 0 {
-                    return Ok(Turn::Over(Why::Done));
-                }
+                wrote = ring.write(at, me, from, (begins, usize::MAX), &mut bytes)
             }
+            beside.has_gone_in(at, bytes.saturating_sub(before));
+            wrote?;
+            let until = match may_wait {
+                Some(until) if from.left() > 0 => until,
+                Some(_) | None => return Ok(Turn::Over(Why::Done)),
+            };
             Ok(match until {
                 Some(_) if bytes >= UNTIL_A_PAUSE => Turn::Over(Why::Pause),
                 Some(_) if face.ends_waits => Turn::Over(Why::Closed),

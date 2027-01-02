@@ -135,7 +135,7 @@ fn file_of<S: Sys>(
     Ok(Descriptor { file, closes })
 }
 /// The file of a descriptor, and the socket that it has to be: ENOTSOCK.
-fn open_at<S: Sys>(
+pub(crate) fn open_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     fd: Result<Fd, Errno>,
@@ -149,7 +149,7 @@ fn open_at<S: Sys>(
     }
     Ok(file)
 }
-fn socket_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Socket<S>>, Errno> {
+pub(crate) fn socket_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Socket<S>>, Errno> {
     match file.what() {
         What::Socket(socket) => Ok(socket),
         What::Place(_)
@@ -508,7 +508,13 @@ pub(crate) fn sendto<S: Sys>(
         return Err(Errno::EISCONN.into());
     }
     let by = By::Message(args.flags.read());
-    socket.sends(cx, me, Moves { file, by }, all.len(), iter::once(all))
+    socket.sends(
+        cx,
+        me,
+        Moves { file, by },
+        (all.len(), iter::once(all)),
+        None,
+    )
 }
 /// recvfrom(2). Whoever wants to hear whose bytes they are hears nobody's *(record: `tcp_messages`)*.
 pub(crate) fn recvfrom<S: Sys>(
@@ -523,7 +529,8 @@ pub(crate) fn recvfrom<S: Sys>(
     // Before any byte has gone. If there is no place for the length, they stay.
     let from = from.is_wanted().then(|| from.looks(cx)).transpose()?;
     let by = By::Message(args.flags.read());
-    let got = socket.receives(cx, me, Moves { file, by }, all.len(), iter::once(all))?;
+    let to = (all.len(), iter::once(all));
+    let got = socket.receives(cx, me, Moves { file, by }, to, &mut None)?;
     if let Some(from) = from {
         from.puts_no_address(cx)?
     }

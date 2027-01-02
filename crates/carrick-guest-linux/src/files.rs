@@ -247,7 +247,13 @@ fn take<S: Sys>(
         What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
         What::Socket(socket) => {
             let by = streams::bytes::By::ReadOrWrite;
-            socket.receives(cx, me, streams::bytes::Moves { file, by }, len, buffers)
+            socket.receives(
+                cx,
+                me,
+                streams::bytes::Moves { file, by },
+                (len, buffers),
+                &mut None,
+            )
         }
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),

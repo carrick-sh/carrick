@@ -7,8 +7,8 @@ use crate::{
     args::Passed,
     attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
-    machine, memory, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq,
-    signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
+    machine, memory, messages, moves, names, open, paths, pidfd, pipe, polls, prctl, process, read,
+    rseq, signal, signalfd, sleep, sockets, start, timers, turns, usage, users, write, write_file,
 };
 use carrick_arch::Arch;
 use carrick_files::SyncLevel;
@@ -251,7 +251,9 @@ where
         | Call::Sendto
         | Call::Recvfrom
         | Call::Shutdown
-        | Call::Socketpair => to_a_socket(cx, me, call, passed),
+        | Call::Socketpair
+        | Call::Sendmsg
+        | Call::Recvmsg => to_a_socket(cx, me, call, passed),
 
         Call::ClockGettime
         | Call::ClockGetres
@@ -554,6 +556,8 @@ fn to_a_socket<S: Sys>(
         Call::Recvfrom => passed.to(|args| sockets::recvfrom(cx, me, args)),
         Call::Shutdown => passed.to(|args| sockets::shutdown(cx, me, args)),
         Call::Socketpair => passed.to(|args| sockets::socketpair(cx, me, args)),
+        Call::Sendmsg => passed.to(|args| messages::sendmsg(cx, me, args)),
+        Call::Recvmsg => passed.to(|args| messages::recvmsg(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

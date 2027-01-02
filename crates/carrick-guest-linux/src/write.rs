@@ -238,7 +238,7 @@ fn send_all<S: Sys>(
         What::Socket(socket) => {
             let by = streams::bytes::By::ReadOrWrite;
             let call = streams::bytes::Moves { file, by };
-            return socket.sends(cx, me, call, len, buffers);
+            return socket.sends(cx, me, call, (len, buffers), None);
         }
         What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
             return Err(Errno::EINVAL.into());

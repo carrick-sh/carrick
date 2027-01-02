@@ -191,7 +191,7 @@ impl From<Why> for Said {
             Why::WouldWait => Said::WouldWait,
             Why::Ended => Said::Ended,
             Why::Broken => Said::Broken,
-            Why::Closed | Why::Done | Why::Pause | Why::NoPage | Why::Stopped(_) => {
+            Why::Refused | Why::Closed | Why::Done | Why::Pause | Why::NoPage | Why::Stopped(_) => {
                 panic!("{why:?}")
             }
         }

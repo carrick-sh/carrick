@@ -115,6 +115,7 @@ impl<const SHIPS: bool> Program<SHIPS> {
                 Why::WouldWait
                 | Why::Ended
                 | Why::Broken
+                | Why::Refused
                 | Why::Closed
                 | Why::NoPage
                 | Why::Stopped(_) => return why,
@@ -200,6 +201,7 @@ fn a_write_beside_an_end<const SHIPS: bool>() {
             Why::Pause
             | Why::WouldWait
             | Why::Broken
+            | Why::Refused
             | Why::Closed
             | Why::NoPage
             | Why::Stopped(_) => panic!("a write beside an end: {why:?}"),
@@ -218,6 +220,7 @@ fn a_write_beside_an_end<const SHIPS: bool>() {
                 Why::Pause
                 | Why::WouldWait
                 | Why::Broken
+                | Why::Refused
                 | Why::Closed
                 | Why::NoPage
                 | Why::Stopped(_) => panic!("a reader beside an end: {why:?}"),

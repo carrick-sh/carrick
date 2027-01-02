@@ -968,7 +968,6 @@ fn a_socket_keeps_its_flag() {
 #[test]
 fn pairs_leave_nothing_behind() {
     const ROUNDS: u32 = 1_000;
-    const UNIX: u32 = 1;
     alone("calls::pairs_leave_nothing_behind", || {
         let mut host = boot();
         let steps = [
@@ -988,6 +987,148 @@ fn pairs_leave_nothing_behind() {
             host.out()
         });
         assert_eq!(has[0], has[1], "after 1,000 pairs, and after 2,000");
+        stop(host)
+    })
+}
+/// A message of one byte with two files, whose numbers are `files`, as it lies at the beginning of a program's data. Each has 96 bytes there.
+fn message_with(nth: u32, files: [u32; 2]) -> Vec<u8> {
+    const SOCKET_AND_RIGHTS: u64 = 1 << 32 | 1;
+    let at = u64::from(DATA + nth * MESSAGE);
+    let [pieces, beside] = [at + 56, at + 72];
+    let header = [0, 0, pieces, 1, beside, 24, 0, u64::from(NO_MESSAGE), 1];
+    let [first, second] = files.map(u64::from);
+    let rights = [24, SOCKET_AND_RIGHTS, second << 32 | first];
+    [bytes_of(&header), bytes_of(&rights)].concat()
+}
+const MESSAGE: u32 = 96;
+/// Behind all messages: their byte, and room for whatever comes.
+const NO_MESSAGE: u32 = DATA + 2048;
+const UNIX: u32 = 1;
+/// The program sends its message of that number.
+fn sends_files(through: u32, nth: u32) -> Step {
+    call(SYS_SENDMSG, [through, DATA + nth * MESSAGE, NEVER_WAITS])
+}
+const NEVER_WAITS: u32 = 0x40;
+
+/// Each program sends both ends of a pipe through a pair, three times. It takes them out once with their numbers and once without, and its end closes the
+/// third ones on their way.
+///
+/// No mistake: it guards against one that nobody has thought of. Each rule about files on their way has a mistake of its own.
+#[test]
+fn files_through_a_pair_leave_nothing_behind() {
+    const ROUNDS: u32 = 1_000;
+    alone("calls::files_through_a_pair_leave_nothing_behind", || {
+        let mut host = boot();
+        let data = [message_with(0, [5, 6]), message_with(1, [0, 0])].concat();
+        let steps = [
+            call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]),
+            call(SYS_PIPE, [NO_MESSAGE]),
+            sends_files(3, 0),
+            sends_files(3, 0),
+            sends_files(3, 0),
+            call(SYS_RECVMSG, [4, DATA + MESSAGE, NEVER_WAITS]),
+            call(SYS_READ, [4, NO_MESSAGE, 100]),
+        ];
+        let program = program_with(Features::default(), &steps, &data);
+        let mut next = 1..;
+        let has = [(); 2].map(|()| {
+            for id in next.by_ref().take(ROUNDS as usize) {
+                let (_, answers) = runs(&mut host, id, &program);
+                assert_eq!(answers, [0, 0, 1, 1, 1, 1, 1], "three messages")
+            }
+            host.out()
+        });
+        assert_eq!(has[0], has[1], "after 1,000 programs, and after 2,000");
+        stop(host)
+    })
+}
+/// An end of a pair goes through another pair, and never more than one deep: `docs/linux.md`. Once it has arrived, or its message has gone, it's free again.
+#[test]
+fn no_ring_of_ends_comes_about() {
+    alone("calls::no_ring_of_ends_comes_about", || {
+        let mut host = boot();
+        // Three pairs. What goes into the second of each comes out of the first.
+        let [a, to_a, b, to_b, c, to_c] = [3, 4, 5, 6, 7, 8];
+        let [of_a, of_b, of_c] = [0, 1, 2];
+        let data = [
+            message_with(of_a, [a, a]),
+            message_with(of_b, [0, b]),
+            message_with(of_c, [c, c]),
+        ]
+        .concat();
+        let pairs = [call(SYS_SOCKETPAIR, [UNIX, STREAM, 0, NO_MESSAGE]); 3];
+        let reads = |from| call(SYS_READ, [from, NO_MESSAGE, 100]);
+        let (refused, goes) = (no(Errno::ETOOMANYREFS), 1);
+        let cases: [(&str, &[(Step, i64)]); 4] = [
+            (
+                "an end through its own pair",
+                &[
+                    (sends_files(to_a, of_a), refused),
+                    // Nothing of that is left.
+                    (sends_files(to_a, of_b), goes),
+                    (reads(a), 1),
+                    (sends_files(to_b, of_a), goes),
+                ],
+            ),
+            (
+                "an end to one that is on its way",
+                &[
+                    (sends_files(to_a, of_b), goes),
+                    (sends_files(to_b, of_c), refused),
+                    // Not even one of its files has gone.
+                    (sends_files(to_a, of_c), goes),
+                    (reads(a), 1),
+                    (reads(a), 1),
+                    (sends_files(to_b, of_c), goes),
+                ],
+            ),
+            (
+                "an end that has another one on its way to it",
+                &[
+                    (sends_files(to_a, of_b), goes),
+                    (sends_files(to_c, of_a), refused),
+                    (sends_files(to_c, of_b), goes),
+                    (reads(a), 1),
+                    (sends_files(to_c, of_a), goes),
+                ],
+            ),
+            (
+                "the reader's end goes with a message in it",
+                &[
+                    (sends_files(to_a, of_b), goes),
+                    (call(SYS_CLOSE, [a]), 0),
+                    (sends_files(to_b, of_c), goes),
+                ],
+            ),
+        ];
+        for (nth, (what, steps)) in cases.into_iter().enumerate() {
+            let (calls, want): (Vec<_>, Vec<_>) = steps.iter().copied().unzip();
+            let steps = [&pairs[..], &calls].concat();
+            let program = program_with(Features::default(), &steps, &data);
+            let (_, answers) = runs(&mut host, nth as u32 + 1, &program);
+            assert_eq!(answers[3..], want, "{what}")
+        }
+        // The pair is full, and the message finds no room. So nobody is on his way, and both ends may do anything.
+        let steps = [
+            &pairs[..],
+            &[
+                call(SYS_SENDTO, [to_a, DATA, PAGE as u32, NEVER_WAITS]),
+                Step::Repeat {
+                    back: 1,
+                    times: 700,
+                },
+                sends_files(to_a, of_b),
+                sends_files(to_b, of_c),
+                reads(b),
+                sends_files(to_c, of_a),
+            ],
+        ]
+        .concat();
+        let program = program_with(Features::default(), &steps, &data);
+        let (_, answers) = runs(&mut host, 9, &program);
+        let last = &answers[answers.len() - 4..];
+        let want = [no(Errno::EAGAIN), goes, 1, goes];
+        assert_eq!(last, want, "there is no room for a message");
         stop(host)
     })
 }

@@ -7,6 +7,7 @@
 //! the lock first. Otherwise a `getsockname` would wait for a writer, and that one for memory.
 use super::{
     Family, Had, Is, LimitOf, Place, Socket,
+    rights::{Files, Reading, Ready, Sending},
     time::{self, ItsTime},
 };
 use crate::{
@@ -148,7 +149,8 @@ impl<S: Sys> Socket<S> {
 
     /// Waits for bytes, and takes those that there are, one buffer behind the other, and `len` at most. 0 is the end.
     ///
-    /// With `MSG_WAITALL` it goes on until all of it is there, or something else has happened.
+    /// With `MSG_WAITALL` it goes on until all of it is there, or something else has happened. It always ends behind bytes that came with files, and those
+    /// are in `found` then. Whoever doesn't want them lets go of them.
     ///
     /// Bare: a count of bytes.
     pub(crate) fn receives(
@@ -156,8 +158,8 @@ impl<S: Sys> Socket<S> {
         cx: &mut Cx<'_, S>,
         me: &LinuxThread<S>,
         call: Moves<'_, S>,
-        len: usize,
-        buffers: impl Iterator<Item = UserRange> + Clone,
+        (len, buffers): (usize, impl Iterator<Item = UserRange> + Clone),
+        found: &mut Option<Ref<Files<S>>>,
     ) -> Result<ByteCount, Early> {
         let flags = call.flags();
         if flags.is_urgent() {
@@ -185,7 +187,7 @@ impl<S: Sys> Socket<S> {
                 | Phase::Connected => Err(Errno::ENOTCONN.into()),
             };
         };
-        if len == 0 && self.family == Family::Unix && !wrong!(ATakeOfNothingNeverWaits) {
+        if len == 0 && self.family() == Family::Unix && !wrong!(ATakeOfNothingNeverWaits) {
             return until_it_can_read(cx, me, (call, time), &end);
         }
         if len == 0 {
@@ -200,13 +202,20 @@ impl<S: Sys> Socket<S> {
                 let how = (
                     Begins::New,
                     BeforeABreak::CanBeRead,
-                    call.takes(self.family),
+                    call.takes(self.family()),
                 );
+                let mut files = Reading {
+                    from: self.comes(),
+                    only_looks: flags.only_looks(),
+                    files: None,
+                };
+                let both = (&mut to, &mut files);
                 let Moved { bytes, why } =
-                    end.reads(&mut cx.at, &cx.me, &mut to, how, |at| call.until(at, time));
+                    end.reads_both(&mut cx.at, &cx.me, both, how, |at| call.until(at, time));
                 done = done.saturating_add(bytes);
+                *found = files.files;
                 let why = match why {
-                    Why::Done if wants_all && done < len => {
+                    Why::Done if wants_all && done < len && found.is_none() => {
                         if wrong!(EachByteGivesTimeAgain) {
                             time = self.its_time(cx, LimitOf::Reads)
                         }
@@ -231,6 +240,7 @@ impl<S: Sys> Socket<S> {
                     }
                     Why::WouldWait => Errno::EAGAIN.into(),
                     Why::NoPage => Errno::ENOMEM.into(),
+                    Why::Refused => stop("only a write is refused"),
                     Why::Closed => stop("only a system whose close ends the waits has that"),
                     Why::Stopped(why) => stopped(cx, me, why)?,
                 };
@@ -249,8 +259,8 @@ impl<S: Sys> Socket<S> {
         cx: &mut Cx<'_, S>,
         me: &LinuxThread<S>,
         call: Moves<'_, S>,
-        len: usize,
-        buffers: impl Iterator<Item = UserRange> + Clone,
+        (len, buffers): (usize, impl Iterator<Item = UserRange> + Clone),
+        files: Option<Ready<S>>,
     ) -> Result<ByteCount, Early> {
         // We have no urgent data, and nobody should believe that it came as such.
         if call.flags().is_urgent() {
@@ -268,15 +278,18 @@ impl<S: Sys> Socket<S> {
         if len == 0 {
             return Ok(ByteCount::capped(0));
         }
+        let mut files = Sending {
+            to: self.goes(),
+            files,
+        };
         time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
             let (mut done, mut begins) = (0usize, Begins::New);
             loop {
                 let rest = behind(buffers.clone(), done);
                 let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
+                let both = (&mut from, &mut files);
                 let Moved { bytes, why } =
-                    end.writes(&mut cx.at, &cx.me, &mut from, begins, |at| {
-                        call.until(at, time)
-                    });
+                    end.writes_both(&mut cx.at, &cx.me, both, begins, |at| call.until(at, time));
                 done = done.saturating_add(bytes);
                 let why = match why {
                     Why::Done => return Ok(ByteCount::capped(done)),
@@ -292,6 +305,8 @@ impl<S: Sys> Socket<S> {
                         goes_nowhere(cx, me, call, why).into()
                     }
                     Why::WouldWait => Errno::EAGAIN.into(),
+                    // A ring of ends could come of it (`docs/linux.md`).
+                    Why::Refused => Errno::ETOOMANYREFS.into(),
                     Why::NoPage => Errno::ENOMEM.into(),
                     Why::Closed => stop("only a system whose close ends the waits has that"),
                     Why::Stopped(why) => stopped(cx, me, why)?,
@@ -303,7 +318,7 @@ impl<S: Sys> Socket<S> {
 
     /// On TCP a write tells the error that nobody has heard yet. In a pair it's always EPIPE, and the error is left for a read *(record: `unix_pair_told`)*.
     fn error_of_a_write(&self, at: &mut At<'_, Top>, end: &Connected<S>) -> Option<Errno> {
-        if self.family == Family::Unix && !wrong!(AWriteToAPairTellsTheError) {
+        if self.family() == Family::Unix && !wrong!(AWriteToAPairTellsTheError) {
             return None;
         }
         error_of_an_end(at, end)
@@ -333,7 +348,7 @@ impl<S: Sys> Socket<S> {
             }
         };
         // In a pair that is no mistake *(record: `unix_pair_told`)*.
-        let may_be_over = self.family == Family::Unix && !wrong!(APairEndsOnlyOnce);
+        let may_be_over = self.family() == Family::Unix && !wrong!(APairEndsOnlyOnce);
         if !may_be_over && is_over(&end.looks(&mut cx.at)) {
             return Err(Errno::ENOTCONN.into());
         }
