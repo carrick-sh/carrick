@@ -14,7 +14,7 @@ pub const PROGRAM: Program = Program::manual(
     "file_attributes",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: Some(Container::WithMounts(
                 &[Mounted::new("/a", Mib(1))],
                 "it asks what a tree in memory does with attributes, and how it counts them",
@@ -33,6 +33,32 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "file_attributes-root",
                 args: &["root"],
+                ..Case::plain("file_attributes")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(6)),
+            container: Some(Container::WithMounts(
+                &[Mounted::new("/a", Mib(1))],
+                "it asks which capabilities a file may have in a tree in memory",
+            )),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "file_attributes-capability",
+                args: &["capability"],
+                ..Case::plain("file_attributes")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(7)),
+            container: Some(Container::WithMounts(
+                &[Mounted::new("/a", Mib(1))],
+                "it asks what takes a file's capabilities away in a tree in memory",
+            )),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "file_attributes-capability-goes",
+                args: &["capability-goes"],
                 ..Case::plain("file_attributes")
             })
         },
