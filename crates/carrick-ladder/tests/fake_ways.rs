@@ -26,6 +26,10 @@ use std::{
 mod datagrams;
 #[path = "fake_ways/listeners.rs"]
 mod listeners;
+#[path = "fake_ways/operations.rs"]
+mod operations;
+#[path = "fake_ways/two_kinds.rs"]
+mod two_kinds;
 
 /// So many of its own has a program.
 const PAGES: usize = 32;

@@ -131,6 +131,8 @@ pub trait Thing<K: Kind<S>, S: Sys>: Send + Sync + 'static {
     );
     /// The entry doesn't wait at this gate any more, if it did.
     fn withdraws(entry: &Entry<K, S>, gate: Nth, at: &mut At<'_, WatchL>);
+    /// The last count on the entry has gone, on [a machine that looks once more](Sys::LOOKS_ONCE_MORE). It asks the locks of its gates again.
+    fn looks_once_more(_: &Entry<K, S>, _: &mut At<'_, Drain>) {}
     /// Shows [the idle check](AllIdle::look) the entry's node at this gate.
     fn audits(entry: &Entry<K, S>, gate: Nth, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
 }
@@ -187,7 +189,11 @@ pub struct Entry<K: Kind<S>, S: Sys> {
 }
 impl<K: Kind<S>, S: Sys> Pooled for Entry<K, S> {
     /// It has left its gates before, or its nodes would have a count.
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if S::LOOKS_ONCE_MORE {
+            <K::Thing as Thing<K, S>>::looks_once_more(self, at)
+        }
+    }
 }
 /// Whatever the state of its thing's gate is.
 impl<K: Kind<S>, S: Sys, T: State> Observer<T> for Entry<K, S> {

@@ -9,6 +9,7 @@
 
 mod address;
 mod datagram;
+mod ends;
 mod face;
 mod listener;
 #[cfg(carrick_planted)]
@@ -21,6 +22,7 @@ use carrick_wire::wrong;
 
 pub use address::*;
 pub use datagram::*;
+pub use ends::*;
 pub use face::*;
 pub use listener::*;
 pub use places::*;

@@ -202,6 +202,8 @@ fn leads<S: Sys>(
 /// Makes each folder on this path that isn't there. That works in a tree in memory, such as one that this launch has mounted
 /// before. An image can't be changed.
 ///
+/// Everybody may write in the one that the mount covers, and only root in those on the way *(Docker 26, Linux 6.12)*.
+///
 /// Bare: a path as the launch has it.
 #[inline(never)]
 fn make_all<S: Sys>(
@@ -218,7 +220,12 @@ fn make_all<S: Sys>(
     for end in ends.map(|(at, _)| at).chain([path.len()]) {
         let all = must(path.get(..end), "an end is in the path");
         if !is_there(by, mounts, all)? {
-            make_one(by, mounts, before, all)?
+            let mode = if all.len() == path.len() && !wrong!(OnlyRootWritesInAMadeMount) {
+                Mode(0o1777)
+            } else {
+                Mode(0o755)
+            };
+            make_one(by, mounts, (before, all), mode)?
         }
         before = all
     }
@@ -240,8 +247,8 @@ fn is_there<S: Sys>(
 fn make_one<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     mounts: &Mounts<S>,
-    before: &[u8],
-    all: &[u8],
+    (before, all): (&[u8], &[u8]),
+    mode: Mode,
 ) -> Result<(), StartError> {
     let above = folder(by, mounts, before)?.ok_or(StartError::BadMount)?;
     let name = all.rsplit(|byte| *byte == b'/').next();
@@ -249,7 +256,7 @@ fn make_one<S: Sys>(
     let mode = if wrong!(AFolderForAMountIsPrivate) {
         Mode(0o700)
     } else {
-        Mode(0o755)
+        mode
     };
     let name = name.ok_or(StartError::BadMount)?;
     let new = (NewKind::Folder, roots(mode));

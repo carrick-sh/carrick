@@ -242,11 +242,15 @@ carrick_wire::mistakes! {
     /// A connect is called off, and its socket connects anew. A thread that waited for the first one goes to sleep only now, and waits for the next one.
     AConnectWaitsForTheNextOne => [
         "carrick-net a_queue_and_a_door::many::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever",
-        "carrick-net a_queue_and_a_door::ships::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever"];
+        "carrick-net a_queue_and_a_door::ships::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net operations::many::refused_and_connected_anew" says "a thread sleeps for ever",
+        "carrick-net operations::ships::refused_and_connected_anew" says "a thread sleeps for ever"];
     /// Somebody reads, and its connection breaks. It has looked before its socket connects anew. It goes to sleep only now, and until something comes of the next connect nobody wakes it.
     AnOldCallSleepsInTheNextLife => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
-        "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];
+        "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net operations::many::a_receive_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net operations::ships::a_receive_beside_the_next_connect" says "a thread sleeps for ever"];
     /// The same, and who goes to sleep asks the face whose connection this is, instead of saying for which one it came.
     ASleepAsksForWhateverLifeIsThere => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
@@ -302,6 +306,40 @@ carrick_wire::mistakes! {
     /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
     AListenerEndsInOneGo => [
         "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];
+    /// A connect is refused, and its socket connects anew. The first one takes what the face says of the second for its own.
+    AnOldConnectGetsTheNextAnswer => [
+        "carrick-net operations::many::refused_and_then_in" says "how it ended",
+        "carrick-net operations::ships::refused_and_then_in" says "how it ended"];
+    /// Somebody lets a client in as its program cancels the connect. The program hears "cancelled", and its socket says for ever that it's connected.
+    ASocketShowsAConnectionThatNobodyHas => [
+        "carrick-net operations::many::a_cancel_beside_whoever_lets_it_in" says "a connection that nobody has",
+        "carrick-net operations::ships::a_cancel_beside_whoever_lets_it_in" says "a connection that nobody has"];
+    /// An accept finds nobody, and a client comes before it waits. It waits for the next one.
+    AnAcceptOperationWaitsFromNowOn => [
+        "carrick-net operations::many::a_client_beside_an_accept" says "a thread sleeps for ever",
+        "carrick-net operations::ships::a_client_beside_an_accept" says "a thread sleeps for ever"];
+    /// A receive is done, and its program doesn't hear of that yet. The last handle goes, and the other end hears nothing until then.
+    AnOverOneKeepsItsConnection => [
+        "carrick-net operations::many::one_is_over_and_nobody_is_told" says "nobody has told the other end",
+        "carrick-net operations::ships::one_is_over_and_nobody_is_told" says "nobody has told the other end"];
+    /// The last handle goes as a receive waits. The other end hears of a clean end, and not that somebody was cut off.
+    NobodySaysThatOneWasCutOff => [
+        "carrick-net operations::many::the_last_handle_cuts_off_a_receive" says "a receive was cut off",
+        "carrick-net operations::ships::the_last_handle_cuts_off_a_receive" says "a receive was cut off"];
+    /// An accept has let a client in, and its program goes before it hears so. The port of that connection is taken for ever.
+    AConnectionIsLostWithItsAccept => [
+        "carrick-net operations::many::an_accept_goes_with_its_program" says "nobody has ever had it",
+        "carrick-net operations::ships::an_accept_goes_with_its_program" says "nobody has ever had it"];
+    /// A connect stands at the door as its program goes, and it stands there still. Later somebody lets in a client that nobody has.
+    AConnectIsLostAtTheDoor => [
+        "carrick-net operations::many::a_connect_goes_with_its_program" says "its program has gone",
+        "carrick-net operations::ships::a_connect_goes_with_its_program" says "its program has gone"];
+    /// A program makes many accepts and connects that go on after their calls, and its container seems to use no memory for what they get.
+    AnOperationsPlaceCountsForNobody => ["carrick-ladder operations::a_place_for_an_accept_and_one_for_a_connect_count" says "a place counts"];
+    /// Two accept, and one has come. The face still says so as the second one looks, and nobody remembers that it has found nobody. It tries again and again.
+    AnAcceptForgetsThatNobodyCame => [
+        "carrick-net operations::many::two_accepts_and_one_client" says "it tries again and again",
+        "carrick-net operations::ships::two_accepts_and_one_client" says "it tries again and again"];
     /// Several have one address, and the one that came first gets all messages. A program that took the address over waits for ever.
     TheOldestGetsIt => ["carrick-ladder datagrams::the_newest_gets_it" says "the newest gets it"];
     /// A server at one address gets no messages, because another one is there for all addresses.
