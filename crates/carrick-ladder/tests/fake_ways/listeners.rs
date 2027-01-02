@@ -118,7 +118,10 @@ impl Program<'_, '_> {
         let stands = self.tries_to_reach(net, &face, nr, IfFull::ToTheDoor);
         let stands = stands.expect("somebody listens");
         let shows = stands.waits(self.at, self.me, FOREVER);
-        assert_eq!(shows.expect("nobody is killed").phase, Phase::Connected);
+        assert_eq!(
+            shows.expect("nobody is killed").map(|shows| shows.phase),
+            Some(Phase::Connected)
+        );
         stands.end()
     }
     fn accepts(&mut self, server: &Server) -> Accepted<Fake> {
@@ -165,7 +168,7 @@ fn each_client_gets_its_own_answer() {
             let all: Vec<u16> = (1..=3 * ROUNDS).collect();
             assert_eq!(came, all, "each of them once");
             let next = server.accepts_at_once(program.at).expect("it listens");
-            assert!(next.is_none(), "nobody else came")
+            assert!(next.is_err(), "nobody else came")
         } else {
             for round in 0..ROUNDS {
                 let nr = round * 3 + program.cpu as u16;
@@ -360,13 +363,15 @@ fn the_ends_of_an_older_connect_are_silent() {
         };
         program.writes(&its, b"old");
         silent(program, "bytes");
-        program.writes(&client, b"old");
-        silent(program, "room");
+        // Its own connection is over, and the socket has another one. So nothing goes there any more.
+        let Moved { bytes, why } = program.sends(&client, 3, Waits::Forever);
+        assert!(bytes == 0 && matches!(why, Why::Broken), "{bytes}: {why:?}");
+        silent(program, "a write");
         client.ends_reading(program.at);
         silent(program, "its own reading ends");
-        client.ends_waits(program.at);
+        client.ends_waits(&mut program.at.lend());
         silent(program, "its waits end");
-        client.breaks_off_when_it_goes(program.at);
+        client.breaks_off_when_it_goes(&mut program.at.lend());
         silent(program, "it will break off");
         program.ends_sending(&its);
         silent(program, "an end");
@@ -374,7 +379,7 @@ fn the_ends_of_an_older_connect_are_silent() {
         silent(program, "its own end");
         program.lets_go(client);
         silent(program, "nobody has it any more");
-        its.breaks_off_when_it_goes(program.at);
+        its.breaks_off_when_it_goes(&mut program.at.lend());
         program.lets_go(its);
         silent(program, "a break");
         program.writes(&end, b"new");
@@ -428,7 +433,7 @@ fn a_close_after_a_stop_before_the_listen() {
     let name = "listeners::a_close_after_a_stop_before_the_listen";
     closes_before_the_listen(name, |at, server| {
         assert!(server.stops(at).is_none(), "it has no claim yet");
-        server.ends_waits(at)
+        server.ends_waits(&mut at.lend())
     })
 }
 /// The other way round it's closed too.
@@ -436,7 +441,7 @@ fn a_close_after_a_stop_before_the_listen() {
 fn a_stop_after_a_close_before_the_listen() {
     let name = "listeners::a_stop_after_a_close_before_the_listen";
     closes_before_the_listen(name, |at, server| {
-        server.ends_waits(at);
+        server.ends_waits(&mut at.lend());
         assert!(server.stops(at).is_none(), "it has no claim yet")
     })
 }

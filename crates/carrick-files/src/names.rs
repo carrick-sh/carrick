@@ -15,8 +15,8 @@
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
-    LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
-    SeenThere, Stamps, Times, TreeId, WallTime, Whose,
+    LookAtMove, Mapped, Mark, Name, NewTimes, Notes, OwnerBytes, Seen, SeenEntry, SeenMove,
+    SeenNew, SeenNode, SeenThere, Stamps, Times, TreeId, WallTime, Whose,
     attributes::{Attributes, Record},
     wrong,
 };
@@ -39,6 +39,10 @@ pub trait Called: Ord + Clone + Send + Sync + 'static {
     fn asked(&self) -> Self::Asked<'_>;
     /// How what somebody asks for stands to this one, in the order of the maps.
     fn against(&self, asked: Self::Asked<'_>) -> Ordering;
+    /// As a [look](SeenNode::name) gets it. `None` is for the names of a model, which have no bytes.
+    fn shown(&self) -> Option<Name<'_>> {
+        None
+    }
     /// Can one name be written in more than one way, such as in small letters and large ones?
     fn has_letters(&self) -> bool {
         false
@@ -523,6 +527,21 @@ impl<N: Called, S: Sys> All<N, S> {
             Kind::File | Kind::Folder | Kind::Link | Kind::Special => HasNames::No,
         }
     }
+    /// What an entry is called just now. Only its place has the name as it's written: a map of names may still have older letters.
+    fn shown(&self, entry: EntryNr, file: &File<S>) -> Option<Name<'_>> {
+        #[cfg(carrick_planted)]
+        if wrong!(ALookShowsAnotherNameOfTheFile) {
+            let mut places = (1..=entry.0).filter_map(|nr| self.places.get(&EntryNr(nr)));
+            let of_the_file = |place: &&Place<N>| {
+                self.at(place)
+                    .is_some_and(|(its, _)| core::ptr::eq(&raw const *its.is.file, file))
+            };
+            return places.find(of_the_file)?.1.shown();
+        }
+        #[cfg(not(carrick_planted))]
+        let _ = file;
+        self.places.get(&entry)?.1.shown()
+    }
     /// Takes a name out, and nothing else of the entry.
     fn takes(&mut self, (folder, name): &Place<N>) -> Option<(Room<N, S>, Entry<S>)> {
         let folder = self.folders.get_mut(folder)?;
@@ -683,6 +702,7 @@ impl<N: Called, S: Sys> Names<N, S> {
     /// What a look sees of a file, and of the notes that it may change.
     fn sees<R>(
         &self,
+        all: &All<N, S>,
         at: &mut At<'_, TreeL>,
         (entry, file, names): (EntryNr, &File<S>, HasNames),
         whose: Whose,
@@ -697,6 +717,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             SeenNode {
                 attr: &attr,
                 entry: (entry != NO_ENTRY).then_some(entry),
+                name: all.shown(entry, file),
                 names,
                 mapped: file.mapped(),
                 notes: Some(&mut notes),
@@ -708,6 +729,7 @@ impl<N: Called, S: Sys> Names<N, S> {
     /// What a look sees of an entry, or of a name that is free. Then it's what will have it.
     fn shows(
         &self,
+        all: &All<N, S>,
         at: &mut At<'_, TreeL>,
         folder: &Folder<N, S>,
         node: Result<(&Opened<S>, HasNames), SeenNew<'_>>,
@@ -717,10 +739,12 @@ impl<N: Called, S: Sys> Names<N, S> {
         let attr = folder.itself.file.attr(at, self.id, whose);
         let folder = Some(&attr);
         match node {
-            Ok((it, names)) => self.sees(at, (it.entry, &it.file, names), whose, |at, node| {
-                let (node, new) = (Some(node), None);
-                look(at, Seen { folder, node, new })
-            })?,
+            Ok((it, names)) => {
+                self.sees(all, at, (it.entry, &it.file, names), whose, |at, node| {
+                    let (node, new) = (Some(node), None);
+                    look(at, Seen { folder, node, new })
+                })?
+            }
             Err(new) => {
                 let (node, new) = (None, Some(new));
                 look(at, Seen { folder, node, new })?
@@ -763,7 +787,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let name = needs.as_ref().map(|needs| &needs.name);
             if let Some(entry) = name.and_then(|name| its.names.get(name)) {
                 let names = all.has_names(&entry.is.file);
-                self.shows(at, its, Ok((&entry.is, names)), whose, look)?;
+                self.shows(all, at, its, Ok((&entry.is, names)), whose, look)?;
                 return Ok((Was::There, entry.is.clone()));
             }
             let Shares { file: share, name } = room()?;
@@ -779,7 +803,7 @@ impl<N: Called, S: Sys> Names<N, S> {
                 },
                 owner: &mut owner,
             };
-            self.shows(at, its, Err(will_be), whose, look)?;
+            self.shows(all, at, its, Err(will_be), whose, look)?;
             let new_one = must(needs.take(), UNUSED);
             new_one.file.changes(at, |kept| {
                 kept.share = share;
@@ -866,7 +890,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             };
             let (entry, folder) = all.at(&place).ok_or(ChangeEnd::Missing)?;
             let names = all.has_names(&entry.is.file);
-            self.shows(at, folder, Ok((&entry.is, names)), whose, look)?;
+            self.shows(all, at, folder, Ok((&entry.is, names)), whose, look)?;
             Ok(match what {
                 Aim::Name(..) => Some(entry.is.clone()),
                 Aim::Entry(_) => None,
@@ -883,7 +907,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         let names = all.has_names(file);
-        self.sees(at, (entry, file, names), whose, |at, node| {
+        self.sees(all, at, (entry, file, names), whose, |at, node| {
             let node = Some(node);
             look(
                 at,
@@ -920,7 +944,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let has_a_name = all.places.get(&entry).is_some() || wrong!(AnOldEntryIsShown);
             let entry = if has_a_name { entry } else { NO_ENTRY };
             let names = all.has_names(file);
-            let change = self.sees(at, (entry, file, names), whose, |at, node| {
+            let change = self.sees(all, at, (entry, file, names), whose, |at, node| {
                 let node = Some(node);
                 look(
                     at,
@@ -964,7 +988,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             if names == HasNames::Yes && wrong!(AFullFolderIsNotLookedAt) {
                 return Err(ChangeEnd::NotEmpty);
             }
-            self.shows(at, folder, Ok((&entry.is, names)), whose, look)?;
+            self.shows(all, at, folder, Ok((&entry.is, names)), whose, look)?;
             if names == HasNames::Yes {
                 return Err(ChangeEnd::NotEmpty);
             }
@@ -1029,7 +1053,7 @@ impl<N: Called, S: Sys> Names<N, S> {
             let its_place = room_for_it()?;
             let attr = to.itself.file.attr(at, self.id, whose);
             let its = (NO_ENTRY, &**file, HasNames::No);
-            self.sees(at, its, whose, |at, node| {
+            self.sees(all, at, its, whose, |at, node| {
                 let (from, to, there) = (None, &attr, None);
                 look(
                     at,
@@ -1201,7 +1225,7 @@ impl<N: Called, S: Sys> Names<N, S> {
         }
         let over = over.map(|over| (&over.is, all.has_names(&over.is.file)));
         let its = (&entry.is, all.has_names(&entry.is.file));
-        self.shows_both(at, (from, to), (its, over), what.whose, look)?;
+        self.shows_both(all, at, (from, to), (its, over), what.whose, look)?;
         if needs_the_turn {
             return Err(Stays::NeedsTheTurn);
         }
@@ -1220,6 +1244,7 @@ impl<N: Called, S: Sys> Names<N, S> {
     #[expect(clippy::type_complexity, reason = "two of each, side by side")]
     fn shows_both(
         &self,
+        all: &All<N, S>,
         at: &mut At<'_, TreeL>,
         (from, to): (&Folder<N, S>, &Folder<N, S>),
         ((it, names), over): ((&Opened<S>, HasNames), Option<(&Opened<S>, HasNames)>),
@@ -1229,10 +1254,13 @@ impl<N: Called, S: Sys> Names<N, S> {
         let from = from.itself.file.attr(at, self.id, whose);
         let to = to.itself.file.attr(at, self.id, whose);
         let (from, to) = (Some(&from), &to);
-        self.sees(at, (it.entry, &it.file, names), whose, |at, node| {
+        self.sees(all, at, (it.entry, &it.file, names), whose, |at, node| {
             let there = match over {
                 Some((over, _)) if core::ptr::eq(&raw const *over.file, &raw const *it.file) => {
-                    Some(SeenThere::ItIsTheSame(over.entry))
+                    Some(SeenThere::ItIsTheSame(SeenEntry {
+                        nr: over.entry,
+                        name: all.shown(over.entry, &over.file),
+                    }))
                 }
                 Some(_) | None => None,
             };
@@ -1248,18 +1276,24 @@ impl<N: Called, S: Sys> Names<N, S> {
                     },
                 );
             };
-            self.sees(at, (over.entry, &over.file, names), whose, |at, there| {
-                let there = Some(SeenThere::Another(there));
-                look(
-                    at,
-                    SeenMove {
-                        from,
-                        to,
-                        node,
-                        there,
-                    },
-                )
-            })
+            self.sees(
+                all,
+                at,
+                (over.entry, &over.file, names),
+                whose,
+                |at, there| {
+                    let there = Some(SeenThere::Another(there));
+                    look(
+                        at,
+                        SeenMove {
+                            from,
+                            to,
+                            node,
+                            there,
+                        },
+                    )
+                },
+            )
         })?;
         Ok(())
     }

@@ -16,6 +16,9 @@
 //! two end a process, because no scenario asks. And a child that a CPU takes while its parent's call or a kill still goes on:
 //! here it begins only when the others have stopped. The lists of mistakes name other tests for these.
 //!
+//! The count in a `Ref` is one of memory's atomics. So two CPUs that only meet there look independent to loom: it may leave out an order, and with
+//! `every_order` it may call the end of an object a race. With a count of loom's, `shown`'s `a_thing_goes_while_it_has_a_rest` has neither.
+//!
 //! | Meeting | Where |
 //! |---|---|
 //! | 9, a fork beside a kill; 10, a fork beside its container's end | `forks.rs` |
@@ -214,4 +217,12 @@ fn queues() -> Ordering {
 /// `carrick-sync` has a planted mistake here.
 fn lock_comes_first() -> bool {
     true
+}
+/// The same.
+fn a_pause_wants_a_step() -> bool {
+    false
+}
+/// The same.
+fn a_pause_does_nothing() -> bool {
+    false
 }

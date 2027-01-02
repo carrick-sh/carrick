@@ -695,6 +695,10 @@ const A_FORK: &str = "(:)";
 /// - One of the calls is `rt_sigreturn`: dash has a handler for SIGCHLD, and each child's end runs it.
 ///
 /// A `fork` is in all of them but the first, and `(:)` has nothing else.
+///
+/// - A child begins with empty page tables. So a page that it reads first and writes to later costs it two faults, and the second one a
+///   flush. The page with its C library's `rseq` record costs nothing, because the child's own thread writes there in the kernel, on its way
+///   to its program. Nobody else has that page then. On x86-64 the thread's number lies in the same page.
 const COSTS: [Line; 8] = [
     Line {
         does: "read x < /etc/passwd",
@@ -727,8 +731,8 @@ const COSTS: [Line; 8] = [
         }),
         aarch64: Some(Cost {
             calls: 9,
-            faults: 29,
-            flushes: 14,
+            faults: 27,
+            flushes: 13,
             rights: None,
             copied: 11,
             frames: 24,
