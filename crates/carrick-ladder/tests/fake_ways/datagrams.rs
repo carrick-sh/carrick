@@ -248,6 +248,28 @@ fn the_newest_gets_it() {
         program.lets_go_of((second, sender, net))
     })
 }
+/// A socket was connected, gives its port back and has it again. Now it gets everybody's messages, as a new one does.
+#[test]
+fn a_port_given_back_ends_the_connection() {
+    let name = "datagrams::a_port_given_back_ends_the_connection";
+    on(name, 1, |program| {
+        let net = program.net();
+        let sender = program.mailbox(ROOM);
+        let its = program.bound(&net, this());
+        its.connects(program.at, to(spot(1, 9)))
+            .expect("it goes on");
+        its.has_no_port(program.at).expect("it goes on");
+        let done = program.binds(&net, &its, (this(), Lets::EVERYTHING));
+        done.expect("it has none");
+        assert_eq!(
+            program.sends_one(&net, &sender, here()),
+            Sent::Went,
+            "a stranger's message after the new bind"
+        );
+        assert_eq!(empties(program, &its), 1, "it is there");
+        program.lets_go_of((its, sender, net))
+    })
+}
 /// The one that is connected to the sender, then the very address, then all of the family, then all of both.
 #[test]
 fn the_very_address_gets_it_first() {

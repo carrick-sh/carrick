@@ -388,6 +388,8 @@ carrick_wire::mistakes! {
     AnErrorWakesNoReader => [
         "carrick-net somebody_reads::many::an_error_beside_a_message" says "a thread sleeps for ever",
         "carrick-net somebody_reads::ships::an_error_beside_a_message" says "a thread sleeps for ever"];
+    /// A connected socket gives its port back and binds again. It still wants its old peer's messages only, and all others are lost.
+    APortGivenBackLeavesItsPeer => ["carrick-ladder datagrams::a_port_given_back_ends_the_connection" says "a stranger's message after the new bind"];
     /// Nobody was there for one message, and a program hears that twice. Node closes its socket for the second one.
     AnErrorOfMailIsToldTwice => ["carrick-ladder datagrams::nobody_is_there_is_told_once" says "it has been told"];
     /// A thread sleeps in a read, and another one ends the reading. The first one never hears of it.

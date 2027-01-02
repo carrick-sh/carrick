@@ -481,7 +481,8 @@ pub enum Sent {
 }
 /// A socket for datagrams. Each who has it keeps it there.
 ///
-/// Binds and connects come one after the other: their caller sees to that.
+/// Whatever changes its claim comes one after the other, and their caller sees to that: [`binds`](Mailbox::binds), [`connects`](Mailbox::connects),
+/// [`has_no_port`](Mailbox::has_no_port), and an option that changes [its rules](Mailbox::has_rules). Two at once stop the kernel.
 pub struct Mailbox<S: Sys> {
     its: ItsInbox<S>,
     claim: Locked<Has<S>, ObjectL, S>,
@@ -622,10 +623,14 @@ impl<S: Sys> Mailbox<S> {
             }
         }
     }
-    /// It gives its port back and can have another one. What has come stays, and so does what is just coming.
+    /// It gives its port back and can have another one. What has come stays, and so does what is just coming. With the port goes whom it was connected to.
     pub fn has_no_port<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<(), IsClosed> {
         if let Some(claim) = self.takes_out(at)? {
-            drop(claim.closes(at))
+            drop(claim.closes(at));
+            // After the table, as a connect does it: nobody new finds this inbox by then.
+            if !wrong!(APortGivenBackLeavesItsPeer) {
+                self.its.letters.with(at, |it, _| it.only = None)
+            }
         }
         self.puts_back(at, None)
     }
