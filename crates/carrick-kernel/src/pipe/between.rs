@@ -4,11 +4,12 @@
 //! all of it. If somebody was faster, it sleeps for what that look has found missing. So bytes are always in one of the two pipes, and nothing leaves the
 //! first one before there is a place for it.
 //!
-//! In both turns it touches no program's memory and takes none.
+//! In both turns it touches no program's memory and takes none. A page that is in both pipes has one more owner, and so many can be counted. If that many
+//! have it already and nothing else has gone, the call is over and says so: nobody would wake it.
 use super::{Others, Reader, There, Writer};
 use crate::half::{End, Moved, Of, Shows, Untold};
 use carrick_arch::PAGE;
-use carrick_mem::Sys;
+use carrick_mem::{NoMemory, Sys};
 use carrick_sync::{At, Current, Ended, MayWaitForever, Until};
 use carrick_wire::wrong;
 
@@ -79,10 +80,11 @@ impl<S: Sys> Reader<S> {
                         return Err(End::NobodyReads);
                     }
                     let most = most.min(IN_ONE_CALL);
-                    Ok(match stay {
+                    let went = match stay {
                         Stay::Gone => ours.moves_to(its, most),
                         Stay::There => ours.shows_to(its, most),
-                    })
+                    };
+                    went.map_err(|NoMemory| End::NoPage)
                 },
             );
             let [ours, its] = rests;

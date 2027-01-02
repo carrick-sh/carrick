@@ -2,7 +2,7 @@
 //! rules that the core has to keep by itself (#5219).
 //!
 //! Where two CPUs meet, the second one acts at a certain place in the first one's call. So each meeting happens in every run.
-use carrick_arch::{PAGE, Pages};
+use carrick_arch::{OwnerCount, PAGE, Pages};
 use carrick_kernel::{
     StreamEnd, finishes,
     half::{self, Half, Left, Of, Pieces, Ring},
@@ -12,7 +12,7 @@ use carrick_kernel::{
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
-    fake_cpu::{Fake, Setup},
+    fake_cpu::{Fake, FakeCpu, Setup},
     one_each::{NOTHING_TO_FINISH, Place, own_errands},
 };
 use carrick_mem::{STEPS_OF_A_LOOK, Space, TakeError, Tally, Transfer, UserRange};
@@ -674,6 +674,79 @@ fn nobody_writes_into_a_shared_page() {
     })
 }
 
+/// A page has as many owners as may be counted. So a `tee` can't show it in one more pipe, and a splice can't cut it in two. Both say so at once, and the page
+/// stays where it is. Bytes that have gone before that are an answer. As soon as somebody has let go of the page, it goes on.
+#[test]
+fn a_page_with_all_its_owners_is_an_end() {
+    on("a_page_with_all_its_owners_is_an_end", 1, |program| {
+        let first = program.ends();
+        let [second, third] = [(); 2].map(|()| {
+            program.has_a_pipe();
+            program.ends()
+        });
+        let becomes =
+            |program: &mut Program, ends: &Ends| *program.ends.lock().unwrap() = Some(ends.clone());
+        let goes = |program: &mut Program, from: &Ends, to: &Ends, most, stay| {
+            let what = (&*to.writer, most, stay);
+            // It may wait, and nobody does anything meanwhile. So a second look at the same is one too many.
+            let mut opened = 0;
+            let goes_round = || {
+                opened += 1;
+                assert!(opened < 100, "nobody else may have it, and it goes round");
+                false
+            };
+            let Moved { bytes, end } = Fake::during_if(Place::Opens, goes_round, || {
+                (from.reader).goes_into(program.at, program.me, what, Some(Until::default()))
+            });
+            (bytes, end)
+        };
+        FakeCpu::has_few_owners(OwnerCount(2));
+        becomes(program, &first);
+        program.writes(Begins::New, b'a', 2);
+        let went = goes(program, &first, &second, 2, Stay::There);
+        assert!(matches!(went, (2, End::Done)), "two may have it: {went:?}");
+        for (most, stay) in [(2, Stay::There), (1, Stay::Gone)] {
+            let went = goes(program, &first, &third, most, stay);
+            assert!(
+                matches!(went, (0, End::NoPage)),
+                "nobody else may have it: {went:?}"
+            );
+            becomes(program, &third);
+            assert_eq!(program.pages(), 0, "nothing came: {stay:?}")
+        }
+        // A page that only this pipe has comes before it.
+        becomes(program, &third);
+        program.writes(Begins::New, b'b', PAGE);
+        let went = goes(program, &first, &third, 2, Stay::Gone);
+        assert!(
+            matches!(went, (2, End::Done)),
+            "a whole page moves: {went:?}"
+        );
+        let went = goes(program, &third, &first, PAGE + 1, Stay::Gone);
+        assert!(
+            matches!(went, (PAGE, End::Done)),
+            "what went before that counts: {went:?}"
+        );
+        becomes(program, &second);
+        program.reads(Begins::New, FULL);
+        let went = goes(program, &third, &second, 1, Stay::Gone);
+        assert!(
+            matches!(went, (1, End::Done)),
+            "somebody has let go of it: {went:?}"
+        );
+        for ends in [&first, &second, &third] {
+            becomes(program, ends);
+            program.reads(Begins::New, FULL);
+        }
+        for ends in [&first, &second] {
+            becomes(program, ends);
+            program.closes(Side::Readers);
+            program.closes(Side::Writers)
+        }
+        becomes(program, &third)
+    })
+}
+
 /// Packets go into another pipe, and a length cuts one of them in two. Both parts are packets, and so is what `tee` shows. Real Linux says so in the record
 /// of `packets_between`.
 #[test]
@@ -694,16 +767,22 @@ fn a_part_of_a_packet_is_one() {
             let done = program.writes_as(Begins::New, Goes::AsPackets, (letter, 3), 3);
             assert_eq!(done.bytes, 3)
         }
-        // The pipes here have room for two pages.
-        let parts = [(4, Stay::Gone, &["aaa", "b"][..]), (1, Stay::There, &["b"])];
-        for (most, stay, comes) in parts {
+        // The pipes here have room for two pages. What comes twice would be one read if it were only bytes.
+        let parts = [
+            (4, Stay::Gone, 1, &["aaa", "b"][..]),
+            (1, Stay::There, 2, &["b", "b"]),
+        ];
+        for (most, stay, times, comes) in parts {
             *program.ends.lock().unwrap() = Some(second.clone());
-            let what = (&*second.writer, most, stay);
-            let Moved { bytes, end } = first.reader.goes_into(program.at, program.me, what, None);
-            assert!(
-                bytes == most && matches!(end, End::Done),
-                "{bytes}: {end:?}"
-            );
+            for _ in 0..times {
+                let what = (&*second.writer, most, stay);
+                let Moved { bytes, end } =
+                    (first.reader).goes_into(program.at, program.me, what, None);
+                assert!(
+                    bytes == most && matches!(end, End::Done),
+                    "{bytes}: {end:?}"
+                );
+            }
             assert_eq!(reads_all(program), comes, "what came")
         }
         *program.ends.lock().unwrap() = Some(first);

@@ -3,7 +3,7 @@
 //! fake one in a hosted test, where it is called [`Fake`](crate::fake_cpu::Fake).
 #[cfg(not(target_os = "none"))]
 pub use crate::fake_cpu::FakeCpu as Cpu;
-use carrick_arch::{Arch, CpuId, Gpa, Pages};
+use carrick_arch::{Arch, CpuId, Gpa, OwnerCount, Pages};
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
@@ -421,6 +421,9 @@ impl Sys for OneEach {
     fn count(what: Count) {
         here().counts[what as usize].fetch_add(1, Relaxed);
         OneEach::here_is(Place::Counts(what))
+    }
+    fn fewer_owners() -> Option<OwnerCount> {
+        Cpu::fewer_owners()
     }
     /// Each CPU has one thread, so nobody waits for it.
     fn pauses(at: &mut At<'_, ChangeL>) {

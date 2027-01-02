@@ -350,8 +350,11 @@ carrick_wire::mistakes! {
         "carrick-sync model::locks::ships::two_turns_cross"
             says "a thread sleeps for ever"];
     /// Somebody is killed who has one of two turns and waits for the other, and keeps the one.
-    TheFirstTurnIsKept => ["carrick-sync model::locks::many::killed_at_the_second_turn"
-        says "a thread sleeps for ever"];
+    TheFirstTurnIsKept => [
+        "carrick-sync model::locks::many::killed_at_the_second_turn"
+            says "a thread sleeps for ever",
+        "carrick-sync model::locks::many::the_second_turn_meets_a_kill"
+            says "a thread sleeps for ever"];
     /// `RwMutex::read_or_write` upgrades to a writer in place while another reader still holds the lock.
     UpgradesWithTwoReaders => ["carrick-sync model::locks::many::rw_mutex_two_upgrades"
         says "Causality violation"];

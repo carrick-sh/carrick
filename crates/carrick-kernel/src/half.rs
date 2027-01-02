@@ -430,6 +430,15 @@ impl<S: Sys> Page<S> {
         })
     }
 }
+/// What has gone counts, and only if nothing has, why.
+///
+/// Bare: a count of bytes.
+fn so_far(done: usize, why: NoMemory) -> Result<usize, NoMemory> {
+    if done > 0 || wrong!(APageWithAllItsOwnersIsNoReason) {
+        return Ok(done);
+    }
+    Err(why)
+}
 /// Whether a short write may go in behind a page's bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Grows {
@@ -756,8 +765,11 @@ impl<S: Sys> Ring<S> {
     /// At most so many bytes go from here to the end of another ring, as far as there is room, and it says how many went. Whole pages go as they are. Of one
     /// that `most` cuts in two, both have the frame then.
     ///
+    /// An error only if nothing at all went because a page has as many owners as may be counted. Whoever waits would hear nothing of it when that changes, so
+    /// nobody may wait for it. With 0 there are no bytes, or there is no room.
+    ///
     /// Bare: counts of bytes.
-    pub(crate) fn moves_to(&mut self, to: &mut Ring<S>, most: usize) -> usize {
+    pub(crate) fn moves_to(&mut self, to: &mut Ring<S>, most: usize) -> Result<usize, NoMemory> {
         let mut done = 0usize;
         while done < most
             && to.has_room()
@@ -767,34 +779,40 @@ impl<S: Sys> Ring<S> {
             let page = if first.bytes.len() <= left {
                 must(self.pop(), "it's there")
             } else {
-                // As many have it already as can be counted. Then it stays here, and whoever reads it makes room.
-                let Ok(part) = first.part(left) else { break };
-                first.bytes.0.start = part.bytes.0.end;
-                part
+                match first.part(left) {
+                    Ok(part) => {
+                        first.bytes.0.start = part.bytes.0.end;
+                        part
+                    }
+                    Err(why) => return so_far(done, why),
+                }
             };
             done = done.saturating_add(page.bytes.len());
             to.came.once_more();
             to.push(page)
         }
-        done
+        Ok(done)
     }
     /// The same, and all of it stays here too.
     ///
     /// Bare: counts of bytes.
-    pub(crate) fn shows_to(&mut self, to: &mut Ring<S>, most: usize) -> usize {
+    pub(crate) fn shows_to(&mut self, to: &mut Ring<S>, most: usize) -> Result<usize, NoMemory> {
         let (mut done, mut n) = (0usize, 0usize);
         while done < most
             && n < self.len()
             && to.has_room()
             && let Some(page) = self.slot(n).as_ref()
-            && let Ok(part) = page.part(most.saturating_sub(done))
         {
+            let part = match page.part(most.saturating_sub(done)) {
+                Ok(part) => part,
+                Err(why) => return so_far(done, why),
+            };
             done = done.saturating_add(part.bytes.len());
             to.came.once_more();
             to.push(part);
             n = n.saturating_add(1)
         }
-        done
+        Ok(done)
     }
     /// Copies out bytes of a page, at most so many, and says how many. They leave the pipe only once they are copied, and only if somebody [takes](Takes) them:
     /// those of the first page. `None` if there is no such page.

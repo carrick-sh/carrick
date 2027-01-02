@@ -24,6 +24,7 @@ scenarios! {
     mutex_prompt_stays_through_kill = mutex_prompt_stays_through_kill(), Some(4);
     two_turns_cross = two_turns_cross(), Some(3);
     killed_at_the_second_turn = killed_at_the_second_turn(), Some(3);
+    the_second_turn_meets_a_kill = the_second_turn_meets_a_kill(), Some(2);
     rw_mutex = rw_mutex(), Some(3);
     // Bounded after RwWord added atomic steps on the fast path; unbounded exceeded 5 minutes.
     readers_share = readers_share(), Some(3);
@@ -295,6 +296,33 @@ fn killed_at_the_second_turn<const SHIPS: bool>() {
     assert_eq!(n, 0, "it has only one of the two, and did its work");
     inside.with(&mut top(), |e, _| e.0 = Some(1));
     join(holder);
+}
+/// Somebody sleeps at the second of two turns, and is killed at the moment in which it gets that one. Either it has both and does its work, or it has neither.
+/// The next one gets both in any case.
+fn the_second_turn_meets_a_kill<const SHIPS: bool>() {
+    set_tries(0);
+    let (w, inside) = (World::<SHIPS>::new(), gate(Event(None)));
+    let [a, b] = [0, 0].map(|n| Arc::new(Turns::<SHIPS>::new(n)));
+    let holder = go!([w, b, inside] {
+        b.with(&mut top(), &w.me(0), FOREVER, |_, at| {
+            inside.wait(at, &w.me(0), (), FOREVER).unwrap()
+        })
+        .unwrap()
+    });
+    until_parked(1);
+    let killed = go!([w, a, b] {
+        // By the order of the two, `b` comes second.
+        let does = |a: &mut u32, b: &mut u32, _: &mut At<'_, StreamL>| (*a, *b) = (*a + 1, *b + 1);
+        a.with_both(&b, &mut top(), &w.me(1), FOREVER, does).is_ok() as u32
+    });
+    until_parked(2);
+    let kills = go!([w] w.kill(1));
+    inside.with(&mut top(), |e, _| e.0 = Some(1));
+    join(holder);
+    join(kills);
+    let done = join(killed);
+    let both = a.with_both(&b, &mut top(), &w.me(2), FOREVER, |a, b, _| (*a, *b));
+    assert_eq!(both.unwrap(), (done, done), "both or neither")
 }
 fn rw_mutex<const SHIPS: bool>() {
     let w = World::<SHIPS>::new();

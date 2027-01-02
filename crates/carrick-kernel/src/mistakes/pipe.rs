@@ -126,6 +126,8 @@ carrick_wire::mistakes! {
         "carrick-kernel model::pipes::ships::a_splice_sleeps_at_a_full_pipe" says "exceeded maximum number of branches"];
     /// A splice or a tee cuts a packet in two, and its first part is only bytes in the other pipe.
     APartOfAPacketIsBytes => ["carrick-ladder a_part_of_a_packet_is_one" says "what came"];
+    /// A page has as many owners as can be counted, and a tee or a splice should share it once more. It says that nothing was there, and goes round and round.
+    APageWithAllItsOwnersIsNoReason => ["carrick-ladder a_page_with_all_its_owners_is_an_end" says "nobody else may have it"];
     /// Two pipes share a page, and a short write goes in behind what both of them have.
     ASharedPageGrows => ["carrick-ladder nobody_writes_into_a_shared_page" says "what stayed"];
     /// Somebody waits in `open` for the other side, and one comes there and goes at once. The open sees only that nobody is there.
