@@ -503,4 +503,6 @@ carrick_wire::mistakes! {
     AFoundFileIsKeptInALaterHold => [
         "carrick-files a_file_is_kept::many::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened",
         "carrick-files a_file_is_kept::ships::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened"];
+    /// Nobody keeps what a walk finds. Somebody removes it before the next step, and the program hears ESRCH: no such process.
+    AWalkFindsOnlyANumber => ["carrick-guest-linux paths::tests::a_name_goes_while_somebody_walks" says "it has gone, and the walk says"];
 }

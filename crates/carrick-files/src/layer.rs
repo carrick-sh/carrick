@@ -886,7 +886,12 @@ impl<S: Sys> Tree<S> for Layer<S> {
             None => None,
         };
         let found = Over::find(&self.names, at, folder, self.wanted(name), below)?;
-        Ok(found.map(|(entry, keeper)| which(entry, keeper)))
+        Ok(found.map(|(entry, keeper)| {
+            if wrong!(AWalkFindsOnlyANumber) {
+                return key(keeper.file());
+            }
+            which(entry, keeper)
+        }))
     }
     fn parent(
         &self,
