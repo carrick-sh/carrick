@@ -1,7 +1,7 @@
 {
   "program": "two_renames",
   "arch": "x86_64",
-  "program_sha256": "ca361086f163810bee113cdca3197f146f9d63b757a3315d7b83303afc47881d",
+  "program_sha256": "8a35a157ae840fdda2b7461f244e430cf5fd97efbc2b38b7e81893b5a995915d",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f0aa11187f7621baac6ace6af92e84cfabe29d9a357e69e84ec8d151146b0a11",
+    "by_sha256": "b935d82226433e3ebcad8e3c3503949e2a8eb5633cbc826b765ca59f9fecd2dc",
     "noticed": [
       0,
       1,
@@ -32,11 +32,10 @@
       204,
       228,
       257,
+      263,
       309,
       316
     ],
-    "unnoticed": [
-      263
-    ]
+    "unnoticed": []
   }
 }
