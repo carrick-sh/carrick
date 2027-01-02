@@ -1,0 +1,39 @@
+{
+  "program": "copyup",
+  "arch": "aarch64",
+  "program_sha256": "ef9621ada39a3254637405c374b1cc6baa811945e4230dace9aa9d04b2fec7c7",
+  "args": [
+    "changed"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 568,
+  "stdout_sha256": "122118cb557f99183f9b52c26693097d251481f0768172fbb37f0e22ad192772",
+  "stdout": "it's opened for writing by the number of somebody who only reads:\n  that goes 1\n      its last change is a new one 1\n      something else is 0\n      whoever only reads finds 78\nit's opened for writing after another change:\n  it gets other rights 0\n      its last change is a new one 1\n      something else is 1\n  then it's opened 1\n      its last change is a new one 0\n      something else is 0\n  it gets one more name 0\n      its last change is a new one 1\n      something else is 1\n  then it's opened 1\n      its last change is a new one 0\n      something else is 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "93152dd41a942dc97ebf517f8190c2e2f4d13d2a3ff3449a55e036d76827413b",
+    "noticed": [
+      37,
+      53,
+      56,
+      57,
+      64,
+      67,
+      68,
+      79,
+      113,
+      124
+    ],
+    "unnoticed": []
+  }
+}

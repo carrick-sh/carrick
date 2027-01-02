@@ -12,7 +12,7 @@ mod program;
 mod run;
 mod standard;
 
-use program::{program, Kind};
+use program::{program, Kind, Op};
 use run::{outcomes, Search};
 use std::collections::BTreeSet;
 
@@ -74,6 +74,37 @@ fn tries_every_order_that_matters(kind: Kind) {
     }
 }
 
+/// Whoever gives way instead of yielding may do more, and nothing less. So a model that changes from
+/// one to the other loses no order, with the same limit.
+#[test]
+fn giving_way_shows_all_that_a_yield_does() {
+    for seed in how_many(400) {
+        let gives_way = program(Kind::Pauses, seed);
+        let yields = gives_way.iter().map(|ops| {
+            let yields = |op: &Op| match op {
+                Op::GiveWay => Op::Yield,
+                op => *op,
+            };
+            ops.iter().map(yields).collect::<Vec<_>>()
+        });
+        let yields: Vec<_> = yields.collect();
+        for limit in [Some(0), Some(1), Some(2)] {
+            // Some of them wait for ever, either way.
+            let Ok(want) = outcomes(&yields, Search::OursWithin(limit)) else {
+                continue;
+            };
+            let Ok(got) = outcomes(&gives_way, Search::OursWithin(limit)) else {
+                continue;
+            };
+            let missing: Vec<_> = want.difference(&got).collect();
+            assert!(
+                missing.is_empty(),
+                "{seed}, limit {limit:?}: only a yield shows {missing:?} in {gives_way:#?}"
+            );
+        }
+    }
+}
+
 macro_rules! tests {
     ($($name:ident: $($kind:ident)*;)*) => { $(mod $name {
         use super::*;
@@ -86,5 +117,5 @@ macro_rules! tests {
 }
 tests! {
     shows_all_that_the_standard_allows: Atomics Fences Cells Locks;
-    tries_every_order_that_matters: Atomics Fences Cells Locks TryLocks RwLocks Yields Tokens Counts Messages;
+    tries_every_order_that_matters: Atomics Fences Cells Locks TryLocks RwLocks Yields Tokens Counts Messages Pauses;
 }

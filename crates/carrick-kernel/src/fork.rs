@@ -99,9 +99,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             self.turns_for_nothing(5)
         }
         let counts = self.one_more_process()?;
-        let kernel = self.kernel();
-        let mut regs = self.regs().clone();
-        let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
+        let copied = self.copied(change)?;
         let space = self
             .space
             .duplicate_with(&mut self.at, &self.me, goes, beside)?;
@@ -110,7 +108,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         } else {
             maker
         };
-        self.finish_child((regs, copied), space, child, (maker, counts))
+        self.finish_child(copied, space, child, (maker, counts))
     }
     /// As [`fork`](Cx::fork), but the child has this program's own memory, until it becomes another program or ends. Both have a count
     /// on the space. There is only one memory, so nothing in it is promised once more.
@@ -127,9 +125,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             self.turns_for_nothing(5)
         }
         let counts = self.one_more_process()?;
-        let kernel = self.kernel();
-        let mut regs = self.regs().clone();
-        let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
+        let copied = self.copied(change)?;
         let space = if !wrong!(ALentSpaceIsACopy) {
             if wrong!(ABorrowerCountsTooEarly) {
                 self.space.is_for_one_more(&mut self.at)
@@ -139,7 +135,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             self.space
                 .duplicate(&mut self.at, &self.me, |_| Goes::Too)?
         };
-        self.finish_child((regs, copied), space, child, (maker, counts))
+        self.finish_child(copied, space, child, (maker, counts))
     }
     /// A process that begins empty, in this one's container: it has nothing of this program's memory or registers, and its first
     /// thread [loads](ThreadRole::load) what the description says, as after [`Kernel::launch`](crate::Kernel::launch). It may run where
@@ -184,6 +180,16 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         Ok(ready)
     }
+    /// What a copy of this thread begins with. A function of its own, so that nothing of it lies on the stack any more when the child is made
+    /// (STACK).
+    #[inline(never)]
+    fn copied(
+        &mut self,
+        change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra),
+    ) -> Result<Ref<Copied<S>>, TakeError> {
+        let (kernel, regs) = (self.kernel(), self.regs().clone());
+        Copied::with(&mut self.at, kernel, &regs, change)
+    }
     /// The place of a child in the container, before anything else of it. It goes back wherever the child isn't to be.
     fn one_more_process(&self) -> Result<OneThread<S>, NoFork> {
         let container = self.process().container();
@@ -191,7 +197,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     fn finish_child(
         &mut self,
-        (regs, copied): (<S::A as Arch>::Regs, Ref<Copied<S>>),
+        copied: Ref<Copied<S>>,
         space: Ref<Space<S>>,
         child: Roles<S>,
         (maker, counts): (Maker, OneThread<S>),
@@ -210,7 +216,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(AChildBeginsWithNothing) {
             has = Pages(0)
         }
-        let begin = Begin::Copy(regs, copied);
+        let begin = Begin::Copy(copied);
         let ready = self.child(begin, space, child, (loaded, has), counts)?;
         Ok(ForkReady { maker, ..ready })
     }
@@ -249,7 +255,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             process.names_the_hidden_one_of(&mut self.at, parent)
         }
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
-            let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
+            let _for_ever = ManuallyDrop::new(self.copied(|_, _| ())?);
         }
         let is_anywhere = wrong!(AnInsideLaunchRunsAnywhere) && matches!(begin, Begin::Load(..));
         let (child, places) =
@@ -274,10 +280,8 @@ impl<'a, S: Sys> Cx<'a, S> {
     ) -> Result<SiblingReady<'a, S>, NoThread> {
         let container = self.process().container();
         let counts = container.one_more_thread().ok_or(NoThread::TooMany)?;
-        let kernel = self.kernel();
-        let mut regs = self.regs().clone();
-        let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
-        let (thread, place) = match self.one_more(Role::Runs(role), Begin::Copy(regs, copied)) {
+        let copied = self.copied(change)?;
+        let (thread, place) = match self.one_more(Role::Runs(role), Begin::Copy(copied)) {
             Ok(both) => both,
             Err(why) => {
                 if wrong!(AFailedThreadStaysCounted) {

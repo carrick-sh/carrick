@@ -217,6 +217,9 @@ pub struct SeenNode<'a> {
     /// By which entry it's meant: the one with the name, or the one by which it was opened. `None` for a root, for a file that has no name or only now
     /// gets one, for one that was only looked up in a layer, and in a tree that nobody can change.
     pub entry: Option<EntryNr>,
+    /// What this entry is called in its folder in this very hold, before the change, as it's written there. It's that entry's own name, also if the file
+    /// has others. `None` if there is no entry.
+    pub name: Option<Name<'a>>,
     /// In a tree that nobody can change it's `Yes` for each folder. Nobody can remove one there, so it doesn't count them.
     pub names: HasNames,
     /// A number that the tree reads without a lock. **It never misses a mapping that was there before this hold.** It may still see one that has just
@@ -231,6 +234,7 @@ impl<'a> SeenNode<'a> {
         SeenNode {
             attr,
             entry: None,
+            name: None,
             names: match attr.kind {
                 Kind::Folder => HasNames::Yes,
                 Kind::File | Kind::Link | Kind::Special => HasNames::No,
@@ -275,7 +279,14 @@ pub enum SeenThere<'a> {
     Another(SeenNode<'a>),
     /// The very file that gets the name, by this entry. What there is to know of it is said already. It's the same entry if the name stays as it is,
     /// and then a move that may go on changes nothing.
-    ItIsTheSame(EntryNr),
+    ItIsTheSame(SeenEntry<'a>),
+}
+/// An entry of a file that a look sees already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeenEntry<'a> {
+    pub nr: EntryNr,
+    /// As [`SeenNode::name`]. If this is another entry than the one that moves, this name goes.
+    pub name: Option<Name<'a>>,
 }
 /// The same for [`Tree::cut`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -497,6 +508,11 @@ pub enum ChangeEnd {
 impl From<FileEnd> for ChangeEnd {
     fn from(why: FileEnd) -> ChangeEnd {
         ChangeEnd::File(why)
+    }
+}
+impl From<Ended> for ChangeEnd {
+    fn from(why: Ended) -> ChangeEnd {
+        ChangeEnd::File(FileEnd::Ended(why))
     }
 }
 impl From<TakeError> for ChangeEnd {
@@ -931,6 +947,21 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
+    /// Somebody opens a [kept](Self::ask) file for writing. **From here on it has bytes that may change:** only then may anybody [write](Self::write) to it, or
+    /// ask for an [object](Self::object) that may be written. Whoever [cuts](Self::cut) it has the same.
+    ///
+    /// A layer copies the file here, and only the first time. That may find no room, a damaged image or a kill, and then nothing has changed. So it comes
+    /// once nothing else can go wrong. `times` are for that first time: on Linux a file has changed by it.
+    ///
+    /// Nobody may leave it out, or a tree over another one would lose a write.
+    fn for_writing(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        times: &SaysTimes<'_>,
+        until: Until,
+    ) -> Result<(), ChangeEnd>;
     /// Writes what `from` has, one after the other, and says how much is in. That is less only if something came in the way, and an error only if
     /// nothing is in.
     ///
