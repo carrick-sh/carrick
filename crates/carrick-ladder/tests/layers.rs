@@ -74,7 +74,7 @@ const TABLE: &[Row] = &[
     ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
         "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
     // Only tests and lints use these. `loom` is our copy of somebody else's crate.
-    ("carrick-frames", &["carrick-bare", "carrick-elf", "carrick-wire"], NONE),
+    ("carrick-frames", &["carrick-bare", "carrick-elf", "carrick-wire"], &["iced-x86"]),
     ("carrick-model", &["loom"], NONE),
     ("loom", &["carrick-wire"], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
         "tracing-subscriber"]),
