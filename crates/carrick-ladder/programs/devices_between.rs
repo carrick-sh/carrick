@@ -68,6 +68,7 @@ pub fn main(_: Start) {
         title(name);
         takes(device(path))
     }
+    random_bytes();
     no_bytes()
 }
 fn gives(from: u64, has_zeros: bool) {
@@ -143,9 +144,67 @@ fn takes(to: u64) {
     say(b"    from an empty one ", splices(out, to, 100));
     close(into);
     say(b"    and nobody writes ", splices(out, to, 100));
+    close(out);
+    let [out, into] = pipe();
+    whole(call(WRITE, [into, b"ten bytes.".as_ptr() as u64, 10]), 10);
+    at(
+        b"    ten bytes to nearly the last place ",
+        NEARLY_THE_LAST,
+        |place| call(SPLICE, [out, 0, to, place, 10, 0]),
+    );
+    say(b"    so many are still in the pipe ", left_in(out));
+    close(into);
     for one in [out, from, to] {
         close(one)
     }
+}
+/// How many bytes the pipe still has. Then it has none.
+fn left_in(out: u64) -> i64 {
+    let mut room = [0u8; 20];
+    call(READ, [out, room.as_mut_ptr() as u64, 20])
+}
+/// They go into a file, because there somebody can look at them.
+fn random_bytes() {
+    title(b"what /dev/urandom gives");
+    /// Three pages, and the last one isn't whole.
+    const MANY: u64 = 9_000;
+    let from = device(c"/dev/urandom");
+    let file = file_of(FILE, 0);
+    say(b"  sendfile into a file ", sends(file, from, MANY));
+    say(b"    they look random ", look_random(file, MANY));
+    close(file);
+    for (words, moves) in [
+        (
+            &b"  sendfile into a pipe "[..],
+            sends as fn(u64, u64, u64) -> i64,
+        ),
+        (b"  splice into a pipe ", |to, from, len| {
+            splices(from, to, len)
+        }),
+    ] {
+        let file = file_of(FILE, 0);
+        let [out, into] = pipe();
+        say(words, moves(into, from, MANY));
+        say(b"    and from there into a file ", splices(out, file, MANY));
+        say(b"    they look random ", look_random(file, MANY));
+        for one in [file, out, into] {
+            close(one)
+        }
+    }
+    close(from)
+}
+/// 1 if no two of these places have the same 16 bytes, and none has only zeros. Random bytes do that once in 2^120 times at most.
+fn look_random(file: u64, len: u64) -> i64 {
+    let places = [0, 512, P, P + 512, 2 * P, len - 16];
+    let all = places.map(|place| {
+        let mut bytes = [0u8; 16];
+        let read = call(PREAD64, [file, bytes.as_mut_ptr() as u64, 16, place]);
+        whole(read, 16);
+        u128::from_ne_bytes(bytes)
+    });
+    let mut each = all.iter().enumerate();
+    let are_good = each.all(|(nth, one)| *one != 0 && !all[..nth].contains(one));
+    are_good.into()
 }
 /// A call that is to move nothing. Which mistakes does it still hear of?
 fn no_bytes() {
