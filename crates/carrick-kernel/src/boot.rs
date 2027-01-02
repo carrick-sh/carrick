@@ -585,12 +585,20 @@ impl<A: Arch> Home<A> {
                 NonZeroU64::new(record.counter_hz),
                 "the host says that the counter stands still",
             );
+            let times = Times::new(record, seen::<A>(record.wall).cast().as_ref());
             let slice = Ticks::after(SLICE, hz).unwrap_or(Ticks(1));
             let mut lengths = Lengths::of(slice);
             if wrong!(ASliceIsNothing) {
                 lengths.slice = Ticks(1)
             }
-            Desk::install(desk, ground, queue, checker, crash.as_ref(), lengths)
+            Desk::install(
+                desk,
+                ground,
+                (queue, checker),
+                crash.as_ref(),
+                times,
+                lengths,
+            )
         }
     }
 }

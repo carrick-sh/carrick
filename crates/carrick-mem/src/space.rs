@@ -3,7 +3,7 @@ use crate::{
     About, Counted, Map, Mapped, MemObject, NoMemory, Owners, PageNr, PageRef, Pooled, Ref,
     Singles, StillHas, Sys, TakeError, Tally, Vacant, Whose,
     counts::{self, InAList, Named, Names},
-    file::{Came, Data, NoFilePage},
+    file::{Came, Data, NoFilePage, Touches},
     frames::{Marked, Need, NotAtOnce, Nr},
     gives_soon,
     list::{List, PageSlot, SLOTS, Turn},
@@ -375,7 +375,12 @@ impl<S: Sys> Mapping<S> {
                 return Err(NotYet::Lacks(*needs));
             }
             Below::Files(file, nr) => {
-                let page = file.touch(at, nr, has.for_everybody());
+                let touches = match access {
+                    Access::Read | Access::Execute => Touches::ToRead,
+                    Access::Write if self.what.has_copies() => Touches::ToCopy,
+                    Access::Write => Touches::ToWrite,
+                };
+                let page = file.touch(at, nr, touches, has.for_everybody());
                 let (frame, came) = page.map_err(|why| match why {
                     NoFilePage::PastTheEnd => NotYet::Never(TouchError::PastTheEnd),
                     NoFilePage::NoRoom => NotYet::Never(TouchError::NoRoom),

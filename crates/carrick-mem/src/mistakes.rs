@@ -1186,6 +1186,12 @@ carrick_wire::mistakes! {
         "carrick-ladder objects::whose_a_place_in_a_file_is" says "a file of another image"];
     /// Two mappings of one file become one, though the second one may have less. Then it can get as much as the first one.
     LimitsArentCompared => ["carrick-ladder objects::limits_stay_apart" says "it got more than its limit"];
+    /// Two CPUs touch a file's pages, and the counter of the second one is a little behind. The file's time goes back.
+    AnOlderTouchComesBack => ["carrick-mem file::tests::the_latest_touch_stays" says "the later one of the two"];
+    /// A program writes into a file through a mapping, and the file keeps its old time.
+    AWriteThroughAMappingHasNoTime => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "the first write to a page"];
+    /// A program writes to its own copy of a file's page, and the file gets a new time.
+    ACopyIsAWriteToTheFile => ["carrick-ladder bytes::a_write_through_a_mapping_has_a_time" says "only its program sees that"];
     /// The length of the second mapping says where it has to go on in the file, and not the length of the first one.
     TheNextOnesLengthCounts => ["carrick-ladder objects::a_long_one_goes_on_behind_a_short_one" says "one mapping, from page 1"];
     /// A program may write to a shared mapping of an image. It gets a copy, and nobody else sees what it writes.
