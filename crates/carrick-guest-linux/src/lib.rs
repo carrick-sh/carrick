@@ -53,10 +53,10 @@ mod exec;
 mod family;
 mod farewell;
 mod fifo;
-#[expect(dead_code, reason = "its calls come with 6.7 (#5819)")]
 mod file_locks;
 mod file_systems;
 mod files;
+mod flock;
 mod folders;
 mod futex;
 mod launch;

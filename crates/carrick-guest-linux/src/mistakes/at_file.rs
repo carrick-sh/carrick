@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     ASecondNoteTakesThePlace => ["carrick-guest-linux at_files::ships::one_writes_and_one_runs" says "a file is written and runs"];
     /// Two open a new pipe with a name at once, and each puts a pipe of their own there. So each waits at its own.
     ASecondPipeTakesThePlace => ["carrick-guest-linux fifos::ships::two_open_at_once" says "a thread sleeps for ever"];
+    /// Two lock a file at once that nobody has locked yet, and each puts locks of their own there. So both are alone with it.
+    SecondLocksTakeThePlace => ["carrick-guest-linux file_locks::ships::two_lock_it_first" says "one is alone, but 2 are"];
     /// A look reads the number and then stores it. Whoever has given one back in between is still counted, and nobody runs the file again.
     ALookStoresWhatItHasRead => ["carrick-guest-linux at_files::ships::one_writer_goes_beside_another" says "NOTE:"];
     /// A file was open to write, and never runs again.

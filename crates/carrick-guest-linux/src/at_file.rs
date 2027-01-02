@@ -21,10 +21,12 @@
 //! **Nothing in the note may keep its file.** The record would never go.
 //!
 //! **A file that is a pipe with a name keeps that here too:** [`fifo`](super::fifo). It comes with the first `open`, behind the look.
+//! Its [locks](super::file_locks) come in the same way, with the first flock(2).
 //!
 //! A loom model compiles this file too, by its path (`tests/model/at_files.rs`).
 use super::{
     fifo::{Fifo, Fifos},
+    file_locks::{AllLocks, Locks},
     tests_beside, wrong,
 };
 use carrick_files::{Node, Note, SeenNode, Whose};
@@ -43,6 +45,8 @@ pub(crate) struct AtAFile<S: Sys> {
 struct Parts<S: Sys> {
     /// If the file is a pipe with a name.
     pipe: Option<Ref<Fifo<S>>>,
+    /// Who has locked it with flock(2).
+    locks: Option<Ref<Locks<S>>>,
 }
 /// They have nothing to do with each other.
 impl<S: Sys> Law for Parts<S> {
@@ -61,7 +65,10 @@ impl<S: Sys> AtAFile<S> {
     pub(crate) fn new() -> Self {
         AtAFile {
             used: Used(<S as Platform>::U64::new(0)),
-            parts: Locked::new(Parts { pipe: None }),
+            parts: Locked::new(Parts {
+                pipe: None,
+                locks: None,
+            }),
         }
     }
     /// Where the file keeps its pipe. It's made before the hold, because that takes memory. If somebody else was faster, theirs counts.
@@ -79,6 +86,23 @@ impl<S: Sys> AtAFile<S> {
                 parts.pipe = None
             }
             parts.pipe.get_or_insert_with(|| own.clone()).clone()
+        }))
+    }
+    /// Where the file keeps its locks. They come like [its pipe](Self::pipe).
+    pub(crate) fn locks<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &'static AllLocks<S>,
+    ) -> Result<Ref<Locks<S>>, TakeError> {
+        if let Some(there) = self.parts.with(at, |parts, _| parts.locks.clone()) {
+            return Ok(there);
+        }
+        let own = Locks::new(at, from)?;
+        Ok(self.parts.with(at, |parts, _| {
+            if wrong!(SecondLocksTakeThePlace) {
+                parts.locks = None
+            }
+            parts.locks.get_or_insert_with(|| own.clone()).clone()
         }))
     }
     /// One more has the file open to write. ETXTBSY if somebody runs it.

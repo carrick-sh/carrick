@@ -12,6 +12,7 @@ use super::{
     devices::MemDevice,
     epoll::{Set, Watchers},
     fewer_in_the_model,
+    flock::ItsLock,
     news::Watches,
     node::{Place, Shown},
     pidfd::Somebody,
@@ -47,6 +48,8 @@ pub(crate) struct OpenFile<S: Sys> {
     flags: Locked<FileFlags, ObjectL, S>,
     /// What else it was opened with. That never changes either.
     kept: Kept,
+    /// What it has of its file's locks, from its first flock(2) on.
+    lock: Locked<LockOf<S>, ObjectL, S>,
     /// The sets that watch it.
     watchers: Watchers<S>,
     /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
@@ -182,6 +185,12 @@ impl Law for FileFlags {
     /// Any of them go together.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
+/// An open file's [`ItsLock`], once it has one.
+struct LockOf<S: Sys>(Option<ItsLock<S>>);
+impl<S: Sys> Law for LockOf<S> {
+    /// It comes once, and then it stays.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
 impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
@@ -235,6 +244,7 @@ impl<S: Sys> OpenFile<S> {
             access,
             flags,
             kept,
+            lock: Locked::new(LockOf(None)),
             watchers: Watchers::default(),
             #[cfg(carrick_planted)]
             kept_attr: None,
@@ -285,6 +295,19 @@ impl<S: Sys> OpenFile<S> {
     }
     pub(crate) fn flags<H: Level>(&self, at: &mut At<'_, H>) -> FileFlags {
         self.flags.with(at, |flags, _| *flags)
+    }
+    /// `None` if nobody has asked for a lock through it yet.
+    pub(crate) fn lock<H: Level>(&self, at: &mut At<'_, H>) -> Option<ItsLock<S>> {
+        self.lock.with(at, |lock, _| lock.0.clone())
+    }
+    /// It has this one from now on, if it has none. If another thread was faster, theirs counts.
+    pub(crate) fn gets_a_lock<H: Level>(&self, at: &mut At<'_, H>, own: &ItsLock<S>) -> ItsLock<S> {
+        self.lock.with(at, |lock, _| {
+            if wrong!(ALockGoesWithItsCall) {
+                return own.clone();
+            }
+            lock.0.get_or_insert_with(|| own.clone()).clone()
+        })
     }
     /// How long a read or a write of it may wait. `None` is not at all, for `O_NONBLOCK`.
     pub(crate) fn waits<H: Level>(&self, at: &mut At<'_, H>) -> Option<Until> {

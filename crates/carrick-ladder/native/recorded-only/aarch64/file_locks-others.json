@@ -1,0 +1,34 @@
+{
+  "program": "file_locks",
+  "arch": "aarch64",
+  "program_sha256": "aa0ce04ad98038503dc50bf79b54c9946716b0cc19caf6f868663bf6bb367b8c",
+  "args": [
+    "others"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 65,
+  "stdout_sha256": "68251c5a9ecf0c6f76cd2a0b67acc41f5d4306ebf496cd2315f6c118f24aac8c",
+  "stdout": "what has a lock:\n  /dev/null 0\n  a file under /proc 0\n  a pipe 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "61d832af59919180ef2dc962c85b8cc6f52b68fc4fac503547e0fe5b88c232cb",
+    "noticed": [
+      32,
+      56,
+      57,
+      59,
+      64
+    ],
+    "unnoticed": []
+  }
+}

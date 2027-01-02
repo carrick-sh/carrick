@@ -16,6 +16,7 @@ use crate::eventfd;
 use crate::exec;
 use crate::file_systems;
 use crate::files;
+use crate::flock;
 use crate::folders;
 use crate::futex;
 use crate::links;
@@ -310,6 +311,7 @@ door_dispatch! {
     group to_a_file(cx, me, passed) {
         Call::Chdir => passed.to(|args| open::chdir(cx, me, args)),
         Call::Fchdir => passed.to(|args| open::fchdir(cx, me, args)),
+        Call::Flock => passed.to(|args| flock::flock(cx, me, args)),
         Call::Getcwd => passed.to(|args| open::getcwd(cx, me, args)),
         Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
         Call::Open => passed.to(|args| open::open(cx, me, args)),

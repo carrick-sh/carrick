@@ -36,6 +36,7 @@ KindAndRights = Choice
 Length = Length
 LengthOf = Length
 LinkFlags = Choice
+LockAsks = Choice
 MapFlags = Choice
 MapOffset = Length
 MapRights = Choice

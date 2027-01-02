@@ -15,6 +15,7 @@ use shared::*;
 use shared_files::*;
 
 const MKDIRAT: u64 = number(258, 34);
+const MKNODAT: u64 = number(259, 33);
 const FCHMODAT: u64 = number(268, 53);
 const EXECVE: u64 = number(59, 221);
 const FACCESSAT2: u64 = 439;
@@ -23,6 +24,8 @@ const WRITES: u64 = 2;
 const RUNS: u64 = 4;
 const SHARED: u64 = 1;
 const PRIVATE: u64 = 2;
+/// mknod(2): a pipe with a name.
+const A_PIPE: u64 = 0o010000;
 /// For access(2), and these three are in another order there.
 const TO_READ: u64 = 4;
 const TO_WRITE: u64 = 2;
@@ -80,6 +83,8 @@ struct Names {
     /// And nobody may run this one.
     never: &'static CStr,
     folder: &'static CStr,
+    /// A pipe with a name.
+    pipe: &'static CStr,
 }
 const PLACES: [Names; 3] = [
     Names {
@@ -87,18 +92,21 @@ const PLACES: [Names; 3] = [
         runs: c"/a/runs",
         never: c"/a/never",
         folder: c"/a/folder",
+        pipe: c"/a/pipe",
     },
     Names {
         title: b"where programs may run:",
         runs: c"/b/runs",
         never: c"/b/never",
         folder: c"/b/folder",
+        pipe: c"/b/pipe",
     },
     Names {
         title: b"/dev/shm:",
         runs: c"/dev/shm/runs",
         never: c"/dev/shm/never",
         folder: c"/dev/shm/folder",
+        pipe: c"/dev/shm/pipe",
     },
 ];
 fn asks(names: &Names) {
@@ -106,6 +114,7 @@ fn asks(names: &Names) {
         runs: program,
         never,
         folder,
+        pipe,
         ..
     } = *names;
     title(names.title);
@@ -173,6 +182,25 @@ fn asks(names: &Names) {
         b"  mmap of a folder to run ",
         maps(folder, O_DIRECTORY, RUNS, PRIVATE, 0),
     );
+    must(call(
+        MKNODAT,
+        [AT_FDCWD, pipe.as_ptr() as u64, A_PIPE | 0o755, 0],
+    ));
+    // Whoever has both ends opens it without waiting, and nor does anybody else as long as it's open.
+    let both = must(open(pipe, O_RDWR));
+    say(
+        b"  mmap of a pipe with a name to read ",
+        maps(pipe, O_RDWR, READS, PRIVATE, 0),
+    );
+    say(
+        b"  mmap of a pipe with a name to run ",
+        maps(pipe, O_RDWR, RUNS, PRIVATE, 0),
+    );
+    say(
+        b"  mmap to run what is only open to write, a pipe with a name ",
+        maps(pipe, O_WRONLY, RUNS, PRIVATE, 0),
+    );
+    must(call(CLOSE, [both]));
 
     say(
         b"  mprotect to run, private ",

@@ -108,6 +108,7 @@ calls! {
     /// Only x86-64 has it.
     Mknod,
     Mknodat,
+    Flock,
     /// Only x86-64 has it.
     Rmdir,
     /// Only x86-64 has it.
@@ -345,6 +346,7 @@ pub mod x86_64 {
         SYS_KILL = 62 => Kill,
         SYS_UNAME = 63 => Uname,
         SYS_FCNTL = 72 => Fcntl,
+        SYS_FLOCK = 73 => Flock,
         SYS_FSYNC = 74 => Fsync,
         SYS_FDATASYNC = 75 => Fdatasync,
         SYS_TRUNCATE = 76 => Truncate,
@@ -507,6 +509,7 @@ pub mod aarch64 {
         SYS_DUP3 = 24 => Dup3,
         SYS_FCNTL = 25 => Fcntl,
         SYS_IOCTL = 29 => Ioctl,
+        SYS_FLOCK = 32 => Flock,
         SYS_MKNODAT = 33 => Mknodat,
         SYS_MKDIRAT = 34 => Mkdirat,
         SYS_UNLINKAT = 35 => Unlinkat,

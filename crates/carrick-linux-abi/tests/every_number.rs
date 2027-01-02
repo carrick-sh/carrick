@@ -111,7 +111,7 @@ mod libcs {
             SYS_GETCPU SYS_getcpu, SYS_SETGID SYS_setgid, SYS_SETUID SYS_setuid,
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo, SYS_GETRUSAGE SYS_getrusage,
             SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_MSYNC SYS_msync, SYS_GETGROUPS SYS_getgroups,
-            SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
+            SYS_FLOCK SYS_flock, SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
             SYS_CONNECT SYS_connect, SYS_ACCEPT SYS_accept, SYS_ACCEPT4 SYS_accept4, SYS_BIND SYS_bind,
             SYS_LISTEN SYS_listen, SYS_GETSOCKNAME SYS_getsockname, SYS_SETSOCKOPT SYS_setsockopt,
             SYS_GETSOCKOPT SYS_getsockopt, SYS_SENDTO SYS_sendto, SYS_RECVFROM SYS_recvfrom,
@@ -163,7 +163,7 @@ mod libcs {
             EBUSY EBUSY, EEXIST EEXIST, EINVAL EINVAL, EMFILE EMFILE, ENOTTY ENOTTY, ETXTBSY ETXTBSY, EPIPE EPIPE,
             ENXIO ENXIO, ENOTDIR ENOTDIR, EISDIR EISDIR, ESPIPE ESPIPE, EROFS EROFS, EDOM EDOM, ERANGE ERANGE,
             ELOOP ELOOP, ENAMETOOLONG ENAMETOOLONG, ENOSYS ENOSYS, EAFNOSUPPORT EAFNOSUPPORT,
-            EOPNOTSUPP EOPNOTSUPP,
+            EOPNOTSUPP EOPNOTSUPP, ENOLCK ENOLCK,
         } {
             let answer = Answer::from(ours).register();
             assert_eq!(answer, (-i64::from(theirs)) as u64, "{name}");

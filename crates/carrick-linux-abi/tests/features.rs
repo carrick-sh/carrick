@@ -118,6 +118,7 @@ fn each_call_is_its_features() {
         Call::Getpeername,
         Call::Setsockopt,
         Call::Getsockopt,
+        Call::Flock,
         Call::EpollCreate,
         Call::EpollWait,
         Call::EpollCtl,

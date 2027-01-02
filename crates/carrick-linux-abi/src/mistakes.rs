@@ -103,6 +103,8 @@ carrick_wire::mistakes! {
     ALinkToNothingIsNew => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "to_nothing, set 0b00000011"];
     /// `pipe2` makes a pipe although it doesn't know what it was asked for.
     PipeTakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "pipe2"];
+    /// A program says `LOCK_NB`, and sleeps for the lock all the same.
+    ALockAlwaysWaits => ["carrick-linux-abi a_lock_is_one_of_three" says "0x5"];
     /// `dup3` the same.
     Dup3TakesAnyFlag => ["carrick-linux-abi a_call_knows_its_own_flags" says "dup3"];
     /// `splice` moves bytes although it doesn't know what it was asked for.

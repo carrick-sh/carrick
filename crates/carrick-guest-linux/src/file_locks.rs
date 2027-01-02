@@ -18,6 +18,7 @@ use carrick_kernel::{
     lookout::{Awaits, There},
     shown::{Comes, Rests, Shown, Wants, Watching},
 };
+use carrick_linux_abi::LockKind as Kind;
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
     At, AtomU64, Current, Drain, Ended, Law, Level, Locked, MayAllocate, MayWaitForever, ObjectL,
@@ -43,14 +44,6 @@ impl<S: Sys> AllLocks<S> {
             rests,
         }
     }
-}
-/// What somebody asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    /// `LOCK_SH`.
-    Shared,
-    /// `LOCK_EX`.
-    Alone,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {

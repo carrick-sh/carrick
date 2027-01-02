@@ -11,6 +11,7 @@ use crate::{
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     fifo::Fifos,
+    file_locks::AllLocks,
     files,
     futex::Futexes,
     launch, memory,
@@ -50,6 +51,8 @@ pub struct Linux<S: Sys> {
     pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
     pub(crate) fifos: Fifos<S>,
+    /// What flock(2) has locked.
+    pub(crate) locks: &'static AllLocks<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
     pub(crate) news: Pool<News<S>>,
@@ -63,6 +66,7 @@ pub struct Linux<S: Sys> {
 struct Kept<S: Sys> {
     families: &'static Families<S>,
     trees: &'static Trees<S>,
+    locks: &'static AllLocks<S>,
     streams: &'static Streams<S>,
 }
 impl<S: Sys> Linux<S> {
@@ -90,6 +94,7 @@ impl<S: Sys> Linux<S> {
         Ok(Kept {
             families: Self::keeps_families(kinds, at)?,
             trees: Self::keeps_trees(kinds, at)?,
+            locks: S::memory().keep(at, AllLocks::new(kinds.rests()))?,
             streams: S::memory().keep(at, Streams::default())?,
         })
     }
@@ -107,6 +112,7 @@ impl<S: Sys> Linux<S> {
         Kept {
             families,
             trees,
+            locks,
             streams,
         }: Kept<S>,
     ) -> Self {
@@ -117,6 +123,7 @@ impl<S: Sys> Linux<S> {
             counters,
             families,
             trees,
+            locks,
             streams,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),

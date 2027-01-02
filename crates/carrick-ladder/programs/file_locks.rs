@@ -2,6 +2,7 @@
 #![no_main]
 
 //! flock(2): who has the lock, who waits for it, and with what it ends. It asks in `/a`, a tree in memory, or with `root` in the container's own root.
+//! With `others` it asks what else has a lock: a device, a file of `/proc`, a pipe.
 //!
 //! **What the page doesn't say:** whether a shared one goes past somebody who waits to be alone, and what becomes of somebody who waits if their
 //! descriptor is closed, or if a child lets go of the lock.
@@ -75,22 +76,35 @@ fn words() {
         say(words, it.flock(how))
     }
     it.close();
-    title(b"what has a lock:");
-    for (words, path, how) in [
-        (&b"  a file that is only read "[..], c"file", 0),
+    title(b"two mistakes at once:");
+    let path = Open::of(c"file", O_PATH);
+    say(b"  not open, and no such word ", it.flock(0));
+    say(b"  only its path, and no such word ", path.flock(0));
+    path.close();
+    each_has_one(&[
+        (b"  a file that is only read ", c"file", 0),
         (b"  one that is only written ", c"file", O_WRONLY),
         (b"  only its path ", c"file", O_PATH),
         (b"  a folder ", c".", O_DIRECTORY),
+    ])
+}
+fn others() {
+    each_has_one(&[
         (b"  /dev/null ", c"/dev/null", O_RDWR),
         (b"  a file under /proc ", c"/proc/self/stat", 0),
-    ] {
+    ]);
+    let pipe = Open(Pipe::new().reader().0);
+    say(b"  a pipe ", pipe.tries(ALONE));
+    pipe.close()
+}
+/// What it says of each, and the path, and how it's opened.
+fn each_has_one(all: &[(&[u8], &CStr, u64)]) {
+    title(b"what has a lock:");
+    for &(words, path, how) in all {
         let it = Open::of(path, how);
         say(words, it.tries(ALONE));
         it.close()
     }
-    let pipe = Open(Pipe::new().reader().0);
-    say(b"  a pipe ", pipe.tries(ALONE));
-    pipe.close()
 }
 fn who_goes_first() {
     title(b"one has it shared, and a second one waits to be alone:");
@@ -210,6 +224,7 @@ fn with_what_it_ends() {
 pub fn main(start: Start) {
     let folder = match start.part {
         b"" => c"/a",
+        b"others" => return others(),
         b"root" => {
             let path = c"/locks".as_ptr() as u64;
             must(call(MKDIRAT, [AT_FDCWD, path, 0o755]));
