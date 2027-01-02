@@ -263,7 +263,7 @@ impl ExecThread {
         self.calls.store(0, Relaxed);
         beside(cx, Between::CommitAndReopen);
         cx.reopen(sole);
-        old.release(&mut cx.at);
+        old.release(&mut cx.at, &cx.me);
         beside(cx, Between::ReopenAndTheNewProgram);
         Ok(())
     }
@@ -403,7 +403,7 @@ impl ThreadRole<Machine> for ExecThread {
             Execs::ForgetsToReopen => {
                 let new = Space::new(&mut cx.at).expect("memory for a space");
                 let sole = cx.narrow().expect("nobody kills it");
-                cx.commit_space(&sole, new).release(&mut cx.at);
+                cx.commit_space(&sole, new).release(&mut cx.at, &cx.me);
                 drop(sole);
                 cx.end_process(WELL)
             }
@@ -418,7 +418,7 @@ impl ThreadRole<Machine> for ExecThread {
                 let new = Space::new(&mut cx.at).expect("memory for a space");
                 let sole = lent().wait(&mut cx.at, &cx.me, (), Until::default());
                 let sole = sole.expect("nobody kills it");
-                cx.commit_space(&sole, new).release(&mut cx.at);
+                cx.commit_space(&sole, new).release(&mut cx.at, &cx.me);
                 cx.reopen(sole);
                 cx.end_process(WELL)
             }

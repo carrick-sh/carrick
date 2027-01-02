@@ -815,7 +815,7 @@ impl<S: Sys> Data<S> {
         }
     }
     fn maps(&self) -> Maps {
-        // Acquire: whoever has let go of the last one had flushed before.
+        // Acquire: whoever has let go of the last one had flushed before, or nobody runs in its memory any more.
         if self.mapped.load(Acquire) > 0 {
             Maps::Somebody
         } else {
@@ -832,7 +832,7 @@ impl<S: Sys> Data<S> {
     pub(crate) fn is_mapped_again(&self) {
         self.mapped.add(1, Relaxed);
     }
-    /// One fewer. No CPU uses any of its entries.
+    /// One fewer. No CPU has any of its entries, or the last program with that memory has gone: see [`Space::empties`](crate::Space::empties).
     pub(crate) fn isnt_mapped(&self) {
         // Release: see `cut`.
         self.mapped.sub(1, Release);

@@ -137,15 +137,11 @@ pub enum Count {
     /// A program's CPU refused something that the page's entry allows by the time the kernel looks. It went by an old entry, or another
     /// CPU has repaired the page meanwhile. It's in `Fault` too.
     StaleRefusal,
-    /// No program has a space any more, and it's still there, because a CPU that one of its threads has left hasn't let go of it yet.
-    /// That CPU may have stopped, if the host gives its own to somebody else. The memory comes back once it goes on. Until then a page
-    /// that a parent and its child had both still counts for two, and whoever writes to it gets a copy that nobody needs (#5457).
+    /// No program has a space any more, and its page tables are still there, because a CPU that one of its threads has left hasn't let go of it
+    /// yet. That CPU may have stopped, if the host gives its own to somebody else. The tables come back once it goes on: it may still walk
+    /// them, and nobody waits for it (#5457).
     ///
-    /// It counts also if the CPU lets go before anybody writes. So this says how often there may have been such copies, and not that there
-    /// were any.
-    ///
-    /// Nobody takes the memory apart before that. The CPU may still use the page tables, so whoever ends would have to wait until it
-    /// has flushed, and that's a wait for a CPU that the host has stopped.
+    /// Only the tables. All that was mapped there has gone with its last program, before anybody has heard of that one's end (#6087).
     SpaceStays,
     /// A CPU wrote a page that shows programs the time, just before it went on with a program that has it.
     ClockPageWritten,

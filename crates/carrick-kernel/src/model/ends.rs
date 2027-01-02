@@ -96,7 +96,7 @@ fn an_exec<const SHIPS: bool>() {
         if let Ok(sole) = cx.narrow() {
             let old = cx.commit_space(&sole, new);
             cx.reopen(sole);
-            old.release(&mut cx.at);
+            old.release(&mut cx.at, &cx.me);
             if cx.me.word().alive().is_ok() {
                 // Its pages are on their way until this CPU has let go of the space.
                 drain_here::<Loom<SHIPS>>(&mut cx.at.lend());

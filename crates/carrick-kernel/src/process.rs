@@ -13,8 +13,8 @@ use carrick_mem::{
     TakeError, Tally, Vacant, gives_soon,
 };
 use carrick_sync::{
-    At, ContainerL, Current, Drain, Ended, Gate, Goal, Killed, Level, Locked, MembersL, Meter,
-    Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until, WhichWork,
+    At, ContainerL, Current, Drain, Ended, Gate, Goal, Killed, Level, Locked, MaySleep, MembersL,
+    Meter, Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until, WhichWork,
 };
 use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, must, stop, wrong};
 
@@ -451,6 +451,7 @@ impl<S: Sys> Process<S> {
     pub(crate) fn last_out(
         &self,
         mut at: At<'_, Top>,
+        me: &Current<'_, S>,
         thread: &Thread<S>,
         (end, counts): (End, Option<OneThread<S>>),
     ) {
@@ -487,9 +488,14 @@ impl<S: Sys> Process<S> {
                 now.space.take()
             });
             if let Some(space) = space {
-                goes(space, &mut at)
+                goes(&mut at, me, space)
             }
             if let Some(loan) = loan {
+                // Whoever waits for that finds nothing of the memory any more.
+                if !wrong!(ALoanGoesBeforeTheDrain) {
+                    drain_quietly::<S>(&mut at.lend());
+                    finishes::<S>(&mut at.lend())
+                }
                 loan.release(&mut at)
             }
         }
@@ -1397,25 +1403,39 @@ impl Drop for Sole {
 }
 
 /// A program lets go of its space, and of its count on it: [`Space::lets_go`].
-fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>) {
+fn goes<S: Sys, H: MaySleep>(at: &mut At<'_, H>, me: &Current<'_, S>, space: Ref<Space<S>>) {
     let still = space.lets_go(at);
-    one_less(space, still)
+    one_less(at, me, space, still)
 }
-/// If no program has the space any more, that is mostly the last count on it. If not, a CPU has one more: [`Count::SpaceStays`].
+/// If no program has the space any more, all that was mapped there goes now, and is on this CPU's list after this. Whoever calls it has that end before it
+/// tells anybody that the program has gone.
+///
+/// Mostly that is the last count on the space too. If not, a CPU has one more, and with it the tables: [`Count::SpaceStays`].
 ///
 /// That is for another CPU, which a thread of the program has left. This one let go before, and may not count what is its own fault. So a
 /// kernel for tests stops here if it hasn't.
-fn one_less<S: Sys>(space: Ref<Space<S>>, still: StillHas) {
+fn one_less<S: Sys, H: MaySleep>(
+    at: &mut At<'_, H>,
+    me: &Current<'_, S>,
+    space: Ref<Space<S>>,
+    still: StillHas,
+) {
     // A test has to notice these by something else: what is back, and what a program runs in.
     let later = [wrong!(CpuKeepsADeadSpace), wrong!(OldSpaceStaysActive)];
-    if cfg!(debug_assertions) && still == StillHas::Nobody && !later.contains(&true) {
+    let StillHas::Nobody(nobody) = still else {
+        return drop(space);
+    };
+    if cfg!(debug_assertions) && !later.contains(&true) {
         check(
             !space.is_active(),
             "LEAVE: the last program has let go of its space, and this CPU hasn't",
         )
     }
+    if !wrong!(WhatWasMappedStaysWithTheSpace) {
+        drop(space.empties(at, me, nobody))
+    }
     let stays = !Ref::was_last(space) || wrong!(EachSpaceStays);
-    if still == StillHas::Nobody && stays && !wrong!(NobodyCountsASpaceThatStays) {
+    if stays && !wrong!(NobodyCountsASpaceThatStays) {
         S::count(Count::SpaceStays)
     }
 }
@@ -1432,14 +1452,20 @@ pub struct OldSpace<S: Sys> {
     loan: Option<Loan<S>>,
 }
 impl<S: Sys> OldSpace<S> {
-    /// The last thread out calls it at a drain point. The space goes with the last CPU that still has it.
-    pub fn release<H: Level>(self, at: &mut At<'_, H>) {
-        if let Some(loan) = self.leaves(at) {
+    /// The last thread out calls it at a drain point. What was mapped goes now, and the space with the last CPU that still has it.
+    pub fn release<H: MaySleep>(self, at: &mut At<'_, H>, me: &Current<'_, S>) {
+        if let Some(loan) = self.leaves(at, me) {
+            drain_quietly::<S>(&mut at.lend());
             loan.release(at)
         }
     }
-    /// The space goes now, and whoever has made this process still waits until the [`Loan`] is released.
-    pub fn leaves<H: Level>(mut self, at: &mut At<'_, H>) -> Option<Loan<S>> {
+    /// What was mapped goes now, and whoever has made this process still waits until the [`Loan`] is released. By then it has to have
+    /// [ended](crate::drain_here).
+    pub fn leaves<H: MaySleep>(
+        mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+    ) -> Option<Loan<S>> {
         let space = self.space.take();
         let mut still = StillHas::AProgram;
         if let Some(space) = &space
@@ -1459,7 +1485,7 @@ impl<S: Sys> OldSpace<S> {
             if wrong!(AnExecCountsNoSpaceThatStays) {
                 still = StillHas::AProgram
             }
-            one_less(space, still)
+            one_less(at, me, space, still)
         }
         self.loan.take().filter(|_| !wrong!(AnExecKeepsTheLoan))
     }

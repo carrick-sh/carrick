@@ -1143,7 +1143,7 @@ fn an_exec_and_a_new_first_one<const SHIPS: bool>() {
             assert!(old.is_empty(&mut cx.at), "an old operation is still there");
             let memory = cx.commit_space(&sole, new);
             cx.reopen(sole);
-            memory.release(&mut cx.at);
+            memory.release(&mut cx.at, &cx.me);
             has_two_pages(&cx.space, &cx.me);
             a_byte_comes(&scene.another, &scene.writer);
             let its = scene.operations_and(cx, || ());

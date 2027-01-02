@@ -64,7 +64,7 @@ fn becomes_another<const SHIPS: bool>(
     let old = cx.commit_space(&sole, new);
     cx.reopen(sole);
     is_through();
-    old.release(&mut cx.at);
+    old.release(&mut cx.at, &cx.me);
     true
 }
 fn new_space<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>) -> Ref<Space<Loom<SHIPS>>> {

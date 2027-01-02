@@ -13,14 +13,16 @@ use carrick_ladder::{
     hosted::{
         DONE, Dice, EXITED, File, HERE, HOUR, KILLED, LEAVE, LinuxLaunch, PAGE, Part, ROOM,
         SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, boot_without_pockets, code, kill,
-        launch, launch_as, launch_linux, linux_file, linux_files, linux_program, only_one_is_at,
-        refused, stop, with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
+        launch, launch_as, launch_linux, linux_file, linux_files, linux_first, linux_program,
+        only_one_is_at, refused, stop, with_a_far_third, with_a_fifth, with_a_fourth, with_a_third,
+        with_far_args,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
 use carrick_linux_abi::{
-    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
-    NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
+    Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, First, FromAnyArg, LINUX,
+    MoreRights, MountList, NewCode, OpenFlag, OpenFlags, Pid, Resource, RootIs, Seconds, Signal,
+    Umask, X86_64,
 };
 use carrick_mem::{Bytes, PocketSize, Pool, Pooled, Ref, Sys, Walk, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -260,6 +262,9 @@ const READ: u64 = 0;
 const WRITE: u64 = 1;
 const CLOSE: u64 = 3;
 const MMAP: u64 = 9;
+const OPENAT: u64 = 257;
+/// `AT_FDCWD`, as half a register.
+const FROM_HERE: u32 = -100_i32 as u32;
 const SHARED: u32 = 1;
 const PRIVATE: u32 = 2;
 const FIXED: u32 = 0x10;
@@ -2997,20 +3002,18 @@ fn an_idle_cpu_keeps_no_space() {
     })
 }
 /// A program has given its CPU away, and that one stops before it has let go of the program's space. The program goes on at another
-/// CPU, fills memory, is refused a page, and ends there. All its pages are still in the space. So whoever wants one next has to wait
-/// until the first CPU goes on, and isn't refused.
+/// CPU, fills memory, is refused a page, and ends there. Its pages are back before anybody hears of that. Only its page tables wait for the first
+/// CPU, which may still walk them. So whoever wants no more than the pages needn't wait, and whoever needs the tables too has to, and isn't refused.
 ///
 /// The program gives way because a brother waits for a CPU that has been woken and doesn't come yet. Then its own CPU wakes one more
 /// for it, and stops just before that. Once the brother's CPU comes, it has both to run, one after the other.
-#[test]
-fn an_end_waits_for_a_cpu_that_has_the_space() {
+fn wants_pages_beside_a_cpu_that_has_the_space(test: &str, some: u32, waits: bool) {
     const YIELDS: u64 = SECOND;
     const WANTS: u64 = SECOND + 8;
     const WORD: u64 = WANTS + 8;
     /// So many frames there are for everything, and so many pages a program may touch. Those of one are too many.
     const FRAMES: u64 = 46;
     const MANY: u32 = 40;
-    const SOME: u32 = 10;
     const PLACE: u32 = 0x1000_0000;
     const LEN: u32 = PAGE as u32;
     let touches = |all: &mut Family, pages: Range<u32>| {
@@ -3036,12 +3039,12 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
     // From here on that page is its own, and a wait needs no memory for it.
     all.0.push(Step::Store(WORD, 0));
     all.comes_to(WANTS);
-    touches(&mut all, 0..SOME);
+    touches(&mut all, 0..some);
     all.waits_for_a_good_one(2);
     all.waits_for_one_that(3, SIGKILL);
     all.ends();
     let program = program(&all.0, begins.0);
-    alone("an_end_waits_for_a_cpu_that_has_the_space", || {
+    alone(test, || {
         const CPUS: u32 = 4;
         let (mut host, mut slow) = (with_a_thief(CPUS), Slow::new(PAGE));
         let takes = [Step::Call([TAKE_AWAY, FRAMES, 0])];
@@ -3078,7 +3081,10 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         host.let_go(WANTS);
         slow.serve(&mut host, |_, _| ());
         let ended = matches!(slow.news.last(), Some((2, News::Ended(_))));
-        assert!(!ended, "nobody waits for a CPU that has the space");
+        assert_eq!(
+            !ended, waits,
+            "whether the parent waits for a CPU that has its child's space"
+        );
         host.let_go_waker(its);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(2, EXITED)), "how the parent ended");
@@ -3086,6 +3092,17 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         slow.serve(&mut host, |_, _| ());
         stop(host)
     })
+}
+#[test]
+fn an_end_gives_its_pages_beside_a_cpu_that_has_the_space() {
+    let test = "an_end_gives_its_pages_beside_a_cpu_that_has_the_space";
+    wants_pages_beside_a_cpu_that_has_the_space(test, 10, false)
+}
+/// From 15 to 19 pages it takes the child's tables too. With more, the parent would be refused one at last.
+#[test]
+fn an_end_waits_for_a_cpu_that_has_the_space() {
+    let test = "an_end_waits_for_a_cpu_that_has_the_space";
+    wants_pages_beside_a_cpu_that_has_the_space(test, 17, true)
 }
 /// What the child's brother does once the child has woken it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3095,16 +3112,27 @@ enum Brother {
     /// It loses that CPU at the end of its slice, and ends on another one, before the first has left its space.
     LosesItsCpu,
 }
+/// What the child of the next tests may become. The name of a file of theirs comes after it.
+const NEXT: &[u8] = b"/next\0";
+/// How it goes on with the child whose CPU keeps its space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Ends,
+    /// It becomes another program there, and that one ends.
+    BecomesAnother,
+    /// It ends, and has made a file and mapped it to write. As long as the mapping is there, the file counts as open to write.
+    MapsAFile,
+}
 /// A child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its CPU
 /// to somebody else. The child goes on at another CPU, and leaves its space there: it ends, or first becomes another program. Its parent
-/// hears of that, and writes to pages that both had. They still count for two, so it copies them. The kernel counts that the space has
-/// stayed, and all of it is back once that CPU goes on (#5457).
+/// hears of that, and writes to pages that both had. They are its own alone by then, so none is copied. Only the child's page tables have stayed, and the
+/// kernel counts that. They are back once that CPU goes on (#5457, #6087).
 ///
 /// How the CPU is stopped is said at [`an_end_waits_for_a_cpu_that_has_the_space`].
 ///
 /// If the child's brother [ends there](Brother::EndsThere), only one CPU goes on. So all others run there one after the other, and nobody
 /// can leave a space at another one, whether a slice ends or not (#5484).
-fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothers: Brother) {
+fn leaves_its_space_elsewhere(test: &str, childs: Last, brothers: Brother) {
     const YIELDS: u64 = SECOND;
     const WRITES: u64 = SECOND + 8;
     const HELD: u64 = WRITES + 8;
@@ -3112,6 +3140,8 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothe
     const PAGES: u32 = 6;
     const PLACE: u32 = 0x1000_0000;
     const LEN: u32 = PAGE as u32;
+    const MAPPED: u32 = PLACE + 2 * PAGES * LEN;
+    let held = FAR + NEXT.len() as u64;
     let touches = |all: &mut Family| {
         let steps = (0..PAGES).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
         all.0.extend(steps)
@@ -3122,11 +3152,29 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothe
     all.comes_to(HELD);
     all.ends();
     let child = all.here();
+    if childs == Last::MapsAFile {
+        const MAKES: u32 = 0o102;
+        let path = u32::try_from(held).expect("half a register");
+        let open = [
+            OPENAT,
+            with_a_third(FROM_HERE, MAKES),
+            with_a_fourth(path, 0o700),
+        ];
+        all.asks(open, Fd::new(5).expect("a small one").into());
+        let len = with_a_fourth(LEN, FIXED | SHARED);
+        let there = UserVa::new(MAPPED.into()).expect("a user address");
+        all.asks(
+            [with_a_fifth(MMAP, 5), with_a_third(MAPPED, 3), len],
+            there.into(),
+        )
+    }
     all.comes_to(FIRST);
     all.moves(WRITE, [4, 8], WORD, bytes(8));
     all.comes_to(YIELDS);
     all.asks([SCHED_YIELD, 0, 0], ().into());
-    last(&mut all);
+    if childs == Last::BecomesAnother {
+        all.asks([EXECVE, FAR, 0], ().into())
+    }
     all.ends();
     let begins = all.here();
     all.maps([PLACE, PAGES * LEN], 3, 0, true);
@@ -3138,17 +3186,29 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothe
     all.waits_for_a_good_one(3);
     all.comes_to(WRITES);
     touches(&mut all);
+    if childs == Last::MapsAFile {
+        // It's empty, so that's no program. As long as somebody has it open to write, execve(2) says ETXTBSY.
+        all.asks([EXECVE, held, 0], Errno::ENOEXEC.into())
+    }
     all.ends();
     let mut next = Family::new();
     let next_begins = next.here();
     next.ends();
-    let first = file(b"/next\0", &all.0, begins.0);
+    let first = file(&[NEXT, b"/held\0"].concat(), &all.0, begins.0);
     let next = file(&[], &next.0, next_begins.0);
     let next = File {
         path: c"/next",
         ..File::unnamed(&next)
     };
-    let program = linux_files(Features::default(), &[File::unnamed(&first), next]);
+    let files = [File::unnamed(&first), next];
+    let first = First {
+        path: files[0].path,
+        folder: c"/",
+        features: Features::default(),
+        root: RootIs::Writable,
+        mounts: MountList::default(),
+    };
+    let program = linux_first(&first, &[c"it"], &[], &files);
     alone(test, || {
         const CPUS: u32 = 4;
         let stays = |counts: [u64; Count::ALL]| counts[Count::SpaceStays as usize];
@@ -3223,14 +3283,14 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothe
         host.let_go_waker(its);
         slow.serve(&mut host, |_, _| ());
         let has = host.out().frames;
-        assert!(
-            has + u64::from(PAGES) <= had,
-            "the child's pages aren't back: {had} frames, and then {has}"
-        );
         assert_eq!(
             did,
-            [u64::from(PAGES), 0],
-            "copies, and rights that came back, while the child's space is there"
+            [0, u64::from(PAGES)],
+            "copies, and rights that came back, while a CPU still has the child's space"
+        );
+        assert!(
+            has < had,
+            "the child's tables aren't back: {had} frames, and then {has}"
         );
         assert_eq!(
             stays(host.counts()),
@@ -3245,20 +3305,25 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothe
 #[test]
 fn a_space_stays_until_its_cpu_goes_on() {
     let test = "a_space_stays_until_its_cpu_goes_on";
-    leaves_its_space_elsewhere(test, |_| (), Brother::EndsThere)
+    leaves_its_space_elsewhere(test, Last::Ends, Brother::EndsThere)
 }
 /// As above, and the child's brother leaves its space at a CPU too, because its slice ends there. So two stay, each counted once (#5484).
 #[test]
 fn a_space_stays_where_a_slice_has_ended() {
     let test = "a_space_stays_where_a_slice_has_ended";
-    leaves_its_space_elsewhere(test, |_| (), Brother::LosesItsCpu)
+    leaves_its_space_elsewhere(test, Last::Ends, Brother::LosesItsCpu)
 }
 /// As above, and the child becomes another program there. What it had before is what stays.
 #[test]
 fn an_old_space_stays_until_its_cpu_goes_on() {
     let test = "an_old_space_stays_until_its_cpu_goes_on";
-    let becomes_another = |all: &mut Family| all.asks([EXECVE, FAR, 0], ().into());
-    leaves_its_space_elsewhere(test, becomes_another, Brother::EndsThere)
+    leaves_its_space_elsewhere(test, Last::BecomesAnother, Brother::EndsThere)
+}
+/// As above, and the child has a file mapped to write. Whoever hears of its end may run that file at once (#6087).
+#[test]
+fn whoever_hears_of_an_end_may_run_its_file() {
+    let test = "whoever_hears_of_an_end_may_run_its_file";
+    leaves_its_space_elsewhere(test, Last::MapsAFile, Brother::EndsThere)
 }
 /// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
 /// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to
@@ -7675,7 +7740,6 @@ fn image_operations_work_counts() {
     };
     use carrick_wire::Gpa;
 
-    const OPENAT: u64 = 257;
     const NEWFSTATAT: u64 = 262;
     const GETDENTS64: u64 = 217;
     const LSEEK: u64 = 8;

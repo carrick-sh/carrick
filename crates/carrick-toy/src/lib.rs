@@ -894,7 +894,7 @@ impl<S: Sys> ToyThread<S> {
         let sole = cx.narrow()?;
         let old = cx.commit_space(&sole, new);
         cx.reopen(sole);
-        if let Some(lent) = old.leaves(&mut cx.at) {
+        if let Some(lent) = old.leaves(&mut cx.at, &cx.me) {
             lent.release(&mut cx.at)
         }
         if self.load_program(cx, code).is_err() {

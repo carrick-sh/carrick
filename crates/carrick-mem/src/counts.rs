@@ -85,6 +85,17 @@ impl<U: AtomU64> Counts<U> {
         let named = self.named.load(Relaxed).wrapping_add(self.beside.sum());
         Pages(there(named).0.saturating_add(self.tables().0))
     }
+    /// All that the lists name has gone out of the space at once, and all entries with it. Returns what an empty list knows: what has come
+    /// [beside](Counts::beside) others stays there, so it's less than nothing by as much. Only whoever has the list alone calls this, and no thread
+    /// touches a page any more.
+    pub(crate) fn are_gone(&self) -> Named {
+        self.has_fewer(self.now());
+        self.files.store(0, Relaxed);
+        Named {
+            own: 0_u64.wrapping_sub(self.beside.sum()),
+            shared: 0,
+        }
+    }
     /// No list is left, and this is what the last one has left behind. For a test build.
     pub(crate) fn check_names_nothing(&self, named: Named) {
         check(
