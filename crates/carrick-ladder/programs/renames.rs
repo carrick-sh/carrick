@@ -827,6 +827,12 @@ pub fn main(start: Start) {
         mount_pairs();
         return;
     }
+    if start.part == b"root-as-another-user" {
+        mkdir(c"/renames_dir", 0o777);
+        unsearchable_parent(c"/renames_dir");
+        pairs_unprivileged(c"/renames_dir");
+        return;
+    }
     let (base, other_mount, has_submount) = match start.part {
         b"" => (c"/a", c"/a/sub/m/cross", true),
         b"root" => {

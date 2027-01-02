@@ -39,5 +39,17 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("renames")
             })
         },
+        Facts {
+            due: Due::With(Slice(7)),
+            container: Some(Container::WithARootToWrite(
+                "it renames as another user in its own folder on the container's root",
+            )),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "renames-root-as-another-user",
+                args: &["root-as-another-user"],
+                ..Case::plain("renames")
+            })
+        },
     ],
 );

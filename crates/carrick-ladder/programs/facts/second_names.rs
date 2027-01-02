@@ -39,5 +39,17 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("second_names")
             })
         },
+        Facts {
+            due: Due::With(Slice(7)),
+            container: Some(Container::WithARootToWrite(
+                "it links and symlinks as another user in its own folder on the container's root",
+            )),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "second_names-root-as-another-user",
+                args: &["root-as-another-user"],
+                ..Case::plain("second_names")
+            })
+        },
     ],
 );

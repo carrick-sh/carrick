@@ -364,6 +364,11 @@ pub fn main(start: Start) {
         as_another_user(c"/a");
         return;
     }
+    if start.part == b"root-as-another-user" {
+        mkdir(c"/second_names_dir", 0o777);
+        as_another_user(c"/second_names_dir");
+        return;
+    }
     let (base, other_file, other_free) = match start.part {
         b"" => {
             file(c"/a/m/other", 0, 0o644);
