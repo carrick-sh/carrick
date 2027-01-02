@@ -117,6 +117,14 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`unlinkat`:** All of it, in a tree in memory, for the name of a file and with `AT_REMOVEDIR` for a folder. In the image it's EROFS *(record: `makes_names`)*. A file that somebody has open stays until they close it.
 
+- **`symlink`, only on x86-64:** The same as `symlinkat`, from the current folder.
+
+- **`symlinkat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `makes_links`)*.
+
+- **`link`, only on x86-64:** The same as `linkat` without a flag.
+
+- **`linkat`:** All of it, in a tree in memory. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
+
 - **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
 
 - **`fchmod`:** The same. Of a pipe, an input or an output it's ENOSYS, and that is counted. On Linux it works.

@@ -119,7 +119,9 @@ pub(super) struct State {
 
     /// Currently tracked stored values. This is the `MAX_ATOMIC_HISTORY` most
     /// recent stores to the atomic cell in loom execution order.
-    stores: [Store; MAX_ATOMIC_HISTORY],
+    ///
+    /// It has as many as there are, up to `MAX_ATOMIC_HISTORY`. Most atomics have only a few.
+    stores: Vec<Store>,
 
     /// The total number of stores to the cell.
     cnt: u16,
@@ -370,7 +372,7 @@ impl State {
             is_mutating: false,
             loads: Accesses::default(),
             writes: Accesses::default(),
-            stores: Default::default(),
+            stores: Vec::with_capacity(4),
             cnt: 0,
             order: Order::default(),
         };
@@ -436,11 +438,15 @@ impl State {
         first_seen.touch(threads);
 
         // Track the store
-        self.stores[index] = Store {
+        let new = Store {
             value,
             sync,
             first_seen,
         };
+        match self.stores.get_mut(index) {
+            Some(old) => *old = new,
+            None => self.stores.push(new),
+        }
     }
 
     fn rmw<E>(
@@ -536,7 +542,7 @@ impl State {
     /// The new store is about to take this place. If a thread may still read the old one, then not
     /// every outcome can be tried any more, and the model must not go on as if it could.
     fn assert_unreadable(&self, threads: &thread::Set, index: usize) {
-        if self.cnt as usize <= self.stores.len() || wrong!(ForgetsWithoutAWord) {
+        if self.cnt as usize <= MAX_ATOMIC_HISTORY || wrong!(ForgetsWithoutAWord) {
             return;
         }
 
@@ -775,18 +781,6 @@ impl State {
         match action {
             Action::Load => self.loads.set(thread, path_id, version),
             Action::Store | Action::Rmw => self.writes.set(thread, path_id, version),
-        }
-    }
-}
-
-// ===== impl Store =====
-
-impl Default for Store {
-    fn default() -> Store {
-        Store {
-            value: 0,
-            sync: Synchronize::new(),
-            first_seen: FirstSeen::new(),
         }
     }
 }

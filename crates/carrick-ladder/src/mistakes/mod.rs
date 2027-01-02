@@ -37,6 +37,7 @@ mod reasons;
 mod refused;
 mod rounds;
 mod run;
+mod shell_session;
 mod ships;
 mod soft_arm64;
 mod sources;
@@ -91,6 +92,7 @@ carrick_wire::mistakes_of!(
     refused,
     rounds,
     run,
+    shell_session,
     ships,
     soft_arm64,
     sources,

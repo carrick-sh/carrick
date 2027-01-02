@@ -14,7 +14,7 @@
 //!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
-    Attr, ChangeEnd, EntryNr, FileEnd, FileId, HasNames, IfThere, Kind, Look, LookAtChange,
+    Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, HasNames, IfThere, Kind, Look, LookAtChange,
     LookAtMove, Mapped, Mark, NewTimes, Notes, OwnerBytes, Seen, SeenMove, SeenNew, SeenNode,
     SeenThere, Stamps, Times, TreeId, WallTime, Whose, wrong,
 };
@@ -27,24 +27,14 @@ use carrick_sync::{
 use carrick_wire::{must, stop};
 use core::cmp::Ordering;
 
-/// A file or a folder. No number comes twice in a tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FileNr(
-    /// Bare: it only tells files of a tree apart, and programs see it.
-    pub u64,
-);
-impl FileNr {
-    pub const ROOT: FileNr = FileNr(1);
-    fn next(self) -> FileNr {
-        FileNr(self.0.wrapping_add(1))
-    }
-}
 /// By which entry a root was opened: none.
 pub const NO_ENTRY: EntryNr = EntryNr(0);
 
 /// A name as the maps have it. Whoever looks for one needn't have it in that form.
 pub trait Called: Ord + Clone + Send + Sync + 'static {
     type Asked<'a>: Copy;
+    /// Who looks for this very name asks for that.
+    fn asked(&self) -> Self::Asked<'_>;
     /// How what somebody asks for stands to this one, in the order of the maps.
     fn against(&self, asked: Self::Asked<'_>) -> Ordering;
     /// Can one name be written in more than one way, such as in small letters and large ones?
@@ -318,7 +308,7 @@ impl<N: Called, S: Sys> Folder<N, S> {
     }
 }
 /// A mark only grows, by one for each name that comes. So it never comes round.
-fn behind(mark: Mark) -> Mark {
+pub fn behind(mark: Mark) -> Mark {
     let next = mark.get().saturating_add(1);
     Mark::at(next.min(Mark::LAST.get()))
 }
