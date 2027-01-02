@@ -5,6 +5,8 @@
 //!
 //! **What the page says:** then it does nothing, and says that it went well. So both names stay. Here are all ways to come to that, with the
 //! flags too, and what it does instead if the two names are only links to one file.
+//!
+//! With `exchange`: only the two names that get each other's place. Nobody has needed that flag so far, so it's a case of its own (#5826).
 
 mod shared;
 mod shared_files;
@@ -46,29 +48,17 @@ fn all() {
     }
 }
 
-pub fn main(_: Start) {
-    let base = c"/dev/shm/two_names";
-    let make = |path: &CStr| must(call(MKDIRAT, [AT_FDCWD, path.as_ptr() as u64, 0o755]));
-    let link = |to: &CStr| {
-        must(call(
-            LINKAT,
-            [
-                AT_FDCWD,
-                ONE.as_ptr() as u64,
-                AT_FDCWD,
-                to.as_ptr() as u64,
-                0,
-            ],
-        ))
-    };
-    make(base);
-    must(call(CHDIR, [base.as_ptr() as u64]));
-    make(c"folder");
-    must(opens(open(ONE, O_CREAT | O_EXCL | O_RDWR)));
-    link(TWO);
-    link(THIRD);
-
-    title(b"two names of one file:");
+fn exchanges() {
+    say(
+        b"  each gets the other's place ",
+        rename(ONE, THIRD, EXCHANGE),
+    );
+    all();
+    for path in [ONE, TWO, THIRD] {
+        remove(path, 0);
+    }
+}
+fn renames() {
     say(b"  in one folder ", rename(ONE, TWO, 0));
     all();
     say(b"  in two folders ", rename(ONE, THIRD, 0));
@@ -79,11 +69,6 @@ pub fn main(_: Start) {
         b"  a name and itself, if that is free ",
         rename(ONE, ONE, NOREPLACE),
     );
-    say(
-        b"  each gets the other's place ",
-        rename(ONE, THIRD, EXCHANGE),
-    );
-    all();
     title(b"folders:");
     say(b"  a folder and itself ", rename(c"folder", c"folder", 0));
     say(
@@ -108,6 +93,35 @@ pub fn main(_: Start) {
     }
     for path in [ONE, THIRD, c"link"] {
         remove(path, 0);
+    }
+}
+
+pub fn main(start: Start) {
+    let base = c"/dev/shm/two_names";
+    let make = |path: &CStr| must(call(MKDIRAT, [AT_FDCWD, path.as_ptr() as u64, 0o755]));
+    let link = |to: &CStr| {
+        must(call(
+            LINKAT,
+            [
+                AT_FDCWD,
+                ONE.as_ptr() as u64,
+                AT_FDCWD,
+                to.as_ptr() as u64,
+                0,
+            ],
+        ))
+    };
+    make(base);
+    must(call(CHDIR, [base.as_ptr() as u64]));
+    make(c"folder");
+    must(opens(open(ONE, O_CREAT | O_EXCL | O_RDWR)));
+    link(TWO);
+    link(THIRD);
+
+    title(b"two names of one file:");
+    match start.part {
+        b"exchange" => exchanges(),
+        _ => renames(),
     }
     remove(c"folder", AT_REMOVEDIR);
     remove(base, AT_REMOVEDIR);
