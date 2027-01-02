@@ -160,7 +160,11 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pread64`:** All of it.
 
+- **`preadv`:** Same as `pread64` with a list of pieces *(record: `preadvwronly`)*.
+
 - **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`pwritev`:** Same as `pwrite64` with a list of pieces *(records: `zerolenio`, `hostreadunmap`)*.
 
 - **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
 

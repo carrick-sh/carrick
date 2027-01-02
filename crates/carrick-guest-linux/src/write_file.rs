@@ -4,8 +4,8 @@
 //! without a place of its own has the open file's position meanwhile. So two of them that share one stand behind each other, and whoever reads next begins
 //! behind both.
 use crate::{
-    ReadOrWriteBuffer, Text,
-    args::not_copied,
+    PieceList, ReadOrWriteBuffer, Text,
+    args::{list_of_pieces, not_copied},
     arguments,
     descriptors::{Next, OpenFile, Reads, What},
     devices,
@@ -15,6 +15,7 @@ use crate::{
     names::written_at,
     node::{Node, NodeStays, Place},
     paths::{Last, Wanted, Who, find_there, may, path_of, walk_end},
+    pieces_of,
     signal::{self, AtWait},
     write::split,
 };
@@ -245,6 +246,77 @@ pub(crate) fn pwrite64<S: Sys>(
         lens,
         iter::once(all),
     )
+}
+
+arguments! {
+    pub(crate) struct PwritevArgs {
+        fd: Fd | EBADF,
+        list(at, count): PieceList,
+        to: Offset,
+    }
+}
+/// pwritev(2). Same order as [`pwrite64`], writing a list of pieces without moving the open position.
+#[inline(never)]
+pub(crate) fn pwritev<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: PwritevArgs,
+) -> Result<ByteCount, Early> {
+    let to = args.to.read().as_a_place().ok_or(Errno::EINVAL)?;
+    let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    match open.what() {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Signals(_)
+        | What::Socket(_) => return Err(Errno::ESPIPE.into()),
+        What::File(..) | What::Folder(..) | What::Device(..) | What::Place(_)
+            if !open.access().writes() =>
+        {
+            return Err(Errno::EBADF.into());
+        }
+        What::File(_, Reads::InPlace(_)) | What::Device(..) => {}
+        What::File(_, Reads::Text(_))
+        | What::Folder(..)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Place(_) => return Err(Early::Unwritten),
+    }
+    let at = args.list.read()?;
+    let all = list_of_pieces(cx, at)?;
+    let len: usize = pieces_of(&all)?.map(UserRange::len).sum();
+    match open.what() {
+        What::Device(device, _) => {
+            if len == 0 {
+                return Ok(ByteCount::capped(0));
+            }
+            devices::write(cx, me, *device, len, pieces_of(&all)?)
+        }
+        What::File(file, Reads::InPlace(next)) => bytes(
+            cx,
+            me,
+            (&open, file, next),
+            Where::At(to),
+            (len, len),
+            pieces_of(&all)?,
+        ),
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Signals(_)
+        | What::Socket(_)
+        | What::File(_, Reads::Text(_))
+        | What::Folder(..)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Place(_) => Err(Early::Unwritten),
+    }
 }
 
 arguments! {

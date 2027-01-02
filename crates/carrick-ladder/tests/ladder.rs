@@ -770,7 +770,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // So none of its descriptors stands for a process.
         Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
-        Call::Lseek | Call::Pread64 | Call::Pwrite64 => false,
+        Call::Lseek | Call::Pread64 | Call::Pwrite64 | Call::Preadv | Call::Pwritev => false,
         // None of them is a file with bytes.
         Call::Ftruncate | Call::Fsync | Call::Fdatasync => false,
         // None of them is a folder.

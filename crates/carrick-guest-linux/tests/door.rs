@@ -140,7 +140,7 @@ const SLICE: [&str; 20] = [
     "creat mkdir mkdirat mknod mknodat rmdir unlink unlinkat chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes \
      futimesat utimensat sync listxattr llistxattr flistxattr",
     // Slice 6: bytes into a file, and how long it is (#5819, 6.4).
-    "pwrite64 truncate ftruncate fsync fdatasync",
+    "pwrite64 preadv pwritev truncate ftruncate fsync fdatasync",
     // Slice 6: links, and more than one name (#5819, 6.5).
     "symlink symlinkat link linkat",
     // Slice 8: streams over the machine's own network, N5 of NETWORK.md (#5840).

@@ -125,7 +125,8 @@ where
         | Call::Readlink
         | Call::Readlinkat
         | Call::Lseek
-        | Call::Pread64 => to_a_file(cx, me, call, passed),
+        | Call::Pread64
+        | Call::Preadv => to_a_file(cx, me, call, passed),
         Call::Creat
         | Call::Mkdir
         | Call::Mkdirat
@@ -151,6 +152,7 @@ where
         | Call::Futimesat
         | Call::Utimensat
         | Call::Pwrite64
+        | Call::Pwritev
         | Call::Truncate
         | Call::Ftruncate
         | Call::Fsync
@@ -357,6 +359,7 @@ where
         Call::Readlinkat => passed.to(|args| open::readlinkat(cx, me, args)),
         Call::Lseek => passed.to(|args| read::lseek(cx, me, args)),
         Call::Pread64 => passed.to(|args| read::pread64(cx, me, args)),
+        Call::Preadv => passed.to(|args| read::preadv(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }
@@ -400,6 +403,7 @@ where
         Call::Futimesat => passed.to(|args| change::futimesat(cx, me, args)),
         Call::Utimensat => passed.to(|args| change::utimensat(cx, me, args)),
         Call::Pwrite64 => passed.to(|args| write_file::pwrite64(cx, me, args)),
+        Call::Pwritev => passed.to(|args| write_file::pwritev(cx, me, args)),
         Call::Truncate => passed.to(|args| write_file::truncate(cx, me, args)),
         Call::Ftruncate => passed.to(|args| write_file::ftruncate(cx, me, args)),
         Call::Fsync => {
