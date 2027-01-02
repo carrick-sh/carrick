@@ -1,12 +1,13 @@
 //! Sockets for datagrams on the fake CPU: toy programs that send and read, who gets a message, what is lost, what counts for whom, and memory that runs
 //! out. Where several CPUs meet there, `tests/model` of `carrick-net` tries the orders.
 use super::*;
+use carrick_kernel::{Board, parts::Portions};
 use carrick_ladder::one_each::OneEach;
-use carrick_mem::{AccessError, NotTaken, STEPS_IN_ONE_HOLD};
+use carrick_mem::{AccessError, NotTaken, STEPS_IN_ONE_HOLD, Vacant};
 use carrick_net::{
-    CantBind, Family, Hears, Holds, Host, ItsInbox, Lets, MailRoom, Mailbox, Mailboxes, Message,
-    NoMail, NoPort, Ours, Pass, Port, Ports, Post, Reads, Sent, Spot, Stamp, Talks, TooMuch, Wants,
-    Which, Words,
+    CantBind, Family, Hears, Holds, Host, Inbox, ItsInbox, Lets, MailRoom, Mailbox, Mailboxes,
+    Message, NoMail, NoPort, Ours, Pass, Port, Ports, Post, Reads, Sent, Shows, Spot, Stamp, Talks,
+    TooMuch, Wants, Which, Words,
 };
 
 static MAILBOXES: LazyLock<Mailboxes<Fake>> = LazyLock::new(Mailboxes::default);
@@ -139,6 +140,22 @@ impl Program<'_, '_> {
         drop(all);
         self.goes_back()
     }
+}
+/// So many of one kind count as many bytes each, to the last one.
+///
+/// Bare: whose tally that is, and a count of bytes.
+fn each_counts<T>(
+    program: &mut Program,
+    (whose, what, bytes): (usize, &str, usize),
+    makes: impl Fn(&mut Program) -> T,
+) {
+    const MANY: usize = PAGE;
+    let all: Vec<_> = (0..MANY).map(|_| makes(program)).collect();
+    // So many count a whole frame for each byte of one.
+    let counted = program.counts()[whose];
+    assert_eq!(counted, bytes, "{what} counts all that it takes");
+    program.lets_go_of(all);
+    assert_eq!(program.counts(), [0, 0], "after all of them")
 }
 /// How many are there. They go.
 fn empties(program: &mut Program, its: &Socket) -> usize {
@@ -462,6 +479,29 @@ fn nobody_is_there_is_told_once() {
     })
 }
 
+/// A socket counts for whoever made it, and a message for whoever sent it: each record of its own that it has.
+#[test]
+fn a_socket_and_a_message_count_their_records() {
+    let name = "datagrams::a_socket_and_a_message_count_their_records";
+    on(name, 1, |program| {
+        let net = program.net();
+        let inbox = size_of::<Portions<Inbox<Fake>, Fake>>();
+        let face = size_of::<Board<Shows, Fake>>();
+        let socket = size_of::<Mailbox<Fake>>() + inbox + face;
+        each_counts(program, (1, "a socket", socket), |program| {
+            program.mailbox(ROOM)
+        });
+        // And its place in an inbox.
+        let place = Vacant::<u64, Got, Fake>::LEN;
+        let message = size_of::<Message<Fake>>() + place;
+        each_counts(program, (0, "a message", message), |program| {
+            let stamp = Stamp::new(&net.sent[0], 0).expect("there is room");
+            let letter = MAILBOXES.letter(program.at, here(), Words::NONE, stamp);
+            letter.expect("there is memory")
+        });
+        program.lets_go_of(net)
+    })
+}
 /// A socket ends with many messages in it. That does as much at once as with a few, and the others go before the call is over.
 #[test]
 fn a_full_inbox_ends_in_portions() {

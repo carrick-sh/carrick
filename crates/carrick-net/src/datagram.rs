@@ -17,10 +17,11 @@
 //! The scenarios in `tests/model` run this file.
 use super::{
     Change, CountsFrom, Face, Faces, Lets, Mail, MailClaim, MailRoom, MailSays, NoPort, Reading,
-    Spot, Talks, Unheard, Waits, Wants, wrong,
+    Shows, Spot, Talks, Unheard, Waits, Wants, wrong,
 };
 use carrick_arch::PAGE;
 use carrick_kernel::{
+    Board,
     lookout::There,
     parts::{Ends, Portions},
 };
@@ -99,7 +100,11 @@ impl<S: Sys> Words<S> {
         let last = len.checked_rem(PAGE).unwrap_or_default();
         let list = len.div_ceil(PAGE).saturating_mul(size_of::<Bytes<S>>());
         (len.saturating_sub(last))
-            .saturating_add(last.next_power_of_two())
+            .saturating_add(if last == 0 {
+                0
+            } else {
+                last.next_power_of_two()
+            })
             .saturating_add(list)
     }
 }
@@ -179,7 +184,11 @@ impl<S: Sys> Stamp<S> {
     /// Bare: a count of bytes, at most [`Words::MOST`].
     pub fn new(sent: &Ref<Purse<S>>, len: usize) -> Result<Stamp<S>, TooMuch> {
         let bytes = Words::<S>::takes(len)
-            .saturating_add(size_of::<Message<S>>())
+            .saturating_add(if wrong!(ARecordOfAMessageCountsForNobody) {
+                0
+            } else {
+                size_of::<Message<S>>()
+            })
             .saturating_add(Vacant::<Nr, Ref<Message<S>>, S>::LEN);
         let share = if wrong!(AMessageCountsForNobody) {
             Purse::also(sent, 0)
@@ -518,7 +527,18 @@ impl<S: Sys> Mailboxes<S> {
         holds: Holds,
         by: &Ref<Purse<S>>,
     ) -> Result<Ref<Mailbox<S>>, TakeError> {
-        let len = size_of::<Portions<Inbox<S>, S>>().saturating_add(size_of::<Mailbox<S>>());
+        let face = if wrong!(AFaceCountsForNobody) {
+            0
+        } else {
+            size_of::<Board<Shows, S>>()
+        };
+        let len = if wrong!(ASocketForMailCountsForNobody) {
+            0
+        } else {
+            size_of::<Portions<Inbox<S>, S>>()
+                .saturating_add(size_of::<Mailbox<S>>())
+                .saturating_add(face)
+        };
         let letters = Letters {
             all: Map::new(),
             next: Nr::default(),

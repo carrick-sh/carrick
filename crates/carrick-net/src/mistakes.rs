@@ -370,6 +370,12 @@ carrick_wire::mistakes! {
     OneTooManyFitsIn => ["carrick-ladder datagrams::a_full_inbox_loses_the_newest" says "how many fit in"];
     /// A program sends and nobody reads. Its container seems to use no memory for that, and no limit ever stops it.
     AMessageCountsForNobody => ["carrick-ladder datagrams::a_message_counts_until_nobody_has_it" says "a message counts"];
+    /// A program makes sockets, and they seem to take no memory.
+    ASocketForMailCountsForNobody => ["carrick-ladder datagrams::a_socket_and_a_message_count_their_records" says "a socket counts all that it takes"];
+    /// The same for what shows whether something has come.
+    AFaceCountsForNobody => ["carrick-ladder datagrams::a_socket_and_a_message_count_their_records" says "a socket counts all that it takes"];
+    /// The bytes of a message count, and what the kernel keeps about it doesn't.
+    ARecordOfAMessageCountsForNobody => ["carrick-ladder datagrams::a_socket_and_a_message_count_their_records" says "a message counts all that it takes"];
     /// A socket closes just before a message goes in. The message stays there, and nobody ever gets it.
     AnInboxTakesOneMoreAfterItsEnd => [
         "carrick-net a_message_comes::many::a_send_beside_a_close" says "a message lies in an inbox that is over",
