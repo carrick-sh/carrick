@@ -205,6 +205,12 @@ impl<S: Sys> Socket<S> {
                         let breaks = end.looks(&mut cx.at).comes == Direction::Broken;
                         return match breaks.then(|| error_of_an_end(&mut cx.at, &end)).flatten() {
                             Some(why) => Err(why.into()),
+                            // The socket is connected anew, or about to be. An end would say that the other side has sent all *(record: `tcp_next_connect`)*.
+                            None if end.has_a_successor(&mut cx.at)
+                                && !wrong!(AnOldReadComesToAnEnd) =>
+                            {
+                                Err(Errno::EPIPE.into())
+                            }
                             None => Ok(ByteCount::capped(0)),
                         };
                     }

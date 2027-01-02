@@ -41,6 +41,10 @@ carrick_wire::mistakes! {
     /// A thread sleeps in a connect, which another thread calls off, and connects anew. The first one asks only then which connect is its own. So it takes what
     /// comes of the next one, and who asks for that hears nothing.
     AConnectAsksTooLateWhoseItIs => ["carrick-guest-linux calls::a_connect_from_before_hears_nothing_of_the_next_one" says "its own connect was called off"];
+    /// A thread reads, its connection breaks, and the socket has a new one before the thread runs again. It hears the end, as if the other side had said all.
+    AnOldReadComesToAnEnd => ["carrick-guest-linux calls::a_read_from_before_ends_beside_the_next_connection" says "its own connection is over"];
+    /// A program names a port and connects, and the connection breaks before it has asked how that went. Anybody gets the port by that.
+    ABreakIsARefusal => ["carrick-ladder cases_that_run_already_t_z" says "tcp_after_a_break: not as on Linux"];
     /// `recv` with `MSG_PEEK` and `MSG_TRUNC` asks how much there is, and by that it's gone.
     ACountTakesThem => ["carrick-guest-linux calls::a_count_leaves_the_bytes" says "asked twice"];
     /// A program says with `SO_RCVTIMEO` how long a read may wait. Nothing comes, and it sleeps for ever.
