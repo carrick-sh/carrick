@@ -211,7 +211,7 @@ pub enum Why {
     NobodyIsThere,
     /// The connection has broken, and something may be lost.
     Broken,
-    /// This side itself has ended that: it sends no more, or it doesn't listen.
+    /// This side itself has ended that: it sends no more, or it doesn't listen. Not if the last handle has done it.
     ItsOwnSideIsOver,
     Failed(Failed),
 }
@@ -967,7 +967,11 @@ impl SoFar {
             }
             SoFar::NobodyIsThere => Some(Why::NobodyIsThere),
             SoFar::Broken => Some(Why::Broken),
-            SoFar::ItsOwnSideIsOver => Some(Why::ItsOwnSideIsOver),
+            // The last handle may have gone as this was being tried, and then that has ended its side. Nothing came of this try, so nothing is lost.
+            SoFar::ItsOwnSideIsOver => Some(match unwanted {
+                Some(why) if !wrong!(TheLastHandleEndsTheSideFirst) => why.into(),
+                _ => Why::ItsOwnSideIsOver,
+            }),
             SoFar::Failed(why) => Some(Why::Failed(why)),
         }
     }
