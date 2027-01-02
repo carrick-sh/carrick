@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
     "two_renames",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: Some(Container::WithMounts(
                 &[Mounted::new("/a", Mib(1))],
                 "two threads race RENAME_NOREPLACE in a tree in memory",

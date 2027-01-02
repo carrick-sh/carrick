@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
     "named_pipes",
     &[
         Facts {
-            due: Due::With(Slice(6)),
+            due: Due::AlreadyIn(Slice(6)),
             container: Some(Container::WithMounts(
                 &[Mounted::new("/a", Mib(1))],
                 "it makes pipes with a name in a tree in memory",

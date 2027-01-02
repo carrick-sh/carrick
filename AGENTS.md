@@ -160,6 +160,16 @@ commit messages and the dated documents in `docs/design` still say it that way.
     newest `main` in it, and its full set is green. Only the mistakes that it can
     reach were tried then, and the next batch tries them all. Two or more that are
     ready go into a batch, and so does a stack.
+  - **A change that has been read isn't read again because `main` was merged into it**
+    (owner, 2027-01-02), if git did that by itself, or if what was solved by hand are
+    only lists, tests and documents. Its full checks decide then, on the new commit.
+    - A conflict solved by hand in anything else is read by somebody else, as before:
+      a line of the kernel, a build file, `scripts/` or `.github/`.
+    - So is a join that loses a line of either side, adds one that neither had, or
+      chooses between two, such as two numbers for one limit. No test goes away and no
+      limit moves without a reader.
+    - The director's script looks at this, and says on the pull request which reading
+      counts.
   - **No landing waits for a Mac** (owner, 2026-12-30). Everybody's change has to
     compile for a Mac, which the lints look at, and the soft CPUs on GitHub cover
     most of the host's side. A Mac tests the newest `main` after each landing.
