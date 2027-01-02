@@ -1,0 +1,35 @@
+{
+  "program": "unix_rights",
+  "arch": "aarch64",
+  "program_sha256": "48e3c077d93024377464881e0e225ff381d24e2c553866657afc93c63789746a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1192,
+  "stdout_sha256": "11c1cd6534cbe1d21e61940855dcb47378bee1ced1a4953c43fe098452109b39",
+  "stdout": "sender closes while fd is in flight\n  recv 1\n    flags 0\n    fds 1\n  pipe poll 0\n  write 1\n  read 1\n  matches 1\nreader closes while fd is in flight\n  pipe poll before 0\n  pipe poll after 16\nread or recvmsg without control room\n  plain read 2\n  pipe poll after read 16\n  recvmsg cap=0 2\n    flags 8\n    fds 0\n  pipe poll after cap=0 16\naa with fd then bb without\n  first 2\n    flags 0\n    fds 1\n  second 2\n    flags 0\n    fds 0\naa without fd then bb with fd\n  recv 4\n    flags 0\n    fds 1\n  matches aabb 1\nhalf of a message is read\n  first half 2\n    flags 0\n    fds 1\n  second half 2\n    flags 0\n    fds 0\nno bytes only a descriptor\n  send 0 bytes 0\n  pipe poll 16\n  recv dontwait -11\n    flags 0\n    fds 0\n253, 254, and EBADF\n  send 253 1\n  recv 253 1\n    flags 0\n    fds 253\n  send 254 -22\n  send bad fd -9\n  recv after bad -11\n    flags 0\n    fds 0\nMSG_CMSG_CLOEXEC, MSG_PEEK, and room for 1 of 3\n  cloexec 1\n    flags 1073741824\n    fds 1\n  F_GETFD with flag 1\n  peek 2\n    flags 0\n    fds 1\n  F_GETFD plain 0\n  pipe poll after peek 0\n  take 2\n    flags 0\n    fds 1\n  pipe poll after take 16\n  1-of-3 1\n    flags 8\n    fds 1\n  p1 poll 0\n  p2 poll 16\n  p3 poll 16\n  p1 poll after close 16\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d9072fa3f378165e6ae7241e6258decfdce6e599ca9bf9a898f189f2a1784c06",
+    "noticed": [
+      25,
+      57,
+      59,
+      63,
+      64,
+      73,
+      199,
+      211,
+      212
+    ],
+    "unnoticed": []
+  }
+}
