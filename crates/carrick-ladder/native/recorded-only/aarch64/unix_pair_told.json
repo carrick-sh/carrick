@@ -1,0 +1,45 @@
+{
+  "program": "unix_pair_told",
+  "arch": "aarch64",
+  "program_sha256": "5d622e410e2e9f8dc720a1ef46a4a96b09c9fb39416d5c724722f29f6658d900",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2784,
+  "stdout_sha256": "52e8d911c5801dabbf943c80ad869a3ed4c2720488b8a0c8365b5dbe4e652cb2",
+  "stdout": "socketpair:\n  both flags 0\n    flags 2050\n    closes 1\n    flags 2050\n    closes 1\n  another flag -22\n  type 0 -94\n  type 4 -94\n  type 11 -22\n  family 0 -97\n  family 46 -97\n  no place -14\n  no place, and IPv4 -14\n  no place, and protocol 2 -14\n  the next number 3\nnames:\n  getsockname 0\n    length 2\n    family 1\n    behind it 65535\n  getpeername 0\n    length 2\n    family 1\n    behind it 65535\nthe calls of others:\n  listen -22\n  accept -22\n  bind, IPv4 -22\n  connect, IPv4 -22\n  connect, no family -22\noptions:\n  SO_REUSEADDR 0\n    length 4\n    it is 0\n    set 0\n  SO_TYPE 0\n    length 4\n    it is 1\n    set -92\n  SO_ERROR 0\n    length 4\n    it is 0\n    set -92\n  SO_KEEPALIVE 0\n    length 4\n    it is 0\n    set 0\n  SO_LINGER 0\n    length 8\n    it is 0\n    set 0\n  SO_RCVTIMEO 0\n    length 16\n    it is 0\n    set 0\n  SO_SNDTIMEO 0\n    length 16\n    it is 0\n    set 0\n  SO_ACCEPTCONN 0\n    length 4\n    it is 0\n    set -92\n  SO_PROTOCOL 0\n    length 4\n    it is 0\n    set -92\n  SO_DOMAIN 0\n    length 4\n    it is 1\n    set -92\n  TCP_NODELAY -95\n  and asked -95\nmessages:\n  sendto somebody -106\n  nothing there -11\n  0 bytes sent 0\n  0 bytes taken, nothing there -11\n  sent 6\n  FIONREAD 0\n    it is 6\n  0 bytes taken 0\n  MSG_PEEK 4\n  MSG_TRUNC 2\n  MSG_WAITALL, and not all there 4\n  MSG_ERRQUEUE -11\n  MSG_OOB taken -22\n  recvfrom 2\n    length 0\n    family 7\nshutdown:\n  reads no more 0\n  now:\n    its own signs 9029\n    the other's 772\n    it takes 2\n    it takes 0\n    it sends 1\n    SIGPIPE 0\n    the other sends -32\n    SIGPIPE 1\n      13\n    the other sends, MSG_NOSIGNAL -32\n    SIGPIPE 0\n    the other takes 1\n    the other takes -11\n    its error 0\n    the other's 0\n    again 0\n  then:\n    its own signs 9029\n    the other's 772\n  sends no more 0\n  now:\n    its own signs 837\n    the other's 9029\n    it takes 2\n    it takes -11\n    it sends -32\n    SIGPIPE 1\n      13\n    the other sends 1\n    SIGPIPE 0\n    the other sends, MSG_NOSIGNAL 1\n    SIGPIPE 0\n    the other takes 0\n    the other takes 0\n    its error 0\n    the other's 0\n    again 0\n  then:\n    its own signs 837\n    the other's 9029\n  both 0\n  now:\n    its own signs 9045\n    the other's 9045\n    it takes 2\n    it takes 0\n    it sends -32\n    SIGPIPE 1\n      13\n    the other sends -32\n    SIGPIPE 1\n      13\n    the other sends, MSG_NOSIGNAL -32\n    SIGPIPE 0\n    the other takes 0\n    the other takes 0\n    its error 0\n    the other's 0\n    again 0\n  then:\n    its own signs 9045\n    the other's 9045\nthe other end closes with something unread:\n  signs 9053\n  it sends -32\n  SIGPIPE 1\n      13\n  signs 9053\n  it takes 2\n  it takes -104\n  it takes 0\nthe same, and it asks for the error:\n  error 104\n  error 0\n  it takes 0\n  shutdown 0\n  signs 9045\nit closes with a linger of no time:\n  signs 9045\n  it takes 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "91ef8316f8a9a930ae4f9635a7cabe1f01b21e4e623b71464934b2c105fa3a35",
+    "noticed": [
+      25,
+      29,
+      57,
+      64,
+      73,
+      134,
+      135,
+      199,
+      200,
+      201,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210,
+      242
+    ],
+    "unnoticed": []
+  }
+}
