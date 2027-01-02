@@ -1,7 +1,7 @@
 //! The rules of Linux's that only a few orders break: a signal beside a fork, a name beside a signal. Each scenario takes all orders of what
 //! it lets meet, or those with a few forced switches: its line says which.
 //!
-//! **It runs the library's own code:** `at_file.rs`, `bell.rs`, `counter.rs`, `news.rs`, `family.rs`, `signal/state.rs` and `descriptors.rs` are compiled in here by their paths, with
+//! **It runs the library's own code:** `at_file.rs`, `bell.rs`, `counter.rs`, `news.rs`, `streams/tells.rs`, `family.rs`, `signal/state.rs` and `descriptors.rs` are compiled in here by their paths, with
 //! portions of one, so that others come in between. The kernel is the real one, and its CPUs and scheduler are the model's:
 //! [`carrick_kernel::model`]. The core's own rules have their scenarios there.
 //!
@@ -21,6 +21,7 @@
 //! | who writes to a file and who runs it, beside the end of another one (#5819, 6.4) | `at_files.rs` |
 //! | a file that is a pipe with a name, beside whoever opens it, closes it or is killed (#5819, 6.7) | `fifos.rs` |
 //! | the locks of flock(2), beside a change, a close, a kill and a second thread (#5819, 6.7) | `file_locks.rs` |
+//! | whoever wants to hear of a socket's news, beside that news, an off and on, and the socket's end (#5840, N5b) | `tells.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
 #[path = "../../src/about.rs"]
@@ -56,6 +57,7 @@ mod signal;
 mod signalfds;
 mod signals;
 mod stops;
+mod tells;
 mod timers;
 #[path = "../../src/signal/told.rs"]
 mod told;
