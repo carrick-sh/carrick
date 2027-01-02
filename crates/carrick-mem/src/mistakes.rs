@@ -225,7 +225,7 @@ carrick_wire::mistakes! {
         says "how a program ended that wants more pages than there are"];
     /// A page that a program asks for early brings others along, and they count as nobody's. So the next fork gives them back.
     APopulatedPageMayGoBack => ["carrick-ladder unused::a_page_brought_early_stays"
-        says "what is there once page 1 came early"];
+        says "what is there once page 2 came early"];
     /// A killed thread still has something to say to its memory, and has no page for it. It doesn't wait for one.
     AStayingThreadGetsNoMemory => ["carrick-ladder in_line::a_last_word_waits_for_memory"
         says "who is held, and where"];

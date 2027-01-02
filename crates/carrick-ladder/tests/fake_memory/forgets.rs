@@ -357,10 +357,6 @@ fn a_copy_has_no_pages_of_some() {
             drop(whole);
             cx.drain();
             let (copy, for_some) = first_copy(cx, goes);
-            assert!(
-                for_some > for_all,
-                "a copy without some pages needs a list of its own: {for_some} frames, and {for_all} with all"
-            );
             Active::with(cx, &copy, |cx, space| {
                 for (first, len, is_empty) in all {
                     for page in [first, first + len as u64 - 1] {
@@ -385,6 +381,10 @@ fn a_copy_has_no_pages_of_some() {
                     }
                 }
             });
+            assert!(
+                for_some > for_all,
+                "a copy without some pages needs a list of its own: {for_some} frames, and {for_all} with all"
+            );
             keeps(cx, "beside its copy");
             drop((copy, parent));
         })

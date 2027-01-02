@@ -163,7 +163,6 @@ fn by_mmap() {
 fn of_a_file() {
     title(b"a file of four pages with only the first one, mapped for this program alone");
     let file = new(c"/dev/shm/populate-private", 4);
-    say(b"  its blocks ", blocks(file));
     let lazy = map(file, 4, READ_WRITE, PRIVATE);
     let eager = map(file, 4, READ_WRITE, PRIVATE | POPULATE);
     let reader = map(file, 4, ONLY_READ, PRIVATE | POPULATE);
