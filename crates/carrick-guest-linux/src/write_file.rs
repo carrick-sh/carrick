@@ -199,7 +199,7 @@ arguments! {
 /// Linux's order: a place below 0 (EINVAL), the descriptor (EBADF), whether it has places at all (ESPIPE), whether it's open for writing (EBADF), and
 /// then as in `write`.
 ///
-/// A socket has no places, and neither `ftruncate` nor `fsync` takes one (EINVAL) *(asked once, 6.12)*.
+/// A socket and a named pipe have no places, and neither `ftruncate` nor `fsync` takes one (EINVAL) *(asked once, 6.12)*.
 pub(crate) fn pwrite64<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -212,6 +212,7 @@ pub(crate) fn pwrite64<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Signals(_)
         | What::Socket(_) => return Err(Errno::ESPIPE.into()),
@@ -274,6 +275,7 @@ pub(crate) fn ftruncate<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Signals(_)
         | What::Device(..)
@@ -406,6 +408,7 @@ pub(crate) fn fsync<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Signals(_)
         | What::Device(..)

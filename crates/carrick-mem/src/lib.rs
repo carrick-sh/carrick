@@ -30,7 +30,7 @@ mod transfer;
 pub use collections::*;
 pub use file::{
     Cut, CutEnd, Grows, KeptRoom, Maps, NextBytes, NextPiece, Piece, Sought, TreeRoom, WriteAt,
-    WriteEnd, Written,
+    WriteEnd, WriteTurn, Written,
 };
 pub use frames::*;
 pub use heap::Pieces;

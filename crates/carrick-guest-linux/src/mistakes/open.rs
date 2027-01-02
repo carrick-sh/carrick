@@ -4,6 +4,10 @@ carrick_wire::mistakes! {
     AnExclusiveFileGetsAName => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "it never gets a name"];
     /// Somebody runs a file while the one who made it without a name still writes to it.
     NobodyWritesToANamelessFile => ["carrick-guest-linux names::tests::a_file_without_a_name_gets_one" says "whoever writes to it"];
+    /// Somebody has opened a pipe with a name, and there is no memory for the open file. Its end stays open, and whoever comes to write finds a reader.
+    AFileWithoutRoomStaysOpen => ["carrick-guest-linux open::tests::an_open_without_memory_leaves_no_end" says "nobody has it open, and its pipe is still there"];
+    /// Somebody opens a pipe with a name and says that it mustn't wait. It waits all the same for the other end.
+    AnOpenAlwaysWaits => ["carrick-guest-linux open::tests::a_pipe_with_a_name_has_the_ends_that_it_was_opened_for" says "it waits, after [0]"];
     /// A program can open a folder to write into it.
     AFolderCanBeWritten => ["carrick-guest-linux open::tests::open_says_what_linux_said" says "folder, set 0b00000000, access 1"];
     /// A program that asks how a file is open doesn't hear that each `write` goes to the disk.

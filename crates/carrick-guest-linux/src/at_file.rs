@@ -1,6 +1,6 @@
 //! What Linux keeps at a file, beside its record: one note, which every part of this crate has together.
 //!
-//! **A program that runs can't be written,** and what is open to write doesn't run: ETXTBSY in open(2) and execve(2). So the note has one number. It
+//! **A program that runs can't be written,** and what is open to write doesn't run: ETXTBSY in open(2) and execve(2). So the note has a number. It
 //! says how many have the file open to write, or how many memories run it, and it's never both.
 //!
 //! | Who counts | From | Until |
@@ -20,18 +20,33 @@
 //!
 //! **Nothing in the note may keep its file.** The record would never go.
 //!
+//! **A file that is a pipe with a name keeps that here too:** [`fifo`](super::fifo). It comes with the first `open`, behind the look.
+//!
 //! A loom model compiles this file too, by its path (`tests/model/at_files.rs`).
-use super::{tests_beside, wrong};
+use super::{
+    fifo::{Fifo, Fifos},
+    tests_beside, wrong,
+};
 use carrick_files::{Node, Note, SeenNode, Whose};
 use carrick_linux_abi::Errno;
-use carrick_mem::{Pool, Pooled, Ref, Sys, as_dyn};
-use carrick_sync::{At, AtomU64, Drain, Platform};
+use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError, as_dyn};
+use carrick_sync::{At, AtomU64, Drain, Law, Level, Locked, MayAllocate, ObjectL, Platform};
 use carrick_wire::{check, must, stop};
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 /// What Linux keeps at a file.
 pub(crate) struct AtAFile<S: Sys> {
     used: Used<S>,
+    parts: Locked<Parts<S>, ObjectL, S>,
+}
+/// Each comes with the first who needs it, and then stays as long as the note.
+struct Parts<S: Sys> {
+    /// If the file is a pipe with a name.
+    pipe: Option<Ref<Fifo<S>>>,
+}
+/// They have nothing to do with each other.
+impl<S: Sys> Law for Parts<S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Note for AtAFile<S> {}
 impl<S: Sys> Pooled for AtAFile<S> {
@@ -46,7 +61,25 @@ impl<S: Sys> AtAFile<S> {
     pub(crate) fn new() -> Self {
         AtAFile {
             used: Used(<S as Platform>::U64::new(0)),
+            parts: Locked::new(Parts { pipe: None }),
         }
+    }
+    /// Where the file keeps its pipe. It's made before the hold, because that takes memory. If somebody else was faster, theirs counts.
+    pub(crate) fn pipe<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        from: &'static Fifos<S>,
+    ) -> Result<Ref<Fifo<S>>, TakeError> {
+        if let Some(there) = self.parts.with(at, |parts, _| parts.pipe.clone()) {
+            return Ok(there);
+        }
+        let own = Fifo::new(at, from)?;
+        Ok(self.parts.with(at, |parts, _| {
+            if wrong!(ASecondPipeTakesThePlace) {
+                parts.pipe = None
+            }
+            parts.pipe.get_or_insert_with(|| own.clone()).clone()
+        }))
     }
     /// One more has the file open to write. ETXTBSY if somebody runs it.
     pub(crate) fn is_written(this: &Ref<Self>) -> Result<Writes<S>, Errno> {

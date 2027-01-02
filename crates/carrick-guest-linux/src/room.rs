@@ -47,7 +47,7 @@ pub(crate) fn fallocate<S: Sys>(
             return Err(Early::Unwritten);
         }
         _ if !writes => return Err(Errno::EBADF.into()),
-        What::Reading(_) | What::Writing(_) => return Err(Errno::ESPIPE.into()),
+        What::Reading(_) | What::Writing(_) | What::Named(_) => return Err(Errno::ESPIPE.into()),
         What::File(_, Reads::Text(_)) => return Err(Errno::EOPNOTSUPP.into()),
         What::File(file, Reads::InPlace(_)) => file,
         What::Device(..) | What::Counter(_) | What::Timer(_) | What::Socket(_) => {

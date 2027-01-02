@@ -1,11 +1,11 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it is a
 //! [`MemObject`] of its own, with its own locks, and the names know nothing of it but its length.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Gives,
-    Held, Keeps, KeptRoom, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
-    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless,
-    NewTimes, Node, OwnerBytes, ReadEnd, Removes, SaysTimes, SeenCut, Sought, Stamps, Takes,
-    TakesNotes, Tree, TreeId, TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Held,
+    Keeps, KeptRoom, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove,
+    Made, Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewNameless, NewTimes, Node,
+    OwnerBytes, ReadEnd, Removes, SaysTimes, SeenCut, Sought, Source, Stamps, Takes, TakesNotes,
+    Tree, TreeId, TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
     names::{
         Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
@@ -17,7 +17,9 @@ use carrick_mem::{
     Bytes, CutEnd, Maps, MemObject, Piece, Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally,
     TreeRoom, as_dyn,
 };
-use carrick_sync::{At, Current, Drain, Level, MayAllocate, PagesL, PositionL, SizeL, Top, Until};
+use carrick_sync::{
+    At, Current, Drain, Ended, Level, MayAllocate, PagesL, PositionL, SizeL, StreamL, Top, Until,
+};
 use carrick_wire::{Racy, image::LONGEST_TARGET, must, stop, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
 
@@ -639,7 +641,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -831,7 +833,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         by: &Asker<'_, S>,
         of: &Which,
         to: WriteTo<'_>,
-        from: &mut dyn Gives<S>,
+        from: &mut dyn Source<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
         let data = data::<S>(of).map_err(ChangeEnd::File)?;
@@ -844,27 +846,36 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         } else {
             to.most
         };
-        let to_write = (place, most, from.left());
         // Also if nothing gets in, for lack of room or of a program's memory: Linux sets them first.
         let (late, never) = (wrong!(TheTimesComeAtTheEnd), wrong!(AWriteLeavesTheTimes));
         let early = wrong!(TheTimeIsFromBeforeTheTurn).then(to.times);
-        let stamps = |at: &mut At<'_, SizeL>| {
+        let stamps = |at: &mut At<'_, StreamL>| {
             file::<S>(of).stamps(at, early.unwrap_or_else(to.times));
         };
-        let begins = &mut |at: &mut At<'_, SizeL>| {
+        let begins = &mut |at: &mut At<'_, StreamL>| {
             if !late && !never {
                 stamps(at)
             }
         };
-        let gives = &mut |at: &mut At<'_, SizeL>, me: &Current<'_, S>, bytes: &Racy<'_>| {
-            let before = from.left();
-            let end = from.gives(at, me, bytes);
-            if late && from.left() == 0 {
-                stamps(at)
-            }
-            (before.saturating_sub(from.left()), end)
-        };
-        let written = data.writes_after(at, by.me, to_write, until, begins, gives);
+        let mut written = None;
+        let turn = data.turn(at, by.me, until, |turn, at| {
+            from.in_its_turn(at, by.me, &mut |at, from| {
+                let to_write = (place, most, from.left());
+                let gives =
+                    &mut |at: &mut At<'_, StreamL>, me: &Current<'_, S>, bytes: &Racy<'_>| {
+                        let before = from.left();
+                        let end = from.gives(at, me, bytes);
+                        if late && from.left() == 0 {
+                            stamps(at)
+                        }
+                        (before.saturating_sub(from.left()), end)
+                    };
+                written = Some(turn.writes(at, by.me, to_write, begins, gives))
+            })
+        });
+        let ended = |why: Ended| ChangeEnd::File(FileEnd::Ended(why));
+        turn.map_err(ended)?.map_err(ended)?;
+        let written = must(written, "whoever gives the bytes calls this once");
         let carrick_mem::Written { end, count } = written.map_err(not_written)?;
         Ok(Written { end, count })
     }

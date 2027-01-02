@@ -29,8 +29,8 @@ mod stands;
 
 /// A thread of the kernel, which counts its steps.
 pub(crate) struct By<'a, 'b, 'c> {
-    at: &'a mut At<'b, Top>,
-    me: &'a Current<'c, Fake>,
+    pub(crate) at: &'a mut At<'b, Top>,
+    pub(crate) me: &'a Current<'c, Fake>,
     pub(crate) steps: usize,
 }
 impl Loader<Fake> for By<'_, '_, '_> {
