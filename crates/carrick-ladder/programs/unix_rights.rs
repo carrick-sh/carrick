@@ -2,7 +2,7 @@
 #![no_main]
 
 //! What Linux says about passing file descriptors (`SCM_RIGHTS`) over `socketpair(AF_UNIX,
-//! SOCK_STREAM)`: every row of section 13 in `docs/design/NETWORK.md`, plus `MSG_CMSG_CLOEXEC`,
+//! SOCK_STREAM)`: the rows of section 13 in `docs/design/NETWORK.md`, but for the rings of `unix_ring`, plus `MSG_CMSG_CLOEXEC`,
 //! `MSG_PEEK`, and a control buffer with room for one of three descriptors (#5840, N5b).
 
 mod shared;
@@ -51,10 +51,10 @@ fn close_all(fds: &[u64]) {
     }
 }
 
-fn poll_pipe(fd: u64, wait: bool) -> i64 {
+fn poll_pipe(fd: u64) -> i64 {
     let mut p = Polled(fd as i32, IN, 0);
     let zero = [0u64, 0];
-    let ts = if wait { 0 } else { &raw const zero as u64 };
+    let ts = &raw const zero as u64;
     must(call(PPOLL, [&raw mut p as u64, 1, ts, 0]));
     p.2 as i64
 }
@@ -148,7 +148,7 @@ fn close_in_flight(r: &mut Recv) {
     let pr = send_pipe(b, b"a");
     close_all(&[b]);
     if r.one(b"  recv ", a, 0) > 0 {
-        say(b"  pipe poll ", poll_pipe(pr, false));
+        say(b"  pipe poll ", poll_pipe(pr));
         let w = call(WRITE, [r.fds[0] as u64, b"z".as_ptr() as u64, 1]);
         say(b"  write ", w);
         let mut byte = [0u8; 1];
@@ -161,18 +161,10 @@ fn close_in_flight(r: &mut Recv) {
     title(b"reader closes while fd is in flight");
     let [a, b] = pair();
     let pr = send_pipe(b, b"a");
-    say(b"  pipe poll before ", poll_pipe(pr, false));
+    say(b"  pipe poll before ", poll_pipe(pr));
     close_all(&[a]);
-    say(b"  pipe poll after ", poll_pipe(pr, false));
+    say(b"  pipe poll after ", poll_pipe(pr));
     close_all(&[pr, b]);
-
-    title(b"ring: end sent through its own pair, both closed");
-    let [a, b] = pair();
-    let [pr, pw] = pipe();
-    say(b"  send ring ", send_fds(b, b"r", &[a as i32, pw as i32]));
-    close_all(&[pw, a, b]);
-    say(b"  pipe poll waits for HUP ", poll_pipe(pr, true));
-    close_all(&[pr]);
 }
 
 fn boundaries(r: &mut Recv) {
@@ -183,11 +175,11 @@ fn boundaries(r: &mut Recv) {
         b"  plain read ",
         call(READ, [a, r.buf.as_mut_ptr() as u64, 8]),
     );
-    say(b"  pipe poll after read ", poll_pipe(pr, false));
+    say(b"  pipe poll after read ", poll_pipe(pr));
     close_all(&[pr]);
     let pr = send_pipe(b, b"cd");
     r.get(b"  recvmsg cap=0 ", a, 8, 0, 0);
-    say(b"  pipe poll after cap=0 ", poll_pipe(pr, false));
+    say(b"  pipe poll after cap=0 ", poll_pipe(pr));
     close_all(&[pr, a, b]);
 
     title(b"aa with fd then bb without");
@@ -227,7 +219,7 @@ fn limits_and_flags(r: &mut Recv) {
     let [pr, pw] = pipe();
     say(b"  send 0 bytes ", send_fds(b, b"", &[pw as i32]));
     close_all(&[pw]);
-    say(b"  pipe poll ", poll_pipe(pr, false));
+    say(b"  pipe poll ", poll_pipe(pr));
     r.one(b"  recv dontwait ", a, MSG_DONTWAIT);
     close_all(&[pr, a, b]);
 
@@ -262,11 +254,11 @@ fn limits_and_flags(r: &mut Recv) {
         say(b"  F_GETFD plain ", call(FCNTL, [r.fds[0] as u64, F_GETFD]));
         close_all(&[r.fds[0] as u64]);
     }
-    say(b"  pipe poll after peek ", poll_pipe(pr, false));
+    say(b"  pipe poll after peek ", poll_pipe(pr));
     if r.one(b"  take ", a, 0) > 0 {
         close_all(&[r.fds[0] as u64]);
     }
-    say(b"  pipe poll after take ", poll_pipe(pr, false));
+    say(b"  pipe poll after take ", poll_pipe(pr));
     close_all(&[pr]);
 
     let ([p1r, p1w], [p2r, p2w], [p3r, p3w]) = (pipe(), pipe(), pipe());
@@ -278,12 +270,12 @@ fn limits_and_flags(r: &mut Recv) {
         (b"  p2 poll ", p2r),
         (b"  p3 poll ", p3r),
     ] {
-        say(tag, poll_pipe(pr, false));
+        say(tag, poll_pipe(pr));
     }
     for &fd in &r.fds[..n] {
         close_all(&[fd as u64]);
     }
-    say(b"  p1 poll after close ", poll_pipe(p1r, false));
+    say(b"  p1 poll after close ", poll_pipe(p1r));
     close_all(&[p1r, p2r, p3r, a, b]);
 }
 
