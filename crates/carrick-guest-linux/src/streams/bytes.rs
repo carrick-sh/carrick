@@ -19,7 +19,7 @@ use carrick_kernel::{
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, MessageFlags, OptionNumber, Shutdown};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_net::{BeforeABreak, Connected, Direction, Moved, Phase, Shows, Stood, Unheard, Why};
-use carrick_sync::{At, Ended, Level, MayAllocate, NameL, Until};
+use carrick_sync::{At, Ended, Level, MayAllocate, NameL, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::mem::replace;
 
@@ -79,6 +79,13 @@ fn error_of(unheard: Unheard) -> Option<Errno> {
         Unheard::BrokeAfterItsEnd => Some(Errno::EPIPE),
         Unheard::NobodyListened => Some(Errno::ECONNREFUSED),
     }
+}
+/// The error of this connection, and never one of a later connect of the same socket: another thread may have begun one.
+fn error_of_an_end<S: Sys>(at: &mut At<'_, Top>, end: &Connected<S>) -> Option<Errno> {
+    if wrong!(ACallHearsTheNextConnectsError) {
+        return error_of(end.face().hears_what_went_wrong(at));
+    }
+    error_of(end.hears_what_went_wrong(at))
 }
 /// Nothing is open any more. By this Linux calls it unconnected, whatever can still be read there *(record: `tcp_told`)*.
 pub(super) fn is_over(shows: &Shows) -> bool {
@@ -186,7 +193,7 @@ impl<S: Sys> Socket<S> {
                     Why::Ended | Why::Broken => {
                         // What was sent after the end of the other side is a write's error, and never a read's.
                         let breaks = end.looks(&mut cx.at).comes == Direction::Broken;
-                        return match breaks.then(|| self.hears_its_error(&mut cx.at)).flatten() {
+                        return match breaks.then(|| error_of_an_end(&mut cx.at, &end)).flatten() {
                             Some(why) => Err(why.into()),
                             None => Ok(ByteCount::capped(0)),
                         };
@@ -219,10 +226,12 @@ impl<S: Sys> Socket<S> {
             return Err(Errno::EOPNOTSUPP.into());
         }
         let Some(end) = self.its_end(cx, me, call)? else {
-            return Err(self.goes_nowhere(cx, me, call).into());
+            let why = self.hears_its_error(&mut cx.at);
+            return Err(goes_nowhere(cx, me, call, why).into());
         };
         if end.looks(&mut cx.at).sends_no_more() {
-            return Err(self.goes_nowhere(cx, me, call).into());
+            let why = error_of_an_end(&mut cx.at, &end);
+            return Err(goes_nowhere(cx, me, call, why).into());
         }
         if len == 0 {
             return Ok(ByteCount::capped(0));
@@ -244,7 +253,10 @@ impl<S: Sys> Socket<S> {
                     }
                     // Whoever asks for the rest hears why.
                     Why::Ended | Why::Broken if done > 0 => return Ok(ByteCount::capped(done)),
-                    Why::Ended | Why::Broken => self.goes_nowhere(cx, me, call).into(),
+                    Why::Ended | Why::Broken => {
+                        let why = error_of_an_end(&mut cx.at, &end);
+                        goes_nowhere(cx, me, call, why).into()
+                    }
                     Why::WouldWait => Errno::EAGAIN.into(),
                     Why::NoPage => Errno::ENOMEM.into(),
                     Why::Closed => stop("only a system whose close ends the waits has that"),
@@ -253,15 +265,6 @@ impl<S: Sys> Socket<S> {
                 return so_far(done, why);
             }
         })
-    }
-    /// Nobody gets what it sends. If that's all there is to say, it's EPIPE, and the thread gets SIGPIPE *(record: `tcp_told`)*.
-    fn goes_nowhere(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>, call: Moves<'_, S>) -> Errno {
-        let why = self.hears_its_error(&mut cx.at).unwrap_or(Errno::EPIPE);
-        let is_wanted = !call.flags().has_no_signal() || wrong!(NobodyCanRefuseTheSignal);
-        if why == Errno::EPIPE && is_wanted && !wrong!(AStreamBreaksWithoutASignal) {
-            signal::Writer::new(cx, me).finds_nobody(&mut cx.at)
-        }
-        why
     }
 
     // ---- shutdown(2) ----
@@ -354,6 +357,20 @@ impl<S: Sys> Socket<S> {
         };
         Ok(ControlNumber::new(bytes.cast_signed() as i64))
     }
+}
+/// Nobody gets what it sends. If that's all there is to say, it's EPIPE, and the thread gets SIGPIPE *(record: `tcp_told`)*.
+fn goes_nowhere<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    call: Moves<'_, S>,
+    why: Option<Errno>,
+) -> Errno {
+    let why = why.unwrap_or(Errno::EPIPE);
+    let is_wanted = !call.flags().has_no_signal() || wrong!(NobodyCanRefuseTheSignal);
+    if why == Errno::EPIPE && is_wanted && !wrong!(AStreamBreaksWithoutASignal) {
+        signal::Writer::new(cx, me).finds_nobody(&mut cx.at)
+    }
+    why
 }
 /// Its clients hear of it, and the socket is as good as new.
 #[inline(never)]

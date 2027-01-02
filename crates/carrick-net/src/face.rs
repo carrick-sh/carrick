@@ -6,13 +6,14 @@
 //!
 //! **Whoever speaks at a face does that for one of its lives:** what the socket has become since one change. An end has a [`OneLife`] and no face, and each
 //! word of it is compared with that in the very hold that says it. So an end whose connect is over says nothing to the next one, however late it speaks.
+//! The same goes for a call that looks or sleeps there. The socket begins another life only once this one has broken, so that is what the call finds.
 //!
 //! **A queue has a lock of its own, and its words may come here in the wrong order.** So it counts its changes, and a face drops what is older than what
 //! it has. The next queue goes on counting from there.
 use super::wrong;
 use carrick_kernel::{
     Board,
-    half::Left,
+    half::{Left, Of},
     lookout::{There, Times},
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError};
@@ -128,19 +129,30 @@ impl Shows {
         has_gone: false,
         breaks_off: false,
     };
+    /// What a connection shows whose socket is something else by now. It was broken before that, and whoever heard of it has taken the error.
+    const OF_AN_EARLIER_LIFE: Shows = Shows {
+        phase: Phase::Connected,
+        comes: Direction::Broken,
+        goes: Direction::Broken,
+        ..Shows::AT_FIRST
+    };
     /// Whoever wants this needn't wait.
     fn has(&self, what: Waits) -> bool {
         let is_sent_away = self.ends_waits && !wrong!(AClosedNumberLeavesItsSleepers);
+        // Nobody would tell a call of an earlier life otherwise.
+        let isnt = |since| self.began != since && !wrong!(AnOldCallSleepsInTheNextLife);
         match what {
-            Waits::ToRead => {
-                self.bytes == There::Something
+            Waits::ToRead(since) => {
+                isnt(since)
+                    || self.bytes == There::Something
                     || self.comes != Direction::Open
                     || self.reads_no_more && !wrong!(AnEndedReadingLeavesItsSleepers)
                     || self.phase.is_over()
                     || is_sent_away
             }
-            Waits::ToWrite => {
-                self.room == There::Something
+            Waits::ToWrite(since) => {
+                isnt(since)
+                    || self.room == There::Something
                     || self.goes != Direction::Open
                     || self.phase.is_over()
                     || is_sent_away && !wrong!(AClosedNumberLeavesItsWriters)
@@ -262,10 +274,10 @@ impl Shows {
 /// What somebody waits for.
 #[derive(Clone, Copy, Debug)]
 pub enum Waits {
-    /// Bytes, or that none can come any more.
-    ToRead,
-    /// Room, or that nobody wants any more.
-    ToWrite,
+    /// Bytes, or that none can come any more, in the [life](OneLife) that began with this change.
+    ToRead(Change),
+    /// Room, or that nobody wants any more, in that life.
+    ToWrite(Change),
     /// The socket isn't connecting any more.
     AnAnswer,
     /// There is somebody to accept, or never will be, and that is newer than this.
@@ -457,16 +469,8 @@ impl<S: Sys> Face<S> {
     }
     /// What has gone wrong, if nobody has heard it yet. From then on somebody has: two who ask at once don't both get it.
     pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
-        let mut heard = self.looks(at).unheard;
-        if heard != Unheard::Nothing {
-            self.0.changes(at, |face| {
-                let now = replace(&mut face.unheard, Unheard::Nothing);
-                if !wrong!(TwoHearOfOneError) {
-                    heard = now
-                }
-            })
-        }
-        heard
+        let now = self.looks(at).began;
+        self.since(now).hears_what_went_wrong(at)
     }
     /// Somebody has heard that nobody listened, or that the connection had broken before anybody heard of it. So it's as good as new. Whoever has the
     /// socket says this, before it connects anew.
@@ -509,9 +513,39 @@ impl<S: Sys> Clone for OneLife<S> {
     }
 }
 impl<S: Sys> OneLife<S> {
-    /// For whoever watches or waits. What it shows may be from a later life.
+    /// For whoever watches the socket. What it shows may be from a later life.
     pub(crate) fn face(&self) -> &Face<S> {
         &self.face
+    }
+    /// What can be seen of this life. Once it's over, that is a broken connection.
+    pub(crate) fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
+        let shows = self.face.looks(at);
+        if shows.began == self.since || wrong!(AnOldCallLooksAtTheNextLife) {
+            shows
+        } else {
+            Shows::OF_AN_EARLIER_LIFE
+        }
+    }
+    /// Until there is something for this side, or this life is over.
+    pub(crate) fn waits(&self, of: Of) -> Waits {
+        match of {
+            Of::Readers => Waits::ToRead(self.since),
+            Of::Writers => Waits::ToWrite(self.since),
+        }
+    }
+    /// As [`Face::hears_what_went_wrong`], and nothing of a later life.
+    pub(crate) fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
+        let mut heard = self.looks(at).unheard;
+        if heard != Unheard::Nothing {
+            let mut now = Unheard::Nothing;
+            self.says(at, |face| {
+                now = replace(&mut face.unheard, Unheard::Nothing)
+            });
+            if !wrong!(TwoHearOfOneError) {
+                heard = now
+            }
+        }
+        heard
     }
     /// Both in one hold: is it this life still, and the word.
     fn word(&self, says: impl FnOnce(&mut Shows)) -> impl FnOnce(&mut Shows) {

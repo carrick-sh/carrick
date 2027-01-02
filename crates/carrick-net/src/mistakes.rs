@@ -235,6 +235,14 @@ carrick_wire::mistakes! {
     ABreakDoesntSayItWasIn => [
         "carrick-net a_listener_goes::many::a_connect_beside_the_end" says "a connection is over, and its socket still connects",
         "carrick-net a_listener_goes::ships::a_connect_beside_the_end" says "a connection is over, and its socket still connects"];
+    /// Somebody reads, and the connection breaks. By the time the reader looks, its socket connects anew, and it takes what it sees for its own.
+    AnOldCallLooksAtTheNextLife => [
+        "carrick-net ways::many::a_reader_beside_the_next_connect" says "an old end looks at the next connect",
+        "carrick-net ways::ships::a_writer_beside_the_next_connect" says "an old end looks at the next connect"];
+    /// The same, and it has looked before. It goes to sleep only now, and until something comes of the next connect nobody wakes it.
+    AnOldCallSleepsInTheNextLife => [
+        "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];
     /// A connect comes to nothing, and its socket connects anew. The end of the first try goes only now, and says that nobody has the socket any more. So the
     /// new connection breaks at its first byte.
     AnOldEndSpeaksInTheNextLife => [

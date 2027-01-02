@@ -35,6 +35,9 @@ carrick_wire::mistakes! {
     ALingerOfNoTimeIsForgotten => ["carrick-ladder cases_that_run_already_t_z" says "tcp_breaks: not as on Linux"];
     /// `recv` with `MSG_ERRQUEUE` wants errors, and takes the bytes.
     BytesAreErrorsToo => ["carrick-ladder cases_that_run_already_t_z" says "tcp_messages: not as on Linux"];
+    /// A thread reads as its connection breaks, and another one connects the socket anew. That breaks too, and the read from before tells it. So nobody
+    /// hears of it who should.
+    ACallHearsTheNextConnectsError => ["carrick-guest-linux calls::a_read_from_before_hears_no_later_error" says "that error is for others"];
     /// `recv` with `MSG_WAITALL` comes back with the first bytes that are there.
     SomeOfItIsAll => ["carrick-guest-linux calls::a_read_that_wants_all_waits_for_the_rest" says "three are there, and five come later"];
     /// A program writes where nobody reads any more, and doesn't get SIGPIPE. A pipeline never ends.
