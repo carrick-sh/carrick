@@ -3,7 +3,7 @@
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
 use super::{
-    Direction, Shows, Waits,
+    Direction, Question, Shows, Waits,
     way::{BeforeABreak, By, Connected, Moved, Ways, Why},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
@@ -18,7 +18,7 @@ use carrick_kernel::{
 use carrick_mem::{
     MapError, Mapped, Mark, NewMapping, Pool, Purse, Ref, Space, Tally, Transfer, UserRange,
 };
-use carrick_sync::{At, Current, SizeL, Until, Watched, wait_any};
+use carrick_sync::{At, Current, StreamL, Until, Watched, wait_any};
 use carrick_wire::Racy;
 use std::{
     pin::{Pin, pin},
@@ -29,6 +29,8 @@ carrick_kernel::scenarios! {
     a_close_beside_a_write = a_close_beside_a_write::<SHIPS>, None, None;
     a_write_beside_an_end = a_write_beside_an_end::<SHIPS>, None, None;
     a_reader_beside_the_last_byte = a_reader_beside_the_last_byte::<SHIPS>, Some(3), Some(3);
+    one_watches_for_an_end_alone = || watches_for_one::<SHIPS>(Sign::NoMoreBytes), Some(2), Some(2);
+    one_watches_for_nothing_beside_a_break = || watches_for_one::<SHIPS>(Sign::None), Some(3), Some(3);
     two_watch_for_bytes = || two_watch::<SHIPS>(Waits::ToRead), Some(2), Some(2);
     two_watch_for_room = || two_watch::<SHIPS>(Waits::ToWrite), Some(2), Some(2);
     an_ended_reading_beside_a_reader = an_ended_reading::<SHIPS>, None, None;
@@ -42,7 +44,7 @@ carrick_kernel::scenarios! {
 type S<const SHIPS: bool> = Loom<SHIPS>;
 type End<const SHIPS: bool> = Ref<Connected<S<SHIPS>>>;
 
-fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+fn forever(_: &mut At<'_, StreamL>) -> Option<Until> {
     Some(Until::default())
 }
 /// A thread with two pages of its own, which it has touched. So no copy waits for memory.
@@ -240,7 +242,7 @@ fn a_reader_beside_the_last_byte<const SHIPS: bool>() {
 /// Two threads watch one end, and each hold looks at one of them. One byte comes, or a full connection is read. Both hear of it.
 fn two_watch<const SHIPS: bool>(waits: Waits) {
     with::<SHIPS>(|world, [first, second, third], [one, other]| {
-        if waits == Waits::ToWrite {
+        if matches!(waits, Waits::ToWrite) {
             let why = first.writes(&one, PAGE);
             assert!(matches!(why, Why::Done), "{why:?}")
         }
@@ -258,7 +260,7 @@ fn two_watch<const SHIPS: bool>(waits: Waits) {
                 goes_back::<SHIPS>(its)
             })
         }
-        if waits == Waits::ToWrite {
+        if matches!(waits, Waits::ToWrite) {
             assert_eq!(first.reads(&other).bytes, PAGE)
         } else {
             let why = first.writes(&other, 1);
@@ -303,6 +305,51 @@ fn a_close_that_ends_a_full_write<const SHIPS: bool>() {
         let comes = looks(&other).comes;
         assert_eq!(comes, Direction::Broken, "somebody was sent away");
         goes_back::<SHIPS>((first, third, other))
+    });
+    nothing_is_left::<SHIPS>()
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sign {
+    /// `EPOLLRDHUP` and nothing else.
+    NoMoreBytes,
+    /// It hears only what nobody has to ask for.
+    None,
+}
+impl Sign {
+    fn finds(self) -> fn(&Shows, u32) -> bool {
+        match self {
+            Sign::NoMoreBytes => |shows, _| shows.reads_to_an_end(),
+            Sign::None => |shows, _| shows.is_over(),
+        }
+    }
+}
+/// A `poll` that asks for one sign, or for none. The other end sends a byte first, which wakes nobody here, and then it ends its sending, or breaks off.
+fn watches_for_one<const SHIPS: bool>(sign: Sign) {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            {
+                let asked = Waits::For(Question::new(0, sign.finds()));
+                let watch = pin!(other.face().watched(&second.me, asked));
+                let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+                let came = wait_any(&mut top(), &second.me, &set, Until::default());
+                assert_eq!(came.expect("nobody is killed"), 0)
+            }
+            let shows = looks(&other);
+            assert!(sign.finds()(&shows, 0), "it wakes too early: {shows:?}");
+            goes_back::<SHIPS>((second, other))
+        });
+        let why = first.writes(&one, 1);
+        assert!(matches!(why, Why::Done), "there is room: {why:?}");
+        match sign {
+            Sign::NoMoreBytes => {
+                let done = one.ends_sending(&mut top(), &first.me);
+                done.expect("nobody is killed")
+            }
+            Sign::None => one.breaks_off_when_it_goes(&mut top()),
+        }
+        goes_back::<SHIPS>((first, third, one));
+        join_all::<SHIPS>()
     });
     nothing_is_left::<SHIPS>()
 }

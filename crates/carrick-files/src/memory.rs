@@ -1,10 +1,10 @@
 //! A tree of files in memory (`DESIGN.md` 4.11). Who has which name is in `names.rs`. What a file has in it is a
 //! [`MemObject`] of its own, with its own locks, and the names know nothing of it but its length.
 use crate::{
-    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Gives,
-    Held, Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made,
-    Makes, Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd,
-    Removes, SaysTimes, SeenCut, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
+    Asker, Asks, Attr, Can, ChangeEnd, Custody, Data, Each, FileEnd, FileId, FileNr, Finds, Held,
+    Keeps, Kind, Lasts, Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes,
+    Mapped, Mark, MayWrite, Move, Name, New, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes,
+    SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
     Whose, WriteAt, WriteEnd, WriteTo, Written,
     names::{
         Aim, Another, Begins, Called, Few, File, Files, Full, Inside, Lists, Moves, NO_ENTRY,
@@ -18,7 +18,8 @@ use carrick_mem::{
     TreeRoom, as_dyn,
 };
 use carrick_sync::{
-    At, Current, Drain, Level, MayAllocate, MayWaitForever, PagesL, PositionL, SizeL, Top, Until,
+    At, Current, Drain, Ended, Level, MayAllocate, MayWaitForever, PagesL, PositionL, SizeL,
+    StreamL, Top, Until,
 };
 use carrick_wire::{Racy, image::LONGEST_TARGET, must, wrong};
 use core::{any::Any, cmp::Ordering, hash::Hasher, ops::ControlFlow};
@@ -618,7 +619,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
     fn wanted_soon(&self, _: &mut At<'_, Top>, _: &Which, _: u64, _: usize) {}
     fn read(
         &self,
-        at: &mut At<'_, SizeL>,
+        at: &mut At<'_, StreamL>,
         me: &Current<'_, S>,
         of: &Which,
         from: u64,
@@ -773,11 +774,11 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         by: &Asker<'_, S>,
         of: &Which,
         to: WriteTo<'_>,
-        from: &mut dyn Gives<S>,
+        from: &mut dyn Source<S>,
         until: Until,
     ) -> Result<Written, WriteEnd> {
         let data = data::<S>(of).map_err(ChangeEnd::File)?;
-        let stamps = |at: &mut At<'_, SizeL>, times| file::<S>(of).stamps(at, times);
+        let stamps = |at: &mut At<'_, StreamL>, times| file::<S>(of).stamps(at, times);
         writes(data, at, by.me, (to, from), until, &stamps)
     }
     fn cut(
@@ -798,7 +799,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
 /// Bare: a place in the file, and a count of bytes.
 pub(crate) fn reads<S: Sys>(
     data: &MemObject<S>,
-    at: &mut At<'_, SizeL>,
+    at: &mut At<'_, StreamL>,
     me: &Current<'_, S>,
     (from, to): (u64, &mut dyn Takes<S>),
 ) -> Result<usize, ReadEnd> {
@@ -810,15 +811,15 @@ pub(crate) fn reads<S: Sys>(
     read.map_err(ReadEnd::Memory)
 }
 /// Sets a file's times. It has its turn then.
-type Stamp<'a> = dyn Fn(&mut At<'_, SizeL>, NewTimes) + 'a;
+type Stamp<'a, L> = dyn Fn(&mut At<'_, L>, NewTimes) + 'a;
 /// [`Tree::write`] for a file's own bytes.
 pub(crate) fn writes<S: Sys>(
     data: &MemObject<S>,
     at: &mut At<'_, PositionL>,
     me: &Current<'_, S>,
-    (to, from): (WriteTo<'_>, &mut dyn Gives<S>),
+    (to, from): (WriteTo<'_>, &mut dyn Source<S>),
     until: Until,
-    stamp: &Stamp<'_>,
+    stamp: &Stamp<'_, StreamL>,
 ) -> Result<Written, WriteEnd> {
     let place = match to.at {
         WriteAt::Place(place) => carrick_mem::WriteAt::Place(place),
@@ -829,31 +830,39 @@ pub(crate) fn writes<S: Sys>(
     } else {
         to.most
     };
-    let to_write = (place, most, from.left());
     // Also if nothing gets in, for lack of room or of a program's memory: Linux sets them first.
     let (late, never) = (wrong!(TheTimesComeAtTheEnd), wrong!(AWriteLeavesTheTimes));
     let early = wrong!(TheTimeIsFromBeforeTheTurn).then(to.times);
-    let stamps = |at: &mut At<'_, SizeL>| {
+    let stamps = |at: &mut At<'_, StreamL>| {
         stamp(at, early.unwrap_or_else(to.times));
     };
-    let begins = &mut |at: &mut At<'_, SizeL>| {
+    let begins = &mut |at: &mut At<'_, StreamL>| {
         if !late && !never {
             stamps(at)
         }
     };
-    let gives = &mut |at: &mut At<'_, SizeL>, me: &Current<'_, S>, bytes: &Racy<'_>| {
-        let before = from.left();
-        let end = from.gives(at, me, bytes);
-        if late && from.left() == 0 {
-            stamps(at)
-        }
-        (before.saturating_sub(from.left()), end)
-    };
-    let written = data.writes_after(at, me, to_write, until, begins, gives);
+    let mut written = None;
+    let turn = data.turn(at, me, until, |turn, at| {
+        from.in_its_turn(at, me, &mut |at, from| {
+            let to_write = (place, most, from.left());
+            let gives = &mut |at: &mut At<'_, StreamL>, me: &Current<'_, S>, bytes: &Racy<'_>| {
+                let before = from.left();
+                let end = from.gives(at, me, bytes);
+                if late && from.left() == 0 {
+                    stamps(at)
+                }
+                (before.saturating_sub(from.left()), end)
+            };
+            written = Some(turn.writes(at, me, to_write, begins, gives))
+        })
+    });
+    let ended = |why: Ended| ChangeEnd::File(FileEnd::Ended(why));
+    turn.map_err(ended)?.map_err(ended)?;
+    let written = must(written, "whoever gives the bytes calls this once");
     let carrick_mem::Written { end, count } = written.map_err(|why| match why {
         carrick_mem::WriteEnd::NoRoom => ChangeEnd::NoRoom.into(),
         carrick_mem::WriteEnd::TooLarge => ChangeEnd::TooLarge.into(),
-        carrick_mem::WriteEnd::Ended(why) => ChangeEnd::File(FileEnd::Ended(why)).into(),
+        carrick_mem::WriteEnd::Ended(why) => ended(why).into(),
         carrick_mem::WriteEnd::Memory(why) => WriteEnd::Memory(why),
     })?;
     Ok(Written { end, count })
@@ -868,7 +877,7 @@ pub(crate) fn cuts<S: Sys, H: MayWaitForever>(
     (to, times): (u64, &SaysTimes<'_>),
     until: Until,
     look: &mut LookAtCut<'_>,
-    stamp: &Stamp<'_>,
+    stamp: &Stamp<'_, SizeL>,
 ) -> Result<(), ChangeEnd> {
     let looks = |at: &mut At<'_, PagesL>, carrick_mem::Cut { from, to, mapped }| {
         let mapped = match mapped {

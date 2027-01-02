@@ -426,6 +426,21 @@ fn a_listener_that_is_over_listens_no_more() {
 #[test]
 fn a_close_after_a_stop_before_the_listen() {
     let name = "listeners::a_close_after_a_stop_before_the_listen";
+    closes_before_the_listen(name, |at, server| {
+        assert!(server.stops(at).is_none(), "it has no claim yet");
+        server.ends_waits(at)
+    })
+}
+/// The other way round it's closed too.
+#[test]
+fn a_stop_after_a_close_before_the_listen() {
+    let name = "listeners::a_stop_after_a_close_before_the_listen";
+    closes_before_the_listen(name, |at, server| {
+        server.ends_waits(at);
+        assert!(server.stops(at).is_none(), "it has no claim yet")
+    })
+}
+fn closes_before_the_listen(name: &str, both: impl Fn(&mut At<'_, Top>, &Server) + Sync) {
     on(name, 1, |program| {
         let net = program.network();
         let face = program.face();
@@ -436,8 +451,7 @@ fn a_close_after_a_stop_before_the_listen() {
         };
         let server = LISTENERS.new_one(program.at, &face, most(1), by);
         let server = server.expect("there is memory");
-        assert!(server.stops(program.at).is_none(), "it has no claim yet");
-        server.ends_waits(program.at);
+        both(program.at, &server);
         let began = server.listens(program.at, (claim, Lets::EVERYTHING));
         assert!(
             matches!(began, Ok(Began::Closed)),
@@ -447,6 +461,32 @@ fn a_close_after_a_stop_before_the_listen() {
         let claim = program.claims(&net).expect("there is memory");
         drop(claim.closes(program.at));
         program.lets_all_go((server, face, net))
+    })
+}
+/// One is in the queue, which is full, and one stands at the door. An accept takes the first, and the face says that somebody is there: the other one.
+#[test]
+fn whoever_is_let_in_shows() {
+    let name = "listeners::whoever_is_let_in_shows";
+    on(name, 1, |program| {
+        let net = program.network();
+        let face = program.face();
+        let server = program.tries_to_listen(&net, &face, 1);
+        let server = server.expect("there is memory");
+        let clients = [1, 2].map(|nr| {
+            let face = program.face();
+            let stands = program.tries_to_reach(&net, &face, nr, IfFull::ToTheDoor);
+            (face, stands.expect("somebody listens"))
+        });
+        let first = program.accepts(&server);
+        let shows = face.looks(program.at);
+        assert_eq!(
+            shows.bytes,
+            There::Something,
+            "the one from the door is there now"
+        );
+        let second = program.accepts(&server);
+        assert_eq!(face.looks(program.at).bytes, There::Nothing, "after both");
+        program.lets_all_go((first, second, clients, server, face, net))
     })
 }
 /// With no memory at the first place, then at the second, and so on.

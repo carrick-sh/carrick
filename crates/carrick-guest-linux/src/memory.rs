@@ -651,11 +651,13 @@ impl<S: Sys> Wanted<S> {
             | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
+            | What::Named(_)
             | What::Counter(_)
             | What::Timer(_)
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
+            | What::Socket(_)
             | What::Folder(..)
             | What::Place(_) => None,
         };
@@ -663,6 +665,7 @@ impl<S: Sys> Wanted<S> {
             What::File(place, _) | What::Folder(place, ..) => {
                 me.process.paths.mounts(&mut cx.at).programs(place)
             }
+            What::Named(named) => me.process.paths.mounts(&mut cx.at).programs(named.place()),
             What::Device(..)
             | What::Input(_)
             | What::Output(_)
@@ -673,6 +676,7 @@ impl<S: Sys> Wanted<S> {
             | What::Set(_)
             | What::Somebody(_)
             | What::Signals(_)
+            | What::Socket(_)
             | What::Place(_) => Programs::MayRun,
         };
         Ok(Wanted {

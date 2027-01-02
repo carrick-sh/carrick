@@ -179,6 +179,17 @@ fn what_has_no_name_can_change() {
         let folder = cx.go(&root, "folder");
         let of_image = cx.keeps(&folder, Some("file")).expect("it's there");
         let new = cx.file(&root, "new");
+        for file in [&of_image, &new] {
+            let mut saw = None;
+            let look = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+                saw = seen.node.map(|it| it.entry.is_some());
+                Err(Refused)
+            };
+            let by = &Asker::nobody(cx.me);
+            let no = file.change(cx.at, by, Until::default(), look);
+            assert!(no.is_err(), "the look has refused");
+            assert_eq!(saw, Some(true), "the entry by which it's open")
+        }
         cx.removes(&root, Some("same")).expect("it's there");
         cx.removes(&folder, Some("file")).expect("it's there");
         cx.removes(&root, Some("new")).expect("it's there");

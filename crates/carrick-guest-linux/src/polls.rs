@@ -422,7 +422,7 @@ fn sleeps<S: Sys>(
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     // All that has a gate for this.
-    let mut files = Kepts::<S>::with_room_for(lines, held_for(cx));
+    let mut files = Kepts::<S>::with_room_for(lines.saturating_mul(2), held_for(cx));
     let mut has_changed = false;
     let mut signals = None;
     let all = asked.each(cx, &mut |cx, fd, counts| {
@@ -464,7 +464,13 @@ enum Kept<S: Sys> {
     /// Somebody has closed it since the look. Nobody would hear of it in a sleep.
     HasGone,
 }
-type Kepts<S> = Pinned<(Ref<OpenFile<S>>, PollEvents), S>;
+type Kepts<S> = Pinned<(Ref<OpenFile<S>>, PollEvents, Gate), S>;
+/// Most files have one gate for all that can come. An open file with both ends of a pipe has one at each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Only,
+    OfTheOtherEnd,
+}
 /// Keeps the file of one line for the sleep, if anything of it can come.
 fn keeps<S: Sys>(
     at: &mut At<'_, Top>,
@@ -487,8 +493,13 @@ fn keeps<S: Sys>(
             Kept::Open
         });
     }
-    if watch(at, &file, me, counts)?.is_some() {
-        files.push(at, (file, counts))?
+    for gate in [Gate::Only, Gate::OfTheOtherEnd] {
+        if gate == Gate::OfTheOtherEnd && wrong!(APollWaitsAtOneEnd) {
+            continue;
+        }
+        if watch(at, &file, me, (counts, gate))?.is_some() {
+            files.push(at, (file.clone(), counts, gate))?
+        }
     }
     Ok(Kept::Open)
 }
@@ -513,8 +524,8 @@ fn sleeps_at<S: Sys>(
         let Some(one) = files.get(nth) else {
             break Ok(());
         };
-        let (file, counts) = one.get_ref();
-        let added = match watch(&mut cx.at, file, &cx.me, *counts) {
+        let (file, counts, gate) = one.get_ref();
+        let added = match watch(&mut cx.at, file, &cx.me, (*counts, *gate)) {
             Ok(Some(watch)) => (watches.push(&mut cx.at, Either::This(watch))).map_err(Early::from),
             Ok(None) => Ok(()),
             Err(why) => Err(why),
@@ -630,13 +641,25 @@ fn watch<'a, S: Sys>(
     at: &mut At<'_, Top>,
     file: &'a OpenFile<S>,
     me: &Current<'a, S>,
-    counts: PollEvents,
+    (counts, gate): (PollEvents, Gate),
 ) -> Result<Option<impl Watched<S> + use<'a, S>>, Early> {
     let bytes = PollEvent::IN.with(PollEvent::RDNORM);
     let room = PollEvent::OUT.with(PollEvent::WRNORM);
+    if gate == Gate::OfTheOtherEnd {
+        let What::Named(named) = file.what() else {
+            return Ok(None);
+        };
+        let both = named.takes().and(named.puts());
+        return Ok(both.and_then(|end| end.watch(me, counts)).map(Either::This));
+    }
     Ok(match file.what() {
-        What::Reading(end) => end.watch(me, counts).map(Either::This),
-        What::Writing(end) => end.watch(me, counts).map(Either::This),
+        What::Reading(end) => end.takes().watch(me, counts).map(Either::This),
+        What::Writing(end) => end.puts().watch(me, counts).map(Either::This),
+        What::Named(named) => match named.takes() {
+            Some(end) => end.watch(me, counts),
+            None => named.puts().and_then(|end| end.watch(me, counts)),
+        }
+        .map(Either::This),
         What::Counter(counter) => (eventfd::to_see(counts))
             .map(|of| Either::That(Either::That(Either::This(counter.watch(at, me, of))))),
         What::Timer(bell) => counts
@@ -644,7 +667,10 @@ fn watch<'a, S: Sys>(
             .then(|| Either::That(Either::That(Either::That(Either::This(bell.watch(me)))))),
         What::Somebody(one) => one
             .watch(me, counts)
-            .map(|its| Either::That(Either::That(Either::That(Either::That(its))))),
+            .map(|its| Either::That(Either::That(Either::That(Either::That(Either::This(its)))))),
+        What::Socket(one) => Some(Either::That(Either::That(Either::That(Either::That(
+            Either::That(one.watch(me, counts)),
+        ))))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {
@@ -940,7 +966,9 @@ mod tests {
     use super::{Files, Kept, Kepts, keeps};
     use crate::{
         descriptors::{Numbers, OpenFile, What},
-        pipe::Pipes,
+        fifo::{Fifo, Fifos, OpensTo},
+        paths::tests::{Is, Tree, in_the_kernel, root_of},
+        pipe::{Named, Pipes},
     };
     use carrick_ladder::{
         alone::alone,
@@ -949,6 +977,7 @@ mod tests {
     };
     use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit, PollEvent};
     use carrick_mem::{Held, Pool, Ref, Tally};
+    use std::{string::String, sync::LazyLock};
 
     /// Somebody closes a descriptor after a `poll` has looked at it, and before it sleeps. In between a `poll` with a long list gives way.
     /// Without that line it would sleep on, maybe for ever. So it hears of it, and looks again.
@@ -994,6 +1023,43 @@ mod tests {
                 drop((writing, open, tally));
                 own_errands(&mut at.lend())
             })
+        })
+    }
+
+    /// One open file has both ends of a pipe. A `poll` for it sleeps at both, whatever it asks for: each end says something else.
+    #[test]
+    fn a_poll_waits_at_each_end() {
+        static FIFOS: LazyLock<Fifos<Fake>> = LazyLock::new(Fifos::default);
+        static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
+        static FILES: Pool<OpenFile<Fake>> = Pool::new::<Fake>();
+        let tree = Tree::from([(String::new(), Is::Folder)]);
+        in_the_kernel("polls::tests::a_poll_waits_at_each_end", |by| {
+            let place = root_of(&tree, |_| 0o700).root();
+            let tally = Tally::new(by.at).expect("there is memory");
+            let fifo = Fifo::new(by.at, &FIFOS).expect("there is memory");
+            let new = PIPES.with_a_name(&tally);
+            let ends = Fifo::opens(&fifo, by.at, by.me, OpensTo::ReadAndWrite, &new, None);
+            let named = Named::new(place.clone(), ends.expect("it never waits"), place.node());
+            let file = OpenFile::new(What::Named(named), Access::Both);
+            let file = Ref::new(by.at, &FILES, file).expect("there is memory");
+            let open = Files::new();
+            let numbers = Numbers {
+                from: Fd::STDIN,
+                below: Limit(16),
+            };
+            let fd = open.open(by.at, file, numbers, CloseOnExec(false));
+            let fd = fd.expect("there is room");
+            let (bytes, room) = (PollEvent::IN, PollEvent::OUT);
+            for counts in [bytes, room] {
+                // These two come unasked, and each end says one of them.
+                let counts = counts.with(PollEvent::ERR).with(PollEvent::HUP);
+                let mut files = Kepts::<Fake>::with_room_for(2, Held::nothing(tally.clone()));
+                let kept = keeps(by.at, by.me, &open, &mut files, (fd, counts));
+                assert!(matches!(kept, Ok(Kept::Open)), "it's open");
+                assert_eq!(files.len(), 2, "how many ends it waits at");
+                files.goes(by.at)
+            }
+            open.close(by.at, fd).expect("it's open")
         })
     }
 }

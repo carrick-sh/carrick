@@ -6030,9 +6030,10 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
 }
 /// So often does Linux need memory to admit the first process of a launch: three times for its family, six times for its three descriptors, five
 /// times for its signals (actions, first thread, who has sent what waits for each of the two, and all the rest), once for what others may ask about
-/// it, once for what is said of its memory, once for its folder and its umask, and twice for what Linux knows of a process and its thread. Its table
+/// it, once for what is said of its memory, once for its folder and its umask, twice for its network and what all its sockets have together, and twice for what Linux knows of a
+/// process and its thread. Its table
 /// of mounts isn't there yet: its first thread makes that, and `stumble` refuses it the memory.
-const ADMITS: u32 = 19;
+const ADMITS: u32 = 21;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
@@ -7960,9 +7961,10 @@ fn image_operations_work_counts() {
             // One more of the pieces is the count of who has the new memory.
             // In a root that can be written, a walk keeps each name that it finds, so that the file can't go before it's opened: two pieces for a name, its
             // keeper and room for the record of it. A list asks for the folder above, which is one more, and execve(2) finds one. Whoever opens a file already has it kept then.
+            // execve(2) also makes two for who runs the file: the note at it, and what the program's memories have together.
             let (open, stat, dir, exec) = match root {
                 RootIs::ReadOnly => (3, 2, 0, 20),
-                RootIs::Writable => (7, 6, 2, 22),
+                RootIs::Writable => (7, 6, 2, 24),
             };
             assert_eq!(open_delta, [open, 0, 1, 0, 0], "open(+close), {root:?}");
             assert_eq!(stat_delta, [stat, 0, 2, 0, 0], "stat, {root:?}");

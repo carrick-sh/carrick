@@ -298,9 +298,12 @@ impl Cx<'_, '_, '_> {
 #[test]
 fn a_copy_says_why_it_failed() {
     in_the_kernel("layer::first_open::a_copy_says_why_it_failed", |cx| {
-        for why in cx.copies_what_breaks_off(Breaks::Ends) {
-            let is_damage = matches!(why, ChangeEnd::File(FileEnd::Damaged));
-            assert!(is_damage, "why there is no copy: {why:?}")
+        // At a page's end, and in the middle of one.
+        for more in [0, PAGE / 2] {
+            for why in cx.copies_what_breaks_off(Breaks::Ends(more)) {
+                let is_damage = matches!(why, ChangeEnd::File(FileEnd::Damaged));
+                assert!(is_damage, "why there is no copy, {more} bytes on: {why:?}")
+            }
         }
         for why in cx.copies_what_breaks_off(Breaks::Denies) {
             let is_it = matches!(why, ChangeEnd::File(FileEnd::Denied));

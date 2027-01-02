@@ -567,6 +567,21 @@ impl<L: Listens, S: Sys> Claim<L, S> {
             port,
         }
     }
+    /// What it lets pass from now on. While it listens, that is what its `listen` has said, and this counts once it stops. Whoever has a claim beside this
+    /// one has been let in already, and stays.
+    pub fn has_rules<H: Level>(&mut self, at: &mut At<'_, H>, lets: Lets) {
+        let (host, port) = self.place;
+        if self.listens.is_none() && !wrong!(NewRulesCountForTheNextClaim) {
+            self.of.table.with(at, |table, _| {
+                let its = table.of(port);
+                its.counts(host, Asks::Everybody, &self.lets, Change::OneLess);
+                its.counts(host, Asks::Everybody, &lets, Change::OneMore);
+            })
+        }
+        if self.listens.is_some() || !wrong!(NewRulesCountForTheNextClaim) {
+            self.lets = lets
+        }
+    }
     /// From now on connections go to `listener`. Only the others that listen are asked again. Whoever has a claim beside this one and doesn't
     /// listen has been let in already, and stays.
     ///

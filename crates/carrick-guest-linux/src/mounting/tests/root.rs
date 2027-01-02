@@ -4,15 +4,16 @@ extern crate std;
 
 use super::{STAT, STATFS, TO, TO_WRITE, Words, at, image, its, lists, names, says, with_a_root};
 use crate::{
-    calls::{Texts, boot_on, call, runs_in},
+    calls::{DATA, Texts, boot_on, call, runs_in},
     load::tests::refused,
 };
 use carrick_ladder::{
     alone::alone,
+    fake_cpu::Step,
     hosted::{launch_linux_in, stop},
 };
-use carrick_linux_abi::{RootIs, x86_64::*};
-use carrick_wire::{Cursor, StartError};
+use carrick_linux_abi::{Limit, Rlimit, RootIs, x86_64::*};
+use carrick_wire::{Cursor, StartError, bytes_of};
 use std::vec::Vec;
 
 /// open(2).
@@ -194,6 +195,109 @@ fn an_open_for_writing_changes_a_file() {
             stop(host)
         },
     )
+}
+/// Who gets a file of the image with bytes of its own, and what is in it then: the table of `SLICE6.md`, 6.6. Each of them wants to write two bytes after that.
+/// Whoever hasn't asked for it can't, and the file is as the image has it. What Linux says of them is in the records of `copyup`.
+#[test]
+fn what_gets_bytes_of_its_own() {
+    alone("mounting::tests::root::what_gets_bytes_of_its_own", || {
+        /// open(2).
+        const O_WRONLY: u32 = 1;
+        const O_EXCL: u32 = 0o200;
+        const O_TRUNC: u32 = 0o1000;
+        const O_DIRECTORY: u32 = 0o200_000;
+        const O_PATH: u32 = 0o10_000_000;
+        const EBADF: i64 = -9;
+        const ETXTBSY: i64 = -26;
+        const EMFILE: i64 = -24;
+        const READ: u32 = 16;
+        // Which of the words of `struct stat` it is. Of a time it's the seconds.
+        const CHANGED: usize = 13;
+        let mut texts = Texts::default();
+        let [file, itself, two] = ["/other/covered", "/tmp/it", "ab"].map(|text| texts.at(text));
+        texts.0.resize(texts.0.len().next_multiple_of(8), 0);
+        let [few, many] = [3, 1024].map(|soft| {
+            let at = DATA + texts.0.len() as u32;
+            let (soft, hard) = (Limit(soft), Limit(1024));
+            texts.0.extend(bytes_of(&Rlimit { soft, hard }));
+            at
+        });
+        let open = |flags| call(SYS_OPEN, [file, flags, 0o644]);
+        let cut = |path, len| call(SYS_TRUNCATE, [path, len]);
+        // What it does, what it hears, what a write to the file hears then, and what is in the file if it has changed.
+        let rows: [(&str, Step, i64, i64, Option<&str>); 17] = [
+            ("to write", open(O_WRONLY), 3, 2, Some("abxxxxxxx")),
+            ("for both", open(O_RDWR), 3, 2, Some("abxxxxxxx")),
+            ("O_CREAT", open(O_RDWR | O_CREAT), 3, 2, Some("abxxxxxxx")),
+            ("O_TRUNC", open(O_RDWR | O_TRUNC), 3, 2, Some("ab")),
+            ("O_TRUNC to read", open(O_TRUNC), 3, EBADF, Some("")),
+            ("truncate", cut(file, 4), 0, EBADF, Some("xxxx")),
+            (
+                "truncate to more",
+                cut(file, 11),
+                0,
+                EBADF,
+                Some("xxxxxxxxx\0\0"),
+            ),
+            ("to read", open(0), 3, EBADF, None),
+            ("O_CREAT to read", open(O_CREAT), 3, EBADF, None),
+            ("O_PATH", open(O_PATH), 3, EBADF, None),
+            ("access mode 3", open(3), 3, EBADF, None),
+            ("access", call(SYS_ACCESS, [file, TO_WRITE]), 0, EBADF, None),
+            ("O_EXCL", open(O_RDWR | O_CREAT | O_EXCL), -17, EBADF, None),
+            ("a folder", open(O_RDWR | O_DIRECTORY), -20, EBADF, None),
+            ("no number is free", open(O_RDWR), EMFILE, EBADF, None),
+            (
+                "what runs",
+                call(SYS_OPEN, [itself, O_RDWR]),
+                ETXTBSY,
+                EBADF,
+                None,
+            ),
+            (
+                "truncate of what runs",
+                cut(itself, 4),
+                ETXTBSY,
+                EBADF,
+                None,
+            ),
+        ];
+        let mut host = boot_on(1);
+        for (job, (what, does, hears, writes, new)) in (1..).zip(rows) {
+            let about = if hears == ETXTBSY { itself } else { file };
+            let limits = |at| call(SYS_PRLIMIT64, [0, 7, at, 0]);
+            let most = if hears == EMFILE { few } else { many };
+            let stat = says(SYS_STAT, about, STAT);
+            let steps = [
+                &stat[..],
+                &[limits(most), does, call(SYS_WRITE, [3, two, 2])],
+                &stat,
+                &[
+                    limits(many),
+                    call(SYS_CLOSE, [3]),
+                    call(SYS_OPEN, [about, 0]),
+                    call(SYS_READ, [3, TO, READ]),
+                    call(SYS_WRITE, [1, TO, READ]),
+                ],
+            ]
+            .concat();
+            let launch = with_a_root((RootIs::Writable, &[]), c"/", &steps, &texts);
+            let (said, answers) = runs_in(&mut host, image(), job, &launch);
+            assert_eq!(answers[3..5], [hears, writes], "{what}: what it hears");
+            let (stats, bytes) = said.split_at(2 * STAT);
+            let [before, after] = [0, 1].map(|n| -> u64 {
+                let words: [u64; STAT / 8] = Cursor::new(&stats[n * STAT..]).take().expect("all");
+                words[CHANGED]
+            });
+            assert_eq!(after != before, new.is_some(), "{what}: has it changed?");
+            if about == file {
+                let len = usize::try_from(answers[10]).expect("it reads");
+                let is = new.unwrap_or("xxxxxxxxx");
+                assert_eq!(bytes[..len], *is.as_bytes(), "{what}: what is in it")
+            }
+        }
+        stop(host)
+    })
 }
 /// A folder that a mount needs is made, and so is the one where the program begins, each with all that is missing above it. They are root's. If a file is in the
 /// way, or the root can only be read, nobody makes one.

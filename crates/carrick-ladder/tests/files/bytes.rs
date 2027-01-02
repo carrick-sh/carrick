@@ -1,15 +1,16 @@
 //! What is in the files of a tree in memory. How one file's bytes, pages and turn go is in the kernel's `file_tests`. Here it's what the tree adds: names,
 //! times, its limit, and whose memory it is.
 use super::{
-    Cx, Node, Through, in_the_kernel,
+    ABOUT, Cx, Node, Through, at as path, here, in_the_kernel,
     layer::over,
     memory::{NO_LIMIT, grows_for},
     packed, range, root_of,
 };
 use carrick_arch::{CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::{
-    Asker, ChangeEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Refused,
-    SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, ChangeEnd, CopyEnd, FileEnd, Gives, IfThere, Limits, Mapped, MayWrite, NewTimes, Part,
+    Refused, SaysTimes, Seen, SeenCut, Stamps, TreeSize, WallTime, WriteAt, WriteEnd, WriteTo,
+    Written,
 };
 use carrick_ladder::{
     alone::alone,
@@ -20,7 +21,7 @@ use carrick_ladder::{
 use carrick_mem::{
     AccessError, Maps, Mark, NewMapping, PageNr, Piece, Ref, Source, Space, Sys, Tally, Transfer,
 };
-use carrick_sync::{At, Current, PagesL, SizeL, Top, TreeL, Until};
+use carrick_sync::{At, Current, PagesL, StreamL, Top, TreeL, Until};
 use carrick_wire::Racy;
 use std::{
     sync::{
@@ -121,7 +122,7 @@ impl Cx<'_, '_, '_> {
             Err(why) => panic!("a cut: {why:?}"),
         }
     }
-    fn when_written(&mut self, file: &Node) -> WallTime {
+    pub fn when_written(&mut self, file: &Node) -> WallTime {
         self.attr(file).expect("it's there").times.written
     }
     pub fn space(&mut self, tree: &Node) -> TreeSize {
@@ -213,6 +214,106 @@ fn bytes_stay_with_the_file() {
     })
 }
 
+impl Cx<'_, '_, '_> {
+    /// Copies into `to`, from a place in `from` on.
+    fn copies(
+        &mut self,
+        (to, place, times): (&Node, WriteAt, NewTimes),
+        (file, at): (&Node, u64),
+        len: usize,
+    ) -> Result<Written, CopyEnd> {
+        let to_write = WriteTo {
+            at: place,
+            most: u64::MAX,
+            times: &|| times,
+        };
+        let by = &Asker::nobody(self.me);
+        let from = Part { file, at, len };
+        to.copies(self.at, by, to_write, from, Until::default())
+    }
+    fn holds(&mut self, file: &Node, want: &[u8]) {
+        let size = self.attr(file).expect("it's there").size;
+        assert_eq!(size, want.len() as u64, "how long it is");
+        let got = self.look_at(file, 0, want.len() + 9);
+        assert!(got.expect("it isn't damaged") == want, "other bytes")
+    }
+}
+/// From one tree to another, from a file to itself, and from an image. Real Linux's answers are in the record of `filetofile`.
+#[test]
+fn a_file_gets_another_ones_bytes() {
+    in_the_kernel("bytes::a_file_gets_another_ones_bytes", |cx| {
+        const LONG: usize = 10_000;
+        let program = Program::new(cx, Pages(3));
+        let [one, other] = [(); 2].map(|()| {
+            let by = Tally::new(cx.at).expect("there is memory");
+            grows_for(cx, by, NO_LIMIT).expect("there is memory")
+        });
+        let (from, to) = (cx.file(&one, "from"), cx.file(&other, "to"));
+        let text: Vec<u8> = (0..LONG).map(|n| (n % 251) as u8 + 1).collect();
+        let done = program.writes(cx, &from, END, &text);
+        assert_eq!(done.expect("there is room").count, LONG);
+
+        // More than there is, and not from a page's beginning on either side.
+        let place = WriteAt::Place(3);
+        let done = cx.copies((&to, place, written(7)), (&from, 5), LONG);
+        let all = Written {
+            end: LONG as u64 - 2,
+            count: LONG - 5,
+        };
+        assert_eq!(done.expect("there is room"), all, "up to the end");
+        let want = [&[0; 3][..], &text[5..]].concat();
+        cx.holds(&to, &want);
+        assert_eq!(cx.when_written(&to), WallTime(7), "the time after a copy");
+        for at in [LONG as u64, 50_000, u64::MAX] {
+            let done = cx.copies((&to, WriteAt::End, written(8)), (&from, at), 10);
+            assert_eq!(done.expect("nothing is in the way").count, 0);
+            let when = cx.when_written(&to);
+            assert_eq!(when, WallTime(7), "the time after a copy of nothing")
+        }
+        cx.holds(&to, &want);
+
+        // To its own end: it goes on through what it has just written.
+        let done = cx.copies((&from, END.0, END.1), (&from, 0), 3 * LONG);
+        assert_eq!(done.expect("there is room").count, 3 * LONG);
+        cx.holds(&from, &text.repeat(4));
+    })
+}
+/// An image's file is copied like any other. A folder is none, on either side, and whoever copies hears on which.
+#[test]
+fn a_copy_says_which_file_is_at_fault() {
+    in_the_kernel("bytes::a_copy_says_which_file_is_at_fault", |cx| {
+        let text: Vec<u8> = (0..PAGE + 9).map(|n| (n % 251) as u8 + 1).collect();
+        let image = root_of(&packed(|packer| {
+            (packer.file(&path("/file"), ABOUT, here(&text))).expect("a new name")
+        }));
+        let old = cx.go(&image, "file");
+        let by = Tally::new(cx.at).expect("there is memory");
+        let root = grows_for(cx, by, NO_LIMIT).expect("there is memory");
+        let new = cx.file(&root, "new");
+        let to = (&new, WriteAt::End, END.1);
+        let done = cx.copies(to, (&old, 0), 3 * PAGE);
+        assert_eq!(done.expect("there is room").count, text.len());
+        cx.holds(&new, &text);
+
+        let end = cx.copies(to, (&root, 0), 10);
+        let is_source = matches!(end, Err(CopyEnd::Source(FileEnd::OtherKind)));
+        assert!(is_source, "a folder has no bytes: {end:?}");
+        let end = cx.copies((&root, WriteAt::End, END.1), (&old, 0), 10);
+        let other_kind = WriteEnd::Change(ChangeEnd::File(FileEnd::OtherKind));
+        let Err(CopyEnd::Target(why)) = end else {
+            panic!("a folder takes no bytes: {end:?}")
+        };
+        assert_eq!(format!("{why:?}"), format!("{other_kind:?}"));
+        let end = cx.copies((&old, WriteAt::End, END.1), (&new, 0), 10);
+        let read_only = matches!(
+            end,
+            Err(CopyEnd::Target(WriteEnd::Change(ChangeEnd::ReadOnly)))
+        );
+        assert!(read_only, "nobody writes to an image: {end:?}");
+        cx.holds(&new, &text);
+    })
+}
+
 /// A file has its new time as soon as a write to it begins, as on Linux.
 #[test]
 fn times_come_before_the_first_byte() {
@@ -232,7 +333,7 @@ fn times_come_before_the_first_byte() {
         )]
         fn gives(
             &mut self,
-            _: &mut At<'_, SizeL>,
+            _: &mut At<'_, StreamL>,
             me: &Current<'_, Fake>,
             to: &Racy<'_>,
         ) -> Result<(), AccessError> {
@@ -333,7 +434,7 @@ fn whoever_is_later_brings_a_later_time() {
         }
         fn gives(
             &mut self,
-            _: &mut At<'_, SizeL>,
+            _: &mut At<'_, StreamL>,
             _: &Current<'_, Fake>,
             to: &Racy<'_>,
         ) -> Result<(), AccessError> {

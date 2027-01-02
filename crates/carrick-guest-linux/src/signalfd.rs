@@ -78,12 +78,14 @@ fn watches<S: Sys>(
                 | What::Output(_)
                 | What::Reading(_)
                 | What::Writing(_)
+                | What::Named(_)
                 | What::Counter(_)
                 | What::Timer(_)
                 | What::Set(_)
                 | What::File(..)
                 | What::Folder(..)
                 | What::Somebody(_)
+                | What::Socket(_)
                 | What::Place(_) => return Err(Errno::EINVAL.into()),
             };
             // The flags say nothing here, as on Linux.

@@ -24,6 +24,8 @@ use carrick_linux_abi::{
     Device, Errno, FileKind, FileSystemKind, First, Gid, MOST_MOUNTS, Mode, MountAt, MountList,
     Owner, Programs, RootIs, TreeLimit, Uid,
 };
+#[cfg(carrick_planted)]
+use carrick_mem::Tally;
 use carrick_mem::{Ref, Sys, TakeError};
 use carrick_wire::{StartError, WallTime, builds_if, must, stop, wrong};
 use core::{ffi::CStr, num::NonZeroU64};
@@ -118,9 +120,16 @@ fn root_for<S: Sys>(
         return Ok(Mounts::new(image.clone(), Writable::No));
     }
     let Trees { layers, secret, .. } = me.process.linux.trees;
+    let tally = by.cx.process().container().tally().clone();
+    #[cfg(carrick_planted)]
+    let tally = if wrong!(ARootCountsForNobody) {
+        Tally::new(&mut by.cx.at)?
+    } else {
+        tally
+    };
     let new = NewLayer {
         id: TreeId::next::<S>(),
-        by: by.cx.process().container().tally().clone(),
+        by: tally,
         secret: *secret,
     };
     let root = image.with_a_layer(&mut by.cx.at, layers, new);
