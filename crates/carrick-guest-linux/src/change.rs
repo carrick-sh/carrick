@@ -105,11 +105,8 @@ pub(crate) fn was_written<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, place
             ..Change::default()
         })
     };
-    match change(cx, me, place, to) {
-        Ok(()) => {}
-        // The bytes are in the pipe, and that is what the program hears. Where nobody may write, no time moves either.
-        Err(_) => {}
-    }
+    // The bytes are in the pipe, and that is what the program hears. Where nobody may write, no time moves either.
+    let _nobody_hears = change(cx, me, place, to);
 }
 /// It's changed, and its other times stay.
 fn with_owner(owner: &Owner, now: WallTime) -> Change {

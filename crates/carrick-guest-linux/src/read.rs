@@ -236,11 +236,13 @@ fn has_read<S: Sys>(
     file: &Place<S>,
     (done, end): (usize, &Result<(), Early>),
 ) {
-    let has_failed = done == 0 && end.is_err();
-    if wrong!(OnlyBytesAreARead) && done == 0 || wrong!(AFailedReadIsNone) && has_failed {
-        return;
+    let is_none = match end {
+        Ok(()) => wrong!(OnlyBytesAreARead),
+        Err(_) => wrong!(OnlyBytesAreARead) || wrong!(AFailedReadIsNone),
+    };
+    if done > 0 || !is_none {
+        was_read(cx, open, file)
     }
-    was_read(cx, open, file)
 }
 /// Whoever has it open may have said with `O_NOATIME` that nobody should see that.
 pub(crate) fn was_read<S: Sys>(cx: &mut Cx<'_, S>, open: &OpenFile<S>, file: &Place<S>) {
