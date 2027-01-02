@@ -16,6 +16,12 @@ carrick_wire::mistakes! {
         "carrick-guest-linux bells::ships::a_poll_before_the_ring" says "a poll waits for the ring"];
     /// Nobody tells the clock when it comes next.
     NobodySetsTheClock => ["carrick-ladder timerfds::one_that_nobody_reads_rings_once" says "how often it rings"];
+    /// Its clock rings, and whoever sleeps there hears of it only once somebody else looks. Whoever comes later sees by itself how late it is.
+    ARingTellsNobody => [
+        "carrick-guest-linux bells::many::a_ring_beside_a_reader" says "a thread sleeps for ever",
+        "carrick-guest-linux bells::ships::a_ring_beside_a_reader" says "a thread sleeps for ever",
+        "carrick-guest-linux bells::many::a_ring_beside_a_poll" says "a thread sleeps for ever",
+        "carrick-guest-linux bells::ships::a_ring_beside_a_poll" says "a thread sleeps for ever"];
     /// A clock rings for a time that a program has changed meanwhile, and that counts for the new one.
     AnOldBellRings => ["carrick-guest-linux bells::many::a_ring_beside_a_later_time" says "it rang for a time that was gone"];
     /// Its last descriptor has gone, and it goes on waiting for its time. Until then nobody can use its memory again.
