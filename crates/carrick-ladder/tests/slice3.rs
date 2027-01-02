@@ -173,9 +173,15 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
 }
 
 #[test]
-fn cases_that_run_already_a_m() {
+fn cases_that_run_already_a_e() {
     all_of(HostClock::AsItIs, |arch| {
-        named::asked(named::run_already_a_m(arch))
+        named::asked(named::run_already_a_e(arch))
+    })
+}
+#[test]
+fn cases_that_run_already_f_m() {
+    all_of(HostClock::AsItIs, |arch| {
+        named::asked(named::run_already_f_m(arch))
     })
 }
 #[test]

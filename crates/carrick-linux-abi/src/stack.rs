@@ -24,7 +24,7 @@
 use crate::{Program, Told, Word};
 use carrick_arch::{PAGE, UserVa};
 use carrick_elf::Segment;
-use carrick_wire::{Racy, must, record, sent, wrong};
+use carrick_wire::{Racy, must, record, sent, sent_from, wrong};
 use core::{ffi::CStr, mem};
 
 record! {
@@ -281,6 +281,7 @@ impl<'a> FirstStack<'a> {
         lists.finish(ends, at)
     }
     /// What the CPU can do: the beginning of the auxiliary vector, below `place`.
+    #[inline(never)]
     fn can_do<E: Ends>(&self, ends: &mut E, mut place: End) -> Result<(), E::Error> {
         for entry in self.can.entries() {
             put_record(ends, place.down(size_of::<Aux>()), entry)?;
@@ -288,6 +289,9 @@ impl<'a> FirstStack<'a> {
         Ok(())
     }
     /// The rest of it. It names the places of the random bytes, of the platform's name and of the path.
+    ///
+    /// Neither of the two is a part of [`write`](Self::write): what they make would be on the kernel's stack while the strings come.
+    #[inline(never)]
     fn about<E: Ends>(
         &self,
         ends: &mut E,
@@ -350,7 +354,10 @@ fn put_record<E: Ends>(
 ) -> Result<(), E::Error> {
     sent(what, |piece| ends.put(to, piece))
 }
+/// Never a part of its caller either: its piece is as large as the one for the strings.
+///
 /// Bare: bytes for the program's memory, where all of this ends.
+#[inline(never)]
 fn put_bytes<E: Ends>(ends: &mut E, to: UserVa, bytes: &[u8]) -> Result<(), E::Error> {
     let mut piece = [0; PIECE];
     let mut at = to;
@@ -449,14 +456,14 @@ impl Lists {
     fn flush<E: Ends>(&mut self, ends: &mut E) -> Result<(), E::Error> {
         let len = self.used.saturating_mul(size_of::<Word>());
         self.used = 0;
-        let to = self.to;
-        sent(self.all, |all| match all.part(0, len) {
-            Some(some) if len > 0 => ends.put(to, &some),
-            _ => Ok(()),
-        })?;
-        if len > 0 {
-            self.to = after(to, len)
+        if len == 0 {
+            return Ok(());
         }
+        let to = self.to;
+        sent_from(&mut self.all, |all| {
+            ends.put(to, &must(all.part(0, len), "no more than there are"))
+        })?;
+        self.to = after(self.to, len);
         Ok(())
     }
 }

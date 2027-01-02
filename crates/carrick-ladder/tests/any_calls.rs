@@ -3,7 +3,7 @@
 use carrick_ladder::{
     any_calls::{
         GROUP, KNOWN, List, Place, Played, STEPS, Seed, Stop, Table, Takes, Tally, Told, ToldPage,
-        Went,
+        Went, check_builtin_types_list, check_types_list,
     },
     programs::TargetArch,
 };
@@ -14,6 +14,16 @@ use carrick_wire::bytes_of;
 /// here.
 #[test]
 fn the_source_says_what_each_call_takes() {
+    let count = check_builtin_types_list().expect("any_calls.types must be sorted and unique");
+    assert!(count >= 90, "expected full types list, got {count}");
+    assert!(
+        check_types_list("B = Choice\nA = Choice\n").is_err(),
+        "unsorted list must be refused"
+    );
+    assert!(
+        check_types_list("A = Choice\nA = Choice\n").is_err(),
+        "duplicate entry must be refused"
+    );
     use Takes::*;
     for arch in TargetArch::ALL {
         let table = Table::read(arch).expect("the kernel's source");
