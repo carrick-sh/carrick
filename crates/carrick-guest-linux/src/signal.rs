@@ -462,14 +462,17 @@ impl<'a, S: Sys> Writer<'a, S> {
     /// much went in before.
     pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) {
         if !wrong!(NobodyHearsOfABrokenPipe) {
-            // It has sent this itself, as far as anybody hears *(record: `who_sent`)*.
-            let message = Message {
-                signal: Signal::SIGPIPE,
-                to: To::Thread(self.nth),
-                from: Sender::Process(self.pid).into(),
-            };
-            (self.signals).gets(at, self.process, message)
+            self.hears(at, Signal::SIGPIPE)
         }
+    }
+    /// The thread gets a signal for its own call. It has sent this itself, as far as anybody hears *(records: `who_sent`, `writes_files`)*.
+    pub(crate) fn hears<H: Level>(&self, at: &mut At<'_, H>, signal: Signal) {
+        let message = Message {
+            signal,
+            to: To::Thread(self.nth),
+            from: Sender::Process(self.pid).into(),
+        };
+        (self.signals).gets(at, self.process, message)
     }
 }
 

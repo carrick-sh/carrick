@@ -3982,6 +3982,7 @@ fn nobody_gets_a_copy_of_shared_memory() {
                     object: object.clone(),
                     first: PageNr(0),
                     most: WRITE,
+                    keeps: None,
                 };
                 let new = NewMapping {
                     rights,

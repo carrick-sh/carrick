@@ -1,0 +1,38 @@
+{
+  "program": "copyup",
+  "arch": "x86_64",
+  "program_sha256": "ae7913e10136bca6a7a2fcecc30a74727510e201fce7a61e30ba1c42744aa5f1",
+  "args": [
+    "opened"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1335,
+  "stdout_sha256": "6630180a3fccb1ea7e5fb212b0d7eea62f66dcb8001fc613ec91589346fdccdd",
+  "stdout": "these don't copy a file of the image. It's opened\n  for reading 1\n      its last change is a new one 0\n      something else is 0\n  for reading, or made 1\n      its last change is a new one 0\n      something else is 0\n  as a place, and for writing 1\n      its last change is a new one 0\n      something else is 0\n  for neither 1\n      its last change is a new one 0\n      something else is 0\n  for writing, if it's new -17\n      its last change is a new one 0\n      something else is 0\n  for writing, if it's a folder -20\n      its last change is a new one 0\n      something else is 0\n  for writing, and no number is free -24\n      its last change is a new one 0\n      something else is 0\n  the same with O_TRUNC -24\n      its last change is a new one 0\n      something else is 0\nsomebody asks whether they may write 0\n      its last change is a new one 0\n      something else is 0\nit gets a length below 0 -22\n      its last change is a new one 0\n      something else is 0\nthese do. It's opened\n  for reading and writing 1\n      its last change is a new one 1\n      something else is 0\n  once more 1\n      its last change is a new one 0\n      something else is 0\n  only for writing 1\n      its last change is a new one 1\n      something else is 0\n  for writing, or made 1\n      its last change is a new one 1\n      something else is 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b8ee3110bb855c2855fe405f8e768380426625393dedf4e0e2e86b6382e88990",
+    "noticed": [
+      1,
+      3,
+      24,
+      76,
+      228,
+      257,
+      262,
+      269,
+      302
+    ],
+    "unnoticed": []
+  }
+}

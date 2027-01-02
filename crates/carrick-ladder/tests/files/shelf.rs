@@ -655,6 +655,17 @@ impl Tree<Fake> for Shelf {
             Ok(())
         })
     }
+    /// Its bytes may change from the first day.
+    fn for_writing(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, Fake>,
+        _: &Which,
+        _: &SaysTimes<'_>,
+        _: Until,
+    ) -> Result<(), ChangeEnd> {
+        Ok(())
+    }
     fn write(
         &self,
         at: &mut At<'_, PositionL>,
