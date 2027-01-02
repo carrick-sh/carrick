@@ -87,7 +87,8 @@ impl FromAnyArg for RelativeTo {
 pub struct Position(u64);
 impl Position {
     pub const START: Position = Position(0);
-    const LAST: u64 = i64::MAX as u64;
+    /// No file is longer.
+    pub const LAST: u64 = i64::MAX as u64;
     /// `None` if no file reaches that far.
     ///
     /// Bare: a count of bytes, and this makes the type of it.
