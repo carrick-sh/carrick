@@ -7,8 +7,10 @@ use crate::{
     args::Passed,
     attributes, change, clock, epoll, eventfd, exec, file_systems, files, folders, futex, links,
     linux::{Early, LinuxThread},
-    machine, memory, names, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal,
-    signalfd, sleep, sockets, start, timers, turns, usage, users, write,
+    machine, memory, names, open,
+    paths::{self, Last},
+    pidfd, pipe, polls, prctl, process, read, rseq, signal, signalfd, sleep, sockets, start,
+    timers, turns, usage, users, write, xattr,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -152,9 +154,18 @@ where
         | Call::Futimesat
         | Call::Utimensat
         | Call::Sync
+        | Call::Setxattr
+        | Call::Lsetxattr
+        | Call::Fsetxattr
+        | Call::Getxattr
+        | Call::Lgetxattr
+        | Call::Fgetxattr
         | Call::Listxattr
         | Call::Llistxattr
-        | Call::Flistxattr => changes_a_file(cx, me, call, passed),
+        | Call::Flistxattr
+        | Call::Removexattr
+        | Call::Lremovexattr
+        | Call::Fremovexattr => changes_a_file(cx, me, call, passed),
         Call::Stat
         | Call::Lstat
         | Call::Fstat
@@ -387,9 +398,18 @@ where
         Call::Futimesat => passed.to(|args| change::futimesat(cx, me, args)),
         Call::Utimensat => passed.to(|args| change::utimensat(cx, me, args)),
         Call::Sync => answer(change::sync()),
-        Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
-        Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),
-        Call::Flistxattr => passed.to(|args| attributes::flistxattr(cx, me, args)),
+        Call::Setxattr => passed.to(|args| xattr::sets(cx, me, args, Last::Follow)),
+        Call::Lsetxattr => passed.to(|args| xattr::sets(cx, me, args, Last::Itself)),
+        Call::Fsetxattr => passed.to(|args| xattr::fsetxattr(cx, me, args)),
+        Call::Getxattr => passed.to(|args| xattr::gets(cx, me, args, Last::Follow)),
+        Call::Lgetxattr => passed.to(|args| xattr::gets(cx, me, args, Last::Itself)),
+        Call::Fgetxattr => passed.to(|args| xattr::fgetxattr(cx, me, args)),
+        Call::Listxattr => passed.to(|args| xattr::lists(cx, me, args, Last::Follow)),
+        Call::Llistxattr => passed.to(|args| xattr::lists(cx, me, args, Last::Itself)),
+        Call::Flistxattr => passed.to(|args| xattr::flistxattr(cx, me, args)),
+        Call::Removexattr => passed.to(|args| xattr::removes(cx, me, args, Last::Follow)),
+        Call::Lremovexattr => passed.to(|args| xattr::removes(cx, me, args, Last::Itself)),
+        Call::Fremovexattr => passed.to(|args| xattr::fremovexattr(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

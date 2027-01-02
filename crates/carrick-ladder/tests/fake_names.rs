@@ -209,7 +209,7 @@ fn holds_are_short(same: SameNames) {
             });
             short(at, "a part of a list of attributes", |at, _| {
                 let mut heard = 0;
-                let end = one.attributes(at, by, until, &mut |_, _| {
+                let end = one.attributes(at, by, None, until, &mut |_, _| {
                     heard += 1;
                     match heard {
                         100 => ControlFlow::Break(()),

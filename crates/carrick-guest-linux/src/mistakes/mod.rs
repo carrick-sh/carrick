@@ -52,6 +52,7 @@ mod turns;
 mod usage;
 mod users;
 mod write;
+mod xattr;
 carrick_wire::mistakes_of!(
     about,
     args,
@@ -105,5 +106,6 @@ carrick_wire::mistakes_of!(
     turns,
     usage,
     users,
-    write
+    write,
+    xattr
 );
