@@ -14,7 +14,7 @@ use crate::{
     },
 };
 #[cfg(carrick_planted)]
-use carrick_arch::Arch;
+use carrick_arch::{Arch, Hears};
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{Secret, parts::Portions};
 use carrick_mem::{
@@ -658,8 +658,9 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         #[cfg(carrick_planted)]
         if wrong!(AFileInMemoryIsWantedSoon) {
             let first = Gpa(0)..Gpa(PAGE as u64);
-            if let Some(stretch) = Soon::with(&first, first.start) {
-                <S::A as Arch>::wanted_soon(stretch);
+            if let Some(stretch) = Soon::with(&first, first.start)
+                && <S::A as Arch>::wanted_soon(stretch) == Hears::ThisOne
+            {
                 S::count(Count::WantedSoon)
             }
         }
