@@ -287,12 +287,17 @@ pub fn in_arm64(at: u64, code: &[u8], file: &Contents<'_>) -> Pointers {
             // adr and adrp
             _ if bits(word, 24, 5) == 0b10000 => {
                 let far = signed(bits(word, 5, 19) << 2 | bits(word, 29, 2), 21);
-                let at = if word >> 31 == 1 {
+                let is_a_page = word >> 31 == 1;
+                let at = if is_a_page {
                     (here & !0xfff).wrapping_add_signed(far << 12)
                 } else {
                     here.wrapping_add_signed(far)
                 };
-                found.makes.insert(at);
+                // adrp makes only the first half of an address, and an add brings the rest, even if that is 0. A table may lie at the page's beginning, and
+                // whoever wants something else in that page doesn't lend it.
+                if !is_a_page || wrong!(EveryPageIsATable) {
+                    found.makes.insert(at);
+                }
                 registers.set(to, Is::Known(at))
             }
             // add, with a number
@@ -427,12 +432,21 @@ mod tests {
             "it's in the file"
         );
         assert!(found.makes.contains(&0x3040), "the table's address");
+        assert!(!found.makes.contains(&0x3000), "only its page");
         let all = [
             through(3, Whose::ARef, false),
             through(4, Whose::Lent, true),
             through(15, Whose::ARef, false),
         ];
         assert_eq!(found.through, BTreeSet::from(all));
+    }
+    #[test]
+    fn a_table_at_the_beginning_of_a_page_is_made_too() {
+        let file = Contents::new(Vec::new());
+        // adrp x8, 0x3000; add x8, x8, #0
+        let code = [0xd000_0008_u32, 0x9100_0108];
+        let found = in_arm64(0x1000, &bytes(&code), &file);
+        assert_eq!(found.makes, BTreeSet::from([0x3000]));
     }
     fn through(place: usize, whose: Whose, instead: bool) -> Through {
         Through {
