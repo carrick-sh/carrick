@@ -18,7 +18,9 @@ use carrick_kernel::{
 };
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, MessageFlags, OptionNumber, Shutdown};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_net::{BeforeABreak, Connected, Direction, Moved, Phase, Shows, Stood, Unheard, Why};
+use carrick_net::{
+    BeforeABreak, Connected, Direction, Moved, OneLife, Phase, Shows, Stood, Unheard, Why,
+};
 use carrick_sync::{At, Ended, Level, MayAllocate, NameL, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::mem::replace;
@@ -69,8 +71,8 @@ impl<S: Sys> Moves<'_, S> {
 /// What a call finds that wants to move bytes.
 enum Finds<S: Sys> {
     End(Ref<Connected<S>>),
-    /// It may be one soon.
-    Connects,
+    /// It may be one soon. This is the connect that the turn has found: by the time somebody waits for it, the socket may have begun another one.
+    Connects(OneLife<S>),
     Nobody,
 }
 fn error_of(unheard: Unheard) -> Option<Errno> {
@@ -114,7 +116,7 @@ impl<S: Sys> Socket<S> {
                 Is::Connected { end, .. } => Finds::End(end.clone()),
                 Is::Connects { stands, .. } => match self.face.looks(at).phase {
                     Phase::Connected => Finds::End(stands.its_end().clone()),
-                    Phase::Connecting => Finds::Connects,
+                    Phase::Connecting => Finds::Connects(self.face.now(at)),
                     Phase::New | Phase::Listens | Phase::Stopped | Phase::Refused => Finds::Nobody,
                 },
                 Is::Free(_) | Is::Listens { .. } | Is::Refused(_) => Finds::Nobody,
@@ -122,10 +124,9 @@ impl<S: Sys> Socket<S> {
             match finds {
                 Finds::End(end) => return Ok(Some(end)),
                 Finds::Nobody => return Ok(None),
-                Finds::Connects => signal::waits(cx, me, signal::Cut::Restarts, |cx| {
+                Finds::Connects(its) => signal::waits(cx, me, signal::Cut::Restarts, |cx| {
                     let until = call.until(&mut cx.at).ok_or(Errno::EAGAIN)?;
                     // Whatever has come of it, the next turn looks what the socket is by then.
-                    let its = self.face.now(&mut cx.at);
                     its.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
                     Ok(())
                 })?,
@@ -198,6 +199,12 @@ impl<S: Sys> Socket<S> {
                         let breaks = end.looks(&mut cx.at).comes == Direction::Broken;
                         return match breaks.then(|| error_of_an_end(&mut cx.at, &end)).flatten() {
                             Some(why) => Err(why.into()),
+                            // The socket is connected anew, or about to be. An end would say that the other side has sent all *(record: `tcp_next_connect`)*.
+                            None if end.has_a_successor(&mut cx.at)
+                                && !wrong!(AnOldReadComesToAnEnd) =>
+                            {
+                                Err(Errno::EPIPE.into())
+                            }
                             None => Ok(ByteCount::capped(0)),
                         };
                     }
@@ -286,9 +293,8 @@ impl<S: Sys> Socket<S> {
                 Some(Finds::End(end)) => break end,
                 Some(Finds::Nobody) => return Err(Errno::ENOTCONN.into()),
                 // Somebody has just taken it from the door, and tells it in a moment what has become of it.
-                Some(Finds::Connects) => signal::wait_until_fatal(cx, me, |cx, fatal| {
+                Some(Finds::Connects(its)) => signal::wait_until_fatal(cx, me, |cx, fatal| {
                     let until = fatal.until();
-                    let its = self.face.now(&mut cx.at);
                     its.waits_for_an_answer(&mut cx.at, &cx.me, until)
                         .map(|_| ())
                 })?,
@@ -322,7 +328,7 @@ impl<S: Sys> Socket<S> {
             Is::Connects { stands, .. } => match self.face.looks(at).phase {
                 Phase::Connected => Some(Finds::End(stands.its_end().clone())),
                 Phase::Connecting => match stands.gives_up(&mut at.lend()) {
-                    Stood::NotThere => Some(Finds::Connects),
+                    Stood::NotThere => Some(Finds::Connects(self.face.now(at))),
                     Stood::AtTheDoor => {
                         connects_no_more(at, is);
                         None

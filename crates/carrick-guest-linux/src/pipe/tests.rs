@@ -108,9 +108,14 @@ impl Program<'_, '_> {
         let mut done = 0;
         loop {
             let nobody = |_: &mut At<'_, _>| ();
-            let sent = end
-                .puts()
-                .write(self.at, self.me, &mut from, &mut done, |_| until, nobody);
+            let sent = end.puts().write(
+                self.at,
+                self.me,
+                &mut from,
+                (&mut done, Goes::AsBytes),
+                |_| until,
+                nobody,
+            );
             if let Some(sent) = sent.transpose() {
                 return said(sent);
             }

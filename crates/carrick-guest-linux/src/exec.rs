@@ -600,16 +600,17 @@ impl<'a> Again<'a> {
         self.begun = args.min(self.told.args)
     }
     /// `None` if there are no more.
+    /// Never a part of its caller: the copy of the bytes goes deeper than this.
+    #[inline(never)]
     fn begin<S: Sys>(&mut self, cx: &mut Cx<'_, S>) -> Result<Option<Text>, AccessError> {
         let (list, nth) = match self.begun.checked_sub(self.told.args) {
             None => (&self.lists.args, self.begun),
             Some(nth) if nth < self.told.env => (&self.lists.env, nth),
             Some(_) => return Ok(None),
         };
-        let which = nth..nth.saturating_add(1);
-        let one = list.some(&cx.space, &mut cx.at, &cx.me, which)?;
+        let one = list.one(&cx.space, &mut cx.at, &cx.me, nth)?;
         self.begun = self.begun.saturating_add(1);
-        Ok(one.each().next())
+        Ok(Some(one))
     }
 }
 impl<S: Sys> Strings<Steps<'_, '_, S>> for Again<'_> {
