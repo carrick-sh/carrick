@@ -1,0 +1,53 @@
+{
+  "program": "pipe_by_path",
+  "arch": "x86_64",
+  "program_sha256": "85d38bd7b99969767857c42fcfede29ab1659e6682db3b12c7b62550c687b383",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1020,
+  "stdout_sha256": "2381d36d44227d23e209ee4693d002724ba1aab46fdcdf73e5bf4f4548e6e62e",
+  "stdout": "how it can be opened:\n  access 3 -22\n  access 3, and it mustn't wait -22\n  O_DIRECT to read -22\n  O_DIRECT for both ends -22\n  O_DIRECTORY -20\n  O_TRUNC for both ends 1\n  O_CREAT for both ends 1\n  F_GETFL says what it was given 3074\n  and that is 3074\nboth ends are open, and three bytes are in it:\n  fstat: its kind and rights 4516\n  its length 0\n  FIONREAD 0\n  so many 3\n  F_GETPIPE_SZ 65536\n  F_SETPIPE_SZ 4096\n  lseek -29\n  pread -29\n  pwrite -29\n  ftruncate -22\n  fsync -22\n  fdatasync -22\n  fadvise -29\n  mmap -19\n  getdents -20\n  fchdir -20\n  fchmod 0\n  the bytes are there 3\nthree bytes are in it, the last one who has it open closes it, and somebody still waits in open:\n  it waits on 1\n  a new reader reads 3\n  and then 0\nby the number of a descriptor, in /proc/self/fd:\n  its name goes, and it's opened to write 1\n  whoever had it open reads 2\na pipe that never had a name:\n  one more end to write 1\n  one more end to read 1\n  it reads 3\n  and hears of the end 0\n  nobody has an end to write, and one comes 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "99bf7787acb10e6a0ad528f73bc09b6a9b57b6acc4ca8a90cdc80b25717e8c90",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      8,
+      9,
+      13,
+      16,
+      17,
+      18,
+      24,
+      39,
+      56,
+      72,
+      74,
+      75,
+      77,
+      80,
+      81,
+      91,
+      202,
+      217,
+      221,
+      257,
+      259,
+      263,
+      293
+    ],
+    "unnoticed": []
+  }
+}

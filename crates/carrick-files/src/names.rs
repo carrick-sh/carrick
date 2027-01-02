@@ -24,7 +24,7 @@ use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, MayAllocate, MayWaitForever, Mutex, NameL, ObjectL,
     TreeL, Until,
 };
-use carrick_wire::{must, stop};
+use carrick_wire::{Ticks, must, stop};
 use core::cmp::Ordering;
 
 /// By which entry a root was opened: none.
@@ -81,6 +81,8 @@ impl<S: Sys> Pooled for Way<S> {
 }
 struct Kept<S: Sys> {
     times: Times,
+    /// The last [touch through a mapping](MemObject::last_touch) that `times` knows of.
+    touched: Ticks,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     links: u32,
     runnable: bool,
@@ -172,6 +174,7 @@ impl<S: Sys> File<S> {
     ) -> File<S> {
         let mut kept = Kept {
             times: Times::all(WallTime(0)),
+            touched: Ticks(0),
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
             owners: [OwnerBytes::ZERO; 2],
@@ -203,15 +206,35 @@ impl<S: Sys> File<S> {
             Inside::Way(way) if !wrong!(ANewLinkHasNoSize) => way.way.len() as u64,
             Inside::Bytes(_) | Inside::Way(_) | Inside::Nothing => 0,
         };
-        self.kept.with(at, |kept, _| Attr {
-            id: self.id(tree),
-            kind: self.kind,
-            size,
-            links: kept.links,
-            times: kept.times,
-            runnable: kept.runnable,
-            owner: *kept.owner(whose),
+        self.kept.with(at, |kept, _| {
+            self.hears_of_touches(kept);
+            Attr {
+                id: self.id(tree),
+                kind: self.kind,
+                size,
+                links: kept.links,
+                times: kept.times,
+                runnable: kept.runnable,
+                owner: *kept.owner(whose),
+            }
         })
+    }
+    /// A program that writes through a mapping leaves the time at the file's object, and no more, because its touch has other locks. Whoever looks at
+    /// the record or changes it takes that time over first. So one that is set by hand later stays.
+    fn hears_of_touches(&self, kept: &mut Kept<S>) {
+        let last = match &self.has {
+            Inside::Bytes(data) => data.last_touch(),
+            Inside::Way(_) | Inside::Nothing => return,
+        };
+        if last > kept.touched {
+            kept.touched = last;
+            let then = Some(S::wall_at(last));
+            kept.stamp(NewTimes {
+                written: then,
+                changed: then,
+                ..NewTimes::default()
+            })
+        }
     }
     /// Something in it has changed.
     pub fn stamps<H: Level>(&self, at: &mut At<'_, H>, new: NewTimes) {
@@ -228,7 +251,12 @@ impl<S: Sys> File<S> {
         }
     }
     fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut Kept<S>)) {
-        self.kept.with(at, |kept, _| f(kept))
+        self.kept.with(at, |kept, _| {
+            if !wrong!(ATimeByHandForgetsTheTouch) {
+                self.hears_of_touches(kept)
+            }
+            f(kept)
+        })
     }
     /// One name less or one more, or for a folder one folder in it.
     fn links<H: Level>(&self, at: &mut At<'_, H>, more: Links, stamp: NewTimes) {
