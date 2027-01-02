@@ -500,7 +500,7 @@ fn whoever_is_let_in_shows() {
     })
 }
 /// With no memory at the first place, then at the second, and so on.
-fn loop_until<T>(
+pub(super) fn loop_until<T>(
     program: &mut Program,
     refusals: &mut u32,
     mut does: impl FnMut(&mut Program) -> Option<T>,

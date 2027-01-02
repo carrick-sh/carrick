@@ -24,6 +24,8 @@ use std::{
     thread::yield_now,
 };
 
+#[path = "fake_ways/datagrams.rs"]
+mod datagrams;
 #[path = "fake_ways/listeners.rs"]
 mod listeners;
 #[path = "fake_ways/operations.rs"]

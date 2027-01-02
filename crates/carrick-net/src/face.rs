@@ -167,6 +167,11 @@ impl Shows {
         has_gone: Gone::NotYet,
         breaks_off: false,
     };
+    const IN_BOTH_DIRECTIONS: Shows = Shows {
+        phase: Phase::Connected,
+        room: There::Something,
+        ..Shows::AT_FIRST
+    };
     /// What a connection shows whose socket is something else by now. It was broken before that, and whoever heard of it has taken the error.
     const OF_AN_EARLIER_LIFE: Shows = Shows {
         phase: Phase::Connected,
@@ -204,6 +209,15 @@ impl Shows {
                 // It may be another listener by now. Nobody would tell a call of the first one otherwise.
                 let is_another = self.began > change && !wrong!(AnAcceptWaitsAtTheNextListener);
                 is_another || has_an_answer && self.as_of > change
+            }
+            Waits::MailSince(change) => {
+                let has_an_error = self.unheard != Unheard::Nothing;
+                let reads_no_more = self.reads_no_more && !wrong!(AShutInboxLeavesItsReaders);
+                let has_an_answer = self.bytes == There::Something
+                    || has_an_error && !wrong!(AnErrorWakesNoReader)
+                    || reads_no_more
+                    || is_sent_away;
+                has_an_answer && self.as_of > change
             }
             Waits::News { came, room_came } => self.came > came || self.room_came > room_came,
             Waits::For(question) => {
@@ -316,6 +330,23 @@ impl Shows {
         self.as_of = counts.change;
         self.bytes = somebody
     }
+    pub(crate) fn hears_of_mail(&mut self, says: MailSays) {
+        let MailSays {
+            message,
+            unheard,
+            reads,
+            counts,
+        } = says;
+        if self.as_of > counts.change && !wrong!(AnOlderInboxIsShown) {
+            return;
+        }
+        self.came = counts.came;
+        self.as_of = counts.change;
+        self.bytes = message;
+        self.unheard = unheard;
+        self.reads_no_more = reads != Reading::GoesOn;
+        self.ends_waits = reads == Reading::IsOver
+    }
     /// It doesn't connect any more, and may try again.
     pub(crate) fn isnt_in(&mut self, phase: Phase, unheard: Unheard) {
         self.phase = phase;
@@ -339,6 +370,8 @@ pub enum Waits {
     AnAnswer(Change),
     /// There is somebody to accept, or never will be, and that is newer than this.
     SomebodySince(Change),
+    /// A message, an error that nobody has heard, or an end of the reading, and that is newer than this.
+    MailSince(Change),
     /// One of the two kinds of news came more often than so.
     News { came: Times, room_came: Times },
     /// A look finds something of what was asked.
@@ -410,6 +443,24 @@ pub(crate) struct QueueSays {
     pub(crate) counts: CountsFrom,
 }
 
+/// Whether a socket for datagrams still reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reading {
+    GoesOn,
+    /// What is there or still comes can be read, but nobody waits for it.
+    Ended,
+    /// Nobody has the socket any more.
+    IsOver,
+}
+/// What an inbox says after one of its holds.
+#[derive(Clone, Copy)]
+pub(crate) struct MailSays {
+    pub(crate) message: There,
+    pub(crate) unheard: Unheard,
+    pub(crate) reads: Reading,
+    pub(crate) counts: CountsFrom,
+}
+
 /// Where all faces come from.
 pub struct Faces<S: Sys>(Pool<Board<Shows, S>>);
 impl<S: Sys> Default for Faces<S> {
@@ -430,14 +481,17 @@ impl<S: Sys> Faces<S> {
         &'static self,
         at: &mut At<'_, H>,
     ) -> Result<OneLife<S>, TakeError> {
-        let shows = Shows {
-            phase: Phase::Connected,
-            room: There::Something,
-            ..Shows::AT_FIRST
-        };
-        let face = self.with(at, shows)?;
+        let face = self.of_mail(at)?;
+        let shows = Shows::IN_BOTH_DIRECTIONS;
         let since = shows.began;
         Ok(OneLife { face, since })
+    }
+    /// Of a socket for datagrams. It may send whenever it wants, so to whoever watches it's like one that is connected from its start.
+    pub(crate) fn of_mail<H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+    ) -> Result<Face<S>, TakeError> {
+        self.with(at, Shows::IN_BOTH_DIRECTIONS)
     }
     fn with<H: MayAllocate>(
         &'static self,
@@ -547,6 +601,13 @@ impl<S: Sys> Face<S> {
                 face.unheard = Unheard::Nothing
             }
         })
+    }
+    pub(crate) fn hears_of_mail<H: MayAllocate>(&self, at: &mut At<'_, H>, says: MailSays) {
+        self.0.changes(at, |face| face.hears_of_mail(says))
+    }
+    /// An inbox's last word.
+    pub(crate) fn hears_of_the_end(&self, at: &mut At<'_, Drain>, says: MailSays) {
+        Board::changes_at_a_drain(&self.0, at, |face| face.hears_of_mail(says))
     }
     /// Its `listen` has come to nothing, and it may try again.
     pub(crate) fn listens_nowhere<H: MayAllocate>(&self, at: &mut At<'_, H>) {
