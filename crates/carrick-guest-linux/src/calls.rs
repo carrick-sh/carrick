@@ -990,7 +990,8 @@ const SOCKET: u32 = 5;
 const HERE: [u8; 16] = [2, 0, 0x1f, 0x90, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
 /// A child sleeps in this call. Once it's that far, its parent does this, and waits for its end. These are the answers after the `fork`.
 ///
-/// There is one CPU, and the child has it from its byte in the pipe until it sleeps.
+/// There is one CPU, and the clock stands. So no turn ends early: the child has the CPU from its byte in the pipe until it sleeps, and its parent has it for
+/// all that it does then.
 fn sleeps_in(data: &[u8], before: &[Step], child: Step, then: &[Step]) -> Vec<i64> {
     let child = [call(SYS_WRITE, [4, DATA, 1]), child];
     let it_sleeps = [call(SYS_READ, [3, SOME_ROOM, 1])];
@@ -999,6 +1000,7 @@ fn sleeps_in(data: &[u8], before: &[Step], child: Step, then: &[Step]) -> Vec<i6
     let pipe = [call(SYS_PIPE, [SOME_ROOM])];
     let steps = [&pipe, before, &forks(&child, &parent)].concat();
     let mut host = boot_on(1);
+    host.stop_the_clock();
     let (_, mut answers) = runs(&mut host, 1, &program(&steps, data));
     stop(host);
     answers.split_off(before.len() + 1)
