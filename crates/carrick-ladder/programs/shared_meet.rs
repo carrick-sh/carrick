@@ -136,3 +136,9 @@ fn cpus() -> u32 {
     must(call(GETAFFINITY, [0, len, set.as_mut_ptr() as u64]));
     set.iter().map(|some| some.count_ones()).sum()
 }
+impl Beside {
+    /// Whether somebody has begun so often while somebody else was at it. Unlike [`met`](Self::met), it goes on counting.
+    pub fn has_met(&self, often: u64) -> bool {
+        self.met.load(Ordering::SeqCst) >= often
+    }
+}
