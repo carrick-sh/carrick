@@ -15,6 +15,7 @@ carrick_kernel::scenarios! {
     it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, Some(3), Some(3);
     an_open_or_make_beside_a_remove = an_open_or_make_beside_a_remove::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(2), Some(2);
+    a_look_up_beside_a_change_and_a_remove = a_look_up_beside_a_change_and_a_remove::<SHIPS>, Some(3), Some(3);
     one_more_name_beside_the_last_remove = one_more_name::<SHIPS>, Some(3), Some(3);
     a_name_goes_and_comes_again = a_name_goes_and_comes_again::<SHIPS>, Some(3), Some(3);
     somebody_waits_and_its_rights_change = somebody_waits_and_it_changes::<SHIPS>, Some(3), Some(3);
@@ -180,10 +181,10 @@ fn nobody_finds_a_kept_file<const SHIPS: bool>() {
         drop(has)
     })
 }
-/// Somebody looks up `f`, and then opens what they have found. Meanwhile somebody else who has it open removes it, and lets go. Once that is over, nobody
-/// finds it.
-fn a_look_up_beside_a_remove<const SHIPS: bool>() {
-    Real::<SHIPS>::with(ONE_FILE, |layer| {
+/// Somebody knows `f` by its number, and opens that. Meanwhile somebody else who has it open changes it with `first`, removes it, and lets go. Once that is
+/// over, nobody finds it.
+fn looked_up_beside_a_remove<const SHIPS: bool>(first: fn(&Real<SHIPS>, FileNr)) {
+    Real::<SHIPS>::with(ONE_FILE, move |layer| {
         let nr = layer.finds(F).expect("it's there");
         let over = Arc::new(AtomicBool::new(false));
         let was = over.clone();
@@ -193,6 +194,7 @@ fn a_look_up_beside_a_remove<const SHIPS: bool>() {
             (before, found.map(|it| it.nr()))
         });
         let has = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+        first(layer, nr);
         assert_eq!(layer.removes(F), Ok(()));
         drop(has);
         finishes::<SHIPS>();
@@ -200,6 +202,19 @@ fn a_look_up_beside_a_remove<const SHIPS: bool>() {
         let (was_over, found) = other.hears();
         let is_right = found == Err(No::NotThere) || !was_over && found == Ok(nr);
         assert!(is_right, "it has gone, and somebody finds it: {found:?}")
+    })
+}
+fn a_look_up_beside_a_remove<const SHIPS: bool>() {
+    looked_up_beside_a_remove::<SHIPS>(|_, _| ())
+}
+/// Here the layer has something of its own to say of the file, and that goes with it.
+fn a_look_up_beside_a_change_and_a_remove<const SHIPS: bool>() {
+    looked_up_beside_a_remove::<SHIPS>(|layer, nr| {
+        let change = Change {
+            runnable: Some(true),
+            ..Change::default()
+        };
+        assert_eq!(layer.changes(nr, change), Ok(()))
     })
 }
 /// A file of the image gets one more name, and somebody removes its only one. Either it had two meanwhile, or it has gone and gets none. Its new name can go

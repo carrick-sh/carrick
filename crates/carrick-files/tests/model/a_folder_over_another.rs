@@ -406,7 +406,11 @@ fn nobody_moves_out_of_it<const SHIPS: bool>() {
             assert_eq!(layer.removes(place), Ok(()))
         }
         let moved = layer.renames(0, (D, 'a'), at_the_top('a'));
-        assert_eq!(moved, Err(No::FolderHasGone));
+        assert_eq!(
+            moved,
+            Err(No::FolderHasGone),
+            "a file moves out of a folder that has gone"
+        );
         finishes::<SHIPS>()
     })
 }

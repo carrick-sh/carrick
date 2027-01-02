@@ -127,7 +127,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`rename`, only on x86-64:** The same as `renameat`, from the current folder.
 
-- **`renameat`:** All of it, in a tree in memory. In a container's root it's EROFS for now, also where that can be written *(record: `moves_names`)*.
+- **`renameat`:** All of it. In a root that can only be read it's EROFS *(record: `moves_names`)*.
 
 - **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL. Linux's tmpfs can do both, and a tree in memory can't yet (#5826).
 
@@ -516,6 +516,7 @@ then. "–" means that nobody has asked this way.
 The same decides what a program hears that gives a folder of its image another name, in a container
 whose root can be written: on those machines it gets one, and elsewhere `rename` says EXDEV, as Linux
 6.12 on Debian does. Whoever moves files has to expect both, and `copyup` in the ladder accepts both.
+In carrick such a folder always gets its other name.
 
 A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`. `.wh..wh..opq` is a
 mark for all that the older layers have in a folder.
@@ -1253,7 +1254,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **More of files.** A program can make files and folders in its root, write them, cut them, remove them, and change their rights,
   owners and times. Of `/proc` it can only write `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` of its own process.
-  In a container's root nothing gets another name (`rename`) yet, and there is no `O_TMPFILE`.
+  In a container's root there is no `O_TMPFILE` yet.
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,

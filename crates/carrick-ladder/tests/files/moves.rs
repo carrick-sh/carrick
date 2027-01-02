@@ -404,6 +404,23 @@ fn a_folder_counts_what_moves() {
         cx.removes(&root, Some("e")).expect("nothing is in it")
     })
 }
+/// A name of the image goes, comes again and goes once more. That is one name less and not two, so the folder isn't empty as long as the image has another one there.
+#[test]
+fn a_name_that_goes_twice_counts_once() {
+    in_the_kernel("layer::moves::a_name_that_goes_twice_counts_once", |cx| {
+        let root = over(cx, &image());
+        let (d, folder) = (cx.go(&root, "d"), cx.go(&root, "d/in"));
+        cx.removes(&folder, Some("file")).expect("it's there");
+        drop(cx.file(&folder, "file"));
+        cx.removes(&folder, Some("file")).expect("it's there again");
+        assert_eq!(names_in(cx, &folder), ["deep"]);
+        let end = cx.removes(&d, Some("in"));
+        let is_full = matches!(end, Err(ChangeEnd::NotEmpty));
+        assert!(is_full, "a folder goes with a name in it: {end:?}");
+        cx.removes(&folder, Some("deep")).expect("it's empty");
+        cx.removes(&d, Some("in")).expect("nothing is in it")
+    })
+}
 /// Somebody is killed while their folder climbs far. They hear of it between two holds, and nothing has moved.
 #[test]
 fn a_climb_in_a_layer_hears_a_kill() {

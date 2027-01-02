@@ -390,11 +390,6 @@ fn have_to_pass_now(
     }
     now
 }
-/// It gives files in its container's root other names, and a layer over an image can't do that yet (#5819). **Whoever brings that takes this away,** and then
-/// these cases have to pass.
-fn renames_in_its_root(case: &Case) -> bool {
-    ["debian-writes", "alpine-writes"].contains(&case.name)
-}
 #[test]
 fn a_slice_whose_calls_are_here_isnt_early() {
     use carrick_linux_abi::{aarch64, x86_64};
@@ -425,14 +420,7 @@ fn a_slice_whose_calls_are_here_isnt_early() {
                 false => refused.noticed,
             })
         };
-        let have_to = have_to_pass_now(
-            &SLICES[..],
-            TRIED,
-            arch,
-            &ours,
-            calls_of,
-            renames_in_its_root,
-        );
+        let have_to = have_to_pass_now(&SLICES[..], TRIED, arch, &ours, calls_of, |_| false);
         assert!(
             have_to.is_empty(),
             "carrick has every call of these on {}. They have to pass now: move them to `programs::SLICE_N`: {have_to:#?}",
