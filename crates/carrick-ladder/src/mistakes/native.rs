@@ -44,6 +44,9 @@ carrick_wire::mistakes! {
     /// A record is only a digest, and nobody can read what the program wrote.
     NobodyMissesTheText => ["carrick-ladder take::tests::a_record_that_doesnt_fit_itself_is_refused"
         says "something is wrong"];
+    /// A record whose program said "this program can't go on" is accepted as valid.
+    ARecordThatCantGoOnIsTaken => ["carrick-ladder take::tests::a_record_that_cant_go_on_is_refused"
+        says "cant go on record must be refused"];
     /// An older Linux record is used even when running on Linux 7.0.
     OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must use the main record"];

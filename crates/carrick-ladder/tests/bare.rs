@@ -77,13 +77,19 @@ fn read(workspace: &Path, package: &str) -> Value {
 }
 
 /// Where the aliases of other crates are that stand for no bare number, and why.
-const ALIASES: [&str; 4] = [
+const ALIASES: [&str; 7] = [
     // A level of the kernel's locks.
     "carrick_sync::level::",
     // A list of who waits for a time.
     "carrick_sync::gate::Timers",
     // And of who waits for so much CPU time.
     "carrick_sync::gate::meter::Meters",
+    // A listener, and what has a port for one.
+    "carrick_net::listener::Its",
+    // Who has which port.
+    "carrick_net::listener::Net",
+    // Whom a port lets in beside its owner.
+    "carrick_net::ports::Lets",
     // Shared numbers have rules of their own: `disallowed-types` in `clippy.toml`.
     "core::sync::atomic::Atomic",
 ];

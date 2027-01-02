@@ -126,6 +126,10 @@ carrick_wire::mistakes! {
     TheLastHandleSaysCancelled => [
         "carrick-ladder half_a_write_says_what_ended_it" says "what ended half a write",
         "carrick-ladder two_wait_as_the_last_handle_goes" says "the program has heard"];
+    /// A program ends while its operation is being tried, and that counts as an address that isn't there. The thread goes on trying others.
+    AKilledTryHasFailed => ["carrick-kernel operations::pipes::tests::each_end_of_a_try_keeps_its_meaning" says "TimedOut"];
+    /// There is no memory for a page of the pipe, and the program hears that its own address is wrong.
+    NoMemoryIsABadAddress => ["carrick-kernel operations::pipes::tests::each_end_of_a_try_keeps_its_meaning" says "NoPage"];
     /// Half of a write is in as it's over, and its program hears that all is done.
     AHalfWriteSaysDone => [
         "carrick-ladder half_a_write_says_what_ended_it" says "what ended half a write",

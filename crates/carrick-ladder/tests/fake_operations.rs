@@ -4,10 +4,11 @@
 //! Where two CPUs meet, `model/operations.rs` of the kernel tries all orders. `kernel_operations.rs` has them on real CPUs.
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
-    finishes,
+    AllIdle, Finding, finishes,
+    lookout::{Awaits, Entry, Kind, Sight},
     operations::{
-        AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun, OpNr, Operations, Pieces,
-        Side, Why,
+        A_PROGRAM_MAY_HAVE, APart, AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun,
+        OpEnd, OpNr, Operations, Pieces, PipeEnd, Side, Tried, Way, What, Why,
     },
     pipe::{Begins, Moved, Pipes, Reader, Writer},
     shown::Rests,
@@ -18,16 +19,18 @@ use carrick_ladder::{
     one_each::{OneEach, Place, own_errands},
 };
 use carrick_mem::{
-    Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Tally, Transfer, UserRange, as_dyn,
+    Most, Parts, Pool, Pooled, Purse, Ref, STEPS_IN_ONE_HOLD, Space, Tally, Transfer, UserRange,
+    as_dyn,
 };
-use carrick_sync::{At, Current, Drain, Top};
+use carrick_sync::{At, Current, Drain, Level, Top};
 use carrick_wire::{Count, Racy};
+use std::marker::PhantomData;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 /// At so many sides may the programs of a container have operations here.
 const MOST_SIDES: usize = 10_001;
 /// As many operations as a program may have.
-const MOST: usize = Operations::<Fake>::MOST;
+const MOST: usize = A_PROGRAM_MAY_HAVE.things;
 /// So many pages has the program. Behind them is a hole.
 const PAGES: usize = 4;
 
@@ -142,13 +145,13 @@ impl<'b> Program<'_, 'b> {
         let put = its.put(self.at, self.me, &Racy::of(bytes));
         put.expect("there is memory")
     }
-    fn goes(&mut self, side: Ref<Side<Fake>>) {
+    fn goes<E: OpEnd<Fake>>(&mut self, side: Ref<Side<Fake, E>>) {
         Side::the_last_handle_goes(side, &mut self.at.lend());
         finishes::<Fake>(&mut self.at.lend());
         self.drains()
     }
     /// The program ends, or whoever stands for it.
-    fn ends(&mut self, all: Ref<Operations<Fake>>) {
+    fn ends<E: OpEnd<Fake>>(&mut self, all: Ref<Operations<Fake, E>>) {
         all.lets_go(self.at);
         drop(all);
         self.drains()
@@ -282,6 +285,92 @@ fn an_operation_has_so_many_pieces() {
         other.close(&mut program.at.lend());
         program.ends(all)
     })
+}
+/// All of a program's operations together have only so many pieces. One that would bring more is refused before it takes any memory, and leaves nothing
+/// behind: one with fewer still fits. Another program of the same container has its own limit. Once somebody has told the end of one, there is room again.
+#[test]
+fn a_programs_pieces_have_a_limit_too() {
+    const MANY: usize = Pieces::<Fake>::MOST;
+    const LISTS: usize = A_PROGRAM_MAY_HAVE.parts.0 as usize / MANY;
+    once("a_programs_pieces_have_a_limit_too", 32 << 20, |program| {
+        let (all, others) = (program.operations(), program.operations());
+        let Reads { side, other } = program.reads();
+        let name = program.hears(0);
+        let of = |program: &mut Program, all: &Operations<Fake>, pieces: usize| {
+            let mut memory = Pieces::with_room_for(program.at, pieces).expect("there is memory");
+            for n in 0..pieces {
+                memory.adds(program.range(n, 1)).expect("there is room")
+            }
+            let before = asked_for();
+            let new = all.operation(program.at, memory, name.clone());
+            if new.is_err() {
+                assert_eq!(asked_for(), before, "it took memory first")
+            }
+            new
+        };
+        let begins = |program: &mut Program, all: &Operations<Fake>, pieces: usize| {
+            let new = of(program, all, pieces)?;
+            let nr = new.nr();
+            all.begins(&mut program.here(), &side, new)?;
+            Ok::<_, NotBegun>(nr)
+        };
+        let first = begins(program, &all, MANY).expect("the first one");
+        for _ in 2..LISTS {
+            begins(program, &all, MANY).expect("it may have them");
+        }
+        begins(program, &all, MANY - 1).expect("one piece is left");
+        let held = program.held();
+        // More often than it may have operations. None of them may count.
+        for _ in 0..=MOST {
+            match of(program, &all, 2) {
+                Err(NotBegun::TooManyPiecesTogether) => {}
+                Ok(_) => panic!("one piece too many"),
+                Err(why) => panic!("whoever was refused left something behind: {why:?}"),
+            }
+        }
+        assert_eq!(program.held(), held, "whoever was refused counts");
+        begins(program, &all, 1).expect("the last piece");
+        let more = of(program, &all, 1).err();
+        assert!(
+            matches!(more, Some(NotBegun::TooManyPiecesTogether)),
+            "one piece too many: {more:?}"
+        );
+        begins(program, &all, 0).expect("one without a piece");
+        begins(program, &others, MANY).expect("another program");
+        assert!(all.cancels(&mut program.here(), &side, first));
+        assert!(
+            of(program, &all, 1).is_err(),
+            "nobody has heard of an end yet"
+        );
+        assert!(all.a_round(&mut program.here()));
+        assert_eq!(heard(), [ends(0, Why::Cancelled)]);
+        begins(program, &all, MANY).expect("there is room again");
+        program.goes(side.clone());
+        for all in [all, others] {
+            program.ends(all)
+        }
+        other.close(&mut program.at.lend());
+    })
+}
+/// An owner has one thing with parts, and as many parts as it may have. One without any still gets its place, and the limit on things is there as before.
+#[test]
+fn whoever_brings_no_parts_has_no_limit_there() {
+    static PURSES: Pool<Purse<Fake>> = Pool::new::<Fake>();
+    once(
+        "whoever_brings_no_parts_has_no_limit_there",
+        8 << 20,
+        |program| {
+            let purse = Purse::new(program.by.clone());
+            let purse = Ref::new(program.at, &PURSES, purse).expect("there is memory");
+            let parts = Parts(2);
+            let with_parts = Purse::one_more_of(&purse, 1, parts, Most { things: 2, parts });
+            let without = Purse::one_more(&purse, 1, 2);
+            assert!(without.is_some(), "one without parts is refused");
+            assert!(Purse::one_more(&purse, 1, 2).is_none(), "one too many");
+            drop((with_parts.expect("the first one"), without));
+            assert_eq!(purse.many(), 0, "what has gone still counts")
+        },
+    )
 }
 /// Reads into the program's last pages, without an operation, and says what was there.
 fn reads(program: &mut Program, reader: &Reader<Fake>, most: usize) -> Vec<u8> {
@@ -543,4 +632,106 @@ fn makes_one(
     program.goes(side);
     other.close(&mut program.at.lend());
     None
+}
+
+/// What a personality has whose programs have operations at more than pipes: one type for all of them, with a place for each. Here there is only the
+/// pipe.
+enum AnyEnd {
+    OfAPipe(PipeEnd<Fake>),
+}
+type OfThePipe = <PipeEnd<Fake> as OpEnd<Fake>>::Places;
+#[derive(Default)]
+struct AnyPlaces {
+    /// Whatever another end would have.
+    _another: u64,
+    pipe: OfThePipe,
+}
+struct ToThePipe<W>(PhantomData<W>);
+impl<K: Kind<Fake>, W: Way<K, Fake, AnyPlaces>> Way<K, Fake, OfThePipe> for ToThePipe<W> {
+    fn place(entry: &Entry<K, Fake>) -> &OfThePipe {
+        &W::place(entry).pipe
+    }
+}
+impl OpEnd<Fake> for AnyEnd {
+    type Places = AnyPlaces;
+    fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Sight {
+        let AnyEnd::OfAPipe(end) = self;
+        end.looks(at)
+    }
+    fn enrols<H: Level, K: Kind<Fake>, W: Way<K, Fake, AnyPlaces>>(
+        &self,
+        at: &mut At<'_, H>,
+        entry: &Ref<Entry<K, Fake>>,
+        awaits: Awaits,
+    ) {
+        let AnyEnd::OfAPipe(end) = self;
+        end.enrols::<_, _, ToThePipe<W>>(at, entry, awaits)
+    }
+    fn withdraws<H: Level>(&self, at: &mut At<'_, H>, places: &AnyPlaces) {
+        let AnyEnd::OfAPipe(end) = self;
+        end.withdraws(at, &places.pipe)
+    }
+    fn audits(&self, idle: &mut AllIdle<'_, Fake>, places: &AnyPlaces) -> Result<(), Finding> {
+        let AnyEnd::OfAPipe(end) = self;
+        end.audits(idle, &places.pipe)
+    }
+    fn a_part(&self) -> APart {
+        let AnyEnd::OfAPipe(end) = self;
+        end.a_part()
+    }
+    fn tries(&self, here: &mut Here<'_, '_, Fake>, what: What<'_, Fake>) -> Tried {
+        let AnyEnd::OfAPipe(end) = self;
+        end.tries(here, what)
+    }
+    fn closes(&self, at: &mut At<'_, Drain>) {
+        let AnyEnd::OfAPipe(end) = self;
+        end.closes(at)
+    }
+}
+/// A personality can put the pipe into a type of its own, from outside of the kernel's crate. A read waits there, a write at the same kind of side
+/// ends it, and a second one hears that nobody writes any more.
+#[test]
+fn a_pipe_may_be_one_of_several_kinds_of_end() {
+    once(
+        "a_pipe_may_be_one_of_several_kinds_of_end",
+        8 << 20,
+        |program| {
+            static FROM: OnceLock<AllOperations<Fake, AnyEnd>> = OnceLock::new();
+            static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
+            let (reader, writer) = program.pipe();
+            let Program { at, me, by, .. } = program;
+            let from =
+                FROM.get_or_init(|| AllOperations::new(at, &RESTS, 8).expect("there is memory"));
+            let all = Operations::new(at, me, from, by.clone()).expect("there is memory");
+            let ends = [PipeEnd::reads(&reader), PipeEnd::writes(&writer)];
+            let [reads, writes] = ends.map(|end| {
+                let side = Side::new(program.at, from, AnyEnd::OfAPipe(end));
+                side.expect("there is memory")
+            });
+            let begins = |program: &mut Program, name, side| {
+                let name = program.hears(name);
+                let piece = program.range(0, 1);
+                let memory = Pieces::one(program.at, piece).expect("there is memory");
+                let new = all
+                    .operation(program.at, memory, name)
+                    .expect("there is room");
+                all.begins(&mut program.here(), side, new)
+                    .expect("one operation")
+            };
+            begins(program, 1, &reads);
+            begins(program, 2, &reads);
+            assert_eq!(heard(), [], "nothing is there");
+            begins(program, 3, &writes);
+            let done = |bytes, why| HowItEnds { bytes, why };
+            assert_eq!(heard(), [(3, done(1, Why::Done))]);
+            program.drains();
+            assert!(all.a_round(&mut program.here()));
+            assert_eq!(heard(), [(1, done(1, Why::Done))]);
+            program.goes(writes);
+            assert!(all.a_round(&mut program.here()));
+            assert_eq!(heard(), [(2, done(0, Why::NobodyIsThere))]);
+            program.goes(reads);
+            program.ends(all)
+        },
+    )
 }

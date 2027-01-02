@@ -1,12 +1,12 @@
 //! Names of one tree in memory, and what several CPUs do with them at once. A hold goes over one entry or one folder here. So something can come between
 //! any two of them.
 use super::names::{
-    Aim, Another, Begins, Called, Few, FileNr, Files, Full, Inside, Left, Moves, Names, Opened,
-    Shares, Was,
+    Aim, Another, Begins, Called, Few, Files, Full, Inside, Left, Moves, Names, Opened, Shares, Was,
 };
 use super::wrong;
 use carrick_files::{
-    ChangeEnd, FileEnd, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps, TreeId, Whose,
+    ChangeEnd, FileEnd, FileNr, IfThere, Kind, Mark, Note, OwnerBytes, Refused, Seen, Stamps,
+    TreeId, Whose,
 };
 use carrick_kernel::model::{
     machine::{beside, join_all, nothing_is_left, start},
@@ -43,6 +43,9 @@ const ONE: Few = Few {
 type Name = char;
 impl Called for Name {
     type Asked<'a> = Name;
+    fn asked(&self) -> Name {
+        *self
+    }
     fn against(&self, asked: Name) -> std::cmp::Ordering {
         asked.cmp(self)
     }

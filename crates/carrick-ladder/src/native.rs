@@ -209,6 +209,10 @@ pub enum RecordError {
         call: u32,
         why: io::Error,
     },
+    /// The program printed `"this program can't go on"`, so its run never finished its checks.
+    CantGoOn {
+        case: String,
+    },
     /// It makes calls for so long that nobody heard the last ones.
     TooManyCalls,
     /// It said something else than its record while somebody listened, or ended in another way. A signal can end the wait for the
@@ -237,7 +241,8 @@ impl RecordError {
             | RecordError::HangsWithout { .. }
             | RecordError::TooManyCalls
             | RecordError::HeardOtherwise(_)
-            | RecordError::LostCalls(_) => wrong!(AWrongRecordIsMissing),
+            | RecordError::LostCalls(_)
+            | RecordError::CantGoOn { .. } => wrong!(AWrongRecordIsMissing),
         }
     }
     /// For the end of a log, where a digest helps nobody.
@@ -255,6 +260,9 @@ impl RecordError {
             }
             RecordError::TakenOtherwise { .. } => {
                 "the container has changed since its record".to_owned()
+            }
+            RecordError::CantGoOn { case } => {
+                format!("{case} said `{CANT_GO_ON}` and did not finish")
             }
             RecordError::Io(_)
             | RecordError::Json(_)
@@ -493,6 +501,17 @@ pub fn record_in(json: &str, case: &Case, arch: TargetArch) -> Result<NativeReco
     Ok(record)
 }
 
+/// The line a test program prints before exiting 1 when a prerequisite call failed.
+pub const CANT_GO_ON: &str = "this program can't go on";
+
+/// Returns whether a record's stdout or stderr contains [`CANT_GO_ON`].
+pub fn says_cant_go_on(record: &NativeRecord) -> bool {
+    [record.stdout.as_deref(), record.stderr.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|text| text.contains(CANT_GO_ON))
+}
+
 /// Parses a JSON record and rejects one written for another program, arch or binary digest. What the program wrote has to
 /// fit its size and its digest, and to be there as text unless it is long. So a program can't print a few bytes that are none.
 pub fn parse_and_verify_program(
@@ -551,6 +570,11 @@ fn parse_and_verify(
                 detail: format!("{stream} {wrong}"),
             });
         }
+    }
+    if says_cant_go_on(&record) && !wrong!(ARecordThatCantGoOnIsTaken) {
+        return Err(RecordError::CantGoOn {
+            case: program_name.to_owned(),
+        });
     }
     Ok(record)
 }

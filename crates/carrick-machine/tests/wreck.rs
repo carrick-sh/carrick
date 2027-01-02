@@ -631,6 +631,7 @@ fn it_says_what_each_cpu_does() {
         (Event::ReplySeen, "is in the kernel", "kernel"),
         (Event::Fatal, "has given up", "fatal"),
         (Event::WaitsForLock, "is in the kernel", "kernel"),
+        (Event::UnknownCall, "is in the kernel", "kernel"),
     ] {
         let stood = stood(1, 1, vec![noted(0, 1_000, event, 0)]);
         has(
