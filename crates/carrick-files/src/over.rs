@@ -18,6 +18,8 @@
 //! **A list has two halves:** the names that the tree below has in the folder, where it has them, and then the layer's own, in the order in which they came.
 //! A name that was gone and is made again is one of the layer's own. Somebody may have passed its old place already, and would miss a file that is there.
 //!
+//! **A file of the tree below gets bytes of its own when somebody opens it for writing:** `first_open.rs`.
+//!
 //! The model in `tests/model` runs this file, with names of one letter.
 use super::{
     Attr, ChangeEnd, EntryNr, FileEnd, FileId, FileNr, Found, HasNames, Kind, Look, Mapped, Mark,
@@ -31,11 +33,25 @@ use carrick_sync::{At, AtomU64, Drain, Law, Level, Locked, MayAllocate, ObjectL,
 use carrick_wire::must;
 use core::sync::atomic::Ordering::Relaxed;
 
+#[path = "first_open.rs"]
+mod first_open;
+pub use first_open::{Came, Sets, Turn};
+
 /// What is asked of the tree below in a hold, because it depends on what is found there: [`Frozen`](super::Frozen) has the rules.
 pub trait Below: Send + Sync + 'static {
+    /// What the bytes of a file of the layer's own are in.
+    type Bytes: ItsBytes;
     fn free_numbers(&self) -> Found;
     /// Bare: how many names a folder has.
     fn count(&self, folder: FileNr) -> Result<u64, FileEnd>;
+}
+/// The bytes that a file has of its own. They have locks of their own, and nobody asks for one of those here.
+pub trait ItsBytes: Clone + Send + Sync + 'static {
+    /// As it is now, for whoever only looks.
+    ///
+    /// Bare: a file's length in bytes.
+    fn length_at_a_glance(&self) -> u64;
+    fn mapped(&self) -> Mapped;
 }
 /// What the tree below has by a name. Its number there is in the attributes, and the tree in those is the layer.
 #[derive(Clone, Copy)]
@@ -81,11 +97,15 @@ pub enum Wants<'a, N: Called> {
 }
 
 /// What the layer says of a file itself, if that's something else than the tree below does.
-struct Own<S: Sys> {
+struct Own<B: Below, S: Sys> {
     kind: Kind,
     times: Times,
+    /// As long as it has no bytes of its own.
+    ///
     /// Bare: as in [`Attr`].
     size: u64,
+    /// A file of the tree below gets them with the [first open for writing](Over::gets_its_own), and a new one has them from its first day.
+    bytes: Option<B::Bytes>,
     /// Bare: as in [`Attr`]. 0 once it has no name.
     links: u32,
     runnable: bool,
@@ -93,19 +113,20 @@ struct Own<S: Sys> {
     owners: [OwnerBytes; 2],
     _share: Share<S>,
 }
-impl<S: Sys> Own<S> {
+impl<B: Below, S: Sys> Own<B, S> {
     fn of(below: &Attr, share: Share<S>) -> Self {
         Own {
             kind: below.kind,
             times: below.times,
             size: below.size,
+            bytes: None,
             links: below.links,
             runnable: below.runnable,
             owners: [below.owner; 2],
             _share: share,
         }
     }
-    fn new(its: &Begins, whose: Whose, share: Share<S>) -> Self {
+    fn new((its, bytes): (&Begins, Option<B::Bytes>), whose: Whose, share: Share<S>) -> Self {
         let mut owners = [OwnerBytes::ZERO; 2];
         let [first, second] = &mut owners;
         match whose {
@@ -117,6 +138,7 @@ impl<S: Sys> Own<S> {
             kind: its.kind,
             times: Times::all(WallTime(0)).with(its.stamps.node),
             size: 0,
+            bytes,
             links: if its.kind == Kind::Folder { 2 } else { 1 },
             runnable: its.runnable,
             owners,
@@ -128,7 +150,7 @@ impl<S: Sys> Own<S> {
         Attr {
             id,
             kind: self.kind,
-            size: self.size,
+            size: (self.bytes.as_ref()).map_or(self.size, |bytes| bytes.length_at_a_glance()),
             links: self.links,
             times: self.times,
             runnable: self.runnable,
@@ -198,6 +220,8 @@ struct Known<N: Called, B: Below, S: Sys> {
     /// Bare: how many do. Only a hold changes that.
     users: u32,
     notes: Notes,
+    /// Whose turn it is to copy the file. It comes with the first one who has to, and goes as soon as the file has bytes of its own.
+    turn: Option<Ref<Turn<S>>>,
     /// For a folder that has been removed.
     rest: Option<ItsRest<N, B, S>>,
 }
@@ -207,7 +231,7 @@ struct All<N: Called, B: Below, S: Sys> {
     /// All records count here, from the hold in which they come.
     purse: Ref<Purse<S>>,
     kept: Map<FileNr, Known<N, B, S>, S>,
-    own: Map<FileNr, Own<S>, S>,
+    own: Map<FileNr, Own<B, S>, S>,
     /// Files and folders of the tree below that have no name any more.
     gone: Map<FileNr, Share<S>, S>,
     folders: Map<FileNr, Folder<N, B, S>, S>,
@@ -330,7 +354,7 @@ type Taken<K, V, S> = Option<(Vacant<K, V, S>, V)>;
 /// What the record of a folder needs that has none yet.
 struct FolderRoom<N: Called, B: Below, S: Sys> {
     folder: Room<FileNr, Folder<N, B, S>, S>,
-    own: Room<FileNr, Own<S>, S>,
+    own: Room<FileNr, Own<B, S>, S>,
 }
 /// All that something new needs.
 struct Needs<N: Called, B: Below, S: Sys> {
@@ -338,9 +362,10 @@ struct Needs<N: Called, B: Below, S: Sys> {
     names: Room<N, Entry<S>, S>,
     list: Room<Mark, N, S>,
     place: Room<EntryNr, Named<N>, S>,
-    own: Room<FileNr, Own<S>, S>,
+    own: Room<FileNr, Own<B, S>, S>,
     folder: Room<FileNr, Folder<N, B, S>, S>,
     rest: Option<ItsRest<N, B, S>>,
+    bytes: Option<B::Bytes>,
     /// Of the folder that it goes into.
     its_room: FolderRoom<N, B, S>,
 }
@@ -349,7 +374,7 @@ pub struct Rooms<N: Called, B: Below, S: Sys> {
     name: N,
     names: Room<N, Entry<S>, S>,
     gone: Room<FileNr, Share<S>, S>,
-    own: Room<FileNr, Own<S>, S>,
+    own: Room<FileNr, Own<B, S>, S>,
     rest: Option<ItsRest<N, B, S>>,
     /// Of the folder that it's in.
     its_room: FolderRoom<N, B, S>,
@@ -378,6 +403,7 @@ struct Sees {
     attr: Attr,
     entry: Option<EntryNr>,
     names: HasNames,
+    mapped: Mapped,
 }
 impl Sees {
     fn file(&self) -> FileNr {
@@ -389,7 +415,7 @@ struct Out<N: Called, B: Below, S: Sys> {
     _name: Taken<N, Entry<S>, S>,
     _listed: Taken<Mark, N, S>,
     _place: Taken<EntryNr, Named<N>, S>,
-    _own: Taken<FileNr, Own<S>, S>,
+    _own: Taken<FileNr, Own<B, S>, S>,
     _gone: Option<Share<S>>,
     _folder: Option<Folder<N, B, S>>,
     /// Of a folder that nobody keeps.
@@ -426,12 +452,14 @@ pub struct Lists<'a, N> {
 /// Where keepers and what folders leave come from.
 pub struct Parts<N: Called, B: Below, S: Sys> {
     keepers: Pool<Keeper<N, B, S>>,
+    turns: Pool<Turn<S>>,
     rests: Pool<Portions<Rest<N, B, S>, S>>,
 }
 impl<N: Called, B: Below, S: Sys> Parts<N, B, S> {
     pub const fn new() -> Self {
         Parts {
             keepers: Pool::new::<S>(),
+            turns: Pool::new::<S>(),
             rests: Pool::new::<S>(),
         }
     }
@@ -565,6 +593,11 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
             None => *must(below, BELOW),
         }
     }
+    /// Whether somebody has the file's own bytes mapped. Nobody counts who has one of the tree below's pages.
+    fn mapped(&self, file: FileNr) -> Mapped {
+        let bytes = self.own.get(&file).and_then(|own| own.bytes.as_ref());
+        bytes.map_or(Mapped::No, |bytes| bytes.mapped())
+    }
     fn has_names(&self, below: &B, folder: FileNr) -> Result<HasNames, FileEnd> {
         let many = if self.is_below(folder) && !wrong!(NobodyCountsWhatTheImageHas) {
             below.count(folder)?
@@ -595,6 +628,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
             let known = Known {
                 users: 0,
                 notes: Notes::new(),
+                turn: None,
                 rest: None,
             };
             (self.kept).insert(must(room.take(), ROOM), its_record(file), known);
@@ -620,11 +654,11 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
     fn own(
         &mut self,
         file: FileNr,
-        room: &mut Room<FileNr, Own<S>, S>,
+        room: &mut Room<FileNr, Own<B, S>, S>,
         below: Option<&Attr>,
-    ) -> &mut Own<S> {
+    ) -> &mut Own<B, S> {
         if self.own.get(&file).is_none() {
-            let own = Own::of(must(below, BELOW), self.share::<FileNr, Own<S>>());
+            let own = Own::of(must(below, BELOW), self.share::<FileNr, Own<B, S>>());
             self.own.insert(must(room.take(), ROOM), file, own);
         }
         must(self.own.get_mut(&file), "it has one now")
@@ -644,7 +678,7 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
     fn changes_in(
         &mut self,
         (folder, its): (FileNr, Option<&Attr>),
-        room: &mut Room<FileNr, Own<S>, S>,
+        room: &mut Room<FileNr, Own<B, S>, S>,
         links: impl FnOnce(u32) -> u32,
         stamp: NewTimes,
     ) {
@@ -662,8 +696,8 @@ impl<N: Called, B: Below, S: Sys> All<N, B, S> {
     ) {
         let name = new.name.clone();
         // Its place in the list and where its entry is count with it.
-        let share = self.share::<(FileNr, Own<S>), (Mark, N, EntryNr, Named<N>)>();
-        let own = Own::new(begins, whose, share);
+        let share = self.share::<(FileNr, Own<B, S>), (Mark, N, EntryNr, Named<N>)>();
+        let own = Own::new((begins, new.bytes.take()), whose, share);
         (self.own).insert(must(new.own.take(), ROOM), file, own);
         if let Some(room) = new.folder.take() {
             let share = self.folders_share();
@@ -881,7 +915,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     /// Bare: bytes.
     pub const SIZES: [usize; 4] = {
         let entry = size_of::<(N, Entry<S>)>();
-        let file = entry + size_of::<((FileNr, Own<S>), (Mark, N, EntryNr, Named<N>))>();
+        let file = entry + size_of::<((FileNr, Own<B, S>), (Mark, N, EntryNr, Named<N>))>();
         let [keeper, record] = Keeper::<N, B, S>::SIZES;
         let folder = file + size_of::<(FileNr, Folder<N, B, S>)>() + keeper + record;
         let gone = entry + size_of::<(FileNr, Share<S>)>();
@@ -1020,6 +1054,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
                 Kind::Folder => all.has_names(&self.below, file)?,
                 Kind::File | Kind::Link | Kind::Special => HasNames::No,
             },
+            mapped: all.mapped(file),
             attr,
         })
     }
@@ -1050,8 +1085,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             attr: &sees.attr,
             entry: sees.entry,
             names: sees.names,
-            // Nobody counts who has one of the image's pages mapped, and nothing else can be mapped yet.
-            mapped: Mapped::No,
+            mapped: sees.mapped,
             notes: Some(notes),
         };
         let seen = Seen {
@@ -1208,7 +1242,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             if !all.one_less(file) {
                 return (None, None);
             }
-            let has_a_name = all.is_there(file);
+            let has_a_name = all.is_there(file) && !wrong!(TheLastUserTakesTheBytesAlong);
             let own = if has_a_name {
                 None
             } else {
@@ -1233,12 +1267,14 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         this: &Names<N, B, S>,
         at: &mut At<'_, H>,
         place: &Place<'_, N>,
-        (name, new, whose): (N, &mut Begins, Whose),
+        (name, new, whose): (N, (&mut Begins, Option<B::Bytes>), Whose),
         look: &mut Look<'_>,
     ) -> Result<MadeHere<N, B, S>, ChangeEnd> {
         let keeper = Self::keeper(this, at, Some(place.folder))?;
         let mut known = Some(Vacant::new(at)?);
+        let (new, bytes) = new;
         let mut needs = Self::needs(this, at, place, (name, new.kind))?;
+        needs.bytes = bytes;
         let (was, entry) = this.all.with(at, |all, at| {
             all.is_a_folder(place.folder)?;
             match all.at(place) {
@@ -1311,6 +1347,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
             own: Some(Vacant::new(at)?),
             folder: None,
             rest: None,
+            bytes: None,
             its_room: this.folder_room(at, place.its)?,
         };
         if kind == Kind::Folder {

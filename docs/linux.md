@@ -913,6 +913,18 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   A mapping that is made through the old descriptor after that will show the new bytes, as `read` does. In Docker it shows the old ones, and `read` gives the new ones *(record: `copyup-mapped-later`)*. A mapping from before the change keeps the old pages, here too.
   *Why:* A file has one content.
 
+- **Opening a file of the image for writing with a low `RLIMIT_FSIZE`,** as soon as programs can write files (#5819).
+  It will just open. In Docker the open copies the file, and if that is longer than the limit allows, the program gets SIGXFSZ and the open says EFBIG *(record: `copyup-limited`)*.
+  *Why:* The program writes nothing by that open. On no other file system does an open hear of this limit.
+
+- **A file of the image that a program has open for reading, and that then loses its name,** as soon as programs can write files (#5819).
+  `fstat` will say 0 links, and the file can be opened for writing through `/proc/self/fd/N`. In Docker `fstat` still says 1 link, and that open says EEXIST *(record: `copyup-nameless`)*.
+  *Why:* It's the same as on a tmpfs, and the name has gone.
+
+- **Changing a file of the image when there is no room left,** as soon as programs can write files (#5819).
+  `chmod`, `rename`, `link` and a cut to nothing will copy none of the file's bytes, so they need no room for those. What they say in Docker on a full disk hasn't been asked.
+  *Why:* None of them needs the old bytes.
+
 - **When a file was read, and when it was changed.**
   Both are the time when it was written, as the image has it. In Docker they say when somebody unpacked the image.
   *Why:* An image has only that one. So a program finds the same in each run.
@@ -942,7 +954,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
-  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
+  They are always one. Linux leaves some of them two, depending on what the program has touched, and in which order. Two of one file are alike only if both come from one open file, here as on Linux. But if the file is one of the image, Linux joins them only once their rights have changed *(record: `opened_twice`)*. That matters only for more memory than the machine has: one such mapping can't be opened with `mprotect`, and `fork` answers ENOMEM. The other way round, `mremap` moves both in one call, or makes them longer. Linux answers EFAULT if they are still two, as they often are after one of them has moved.
   *Why:* Linux keeps something of its own for each, and there is nothing like that here.
 
 - **`MAP_HUGETLB` with a second mistake.**

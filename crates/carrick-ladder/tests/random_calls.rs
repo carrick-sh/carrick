@@ -446,7 +446,7 @@ fn nobody_reads_how_the_kernel_stopped() {
         steps.clone(),
     ];
 
-    let public = log_of(&stopped, Reader::Anybody, Some("42"));
+    let public = log_of(&stopped, &its[0], Reader::Anybody, Some("42"));
     for what in &its {
         assert!(
             !public.contains(what),
@@ -457,7 +457,7 @@ fn nobody_reads_how_the_kernel_stopped() {
         public,
         "the kernel stopped, look on our own machine (run 42)\n"
     );
-    let ours = log_of(&stopped, Reader::Us, None);
+    let ours = log_of(&stopped, &its[0], Reader::Us, None);
     for what in [&its[0], &its[1], &steps] {
         assert!(ours.contains(what), "our own log lacks {what:?}: {ours}");
     }
@@ -469,7 +469,7 @@ fn nobody_reads_how_the_kernel_stopped() {
         linux.clone(),
         Ok(linux),
     );
-    let public = log_of(&differs, Reader::Anybody, Some("42"));
+    let public = log_of(&differs, &its[0], Reader::Anybody, Some("42"));
     assert!(
         public.contains(&its[0]) && public.contains(&steps),
         "{public}"
@@ -628,7 +628,7 @@ fn fixed_seeds_match_linux() {
                     let mismatch = mismatch.unwrap_or_else(|stop| *stop);
                     panic!(
                         "fixed seed mismatch on seed {seed}:\n{}",
-                        format_diff(&mismatch)
+                        format_diff(&mismatch, &seed.to_string())
                     );
                 }
             }
@@ -686,7 +686,7 @@ mod night {
     use super::*;
     use carrick_ladder::{
         folder::Folder,
-        random::night::{FIRST, Log, PADDING, answer, first_number},
+        random::night::{FIRST, Log, PADDING, SEEDS, answer, first_number},
     };
     use std::{
         fs,
@@ -760,10 +760,9 @@ mod night {
             assert!(answer.is_err(), "it goes on without the line: {key:?}");
         }
     }
-    /// The numbers of a run follow each other. So those before the stop say as much as its own.
-    #[test]
-    fn a_stop_leaves_no_number_behind() {
-        const NUMBER: u64 = 0x8a5c_31f0_77d2_e946;
+    const NUMBER: u64 = 0x8a5c_31f0_77d2_e946;
+    /// A difference at that number, and a stop at the next one.
+    fn finds() -> [Mismatch; 2] {
         let found = |number, kind, carrick: fn(RunOutcome) -> Result<RunOutcome, String>| {
             let linux = RunOutcome {
                 status: OutcomeStatus::Exited(0),
@@ -773,12 +772,70 @@ mod night {
             let steps = generate_pipes(number, TargetArch::X86_64);
             Mismatch::whole(number, &steps, kind, linux.clone(), carrick(linux))
         };
-        let differs = found(NUMBER, MismatchKind::Status, Ok);
-        let stops = found(NUMBER + 1, MismatchKind::CarrickError, |_| {
-            Err("a law is broken".into())
-        });
+        let stops = |_| Err("a law is broken".into());
+        [
+            found(NUMBER, MismatchKind::Status, Ok),
+            found(NUMBER + 1, MismatchKind::CarrickError, stops),
+        ]
+    }
+    /// Something differs, something stops, and a hundred more are discarded or don't end. Each has a name, and whoever has the key finds its seed by that.
+    #[test]
+    fn with_a_random_first_number_the_log_names_no_seed() {
+        const MORE: u64 = 100;
+        let (_room, ours, public) = a_key();
+        let [differs, stops] = finds();
+        for reader in [Reader::Anybody, Reader::Us] {
+            let mut log = Log::new(reader, Some(public.clone().into()));
+            let mut says = log.finds(&differs, None);
+            let mut want = vec![NUMBER];
+            if reader == Reader::Us {
+                says += &log.finds(&stops, None);
+                want.push(NUMBER + 1)
+            }
+            for seed in (NUMBER + 2..).take(MORE as usize) {
+                says += &log.name(seed);
+                says.push('\n');
+                want.push(seed)
+            }
+            says += &log.ends();
+            let line = log.seeds().expect("it's encrypted").unwrap_or_default();
+            says += &line;
+            for seed in NUMBER..NUMBER + 2 + MORE {
+                assert!(!has(&says, seed), "the log names a seed: {says}")
+            }
+            assert!(says.contains("seed=#1 "), "what differs has a name: {says}");
+            assert_eq!(line.lines().count(), 1, "{line}");
+            let pieces = line.strip_prefix(SEEDS).expect("it says what it is");
+            let opens = [&["pkeyutl", "-decrypt", "-inkey", &ours][..], &PADDING].concat();
+            let opened: Vec<u8> = pieces
+                .split(' ')
+                .flat_map(|piece| {
+                    openssl(&opens, &openssl(&["base64", "-d", "-A"], piece.as_bytes()))
+                })
+                .collect();
+            let want: String = (1..)
+                .zip(want)
+                .map(|(nth, seed)| format!("#{nth} {seed}\n"))
+                .collect();
+            assert_eq!(opened, want.as_bytes(), "whoever has the key reads all")
+        }
+        // Where nothing has a name there is no line. And without the key the seeds are lost, and never shown.
+        let mut log = Log::new(Reader::Anybody, Some("/nowhere".into()));
+        assert!(log.seeds().expect("nothing to encrypt").is_none());
+        assert!(!has(&log.name(NUMBER), NUMBER), "the log names a seed");
+        let why = log.seeds().expect_err("there is no such key").to_string();
+        assert!(!has(&why, NUMBER), "the log names a seed: {why}");
+        // With a first number that everybody knows it does.
+        let mut log = Log::new(Reader::Anybody, None);
+        assert!(has(&log.name(NUMBER), NUMBER));
+        assert!(log.seeds().expect("nothing to encrypt").is_none())
+    }
+    /// The numbers of a run follow each other. So those before the stop say as much as its own.
+    #[test]
+    fn a_stop_leaves_no_number_behind() {
+        let [differs, stops] = finds();
 
-        let mut public = Log::new(Reader::Anybody);
+        let mut public = Log::new(Reader::Anybody, None);
         let says = public.finds(&differs, None) + &public.finds(&stops, Some("42"));
         for number in [NUMBER, NUMBER + 1] {
             assert!(!has(&says, number), "the log has the number: {says}");
@@ -787,9 +844,12 @@ mod night {
         assert_eq!(says, one, "it doesn't say either that there was more");
 
         // If nothing stops, everybody may read of the difference. On a machine of our own it's said at once.
-        let mut public = Log::new(Reader::Anybody);
+        let mut public = Log::new(Reader::Anybody, None);
         assert_eq!(public.finds(&differs, None), "");
         assert!(has(&public.ends(), NUMBER));
-        assert!(has(&Log::new(Reader::Us).finds(&differs, None), NUMBER));
+        assert!(has(
+            &Log::new(Reader::Us, None).finds(&differs, None),
+            NUMBER
+        ));
     }
 }

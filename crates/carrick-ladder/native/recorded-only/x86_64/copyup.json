@@ -1,7 +1,7 @@
 {
   "program": "copyup",
   "arch": "x86_64",
-  "program_sha256": "55597d121e11114c63d7c295885da5aad7c96b19ed830d34a6d3e59936cd5210",
+  "program_sha256": "ae7913e10136bca6a7a2fcecc30a74727510e201fce7a61e30ba1c42744aa5f1",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a54faf51f99a6c3339330eaecba3a5a1c957ce258724f98f78cd59ed2eff9728",
+    "by_sha256": "713fbde3c04ad596daab5f398e019425252783a286aac977433b2278f4a345e7",
     "noticed": [
       1,
       3,

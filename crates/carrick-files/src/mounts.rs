@@ -4,7 +4,8 @@
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
 use crate::{
-    Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, NewNameless, Node,
+    Asker, Called, ChangeEnd, FileEnd, FileId, Keeps, Lasts, Look, Made, Name, New, NewNameless,
+    Node, Seen,
 };
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
@@ -106,6 +107,18 @@ impl<S: Sys> Place<S> {
         look: &mut Look<'_>,
     ) -> Result<Place<S>, ChangeEnd> {
         let node = self.node.make_nameless(at, by, new, until, look)?;
+        let mount = self.mount;
+        Ok(Place { mount, node })
+    }
+    /// The same place, [kept](crate::Tree::ask): the file can't end as long as somebody has it.
+    pub fn keeps<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        until: Until,
+    ) -> Result<Place<S>, ChangeEnd> {
+        let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
+        let node = (self.node).ask(at, by, None, Keeps::File, until, sees_nothing)?;
         let mount = self.mount;
         Ok(Place { mount, node })
     }
