@@ -523,7 +523,7 @@ fn new_pipe<S: Sys>(
     both: FileFlags,
 ) -> Result<(), Early> {
     let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     open.open_new(
         cx,
         |cx| &mut cx.at,
@@ -546,7 +546,7 @@ fn new_pipe<S: Sys>(
                 if matches!(access, Access::Read) && !wrong!(BothEndsSayPackets) {
                     both.direct = false
                 }
-                let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
+                let file = Ref::new(&mut cx.at, &linux.pools.files, OpenFile::new(what, access))?;
                 file.change_flags(&mut cx.at, |flags| *flags = both);
                 Ok::<_, Early>(Descriptor { file, closes })
             };

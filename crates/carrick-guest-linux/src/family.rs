@@ -24,7 +24,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Map, NoMemory, OneThread, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, AlsoInRounds, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, InRounds, Killed, Law,
-    Level, Locked, ObjectL, Owed, Round, State, Ticks, Timed, Timer, Top, Until, Watch,
+    Level, Locked, ObjectL, Owed, Round, SignalsL, State, Ticks, Timed, Timer, Top, Until, Watch,
 };
 use carrick_wire::{InARow, check, low_half, must, stop};
 use core::{
@@ -2836,27 +2836,35 @@ impl<S: Sys> Member<S> {
     /// Its `place` in the container goes back in this hold too. So whoever finds the number gone has room for a new thread *(record: `task_limit`)*. If one
     /// of its children wants a signal, the place goes first, and the number only later. Until then the container may have one more than its limit for each
     /// process, and never more: one row is sorted at a time.
+    ///
+    /// `is_the_last` hears in this hold that no other thread is left. It hears nothing if this is an `Err`.
     pub(crate) fn thread_goes_with(
         &self,
         at: &mut At<'_, Drain>,
         its: &Called<S>,
         who: Goes,
         place: &mut Option<OneThread<S>>,
+        is_the_last: impl FnOnce(&mut At<'_, SignalsL>),
     ) -> Result<(), RowOf> {
         let number = its.number();
         let gone = (self.family.known).with(at, |known, at| {
             self.signals
-                .hands_over(at, its.nth, |at, oldest| {
-                    if wrong!(AThreadKeepsItsChildren) {
-                        return Ok(ItsPlace::Goes);
-                    }
-                    let mut goes = Ok(ItsPlace::Goes);
-                    let leaves = |all: &mut Children<S>| {
-                        goes = all.thread_goes((its.nth, number), oldest, who)
-                    };
-                    (self.children).pulse(at, leaves, Children::all_is_told);
-                    goes
-                })
+                .hands_over(
+                    at,
+                    its.nth,
+                    |at, oldest| {
+                        if wrong!(AThreadKeepsItsChildren) {
+                            return Ok(ItsPlace::Goes);
+                        }
+                        let mut goes = Ok(ItsPlace::Goes);
+                        let leaves = |all: &mut Children<S>| {
+                            goes = all.thread_goes((its.nth, number), oldest, who)
+                        };
+                        (self.children).pulse(at, leaves, Children::all_is_told);
+                        goes
+                    },
+                    is_the_last,
+                )
                 .inspect(|its_place| {
                     let stays = match its_place {
                         ItsPlace::Goes => false,
@@ -2887,7 +2895,7 @@ impl<S: Sys> Member<S> {
         its: &Called<S>,
         who: Goes,
     ) -> Result<(), RowOf> {
-        self.thread_goes_with(at, its, who, &mut None)
+        self.thread_goes_with(at, its, who, &mut None, |_| ())
     }
     /// The last of a thread: its signal state and its number, in one hold of the family's lock. Whoever has that drops what comes back afterwards.
     fn goes_with_its_number(
@@ -2972,7 +2980,7 @@ impl<S: Sys> Member<S> {
     ) {
         let counts = place.is_some();
         self.takes_no_more(at, its.nth);
-        while let Err(row) = self.thread_goes_with(at, its, Goes::ItAlone, &mut place) {
+        while let Err(row) = self.thread_goes_with(at, its, Goes::ItAlone, &mut place, |_| ()) {
             assert_eq!(
                 place.is_some(),
                 counts,

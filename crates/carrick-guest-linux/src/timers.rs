@@ -168,7 +168,7 @@ pub(crate) fn timerfd_create<S: Sys>(
     let linux = me.process.linux;
     let bell = Ref::new(&mut cx.at, &linux.bells, Bell::new())?;
     let file = OpenFile::new(What::Timer(bell), Access::Both);
-    let file = Ref::new(&mut cx.at, &linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| {
         *now = FileFlags {
             nonblocking: flags.never_waits(),
@@ -176,7 +176,7 @@ pub(crate) fn timerfd_create<S: Sys>(
         }
     });
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     Ok(open.open(&mut cx.at, file, numbers, flags.closes())?)
 }
 /// timerfd_settime(2). Linux's order *(record: `timerfd_create`)*: the place of the new one (EFAULT), the flags and the times (EINVAL), the descriptor
@@ -190,7 +190,7 @@ pub(crate) fn timerfd_settime<S: Sys>(
     let new = args.new.read().get(cx)?;
     let TimerFdTime(means) = args.flags.read()?;
     let Interval { every, left } = new.interval().ok_or(Errno::EINVAL)?;
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
     let bell = bell_of(&file)?;
     let kernel = cx.kernel();
     let every = every.min(Moment::LAST);
@@ -215,7 +215,7 @@ pub(crate) fn timerfd_gettime<S: Sys>(
     me: &LinuxThread<S>,
     args: TimerfdGettimeArgs,
 ) -> Result<(), Early> {
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
     let kernel = cx.kernel();
     let now = bell_of(&file)?.asks(&mut cx.at, kernel);
     Ok(args.to.read().put(cx, now.into())?)

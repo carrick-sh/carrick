@@ -637,7 +637,7 @@ struct Wanted<S: Sys> {
 impl<S: Sys> Wanted<S> {
     /// EBADF if nothing is open there, or only a place.
     fn at(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Wanted<S>, Early> {
-        let file = me.process.files.open.get(&mut cx.at, fd)?;
+        let file = me.files.table.open.get(&mut cx.at, fd)?;
         let writes = if file.access().writes() {
             MayWrite::Yes
         } else {

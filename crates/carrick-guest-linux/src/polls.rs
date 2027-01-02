@@ -381,7 +381,7 @@ fn look<S: Sys>(
     let mut lines = 0usize;
     let ready = asked.each(cx, &mut |cx, fd, counts| {
         lines = lines.saturating_add(1);
-        Ok(match me.process.files.open.get(&mut cx.at, fd) {
+        Ok(match me.files.table.open.get(&mut cx.at, fd) {
             Ok(file) => {
                 let found = if let What::Signals(watches) = file.what() {
                     signalfd::found(&mut cx.at, me, watches)
@@ -426,7 +426,7 @@ fn sleeps<S: Sys>(
     let mut has_changed = false;
     let mut signals = None;
     let all = asked.each(cx, &mut |cx, fd, counts| {
-        let open = &me.process.files.open;
+        let open = &me.files.table.open;
         let kept = keeps(&mut cx.at, &cx.me, open, &mut files, (fd, counts))?;
         // Whatever comes behind this count wakes it, and what came before is seen here. The file may be another than at the last look.
         if let Kept::Signals(file) = &kept
@@ -761,7 +761,7 @@ fn selects<S: Sys>(
     how_long: &mut Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
-    let highest = me.process.files.open.highest(&mut cx.at);
+    let highest = me.files.table.open.highest(&mut cx.at);
     let words = highest.map_or(0, |fd| fd.get() / FdBits::DESCRIPTORS);
     let words = if wrong!(ASelectLooksPastTheLast) {
         words.saturating_add(16)

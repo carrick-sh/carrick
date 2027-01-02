@@ -68,7 +68,7 @@ fn watches<S: Sys>(
     match of {
         SignalFdOf::New => new(cx, me, set, flags),
         SignalFdOf::Open(fd) => {
-            let file = me.process.files.open.get(&mut cx.at, fd)?;
+            let file = me.files.table.open.get(&mut cx.at, fd)?;
             let watches = match file.what() {
                 What::Signals(watches) => watches,
                 // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH` *(record: `signalfd_of`)*.
@@ -105,7 +105,7 @@ fn new<S: Sys>(
 ) -> Result<Fd, Early> {
     let linux = me.process.linux;
     let file = OpenFile::new(What::Signals(Watches::new(set)), Access::Both);
-    let file = Ref::new(&mut cx.at, &linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| {
         *now = FileFlags {
             nonblocking: flags.never_waits(),
@@ -113,7 +113,7 @@ fn new<S: Sys>(
         }
     });
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     Ok(open.open(&mut cx.at, file, numbers, flags.closes())?)
 }
 /// Where this process's threads sleep that watch for a signal. The first one makes it.
@@ -124,7 +124,7 @@ pub(crate) fn news<S: Sys>(
     if let Some(news) = me.signals().news(&mut cx.at) {
         return Ok(news);
     }
-    let new = Ref::new(&mut cx.at, &me.process.linux.news, News::new())?;
+    let new = Ref::new(&mut cx.at, &me.process.linux.pools.news, News::new())?;
     Ok(me.signals().has_news(&mut cx.at, new))
 }
 /// What poll(2) finds now at a signalfd: signals for this thread, or for its process.

@@ -112,7 +112,7 @@ where
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     if wrong!(ANumberComesFirst) {
         let none = open.open_new(
             cx,
@@ -193,7 +193,7 @@ fn opens<S: Sys, C: Cpu>(
                 .map_err(|why| why.into_early(Errno::EINVAL))
         })??;
     }
-    let file = file.has_a_place(&mut cx.at, &me.process.linux.files)?;
+    let file = file.has_a_place(&mut cx.at, &me.process.linux.pools.files)?;
     if wrong!(WhoeverEmptiesStopsCountingFirst) {
         writes = None
     }
@@ -622,7 +622,7 @@ pub(crate) fn fchdir<S: Sys>(
     me: &LinuxThread<S>,
     args: FchdirArgs,
 ) -> Result<(), Early> {
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
     if matches!(file.what(), What::Place(_)) && wrong!(APlaceIsNoFolderToGoTo) {
         return Err(Errno::EBADF.into());
     }
@@ -747,7 +747,7 @@ fn itself<S: Sys>(
         RelativeTo::Nothing => return Err(Errno::EBADF),
         RelativeTo::Descriptor(fd) => fd,
     };
-    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    let file = me.files.table.open.get(&mut cx.at, fd)?;
     match file.what() {
         What::Place(place) => Ok(place.clone()),
         What::Device(..)

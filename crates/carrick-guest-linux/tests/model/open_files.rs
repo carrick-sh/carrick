@@ -11,13 +11,16 @@ use super::{
 use carrick_kernel::drain_here;
 use carrick_linux_abi::{Access, CloseOnExec, Errno, Fd, Limit};
 use carrick_mem::{Pool, Ref};
-use carrick_sync::{Current, Until, Word};
+use carrick_sync::{At, Current, Top, Until, Word};
+pub(super) use descriptors::Closing;
 use descriptors::{Copying, Files, Numbers, OpenFile, What};
 use std::{boxed::Box, cell::Cell};
 
 #[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
+#[path = "../../src/table.rs"]
+pub(super) mod table;
 use super::{at_file, bells::bell, counters::counter, news};
 use around::{devices, epoll, node, pidfd, pipe, signal, streams};
 #[cfg(carrick_planted)]
@@ -31,29 +34,29 @@ mod around {
         use carrick_sync::{At, Drain, Level};
         use std::marker::PhantomData;
         /// Nobody makes one here.
-        pub(in super::super) struct Set<S: Sys>(PhantomData<fn() -> S>);
+        pub(crate) struct Set<S: Sys>(PhantomData<fn() -> S>);
         impl<S: Sys> Set<S> {
-            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+            pub(crate) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvents::NONE
             }
-            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
+            pub(crate) fn close(&self, _: &mut At<'_, Drain>) {}
         }
         /// Nobody watches a file here.
-        pub(in super::super) struct Watchers<S: Sys>(PhantomData<fn() -> S>);
+        pub(crate) struct Watchers<S: Sys>(PhantomData<fn() -> S>);
         impl<S: Sys> Default for Watchers<S> {
             fn default() -> Self {
                 Watchers(PhantomData)
             }
         }
         impl<S: Sys> Watchers<S> {
-            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
+            pub(crate) fn close(&self, _: &mut At<'_, Drain>) {}
         }
     }
     pub(super) mod devices {
         /// Nobody opens another one here.
         #[derive(Clone, Copy)]
         #[expect(dead_code, reason = "the library's own says what each is")]
-        pub(in super::super) enum MemDevice {
+        pub(crate) enum MemDevice {
             Null,
             Random,
         }
@@ -62,11 +65,11 @@ mod around {
         use carrick_mem::Sys;
         use std::marker::PhantomData;
         /// Nobody opens one here.
-        pub(in super::super) struct Place<S: Sys>(PhantomData<fn() -> S>);
-        pub(in super::super) struct Shown<S: Sys>(PhantomData<fn() -> S>);
+        pub(crate) struct Place<S: Sys>(PhantomData<fn() -> S>);
+        pub(crate) struct Shown<S: Sys>(PhantomData<fn() -> S>);
         #[cfg(carrick_planted)]
         #[derive(Clone, Copy)]
-        pub(in super::super) struct Attr;
+        pub(crate) struct Attr;
     }
     pub(super) mod streams {
         use carrick_linux_abi::PollEvents;
@@ -74,23 +77,23 @@ mod around {
         use carrick_sync::{At, Drain, Level};
         use std::marker::PhantomData;
         /// Nobody makes one here.
-        pub(in super::super) struct Socket<S: Sys>(PhantomData<fn() -> S>);
+        pub(crate) struct Socket<S: Sys>(PhantomData<fn() -> S>);
         impl<S: Sys> Pooled for Socket<S> {
             fn last(&mut self, _: &mut At<'_, Drain>) {}
         }
         impl<S: Sys> Socket<S> {
-            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+            pub(crate) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvents::NONE
             }
         }
     }
     pub(super) mod signal {
-        pub(in super::super) use super::super::super::signal::until_a_signal;
+        pub(crate) use super::super::super::signal::until_a_signal;
         use carrick_sync::Until;
         /// Nobody makes one here.
-        pub(in super::super) struct Fatal(Until);
+        pub(crate) struct Fatal(Until);
         impl Fatal {
-            pub(in super::super) fn until(self) -> Until {
+            pub(crate) fn until(self) -> Until {
                 self.0
             }
         }
@@ -101,9 +104,9 @@ mod around {
         use carrick_sync::{At, Level};
         use std::marker::PhantomData;
         /// Nobody opens one here.
-        pub(in super::super) struct Somebody<S: Sys>(PhantomData<fn() -> S>);
+        pub(crate) struct Somebody<S: Sys>(PhantomData<fn() -> S>);
         impl<S: Sys> Somebody<S> {
-            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+            pub(crate) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvents::NONE
             }
         }
@@ -115,42 +118,39 @@ mod around {
         use carrick_sync::{At, Drain, Level};
         use std::marker::PhantomData;
 
-        pub(in super::super) struct PipeId(pub(in super::super) u64);
+        pub(crate) struct PipeId(pub(crate) u64);
         /// The files of the scenarios. Each knows which one it is.
-        pub(in super::super) struct Reading<S: Sys>(
-            pub(in super::super) usize,
-            pub(in super::super) PhantomData<fn() -> S>,
-        );
+        pub(crate) struct Reading<S: Sys>(pub(crate) usize, pub(crate) PhantomData<fn() -> S>);
         /// Nobody opens one here, and none with a name.
-        pub(in super::super) struct Writing<S: Sys>(Reading<S>);
-        pub(in super::super) struct Named<S: Sys>(Reading<S>, super::node::Place<S>);
+        pub(crate) struct Writing<S: Sys>(Reading<S>);
+        pub(crate) struct Named<S: Sys>(Reading<S>, super::node::Place<S>);
         impl<S: Sys> Named<S> {
-            pub(in super::super) fn place(&self) -> &super::node::Place<S> {
+            pub(crate) fn place(&self) -> &super::node::Place<S> {
                 &self.1
             }
-            pub(in super::super) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
+            pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
                 self.0.look(at)
             }
-            pub(in super::super) fn close(&self, at: &mut At<'_, Drain>) {
+            pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
                 self.0.close(at)
             }
         }
         impl<S: Sys> Writing<S> {
-            pub(in super::super) fn puts(&self) -> &Reading<S> {
+            pub(crate) fn puts(&self) -> &Reading<S> {
                 &self.0
             }
         }
         impl<S: Sys> Reading<S> {
-            pub(in super::super) fn id(&self) -> PipeId {
+            pub(crate) fn id(&self) -> PipeId {
                 PipeId(self.0 as u64)
             }
-            pub(in super::super) fn takes(&self) -> &Self {
+            pub(crate) fn takes(&self) -> &Self {
                 self
             }
-            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+            pub(crate) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvent::IN.into()
             }
-            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {
+            pub(crate) fn close(&self, _: &mut At<'_, Drain>) {
                 let mut closed = IS_CLOSED.get();
                 assert!(!closed[self.0], "a file is closed twice");
                 closed[self.0] = true;
@@ -170,13 +170,35 @@ carrick_kernel::scenarios! {
     a_close_beside_a_read_and_a_fork = a_close_beside_a_read_and_a_fork::<SHIPS>, Some(2);
 }
 
-const FILES: usize = 2;
+pub(super) const FILES: usize = 2;
 std::thread_local! {
     /// Which of the files have been closed in this order.
     static IS_CLOSED: Cell<[bool; FILES]> = const { Cell::new([false; FILES]) };
 }
-fn fd(n: usize) -> Fd {
+pub(super) fn fd(n: usize) -> Fd {
     Fd::new(n as u64).expect("a small one")
+}
+/// A table with two files, which have the first numbers.
+pub(super) fn with_two_files<const SHIPS: bool>(at: &mut At<'_, Top>) -> Files<Loom<SHIPS>> {
+    IS_CLOSED.set([false; FILES]);
+    // They stay until the next order has begun, as the machine does.
+    let pool: &'static Pool<OpenFile<Loom<SHIPS>>> =
+        Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
+    let files = Files::new();
+    let numbers = Numbers {
+        from: Fd::STDIN,
+        below: Limit(16),
+    };
+    for n in 0..FILES {
+        let what = What::Reading(pipe::Reading(n, std::marker::PhantomData));
+        let file = Ref::new(at, pool, OpenFile::new(what, Access::Read)).expect("there is memory");
+        assert_eq!(files.open(at, file, numbers, CloseOnExec(false)), Ok(fd(n)))
+    }
+    files
+}
+/// Which of them have been closed.
+pub(super) fn are_closed() -> [bool; FILES] {
+    IS_CLOSED.get()
 }
 /// Which files a table has. Whoever looks one up has it until the look is over, and it's open that long.
 fn who_is_there<const SHIPS: bool>(files: &Files<Loom<SHIPS>>) -> [bool; FILES] {
@@ -204,22 +226,9 @@ fn who_is_there<const SHIPS: bool>(files: &Files<Loom<SHIPS>>) -> [bool; FILES] 
 /// Threads of one process: one closes both of its files, the lowest number first, and one reads them. Meanwhile it forks, and the child's
 /// table is as the parent's was at one moment. A file is closed once, by whoever has it last.
 fn a_close_beside_a_read_and_a_fork<const SHIPS: bool>() {
-    IS_CLOSED.set([false; FILES]);
     start::<SHIPS>(|_, _| Ok(()));
     let at = &mut top();
-    // They stay until the next order has begun, as the machine does.
-    let pool: &'static Pool<OpenFile<Loom<SHIPS>>> =
-        Box::leak(Box::new(Pool::new::<Loom<SHIPS>>()));
-    let files: &'static Files<Loom<SHIPS>> = Box::leak(Box::new(Files::new()));
-    let numbers = Numbers {
-        from: Fd::STDIN,
-        below: Limit(16),
-    };
-    for n in 0..FILES {
-        let what = What::Reading(pipe::Reading(n, std::marker::PhantomData));
-        let file = Ref::new(at, pool, OpenFile::new(what, Access::Read)).expect("there is memory");
-        assert_eq!(files.open(at, file, numbers, CloseOnExec(false)), Ok(fd(n)))
-    }
+    let files: &'static Files<Loom<SHIPS>> = Box::leak(Box::new(with_two_files(at)));
     beside::<SHIPS>(|| {
         for n in 0..FILES {
             files

@@ -12,6 +12,7 @@
 //! | a process stops, beside whatever else its threads do (`SLICE5.md` 5.5) | `stops.rs` |
 //! | an alarm that rings, beside whoever sets it, hears it or ends (`SLICE5.md` 5.8) | `timers.rs` |
 //! | a table of descriptors, beside a close, a call that has the file, and a fork's copy (`SLICE4.md` 4.14) | `open_files.rs` |
+//! | who closes a table of descriptors: the last two threads at once, another process that has it too, and a new thread beside a kill (#5819) | `table_ends.rs` |
 //! | who hears of a signal that threads wait for, with the library's table and a process that is a sketch (`SLICE5.md` 5.4) | `signals.rs` |
 //! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipe.rs` |
 //! | a call that sleeps at a number, beside the wall clock's alert, and beside a thread that dies with a lock (`SLICE4.md` 4.5) | `futexes.rs` |
@@ -56,6 +57,7 @@ mod signal;
 mod signalfds;
 mod signals;
 mod stops;
+mod table_ends;
 mod timers;
 #[path = "../../src/signal/told.rs"]
 mod told;

@@ -88,7 +88,7 @@ fn file_of<S: Sys>(
 ) -> Result<Descriptor<S>, TakeError> {
     let what = What::Somebody(Somebody { its });
     let file = OpenFile::new(what, Access::Both);
-    let file = Ref::new(&mut cx.at, &me.process.linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &me.process.linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| *now = flags);
     let closes = CloseOnExec(!wrong!(APidfdStaysAtAnExec));
     Ok(Descriptor { file, closes })
@@ -120,7 +120,7 @@ pub(crate) fn pidfd_open<S: Sys>(
     };
     let Descriptor { file, closes } = file_of(cx, me, its, flags)?;
     let numbers = files::from(cx, me, Fd::STDIN);
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     Ok(open.open(&mut cx.at, file, numbers, closes)?)
 }
 /// For `CLONE_PIDFD`, before anybody can find the new one. Its descriptor's number is taken, and stands in memory once this is over.
@@ -157,7 +157,7 @@ pub(crate) fn pidfd_send_signal<S: Sys>(
     if args.flags.read()?.names_somebody() {
         return Err(Early::Unwritten);
     }
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
     let What::Somebody(Somebody { its }) = file.what() else {
         return Err(Errno::EBADF.into());
     };

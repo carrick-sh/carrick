@@ -24,6 +24,7 @@ use crate::{
     regs::Heard,
     rseq, signal,
     streams::{self, Streams},
+    table::{Going, LastTable, Table},
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::AsTree;
@@ -40,28 +41,47 @@ pub struct Linux<S: Sys> {
     families: &'static Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
-    pub(crate) files: Pool<OpenFile<S>>,
-    pub(crate) mounts: Pool<Mounts<S>>,
+    /// For the same reason as the families.
+    pub(crate) pools: &'static Pools<S>,
     /// What is mounted over an image.
     pub(crate) trees: &'static Trees<S>,
     /// What is kept at files.
     pub(crate) at_files: AtFiles<S>,
-    stands: Pool<paths::Stand<S>>,
-    pub(crate) procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
     pub(crate) fifos: Fifos<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
-    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
     pub(crate) counters: Counters<S>,
     /// For the same reason as the families.
     pub(crate) streams: &'static Streams<S>,
 }
+/// Where the objects are made that processes have of files and folders.
+pub(crate) struct Pools<S: Sys> {
+    pub(crate) files: Pool<OpenFile<S>>,
+    pub(crate) tables: Pool<Table<S>>,
+    pub(crate) mounts: Pool<Mounts<S>>,
+    stands: Pool<paths::Stand<S>>,
+    pub(crate) procs: Pool<AsTree<Proc<S>>>,
+    pub(crate) news: Pool<News<S>>,
+}
+impl<S: Sys> Pools<S> {
+    fn new() -> Self {
+        Pools {
+            files: Pool::new::<S>(),
+            tables: Pool::new::<S>(),
+            mounts: Pool::new::<S>(),
+            stands: Pool::new::<S>(),
+            procs: Pool::new::<S>(),
+            news: Pool::new::<S>(),
+        }
+    }
+}
 /// What has a place of its own.
 struct Kept<S: Sys> {
     families: &'static Families<S>,
+    pools: &'static Pools<S>,
     trees: &'static Trees<S>,
     streams: &'static Streams<S>,
 }
@@ -89,9 +109,15 @@ impl<S: Sys> Linux<S> {
     fn keeps(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Kept<S>, TakeError> {
         Ok(Kept {
             families: Self::keeps_families(kinds, at)?,
+            pools: Self::keeps_pools(at)?,
             trees: Self::keeps_trees(kinds, at)?,
             streams: S::memory().keep(at, Streams::default())?,
         })
+    }
+    /// On a stack frame of its own, as the trees.
+    #[inline(never)]
+    fn keeps_pools(at: &mut At<'_, Top>) -> Result<&'static Pools<S>, TakeError> {
+        S::memory().keep(at, Pools::new())
     }
     #[inline(never)]
     fn keeps_trees(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<&'static Trees<S>, TakeError> {
@@ -106,6 +132,7 @@ impl<S: Sys> Linux<S> {
         counters: Counters<S>,
         Kept {
             families,
+            pools,
             trees,
             streams,
         }: Kept<S>,
@@ -116,18 +143,14 @@ impl<S: Sys> Linux<S> {
             sets,
             counters,
             families,
+            pools,
             trees,
             streams,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
-            files: Pool::new::<S>(),
-            mounts: Pool::new::<S>(),
             at_files: AtFiles::new(),
-            stands: Pool::new::<S>(),
-            procs: Pool::new::<S>(),
             pipes: Pipes::default(),
             fifos: Fifos::default(),
-            news: Pool::new::<S>(),
         }
     }
 }
@@ -194,7 +217,8 @@ impl<S: Sys> LinuxThread<S> {
             linux,
             features,
             family: _,
-            files,
+            // The child's own, for its last thread.
+            files: _,
             pipe,
             paths,
             memory,
@@ -206,13 +230,17 @@ impl<S: Sys> LinuxThread<S> {
             *features
         };
         let files = if wrong!(AChildStartsWithThree) {
-            files::OfProcess::first(&mut cx.at, &linux.files, &[None, None, None])?
+            files::OfThread::first(
+                &mut cx.at,
+                (&linux.pools.tables, &linux.pools.files),
+                &[None, None, None],
+            )?
         } else {
-            files.copy(cx, self)?
+            self.files.copy(cx, self)?
         };
         let at = &mut cx.at;
         if wrong!(AChildOpensItsOwn) {
-            files.opens_its_own_input(at, &linux.files)?
+            files.opens_its_own_input(at, &linux.pools.files)?
         }
         let process = LinuxProcess {
             linux,
@@ -220,9 +248,9 @@ impl<S: Sys> LinuxThread<S> {
             family: process::OfProcess {
                 member: member.clone(),
             },
-            files,
+            files: LastTable::new(),
             pipe: pipe.clone(),
-            paths: paths.copy(at, &linux.stands, as_a.stands)?,
+            paths: paths.copy(at, &linux.pools.stands, as_a.stands)?,
             memory: memory.clone(),
             streams: streams.clone(),
         };
@@ -242,7 +270,7 @@ impl<S: Sys> LinuxThread<S> {
         let thread = |process| LinuxThread {
             process,
             family,
-            files: self.files.clone(),
+            files,
             pipe: self.pipe.clone(),
             memory: self.memory.clone(),
             signal,
@@ -278,7 +306,7 @@ impl<S: Sys> LinuxThread<S> {
         let thread = LinuxThread {
             process: process.clone(),
             family,
-            files: files.clone(),
+            files: files.beside(),
             pipe: pipe.clone(),
             memory: memory.clone(),
             signal: signal.beside(at),
@@ -358,9 +386,9 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            files: LastTable::new(),
             pipe: Default::default(),
-            paths: paths::OfProcess::new(at, &self.stands, root)?,
+            paths: paths::OfProcess::new(at, &self.pools.stands, root)?,
             memory: Default::default(),
             streams: streams::OfProcess::new(at, self.streams)?,
         };
@@ -380,12 +408,14 @@ where
             payload.first().features
         };
         let process = self.first_process(at, what, features)?;
+        let files =
+            files::OfThread::first(at, (&self.pools.tables, &self.pools.files), &what.stdio)?;
         let member = process.family.member.clone();
         let family = process::OfThread::of_the_first(&process.family.member);
         let thread = |process| LinuxThread {
             process,
             family,
-            files: Default::default(),
+            files,
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
@@ -415,15 +445,15 @@ where
         let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let features = payload.first().features;
         let root = mounts.root();
-        let mounts = Ref::new(at, &self.mounts, mounts)?;
+        let mounts = Ref::new(at, &self.pools.mounts, mounts)?;
         let member = self.families.first(at)?;
         let process = LinuxProcess {
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
+            files: LastTable::new(),
             pipe: Default::default(),
-            paths: paths::OfProcess::new(at, &self.stands, root)?,
+            paths: paths::OfProcess::new(at, &self.pools.stands, root)?,
             memory: Default::default(),
             streams: streams::OfProcess::new(at, self.streams)?,
         };
@@ -431,10 +461,15 @@ where
         let family = process::OfThread::of_the_first(&process.family.member);
         let process = Ref::new(at, &self.processes, process)?;
         process.paths.comes(at);
+        let files = files::OfThread::first(
+            at,
+            (&self.pools.tables, &self.pools.files),
+            &[None, None, None],
+        )?;
         let thread = LinuxThread {
             process,
             family,
-            files: Default::default(),
+            files,
             pipe: Default::default(),
             memory: Default::default(),
             signal: Default::default(),
@@ -496,7 +531,7 @@ impl From<Errno> for Early {
 pub(crate) struct LinuxThread<S: Sys> {
     pub(crate) process: Ref<LinuxProcess<S>>,
     pub(crate) family: process::OfThread<S>,
-    pub(crate) files: files::OfThread,
+    pub(crate) files: files::OfThread<S>,
     pub(crate) pipe: pipe::OfThread,
     pub(crate) memory: memory::OfThread,
     pub(crate) signal: signal::OfThread<S>,
@@ -571,10 +606,18 @@ where
                 Goes::ItAlone
             };
             let mut place = exiting.place();
+            let mut going = Going::new(&self.files.table, &self.process.files);
             while let Err(before) =
-                member.thread_goes_with(&mut exiting.at(), called, who, &mut place)
+                member.thread_goes_with(&mut exiting.at(), called, who, &mut place, |at| {
+                    going.is_the_last(at)
+                })
             {
                 sorts(exiting, before)
+            }
+            // If others of its process stay, but nobody else has this table.
+            let mut closing = going.closes(&mut exiting.at());
+            while closing.as_mut().is_some_and(Closing::goes_on) {
+                exiting.pauses()
             }
             sorts(exiting, called.row());
             if wrong!(ANumberOutlivesItsThread) {
@@ -615,7 +658,8 @@ pub(crate) struct LinuxProcess<S: Sys> {
     /// What it has of Linux. Nobody changes it: not `execve`, and a child gets the same.
     pub(crate) features: Features,
     pub(crate) family: process::OfProcess<S>,
-    pub(crate) files: files::OfProcess<S>,
+    /// Empty as long as it has a thread.
+    pub(crate) files: LastTable<S>,
     pub(crate) pipe: pipe::OfProcess,
     pub(crate) paths: paths::OfProcess<S>,
     pub(crate) memory: memory::OfProcess,
@@ -659,8 +703,12 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             leaves(last)
         }
         // It may have half a million, and meanwhile an alarm rings, or somebody waits for a file that is closed already.
-        let files = &self.files.open;
-        let mut closing = (!wrong!(AnEndLeavesFilesOpen)).then(|| files.close_all(&mut last.at()));
+        // Another process may still use the table. Then nothing is closed here.
+        let mut closing = None;
+        if !wrong!(AnEndLeavesFilesOpen) {
+            let table = self.files.take(&mut last.at());
+            closing = table.one_less(&mut last.at())
+        }
         while closing.as_mut().is_some_and(Closing::goes_on) && !wrong!(AnEndStopsAtItsFirstPause) {
             if !wrong!(AnEndNeverPauses) {
                 last.pauses()

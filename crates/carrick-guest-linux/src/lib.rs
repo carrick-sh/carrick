@@ -91,6 +91,7 @@ mod sleep;
 mod sockets;
 mod start;
 mod streams;
+mod table;
 mod timers;
 mod turns;
 mod usage;

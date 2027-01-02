@@ -3126,7 +3126,7 @@ fn a_threads_place_goes_with_its_number() {
             let nth = first.find(at, tid).expect("it's there").nth;
             let its = Called::new(pid(tid.get()), nth.expect("its process lives"));
             first.takes_no_more(&mut at.lend(), its.nth);
-            let goes = first.thread_goes_with(&mut at.lend(), &its, Goes::ItAlone, &mut place);
+            let goes = first.thread_goes_with(&mut at.lend(), &its, Goes::ItAlone, &mut place, |_| ());
             assert_eq!(goes, Ok(()), "it has no children");
             assert_eq!(first.find(at, tid), None, "its number has gone");
             let new = Tally::one_more_thread(&tally, most);

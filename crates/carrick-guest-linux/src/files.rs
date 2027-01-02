@@ -11,7 +11,9 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
-    signalfd, streams, timers,
+    signalfd, streams,
+    table::Table,
+    timers,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -28,18 +30,19 @@ use core::iter;
 
 const STAYS: CloseOnExec = CloseOnExec(false);
 
-pub(crate) struct OfProcess<S: Sys> {
-    pub(crate) open: Files<S>,
+/// The table that it uses. One thread has it from another one of its process, and a child gets a copy.
+pub(crate) struct OfThread<S: Sys> {
+    pub(crate) table: Ref<Table<S>>,
 }
-impl<S: Sys> OfProcess<S> {
+impl<S: Sys> OfThread<S> {
     /// For a program that the host starts. 0 can only be read, and 1 and 2 can only be written. Each is the null device if nobody
     /// has bytes for it, or wants its bytes.
     pub(crate) fn first(
         at: &mut At<'_, Top>,
-        pool: &'static Pool<OpenFile<S>>,
+        (tables, pool): (&'static Pool<Table<S>>, &'static Pool<OpenFile<S>>),
         [input, out, err]: &[Option<Ref<Stream<S>>>; 3],
     ) -> Result<Self, TakeError> {
-        let first = OfProcess { open: Files::new() };
+        let first = Self::with(at, tables, Files::new())?;
         let output = |to: &Option<_>| {
             to.clone()
                 .map_or(What::Device(MemDevice::Null, None), What::Output)
@@ -50,6 +53,24 @@ impl<S: Sys> OfProcess<S> {
         first.opens(at, pool, output(out), Access::Write)?;
         first.opens(at, pool, output(err), Access::Write)?;
         Ok(first)
+    }
+    fn with(
+        at: &mut At<'_, Top>,
+        tables: &'static Pool<Table<S>>,
+        open: Files<S>,
+    ) -> Result<Self, TakeError> {
+        let table = Ref::new(at, tables, Table::of_one(open))?;
+        if wrong!(ARefusedChildKeepsItsTable) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            core::mem::forget(table.clone());
+        }
+        Ok(OfThread { table })
+    }
+    /// For a new thread of the same process. Whoever makes that one [counts](Table::has_one_more) it.
+    pub(crate) fn beside(&self) -> Self {
+        OfThread {
+            table: self.table.clone(),
+        }
     }
     /// One of the three, by the lowest number that is free. In a function of its own, or `first` would keep room for all three.
     #[inline(never)]
@@ -65,7 +86,8 @@ impl<S: Sys> OfProcess<S> {
             below: Limit::INFINITY,
         };
         let file = Ref::new(at, pool, OpenFile::new(what, access))?;
-        self.open
+        self.table
+            .open
             .open(at, file, any, STAYS)
             .map_err(NoChange::at_the_start)?;
         Ok(())
@@ -73,7 +95,7 @@ impl<S: Sys> OfProcess<S> {
     /// For a child, before its fork is committed: fork(2).
     pub(crate) fn copy(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Self, Early> {
         let mut copying = signal::wait_until_fatal(cx, me, |cx, fatal| {
-            Copying::new(&self.open, &mut cx.at, &cx.me, fatal)
+            Copying::new(&self.table.open, &mut cx.at, &cx.me, fatal)
         })??;
         let open = loop {
             if let Some(open) = copying.goes_on(&mut cx.at)? {
@@ -86,7 +108,8 @@ impl<S: Sys> OfProcess<S> {
                 return Err(why);
             }
         };
-        Ok(OfProcess { open })
+        let tables = &me.process.linux.pools.tables;
+        Ok(Self::with(&mut cx.at, tables, open)?)
     }
     /// Only for a mistake.
     pub(crate) fn opens_its_own_input(
@@ -103,17 +126,17 @@ impl<S: Sys> OfProcess<S> {
             from: Fd::STDIN,
             below: Limit::INFINITY,
         };
-        self.open
+        self.table
+            .open
             .close(at, Fd::STDIN)
             .or(Err(TakeError::NoMemory))?;
-        self.open
+        self.table
+            .open
             .open(at, input, any, STAYS)
             .map_err(NoChange::at_the_start)?;
         Ok(())
     }
 }
-#[derive(Clone, Default)]
-pub(crate) struct OfThread {}
 
 arguments! {
     pub(crate) struct ReadArgs {
@@ -203,7 +226,7 @@ fn to_read<S: Sys>(
     me: &LinuxThread<S>,
     fd: Fd,
 ) -> Result<Ref<OpenFile<S>>, Errno> {
-    let file = me.process.files.open.get(&mut cx.at, fd)?;
+    let file = me.files.table.open.get(&mut cx.at, fd)?;
     if file.access().reads() {
         Ok(file)
     } else {
@@ -230,7 +253,7 @@ fn take<S: Sys>(
             let got = take_from_a_pipe(cx, me, file, end.takes(), len, buffers.clone());
             #[cfg(carrick_planted)]
             if wrong!(ReadLooksUpFdAgain)
-                && let Ok(other) = me.process.files.open.get(&mut cx.at, fd)
+                && let Ok(other) = me.files.table.open.get(&mut cx.at, fd)
                 && let What::Reading(other_end) = other.what()
                 && other_end.id() != end.id()
             {
@@ -303,7 +326,7 @@ pub(crate) fn close<S: Sys>(
     args: CloseArgs,
 ) -> Result<(), Early> {
     let fd = args.fd.read()?;
-    Ok(me.process.files.open.close(&mut cx.at, fd)?)
+    Ok(me.files.table.open.close(&mut cx.at, fd)?)
 }
 arguments! {
     pub(crate) struct CloseRangeArgs {
@@ -318,12 +341,12 @@ pub(crate) fn close_range<S: Sys>(
     args: CloseRangeArgs,
 ) -> Result<(), Early> {
     let (which, flags) = (args.which.read()?, args.flags.read()?);
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     in_stretches(cx, which, |at, which| open.close_range(at, which, flags))
 }
 /// For `execve`: the new program has none of the descriptors with close-on-exec.
 pub(crate) fn close_for_exec<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     in_stretches(cx, Fd::STDIN, |at, first| open.close_for_exec(at, first))
 }
 /// Whoever is ready has a turn after each stretch, and a kill is heard there. `one` says what is left.
@@ -357,7 +380,7 @@ pub(crate) fn dup<S: Sys>(
     args: DupArgs,
 ) -> Result<Fd, Early> {
     let (old, any) = (args.old.read()?, from(cx, me, Fd::STDIN));
-    Ok(me.process.files.open.dup(&mut cx.at, old, any, STAYS)?)
+    Ok(me.files.table.open.dup(&mut cx.at, old, any, STAYS)?)
 }
 arguments! {
     pub(crate) struct Dup2Args {
@@ -402,7 +425,7 @@ fn dup_over<S: Sys>(
     closes: CloseOnExec,
 ) -> Result<Fd, Early> {
     let below = me.about().open_files(&mut cx.at).soft;
-    let open = &me.process.files.open;
+    let open = &me.files.table.open;
     Ok(open.dup_over(&mut cx.at, old, new, below, closes)?)
 }
 /// The free numbers from there up.
@@ -522,17 +545,13 @@ where
     let fd = args.fd.read()?;
     let command = args.command.read();
     let with = args.with.read();
-    let (file, command, with) = match fcntl_one(
-        &mut cx.at,
-        &me.process.files.open,
-        fd,
-        command,
-        with,
-        |at| me.about().open_files(at).soft,
-    )? {
-        FcntlOne::Done(answer) => return Ok(answer),
-        FcntlOne::File(file, command, with) => (file, command, with),
-    };
+    let (file, command, with) =
+        match fcntl_one(&mut cx.at, &me.files.table.open, fd, command, with, |at| {
+            me.about().open_files(at).soft
+        })? {
+            FcntlOne::Done(answer) => return Ok(answer),
+            FcntlOne::File(file, command, with) => (file, command, with),
+        };
     Ok(match command {
         FcntlFileCommand::Flags => flags_of::<S>(cx, &file).into(),
         FcntlFileCommand::SetFlags => {
@@ -696,7 +715,7 @@ pub(crate) fn ioctl<S: Sys>(
     args: IoctlArgs,
 ) -> Result<(), Early> {
     let fd = args.fd.read()?;
-    match ioctl_one(&mut cx.at, &me.process.files.open, fd, args.what.read())? {
+    match ioctl_one(&mut cx.at, &me.files.table.open, fd, args.what.read())? {
         IoctlOne::Done => {}
         IoctlOne::Nonblocking(file) => {
             let on = args.with.read().place::<ControlNumber>().get(cx)?.is_on();
@@ -742,7 +761,7 @@ fn open_file_of<S: Sys>(
     me: &LinuxThread<S>,
     fd: Arg,
 ) -> Result<Ref<OpenFile<S>>, Errno> {
-    not_a_place(me.process.files.open.get(&mut cx.at, fd.fd()?)?)
+    not_a_place(me.files.table.open.get(&mut cx.at, fd.fd()?)?)
 }
 /// No tree here has blocks that two files can share. `cp` tries that first, and copies after EOPNOTSUPP. Which other mistakes come before it, Linux
 /// 6.12 has said, for each of a file, a folder, the null device and a pipe.
@@ -797,7 +816,7 @@ pub(crate) fn fadvise64<S: Sys>(
     me: &LinuxThread<S>,
     args: Fadvise64Args,
 ) -> Result<(), Early> {
-    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let file = me.files.table.open.get(&mut cx.at, args.fd.read()?)?;
     match file.what() {
         What::Device(..) | What::File(..) | What::Folder(..) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),
