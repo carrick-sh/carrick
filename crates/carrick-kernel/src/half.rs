@@ -9,7 +9,7 @@ use crate::{
 };
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{
-    AccessError, Array, Counted, Held, Ref, Sys, TakeError, Tally, Transfer, UserRange,
+    AccessError, Array, Counted, Held, NoMemory, Ref, Sys, TakeError, Tally, Transfer, UserRange,
 };
 use carrick_sync::{
     At, Current, Ended, MayAllocate, MayWaitForever, Mutex, PositionL, Round, StreamL, Until,
@@ -293,7 +293,7 @@ impl<S: Sys> Half<S> {
             if tracks_turn {
                 S::memory().later.enter_pipe_turn(at);
             }
-            let (heard, was_full, sizes) = (ring.came, !ring.shows_room(), ring.sizes);
+            let before = Before::of(ring);
             let end = turn(ring, at);
             #[cfg(carrick_planted)]
             if tracks_turn {
@@ -302,23 +302,37 @@ impl<S: Sys> Half<S> {
             if wrong!(AFaultTellsNobody) && end.is_err() {
                 return end;
             }
-            let room = There::from(ring.shows_room());
-            // Real Linux says so for each size that somebody sets, also for a smaller one and for the same: `epoll_edges`.
-            let has_a_size = ring.sizes > sizes && !wrong!(ANewSizeIsNoNews);
-            let has_room_again =
-                room == There::Something && (was_full || has_a_size || wrong!(AnyTurnIsRoom));
-            let left = Left {
-                bytes: There::from(ring.len() > 0),
-                room,
-                has_come: ring.came > heard,
-                has_room_again,
-            };
+            let left = before.left(ring);
             *rounds = shows.shows(at, left);
             if wrong!(TheRestIsToldInTheTurn) {
                 shows.tells_the_rest(at, take(rounds))
             }
             end
         })?
+    }
+    /// One turn here and one at `to`, both at once. Neither is the other. Both sides of each [see](Shows) what it leaves behind, and the caller tells the
+    /// `rests`, those from here first.
+    ///
+    /// Only a kill ends the wait for them, and then `turn` hasn't run.
+    pub(crate) fn turns_of_both<H: MayWaitForever, R>(
+        &self,
+        to: &Self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        (shows, its): (&impl Shows<S>, &impl Shows<S>),
+        rests: &mut [Untold; 2],
+        turn: impl FnOnce(&mut Ring<S>, &mut Ring<S>, &mut At<'_, StreamL>) -> R,
+    ) -> Result<R, Ended> {
+        (self.ring).with_both(&to.ring, at, me, Until::default(), |from, to, at| {
+            let (of_from, of_to) = (Before::of(from), Before::of(to));
+            let end = turn(from, to, at);
+            let [first, second] = rests;
+            first.0 = shows.shows(at, of_from.left(from));
+            if !wrong!(TheSecondPipeShowsNothing) {
+                second.0 = its.shows(at, of_to.left(to))
+            }
+            end
+        })
     }
     /// Stands in line until there is something for this side, and takes nothing. So somebody else may be faster.
     pub(crate) fn waits<H: MayWaitForever>(
@@ -338,11 +352,57 @@ impl<S: Sys> Half<S> {
     }
 }
 
+/// What a turn has found.
+struct Before {
+    came: Times,
+    was_full: bool,
+    sizes: Times,
+}
+impl Before {
+    fn of<S: Sys>(ring: &Ring<S>) -> Self {
+        Before {
+            came: ring.came,
+            was_full: !ring.shows_room(),
+            sizes: ring.sizes,
+        }
+    }
+    /// And what it leaves.
+    fn left<S: Sys>(self, ring: &Ring<S>) -> Left {
+        let room = There::from(ring.shows_room());
+        // Real Linux says so for each size that somebody sets, also for a smaller one and for the same: `epoll_edges`.
+        let has_a_size = ring.sizes > self.sizes && !wrong!(ANewSizeIsNoNews);
+        let has_room_again =
+            room == There::Something && (self.was_full || has_a_size || wrong!(AnyTurnIsRoom));
+        Left {
+            bytes: There::from(ring.len() > 0),
+            room,
+            has_come: ring.came > self.came,
+            has_room_again,
+        }
+    }
+}
+
 /// One page of a pipe. It has bytes, or it isn't there.
 pub(crate) struct Page<S: Sys> {
     frame: Counted<S>,
     bytes: InPage,
     grows: Grows,
+}
+impl<S: Sys> Page<S> {
+    /// The first so many bytes of it, for another pipe. Both have the frame. Here somebody may still write behind all of them, and there nobody may.
+    ///
+    /// Bare: a count of bytes.
+    fn part(&self, most: usize) -> Result<Page<S>, NoMemory> {
+        Ok(Page {
+            frame: self.frame.for_one_more()?,
+            bytes: self.bytes.first(most),
+            grows: if wrong!(ASharedPageGrows) {
+                Grows::Yes
+            } else {
+                Grows::No
+            },
+        })
+    }
 }
 /// Whether a short write may go in behind a page's bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -656,6 +716,49 @@ impl<S: Sys> Ring<S> {
             self.push(page)
         }
         bytes
+    }
+    /// At most so many bytes go from here to the end of another ring, as far as there is room, and it says how many went. Whole pages go as they are. Of one
+    /// that `most` cuts in two, both have the frame then.
+    ///
+    /// Bare: counts of bytes.
+    pub(crate) fn moves_to(&mut self, to: &mut Ring<S>, most: usize) -> usize {
+        let mut done = 0usize;
+        while done < most
+            && to.has_room()
+            && let Some(first) = self.slot(0).as_mut()
+        {
+            let left = most.saturating_sub(done);
+            let page = if first.bytes.len() <= left {
+                must(self.pop(), "it's there")
+            } else {
+                // As many have it already as can be counted. Then it stays here, and whoever reads it makes room.
+                let Ok(part) = first.part(left) else { break };
+                first.bytes.0.start = part.bytes.0.end;
+                part
+            };
+            done = done.saturating_add(page.bytes.len());
+            to.came.once_more();
+            to.push(page)
+        }
+        done
+    }
+    /// The same, and all of it stays here too.
+    ///
+    /// Bare: counts of bytes.
+    pub(crate) fn shows_to(&mut self, to: &mut Ring<S>, most: usize) -> usize {
+        let (mut done, mut n) = (0usize, 0usize);
+        while done < most
+            && n < self.len()
+            && to.has_room()
+            && let Some(page) = self.slot(n).as_ref()
+            && let Ok(part) = page.part(most.saturating_sub(done))
+        {
+            done = done.saturating_add(part.bytes.len());
+            to.came.once_more();
+            to.push(part);
+            n = n.saturating_add(1)
+        }
+        done
     }
     /// Copies out bytes of the first page, at most so many, and says how many. They leave the pipe only once they are copied. `None` if there are none.
     ///

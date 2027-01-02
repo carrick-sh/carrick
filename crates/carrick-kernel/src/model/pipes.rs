@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     StreamEnd, drain_here, lookout,
-    pipe::{Awaits, Begins, Counts, End, Moved, Others, Pipes, Reader, There, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Others, Pipes, Reader, Stay, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
@@ -32,6 +32,10 @@ crate::scenarios! {
     one_thread_at_two_pipes = one_thread_at_two_pipes::<SHIPS>, Some(1);
     a_newer_turn_beside_two_rests = a_newer_turn_beside_two_rests::<SHIPS>, Some(1);
     a_pause_beside_the_others = a_pause_beside_the_others::<SHIPS>, Some(2);
+    two_splices_cross = two_splices_cross::<SHIPS>, Some(1);
+    a_splice_beside_both_ends = a_splice_beside_both_ends::<SHIPS>, Some(1);
+    a_reader_is_faster_than_a_splice = a_reader_is_faster_than_a_splice::<SHIPS>, Some(1);
+    a_splice_sleeps_at_a_full_pipe = a_splice_sleeps_at_a_full_pipe::<SHIPS>, Some(1);
 }
 
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -99,6 +103,11 @@ impl<const SHIPS: bool> Program<SHIPS> {
     pub fn reads(&self, from: &Reader<S<SHIPS>>, most: usize) -> Moved {
         let to = &mut self.memory(0, most);
         from.read(&mut top(), &self.me, to, Begins::New, forever)
+    }
+    /// All that there is goes from one pipe into another.
+    fn moves(&self, from: &Reader<S<SHIPS>>, to: &Writer<S<SHIPS>>) -> Moved {
+        let what = (to, PAGE, Stay::Gone);
+        from.goes_into(&mut top(), &self.me, what, Some(Until::default()))
     }
     /// The first few bytes of its memory: as many as it has just read, and two at most.
     fn has(&self, bytes: usize) -> Vec<u8> {
@@ -398,6 +407,137 @@ fn one_thread_at_two_pipes<const SHIPS: bool>() {
     reach::<SHIPS>(2);
     join_all::<SHIPS>();
     over::<SHIPS>((first, reader, full))
+}
+/// Two programs move a byte between two pipes, one there and one back. Each needs both turns, and names them in another order. It ends where it began.
+fn two_splices_cross<const SHIPS: bool>() {
+    let (world, all, another) = begins_with_two::<SHIPS>(2);
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let (its_reader, its_writer) = another.expect("there are two");
+    first.writes(&writer, 1);
+    let (reader, writer) = (Arc::new(reader), Arc::new(writer));
+    let (its_reader, its_writer) = (Arc::new(its_reader), Arc::new(its_writer));
+    let there = (reader.clone(), its_writer.clone());
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let Moved { bytes, end } = second.moves(&there.0, &there.1);
+        assert!(bytes == 1 && matches!(end, End::Done), "{bytes}: {end:?}");
+        drop((second, there));
+        drains::<SHIPS>()
+    });
+    let Moved { bytes, end } = first.moves(&its_reader, &writer);
+    assert!(bytes == 1 && matches!(end, End::Done), "{bytes}: {end:?}");
+    join_all::<SHIPS>();
+    assert_eq!(its_reader.look(&mut top()).there, There::Nothing);
+    assert_eq!(first.reads(&reader, PAGE).bytes, 1);
+    over::<SHIPS>((first, third, reader, writer, its_reader, its_writer))
+}
+/// One writes a byte and then closes its end, one moves what comes until it hears of the end, and one reads behind it. The byte comes once, and the end
+/// only behind it, also if the last writer goes while the second one waits for a turn.
+fn a_splice_beside_both_ends<const SHIPS: bool>() {
+    let (world, all, another) = begins_with_two::<SHIPS>(2);
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let (its_reader, its_writer) = another.expect("there are two");
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let wrote = second.writes(&writer, 1);
+        assert!(matches!(wrote, End::Done), "{wrote:?}");
+        writer.close(&mut top().lend());
+        drop((second, writer));
+        drains::<SHIPS>()
+    });
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        for bytes in [1, 0] {
+            let moved = third.moves(&reader, &its_writer);
+            let is_right = moved.bytes == bytes && matches!(moved.end, End::Done);
+            assert!(is_right, "{moved:?}, and {bytes} were to go");
+        }
+        its_writer.close(&mut top().lend());
+        drop((third, reader, its_writer));
+        drains::<SHIPS>()
+    });
+    assert_eq!(first.reads(&its_reader, PAGE).bytes, 1);
+    assert_eq!(first.has(1), [letter(1)]);
+    let Moved { bytes, end } = first.reads(&its_reader, PAGE);
+    let is_the_end = bytes == 0 && matches!(end, End::NobodyWrites);
+    assert!(is_the_end, "{bytes}: {end:?}");
+    join_all::<SHIPS>();
+    over::<SHIPS>((first, its_reader))
+}
+/// A byte is there, and somebody reads beside a splice. Whoever comes too late waits for the next one, and doesn't say that nothing went.
+fn a_reader_is_faster_than_a_splice<const SHIPS: bool>() {
+    let (world, all, another) = begins_with_two::<SHIPS>(2);
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let (its_reader, its_writer) = another.expect("there are two");
+    first.writes(&writer, 1);
+    let reader = Arc::new(reader);
+    let its = reader.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let moved = second.moves(&its, &its_writer);
+        let is_right = moved.bytes == 1 && matches!(moved.end, End::Done);
+        assert!(is_right, "nothing went: {moved:?}");
+        reach::<SHIPS>(1);
+        drop((second, its, its_writer));
+        drains::<SHIPS>()
+    });
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        assert_eq!(third.reads(&reader, PAGE).bytes, 1);
+        reach::<SHIPS>(1);
+        drop((third, reader));
+        drains::<SHIPS>()
+    });
+    // Once one of them has the first byte, or it would take both.
+    wait_for::<SHIPS>(1);
+    first.writes(&writer, 1);
+    join_all::<SHIPS>();
+    assert_eq!(first.reads(&its_reader, PAGE).bytes, 1);
+    over::<SHIPS>((first, writer, its_reader))
+}
+/// The second pipe is full. Somebody takes its page and puts another one in, which may come before a splice that waits there. That one sleeps until somebody
+/// has read again.
+fn a_splice_sleeps_at_a_full_pipe<const SHIPS: bool>() {
+    let (world, all, another) = begins_with_two::<SHIPS>(2);
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let (its_reader, its_writer) = another.expect("there are two");
+    first.writes(&writer, 1);
+    first.writes(&its_writer, PAGE);
+    let its_writer = Arc::new(its_writer);
+    let its = its_writer.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let moved = second.moves(&reader, &its);
+        let is_right = moved.bytes == 1 && matches!(moved.end, End::Done);
+        assert!(is_right, "{moved:?}");
+        drop((second, reader, its));
+        drains::<SHIPS>()
+    });
+    assert_eq!(first.reads(&its_reader, PAGE).bytes, PAGE);
+    let wrote = first.writes(&its_writer, 1);
+    assert!(matches!(wrote, End::Done), "{wrote:?}");
+    let mut came = 0;
+    while came < 2 {
+        came += first.reads(&its_reader, PAGE).bytes
+    }
+    join_all::<SHIPS>();
+    over::<SHIPS>((first, third, writer, its_reader, its_writer))
 }
 /// Somebody reads a full page, so both sides change, and at each of them somebody watches for the end alone. Then whoever has waited for the room
 /// writes, before the reader has told all of the bytes that are gone. Whoever watches for news hears of the new ones.

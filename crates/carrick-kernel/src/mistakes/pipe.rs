@@ -104,6 +104,20 @@ carrick_wire::mistakes! {
     AFilesPageIsNoNews => ["carrick-ladder piped::a_files_page_is_news" says "the second page is news too"];
     /// A short write goes in behind a file's bytes, into their page. On Linux that page is the file's.
     AFilesPageGrows => ["carrick-ladder a_short_write_stays_out_of_a_files_page" says "it has a page of its own"];
+    /// Bytes go from one pipe into another, and only the first one shows what that has left.
+    TheSecondPipeShowsNothing => [
+        "carrick-kernel model::pipes::many::a_splice_sleeps_at_a_full_pipe" says "a thread sleeps for ever",
+        "carrick-kernel model::pipes::ships::a_splice_sleeps_at_a_full_pipe" says "a thread sleeps for ever"];
+    /// A splice has seen bytes, and a reader takes them before it has both turns. It says 0, and a program takes that for the end.
+    WhoeverComesTooLateBringsNothing => [
+        "carrick-kernel model::pipes::many::a_reader_is_faster_than_a_splice" says "nothing went",
+        "carrick-kernel model::pipes::ships::a_reader_is_faster_than_a_splice" says "nothing went"];
+    /// The second pipe is full, and a splice looks there again and again.
+    ItLooksAgainWithoutASleep => [
+        "carrick-kernel model::pipes::many::a_splice_sleeps_at_a_full_pipe" says "exceeded maximum number of branches",
+        "carrick-kernel model::pipes::ships::a_splice_sleeps_at_a_full_pipe" says "exceeded maximum number of branches"];
+    /// Two pipes share a page, and a short write goes in behind what both of them have.
+    ASharedPageGrows => ["carrick-ladder nobody_writes_into_a_shared_page" says "what stayed"];
     /// Somebody waits in `open` for the other side, and one comes there and goes at once. The open sees only that nobody is there.
     AnOpenSeesOnlyWhoStays => [
         "carrick-kernel model::named_pipes::many::somebody_comes_and_goes" says "its open is done, and nobody has come",

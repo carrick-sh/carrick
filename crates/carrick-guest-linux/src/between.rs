@@ -6,7 +6,7 @@
 //! **A call looks at a file's position when it begins, and sets it once the bytes have gone,** to where it began and so many bytes further. Nobody has
 //! the position meanwhile, so whoever reads the same open file while a call sleeps at a full pipe isn't kept waiting. Linux does the same there.
 //!
-//! What nobody has asked Linux about, or nobody has built yet, is ENOSYS, and the door counts it: from one pipe into another, the host's streams, and every
+//! What nobody has asked Linux about, or nobody has built yet, is ENOSYS, and the door counts it: the host's streams, and every
 //! device but the null device as a place to send to.
 use crate::{
     args::{PlaceOrNull, PlaceToPut},
@@ -25,7 +25,7 @@ use crate::{
 use carrick_files::{ChangeEnd, CopyEnd, FileEnd, PipedEnd, WriteAt, WriteEnd};
 use carrick_kernel::{
     Cx,
-    pipe::{End, Moved},
+    pipe::{End, Moved, Stay},
 };
 use carrick_linux_abi::{ByteCount, CopyFlags, Errno, Fd, Offset, Position, SpliceFlags, ToMove};
 use carrick_mem::{Ref, Sys};
@@ -384,8 +384,10 @@ pub(crate) fn splice<S: Sys>(
     let how = (len, flags);
     match (&from, &to) {
         (Is::Out(one), Is::Into(other)) if one.id() == other.id() => Err(Errno::EINVAL.into()),
-        // Nobody has built that yet.
-        (Is::Out(_), Is::Into(_)) => Err(Early::Unwritten),
+        (Is::Out(one), Is::Into(other)) => {
+            let ends = ((&source, *one), (&target, *other));
+            from_pipe_to_pipe(cx, me, ends, how, Stay::Gone)
+        }
         (Is::File(file, _), Is::Into(pipe)) => {
             fills_a_pipe(cx, me, (&source, file, from_place), (&target, pipe), how)
         }
@@ -445,6 +447,28 @@ fn empties_a_pipe<S: Sys>(
         came_through(cx, me, came, longest)
     })?;
     begins.goes_on(cx, me, bytes)?;
+    Ok(ByteCount::capped(bytes))
+}
+
+/// Each of the two can say that the call may not wait, for both.
+#[inline(never)]
+fn from_pipe_to_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    ((source, from), (target, to)): ((&OpenFile<S>, &Reading<S>), (&OpenFile<S>, &Writing<S>)),
+    (len, flags): (ToMove, SpliceFlags),
+    stay: Stay,
+) -> Result<ByteCount, Early> {
+    let most = len.in_one_call().get();
+    let bytes = waits(cx, me, Cut::Restarts, |cx| {
+        let first = may_wait(cx, source, flags);
+        let second = may_wait(cx, target, flags);
+        let until = first.and(second);
+        let what = (to.end(), most, stay);
+        let Moved { bytes, end } = from.end().goes_into(&mut cx.at, &cx.me, what, until);
+        let end = PipedEnd::Pipe(end);
+        came_through(cx, me, Piped { bytes, end }, u64::MAX)
+    })?;
     Ok(ByteCount::capped(bytes))
 }
 

@@ -7,7 +7,7 @@ use carrick_kernel::{
     StreamEnd, finishes,
     half::{self, Half, Left, Of, Pieces, Ring},
     lookout::{self, Times},
-    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Taken, Writer},
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Stay, Taken, Writer},
 };
 use carrick_ladder::{
     alone::alone,
@@ -575,5 +575,52 @@ fn a_short_write_stays_out_of_a_files_page() {
         program.writes(Begins::New, b'b', 1);
         assert_eq!(program.pages(), 2, "a write's page takes another one");
         assert_eq!(program.reads(Begins::New, FULL), b"fab")
+    })
+}
+
+/// Two pipes have one page between them: once `tee` has shown it, and once a length has cut it in two. Whoever writes into either of them goes on behind
+/// what that one has, and never changes what the other one has.
+#[test]
+fn nobody_writes_into_a_shared_page() {
+    on("nobody_writes_into_a_shared_page", 1, |program| {
+        for (stay, [stays, comes]) in [
+            (Stay::There, [b"aaX", b"aaY"]),
+            (Stay::Gone, [b"bbX", b"aaY"]),
+        ] {
+            let first = program.ends();
+            program.has_a_pipe();
+            let second = program.ends();
+            let becomes = |program: &mut Program, ends: &Ends| {
+                *program.ends.lock().unwrap() = Some(ends.clone())
+            };
+            becomes(program, &first);
+            program.writes(Begins::New, b'a', 2);
+            if stay == Stay::Gone {
+                program.writes(Begins::New, b'b', 2)
+            }
+            assert_eq!(program.pages(), 1, "two short writes have one page");
+            let what = (&*second.writer, 2, stay);
+            let Moved { bytes, end } = first.reader.goes_into(program.at, program.me, what, None);
+            assert!(bytes == 2 && matches!(end, End::Done), "{bytes}: {end:?}");
+            // The first one still writes into its page.
+            program.writes(Begins::New, b'X', 1);
+            assert_eq!(program.pages(), 1, "what stays still grows: {stay:?}");
+            becomes(program, &second);
+            program.writes(Begins::New, b'Y', 1);
+            assert_eq!(
+                program.reads(Begins::New, FULL),
+                comes,
+                "what came: {stay:?}"
+            );
+            assert_eq!(program.pages(), 0);
+            program.closes(Side::Readers);
+            program.closes(Side::Writers);
+            becomes(program, &first);
+            assert_eq!(
+                program.reads(Begins::New, FULL),
+                stays,
+                "what stayed: {stay:?}"
+            )
+        }
     })
 }

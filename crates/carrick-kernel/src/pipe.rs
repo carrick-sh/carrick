@@ -32,6 +32,7 @@
 //!
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few, and `model/named_pipes.rs` the ends that
 //! come and go.
+mod between;
 pub use crate::half::{Begins, End, Hand, Moved, NoRoom, Untold};
 use crate::{
     AllIdle, Finding,
@@ -39,6 +40,7 @@ use crate::{
     lookout::{self, Sight, Times},
     rest::{HasARest, Rest},
 };
+pub use between::Stay;
 use carrick_arch::Pages;
 use carrick_mem::{Held, Pool, Pooled, Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
