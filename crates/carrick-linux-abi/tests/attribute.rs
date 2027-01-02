@@ -40,9 +40,9 @@ fn only_two_flags_mean_something() {
 #[test]
 fn capabilities_have_two_shapes() {
     let its = |version: u32, root: &[u32]| {
-        let mut all = version.to_le_bytes().to_vec();
-        for set in [1u32, 2, 3, 4].iter().chain(root) {
-            all.extend(set.to_le_bytes())
+        let mut all = bytes_of(&[version, 1, 2, 3, 4]).to_vec();
+        for number in root {
+            all.extend(bytes_of(number))
         }
         all
     };
