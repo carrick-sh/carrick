@@ -1,0 +1,45 @@
+{
+  "program": "read_otherwise",
+  "arch": "aarch64",
+  "program_sha256": "522d70c24f2deb74f0a6ddb09aa583d97c06932763e73cfeb1b5d2e4ebce9fcb",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1063,
+  "stdout_sha256": "e6ef86529b0ac80544887ae6f20f0e64ce68382c95045fdd5e1dac8e8934716d",
+  "stdout": "a program that starts and ends:\n    it answers 7\n    and moves 1\n    it answers 7\n    and moves 0\na script, which its shell runs:\n    it answers 7\n    and moves 1\n    it answers 7\n    and moves 0\nwhat that does to its shell:\n    it answers 7\n    and moves 1\nsendfile into a pipe:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\nsendfile of no bytes:\n    it answers 0\n    and moves 0\n    it answers 0\n    and moves 0\nsplice into a pipe:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\ncopy_file_range:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\ncopy_file_range of no bytes:\n    it answers 0\n    and moves 0\n    it answers 0\n    and moves 0\nwhat that does to the file that gets them:\n    it answers 1\n    and moves 6\na pipe with a name that is empty:\n    it answers -11\n    and moves 0\ntwo bytes go in:\n    it answers 2\n    and moves 6\nand come out:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 0\na file of memfd_create:\n    it answers 1\n    and moves 1\n    it answers 1\n    and moves 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "776aeecda64431e1b94ba456f7f82cfabab50c7103794a9eee8ff8d9b0aaaed0",
+    "noticed": [
+      33,
+      52,
+      56,
+      57,
+      59,
+      63,
+      64,
+      67,
+      71,
+      76,
+      80,
+      88,
+      101,
+      113,
+      220,
+      221,
+      260,
+      279,
+      285
+    ],
+    "unnoticed": []
+  }
+}
