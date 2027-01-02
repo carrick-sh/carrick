@@ -15,7 +15,7 @@ use crate::{
     write_file::{self, Where},
 };
 use carrick_arch::PAGE;
-use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE};
+use carrick_kernel::{Cx, Kill, Stream, StreamEnd, WHOLE, pipe::Goes};
 use carrick_linux_abi::{ByteCount, Errno, Fd};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::{At, Until};
@@ -208,7 +208,13 @@ fn put_into_a_pipe<S: Sys>(
         loop {
             let rest = behind(buffers.clone(), done);
             let mut from = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
-            match end.write(&mut cx.at, &cx.me, &mut from, &mut done, until, nobody) {
+            let goes = if file.flags(&mut cx.at).direct && !wrong!(AWriteForgetsItsPackets) {
+                Goes::AsPackets
+            } else {
+                Goes::AsBytes
+            };
+            let how = (&mut done, goes);
+            match end.write(&mut cx.at, &cx.me, &mut from, how, until, nobody) {
                 Ok(Some(sent)) => return Ok(ByteCount::capped(sent)),
                 Ok(None) if wrong!(ALongWriteNeverBreathes) => {}
                 Ok(None) => signal::breathe(cx, me)?,

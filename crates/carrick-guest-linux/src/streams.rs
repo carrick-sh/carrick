@@ -243,7 +243,7 @@ impl<S: Sys> Place<S> {
         drop(claim.closes(at));
         Place::Had(had)
     }
-    /// It listened or connected, and its program has ended that.
+    /// It listened or connected, and its program has ended that, or the connection has broken.
     fn is_left(claim: ItsClaim<S>, named: Named, had: Had, at: &mut At<'_, NameL>) -> Place<S> {
         if named == Named::ByTheProgram || wrong!(AStoppedOneKeepsAnyPort) {
             return Place::Has(claim, named);
@@ -721,11 +721,22 @@ impl<S: Sys> Socket<S> {
                 claim,
             },
             Is::Connects {
-                claim, who, bound, ..
+                claim,
+                who,
+                bound,
+                named,
+                ..
             } => {
                 self.face.is_new_again(at);
                 let from = who.from;
-                Is::Free(Place::is_refused(claim, Had { bound, from }, at))
+                let had = Had { bound, from };
+                // It was in, and has broken: that is no refusal *(record: `tcp_after_a_break`)*.
+                let was_in = phase == Phase::Connected && !wrong!(ABreakIsARefusal);
+                Is::Free(if was_in {
+                    Place::is_left(claim, named, had, at)
+                } else {
+                    Place::is_refused(claim, had, at)
+                })
             }
             Is::Refused(place) => {
                 self.face.is_new_again(at);
