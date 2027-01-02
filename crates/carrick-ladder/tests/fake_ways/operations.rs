@@ -118,7 +118,7 @@ impl Program<'_, '_> {
         clippy::disallowed_methods,
         reason = "a test says itself where its bytes are"
     )]
-    fn bytes(&self, from: usize, len: usize) -> UserRange {
+    pub(super) fn bytes(&self, from: usize, len: usize) -> UserRange {
         UserRange::new(self.start + from as u64, len).expect("an address")
     }
     /// It says its end to this CPU's program, with that number.

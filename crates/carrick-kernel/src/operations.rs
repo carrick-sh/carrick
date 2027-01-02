@@ -916,10 +916,25 @@ pub struct What<'a, S: Sys, A = ()> {
     memory: &'a Pieces<S>,
     /// Bare: a count of bytes.
     done: usize,
-    #[cfg_attr(not(carrick_planted), expect(dead_code, reason = "for a mistake"))]
+    /// For a mistake.
     by: By,
 }
 impl<'a, S: Sys, A> What<'a, S, A> {
+    /// The same for one of several kinds of ends: a part of what the operation brings along is for that one.
+    pub fn with<B>(self, of: impl FnOnce(&'a mut A) -> &'a mut B) -> What<'a, S, B> {
+        let What {
+            asks,
+            memory,
+            done,
+            by,
+        } = self;
+        What {
+            asks: of(asks),
+            memory,
+            done,
+            by,
+        }
+    }
     /// It waits for bytes, and wants none.
     pub fn wants_nothing(&self) -> bool {
         self.memory.len == 0
