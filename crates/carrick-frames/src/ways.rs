@@ -80,6 +80,9 @@ const A_ROLE: &str = " as carrick_kernel::role::";
 const A_TREE: &str = " as carrick_files::tree::Tree<";
 /// What a pool does with an object whose last `Ref` has gone. Each pool has the same one.
 const BURIES: &str = "carrick_mem::ref_::bury";
+/// Who asks a pool for an object's memory, through a pointer, and where that one leads. Each pool has the same one.
+const ASKS_A_POOL: &str = "carrick_mem::ref_::Common::piece";
+const A_POOL_TAKES: &str = "carrick_mem::ref_::takes";
 /// A tree that has others below it, and is never below one itself.
 const OVER_OTHERS: &str = "carrick_files::layer::";
 /// So many ways are kept from each function on, the deepest first. The deepest one may have a function twice, with what is above it.
@@ -200,6 +203,7 @@ impl Calls {
             calls.all.insert(at, function);
         }
         calls.knows_trees();
+        calls.knows_pools()?;
         let buries = calls.all.iter().filter(|(_, its)| its.name == BURIES);
         calls.buries = buries.map(|(&at, _)| at).collect();
         let mut through = calls.all.values().flat_map(|its| &its.through);
@@ -207,6 +211,26 @@ impl Calls {
             return Err(format!("objects end, and nothing is called {BURIES}"));
         }
         Ok(calls)
+    }
+    /// Nothing in the code of whoever asks a pool says where its pointer leads, on neither CPU.
+    fn knows_pools(&mut self) -> Result<(), String> {
+        let named = |name| {
+            let found = self.all.iter().find(|(_, its)| its.name == name);
+            found.map(|(&at, _)| at)
+        };
+        let (Some(asks), Some(takes)) = (named(ASKS_A_POOL), named(A_POOL_TAKES)) else {
+            return Err(format!("nothing is called {ASKS_A_POOL} or {A_POOL_TAKES}"));
+        };
+        if let Some(asks) = self.all.get_mut(&asks)
+            && !wrong!(APoolHasItsMemory)
+        {
+            asks.through.clear();
+            asks.calls.insert(Called {
+                at: takes,
+                instead: false,
+            });
+        }
+        Ok(())
     }
     fn knows_trees(&mut self) {
         let names = |table: &Table, part: &str| {
@@ -613,6 +637,20 @@ mod tests {
         all.all.get_mut(&3).expect("it's there").calls.insert(end);
         let depth = all.deepest(WAY).expect("a way to the end");
         assert_eq!(names(&depth), ["a", "b", BURIES, "end"]);
+    }
+    #[test]
+    fn a_new_object_asks_for_memory() {
+        let mut all = calls(&[
+            ("a", 10, &[1]),
+            (ASKS_A_POOL, 20, &[]),
+            (A_POOL_TAKES, 30, &[3]),
+            ("end", 7, &[]),
+        ]);
+        assert_eq!(all.knows_pools(), Ok(()));
+        let depth = all.deepest(WAY);
+        let bytes = depth.map(|depth| depth.bytes);
+        assert_eq!(bytes, Ok(10 + 20 + 30 + 7), "a pool asks the heap");
+        assert!(calls(&[("a", 10, &[])]).knows_pools().is_err());
     }
     #[test]
     fn calls_are_read_from_the_code() {
