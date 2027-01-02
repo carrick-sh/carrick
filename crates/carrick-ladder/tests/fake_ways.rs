@@ -277,36 +277,38 @@ fn a_long_write_pauses_if_it_may_wait() {
         }
     })
 }
-/// Both directions are full, nobody has read anything, and both ends go. At the next drain point only a few pages go back, and the others once the thread
-/// finishes what it has let go.
+/// Nobody has read anything, and both ends go. At the next drain point only a few pages go back, and the others once the thread finishes what it has let go.
+///
+/// Both directions are full, or only the one that goes second, or there is just as much as goes in one part.
 #[test]
 fn a_connection_ends_in_parts() {
-    const EACH: usize = 300;
     const A_FEW: usize = 32;
     /// The connection is over then, and counts for both.
     const ITSELF: usize = 2;
     on("a_connection_ends_in_parts", 1, |program| {
-        let [one, other] = program.connects(640);
         program.has(vec![b'x'; PAGE]);
-        for end in [&one, &other] {
-            let mut its = program.memory_so_often(PAGE, EACH);
-            let until = Waits::Never.until();
-            let Moved { bytes, .. } =
-                end.writes(program.at, program.me, &mut its, Begins::New, until);
-            assert_eq!(bytes, EACH * PAGE, "there is room for all of it")
+        for pages in [[300, 300], [0, 300], [0, A_FEW]] {
+            let ends = program.connects(640);
+            for (end, pages) in ends.iter().zip(pages) {
+                let mut its = program.memory_so_often(PAGE, pages);
+                let until = Waits::Never.until();
+                let Moved { bytes, .. } =
+                    end.writes(program.at, program.me, &mut its, Begins::New, until);
+                assert_eq!(bytes, pages * PAGE, "there is room for all of it")
+            }
+            let of_both = |program: &Program| program.counts().into_iter().sum::<usize>();
+            let all = of_both(program);
+            assert!(all >= pages[0] + pages[1], "they count: {all}");
+            drop(ends);
+            own_errands(&mut program.at.lend());
+            let gone = all - of_both(program);
+            assert!(
+                (1..=A_FEW + ITSELF).contains(&gone),
+                "the end goes in parts, and not {gone} pages in one"
+            );
+            program.goes_back();
+            assert_eq!(of_both(program), 0, "the rest goes before the call is over")
         }
-        let of_both = |program: &Program| program.counts().into_iter().sum::<usize>();
-        let all = of_both(program);
-        assert!(all >= 2 * EACH, "they count: {all}");
-        drop([one, other]);
-        own_errands(&mut program.at.lend());
-        let gone = all - of_both(program);
-        assert!(
-            (1..=A_FEW + ITSELF).contains(&gone),
-            "the end goes in parts, and not {gone} pages in one"
-        );
-        program.goes_back();
-        assert_eq!(of_both(program), 0, "the rest goes before the call is over")
     })
 }
 /// Short pieces go into one page, whoever brings them, and also if a call goes on with them after a pause.
