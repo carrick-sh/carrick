@@ -1,7 +1,8 @@
 //! Where a file that is a pipe with a name keeps its pipe: fifo(7).
 //!
 //! **The pipe is there while somebody has the file open, or is opening it.** The first one makes it, and it goes with the last one, with all bytes
-//! that are still in it. So a file that nobody has open keeps no pages, and nobody ever finds bytes of an earlier time.
+//! that are still in it. So a file that nobody has open keeps no pages. Whoever still waits in `open` counts too: if all others have gone, the next
+//! reader finds their bytes *(record: `pipe_by_path`)*.
 //!
 //! **A [`Fifo`] belongs to the file, and not to one of its names.** It has one short lock, and under it the pipe and how many use it. Whoever opens the
 //! file counts from before they have an end until after they have closed it. So nobody gets a pipe that somebody else is just giving up.
@@ -135,6 +136,7 @@ impl<S: Sys> Fifo<S> {
         });
     }
     /// Whether nobody has it open. Only for a check.
+    #[cfg(test)]
     pub(crate) fn is_unused<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.now.with(at, |now, _| matches!(now, Now::Unused))
     }
@@ -209,7 +211,9 @@ impl<S: Sys> Opened<S> {
             Ends::Reads(end) => end.close(at),
             Ends::Writes(end) => end.close(at),
             Ends::Both(reads, writes) => {
-                reads.close(at);
+                if !wrong!(BothEndsCloseOnlyOne) {
+                    reads.close(at)
+                }
                 writes.close(at)
             }
         }

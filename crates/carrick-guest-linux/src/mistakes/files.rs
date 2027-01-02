@@ -55,6 +55,8 @@ carrick_wire::mistakes! {
     /// A `poll` with a time limit sleeps as if it had none.
     ATimeLimitIsForEver => ["carrick-ladder poll_lists::the_time_of_a_poll_ends_with_its_tick"
         says "a tick too late"];
+    /// An open file has both ends of a pipe with a name, and a `poll` for room sleeps where only bytes come.
+    APollWaitsAtOneEnd => ["carrick-guest-linux polls::tests::a_poll_waits_at_each_end" says "assertion `left == right` failed: how many ends it waits at"];
     /// Nobody wants an input's bytes, and its end can't show before they are read. A `poll` waits for that end all the same.
     AnyPollOfAnInputWaits => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
     /// `ppoll` has no time to wait, and still asks each gate, as if it could sleep. So a line that nobody can wait for yet is ENOSYS.
