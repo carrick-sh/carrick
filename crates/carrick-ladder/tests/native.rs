@@ -1495,6 +1495,8 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         beside: None,
         threads: None,
         events: None,
+        files: None,
+        tree: None,
         starts: Starts(1),
         finds: Finds::OnlyItsOwn,
         limit: Limit::TWO,

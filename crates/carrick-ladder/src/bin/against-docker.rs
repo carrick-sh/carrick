@@ -2,7 +2,7 @@
 //! turns, ten times each. A slice closes only when this ends with 0 for all of them, on KVM and on a Mac: DESIGN.md, D7.
 //!
 //! ```sh
-//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all 2-CPU rows (at most 2× Docker)
+//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all 2-CPU rows (at most 2× Docker, and 4× for those with files)
 //! cargo run --locked --release -p carrick-ladder --bin against-docker --cpus=8   # all 8-CPU rows of slice 5 (at most 4× Docker)
 //! cargo run --locked --release -p carrick-ladder --bin against-docker calls      # only these
 //! cargo run --locked --release -p carrick-ladder --bin against-docker forks=90000   # with so many rounds
@@ -17,6 +17,9 @@
 //! A program that has much memory in use runs once more without a round. So what the first touch of that memory takes is judged by
 //! itself. It is in the program's time too. That is over at once, so in each turn it starts many times, one after the other. On carrick
 //! each start has a machine of its own.
+//!
+//! **`files-small`, `files-large` and `debian-unpack`** work with files in a tree in memory: `programs::TIMED_FILES`. Both sides have it at the same
+//! place, with the same limit. Docker's is a tmpfs of the host's Linux. Slice 6 may close with at most four times Docker's time.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
 //! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
@@ -40,6 +43,7 @@ use carrick::{Builder, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     cpus::{self, Counted, Known, SideCpus},
+    facts::Mounted,
     images::Official,
     native::{Linux, RecordStatus},
     programs::{self, Finds, Rounds, Runs, Spec, Starts, TIMES, TargetArch, Timed},
@@ -418,13 +422,16 @@ impl Images {
         &its.expect("all that are asked for are here").1
     }
     /// A container that runs this, and what it writes.
-    fn says(&self, image: &Linux, words: &[String]) -> String {
+    fn says(&self, image: &Linux, tree: Option<Mounted>, words: &[String]) -> String {
         let cpus = self.cpus.to_string();
+        let tree = tree.map(|tree| tree.option());
         // Docker would also keep what it writes, in a file on this host.
         let options = ["run", "--rm", "--network", "none", "--log-driver", "none"];
         let options = options
             .into_iter()
-            .chain(["--cpuset-cpus", &cpus, image.image()]);
+            .chain(["--cpuset-cpus", &cpus])
+            .chain(tree.as_deref())
+            .chain([image.image()]);
         docker(
             &options
                 .chain(words.iter().map(String::as_str))
@@ -433,23 +440,29 @@ impl Images {
     }
     /// The program alone, without `times`. Nobody times it, so all that it writes can come out here.
     fn right(&self, timed: &Timed) -> Right {
-        let said = self.says(self.of(timed), &timed.words());
+        let said = self.says(self.of(timed), timed.tree, &timed.words());
         Right::new(said.into_bytes())
     }
     /// What the Linux says that runs our containers. On a Mac that is another one than anybody can ask from outside.
     fn setting(&self) -> Setting {
         // Any program will do.
         let words = [format!("/{SMALLEST}"), "1".to_owned()];
-        self.time(&self.ours, Starts(1), &words).huge.setting
+        self.time(&self.ours, None, Starts(1), &words).huge.setting
     }
     /// `times` starts this program and reads what it writes, all inside the container.
-    fn time(&self, image: &Linux, Starts(starts): Starts, words: &[String]) -> InDocker {
+    fn time(
+        &self,
+        image: &Linux,
+        tree: Option<Mounted>,
+        Starts(starts): Starts,
+        words: &[String],
+    ) -> InDocker {
         let times = [format!("/{}", TIMES.name), starts.to_string()];
-        let said = self.says(image, &[&times, words].concat());
+        let said = self.says(image, tree, &[&times, words].concat());
         InDocker::read(&said, &self.cpus).unwrap_or_else(|| panic!("`times` said {said:?}"))
     }
     fn run(&self, timed: &Timed, right: &Right) -> InDocker {
-        let run = self.time(self.of(timed), timed.starts, &timed.words());
+        let run = self.time(self.of(timed), timed.tree, timed.starts, &timed.words());
         if let Err(why) = right.is_as_long(&run.run, timed.starts) {
             panic!("{} in Docker: {why}", said_as(timed))
         }

@@ -532,6 +532,34 @@ fn each_measured_program_runs() {
         assert_eq!(ran, programs::MEASURED.len(), "measured rows that ran")
     })
 }
+/// Each row with files that closes slice 6 (`programs::TIMED_FILES`) runs on carrick, in its tree, and finds again what it has written.
+/// `images::closing` has the line of a shell.
+#[test]
+fn each_timed_program_with_files_runs() {
+    alone(|| {
+        let mut ran = Vec::new();
+        for timed in programs::TIMED_FILES {
+            let Some(files) = timed.files else {
+                continue;
+            };
+            let rounds = programs::Rounds(2);
+            let few = programs::Timed {
+                rounds: Some(rounds),
+                ..*timed
+            };
+            let machine = machine(2, MEMORY);
+            let running = machine.run(launch_timed(&few).expect("its image"));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(says, files.says(rounds), "{}", few.name);
+            assert_eq!(status(output.end), RecordStatus::Exited(0), "{}", few.name);
+            stop(machine);
+            ran.push(few.name)
+        }
+        assert_eq!(ran, ["files-small", "files-large"])
+    })
+}
 /// Each 8-CPU row that closes slice 5 (`programs::TIMED_EIGHT`) runs on carrick and checks its own output, once.
 #[test]
 fn each_eight_cpu_program_runs() {

@@ -2,7 +2,9 @@
 use crate::{
     cpus::{SideCpus, Taken, counted},
     native::RecordStatus,
-    programs::{Limit, MEASURED, NOT_TIMED_YET, Rounds, Starts, TIMED, TIMED_EIGHT, Timed},
+    programs::{
+        Limit, MEASURED, NOT_TIMED_YET, Rounds, Starts, TIMED, TIMED_EIGHT, TIMED_FILES, Timed,
+    },
 };
 use carrick_wire::wrong;
 use std::{
@@ -35,7 +37,7 @@ impl Asked {
     pub fn programs(&self) -> Vec<Timed> {
         match self {
             Asked::All if wrong!(ThePagesDecideToo) => [TIMED, MEASURED].concat(),
-            Asked::All => TIMED.to_vec(),
+            Asked::All => [TIMED, TIMED_FILES].concat(),
             Asked::These(these) => these.clone(),
         }
     }
@@ -757,7 +759,11 @@ pub fn timed(word: &str) -> Result<Timed, String> {
         Some((name, rounds)) => (name, Some(rounds)),
         None => (word, None),
     };
-    let all = || TIMED.iter().chain(TIMED_EIGHT).chain(MEASURED);
+    let all = || {
+        (TIMED.iter().chain(TIMED_EIGHT))
+            .chain(TIMED_FILES)
+            .chain(MEASURED)
+    };
     let Some(&timed) = all().find(|timed| timed.name == name) else {
         let all: Vec<_> = all().map(|timed| timed.name).collect();
         return Err(format!("{name} isn't one of the timed programs: {all:?}"));
@@ -1073,6 +1079,8 @@ mod tests {
                 beside: None,
                 threads: None,
                 events: None,
+                files: None,
+                tree: None,
                 starts: Starts(1),
                 finds: Finds::OnlyItsOwn,
                 limit: Limit::TWO,
@@ -1319,7 +1327,11 @@ mod tests {
     /// Or nobody could ask for the second one.
     #[test]
     fn each_timed_one_has_its_own_name() {
-        let all = || TIMED.iter().chain(TIMED_EIGHT).chain(MEASURED);
+        let all = || {
+            (TIMED.iter().chain(TIMED_EIGHT))
+                .chain(TIMED_FILES)
+                .chain(MEASURED)
+        };
         let names: BTreeSet<_> = all().map(|timed| timed.name).collect();
         assert_eq!(names.len(), all().count());
     }

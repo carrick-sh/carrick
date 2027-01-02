@@ -7,7 +7,7 @@
 use crate::{
     directly,
     early::{self, Image},
-    facts::{self, Container},
+    facts::{self, Container, Mib, Mounted},
     forms,
     images::Official,
     native::say_now,
@@ -536,6 +536,10 @@ pub struct Timed {
     pub threads: Option<InTheWay>,
     /// What it waits for in each round, and only `events` hears of that.
     pub events: Option<Events>,
+    /// What it does with files in each round, and only `file_rounds` hears of that.
+    pub files: Option<FileWork>,
+    /// A tree in memory that it finds on both sides, with the same limit. In Docker that is a tmpfs of the host's Linux.
+    pub tree: Option<Mounted>,
     pub starts: Starts,
     pub finds: Finds,
     pub limit: Limit,
@@ -546,6 +550,36 @@ pub enum Finds {
     OnlyItsOwn,
     /// `/lines` too: [`lines`](crate::lines).
     TheLines,
+}
+/// What `file_rounds` does in each round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileWork {
+    /// A hundred files of 1 KiB are made, listed and removed.
+    Small,
+    /// 64 MiB are written and read in pieces of 64 KiB, and cut off.
+    Large,
+}
+impl FileWork {
+    /// All in one argument, with the rounds.
+    fn word(self, rounds: &str) -> String {
+        let what = match self {
+            FileWork::Small if wrong!(SmallFilesAreTimedAsALargeOne) => "large",
+            FileWork::Small => "small",
+            FileWork::Large => "large",
+        };
+        format!("{rounds} {what}")
+    }
+    /// What it writes if all has gone well: with `.` and `..`, a list has 102 names. And 64 MiB are 1,024 pieces.
+    pub fn says(self, Rounds(rounds): Rounds) -> String {
+        let each = match self {
+            FileWork::Small => 102,
+            FileWork::Large => 1024,
+        };
+        format!(
+            "rounds: {rounds}\nwhat it has found again: {}\n",
+            u64::from(rounds) * each
+        )
+    }
 }
 /// A process with one more thread, which is busy with its memory for as long as children come and go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -840,6 +874,8 @@ impl Timed {
             beside: None,
             threads: None,
             events: None,
+            files: None,
+            tree: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
             limit: Limit::TWO,
@@ -863,6 +899,8 @@ impl Timed {
             beside: None,
             threads: None,
             events: None,
+            files: None,
+            tree: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
             limit: Limit::TWO,
@@ -961,6 +999,16 @@ impl Timed {
             ..Timed::plain("events", Some(rounds))
         }
     }
+    /// It works with files in [`THE_TREE`].
+    const fn with_files(name: &'static str, files: FileWork, rounds: Rounds) -> Timed {
+        Timed {
+            name,
+            files: Some(files),
+            tree: Some(THE_TREE),
+            limit: Limit::FOUR,
+            ..Timed::plain("file_rounds", Some(rounds))
+        }
+    }
     /// How many MiB it has in use, whoever has said so.
     pub fn in_use(&self) -> u32 {
         let takes = if wrong!(NobodyKnowsWhatItTakes) {
@@ -1019,7 +1067,9 @@ impl Timed {
             (None, (None, None, None, Some(threads))) => threads.word(&rounds),
             (None, (None, None, None, None)) => rounds,
         };
-        let rounds = events.or_else(|| rounds.map(others));
+        let files = self.files.zip(rounds.as_deref());
+        let files = files.map(|(files, rounds)| files.word(rounds));
+        let rounds = events.or(files).or_else(|| rounds.map(others));
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
             Runs::Line(..) => &[],
@@ -1255,6 +1305,23 @@ pub const TIMED_EIGHT: &[Timed] = &[
         )
     },
 ];
+/// Where the programs of [`TIMED_FILES`] work.
+const THE_TREE: Mounted = Mounted::new("/tmp", Mib(128));
+/// What slice 6 closes with: programs that work with files in memory, each under four times Docker's time. **Docker's side has a tmpfs of the host's
+/// Linux there,** with the same limit as ours.
+pub const TIMED_FILES: &[Timed] = &[
+    Timed::with_files("files-small", FileWork::Small, Rounds(3_000)),
+    Timed::with_files("files-large", FileWork::Large, Rounds(60)),
+    // Debian's own `tar`, with more than five hundred files, folders and links: the time zones in Debian's image. The first round packs them. Each round unpacks them, and
+    // compares what is there with the image: each name, its size, its rights and where a link leads.
+    Timed {
+        tree: Some(THE_TREE),
+        limit: Limit::FOUR,
+        ..Timed::line("debian-unpack", Official::Debian, UNPACKS, Rounds(30))
+    },
+];
+/// A folder's size is the file system's own business, so nobody compares that.
+const UNPACKS: &str = "lists() { (cd \"$1\" && find . -type d -printf '%P %m\\n' -o -printf '%P %m %s %l\\n' | sort); } && { [ -e /tmp/all.tar ] || { tar -cf /tmp/all.tar -C /usr/share/zoneinfo . && lists /usr/share/zoneinfo >/tmp/want && [ $(wc -l </tmp/want) -gt 500 ]; }; } && mkdir /tmp/new && tar -xf /tmp/all.tar -C /tmp/new && lists /tmp/new | cmp - /tmp/want && rm -r /tmp/new";
 /// What `against-docker` times only for whoever names it: what a new page costs, with 1, 2, 4 and 8 sides at once. None of them says
 /// whether a slice may close, because no program only touches pages. `docs/design/SLICE4.md`, section 4, says which numbers are good
 /// enough, and said so before anybody had measured any.
@@ -1874,6 +1941,20 @@ mod tests {
             "5000 300 after-two-short",
         ];
         assert_eq!(all, want.map(|one| [one]), "what the threads are told");
+    }
+    /// Each row says what its program does with files, and both sides have the same tree.
+    #[test]
+    fn whoever_works_with_files_is_told_how() {
+        let told = TIMED_FILES.iter().filter(|timed| timed.ours().is_some());
+        let told: Vec<_> = told.flat_map(Timed::args).collect();
+        assert_eq!(
+            told,
+            ["3000 small", "60 large"],
+            "what it is told about files"
+        );
+        for timed in TIMED_FILES {
+            assert_eq!(timed.tree, Some(THE_TREE), "{}", timed.name)
+        }
     }
     /// Each kind writes the same in the end. So only its argument says what was timed.
     #[test]

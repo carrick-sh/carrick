@@ -439,6 +439,36 @@ fn each_timed_line_runs() {
     })
 }
 
+/// Debian's `tar` unpacks an archive into a tree in memory, and what is there then is what Debian's image has: every name, size, right and link.
+/// The line says so itself, and fails otherwise.
+#[test]
+fn an_archive_is_unpacked_in_memory() {
+    alone(|| {
+        let mut ran = 0;
+        for timed in programs::TIMED_FILES {
+            let Runs::Line(..) = timed.runs else {
+                continue;
+            };
+            let few = Timed {
+                rounds: Some(Rounds(3)),
+                ..*timed
+            };
+            let machine = machine_with(2, SORTS_IN);
+            let running = machine.run(launch_timed(&few).expect("its image"));
+            let output = ends(&machine, running.expect("a launch"));
+            let right = Said {
+                end: RecordStatus::Exited(0),
+                out: "3 rounds\n".into(),
+                err: String::new(),
+            };
+            says(&output, &right, few.name);
+            stop(machine);
+            ran += 1
+        }
+        assert_eq!(ran, 1, "lines with files")
+    })
+}
+
 /// A bit more than a megabyte: numbers in no order, a line each. The same ones every time.
 fn a_megabyte() -> Vec<u8> {
     let mut number = 1u32;

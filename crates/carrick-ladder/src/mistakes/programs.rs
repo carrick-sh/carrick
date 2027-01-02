@@ -46,6 +46,8 @@ carrick_wire::mistakes! {
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
+    /// The row for many small files writes one large one. So files that are slow to make seem fast.
+    SmallFilesAreTimedAsALargeOne => ["carrick-ladder programs::tests::whoever_works_with_files_is_told_how" says "what it is told about files"];
     /// Nobody computes beside the one that sleeps, and what it writes is right all the same. So a sleep that is late seems fast.
     ASleepIsTimedAlone => ["carrick-ladder programs::tests::whoever_waits_for_events_is_told_which" says "what they are told to wait for"];
     /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.

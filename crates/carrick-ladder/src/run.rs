@@ -17,7 +17,8 @@ use carrick_elf::{
     SegmentKind,
 };
 use carrick_linux::{
-    About, Container, Contents, Features, Gid, Image, Mode, Packer, TreePath, Uid, WallTime,
+    About, Container, Contents, Features, Gid, Image, Memory, Mode, Packer, Size, TreePath, Uid,
+    WallTime,
 };
 use carrick_linux_abi::{
     First, HEAD, MountAt, MountList, Parsed, Payload, Program, Status, TreeLimit,
@@ -344,15 +345,25 @@ pub fn launch_timed(timed: &Timed) -> io::Result<LaunchSpec> {
             Finds::TheLines => with_the_lines(image, host())?,
         };
         let container = Container::new(image).command(words);
+        let container = match timed.tree {
+            Some(tree) => {
+                let limit = Size::bytes(tree.limit().bytes()).map_err(io::Error::other)?;
+                container.mount(tree.at(), Memory::with_limit(limit))
+            }
+            None => container,
+        };
         return container
             .launch()
             .map(with_output)
             .map_err(io::Error::other);
     }
     let files = timed.files().into_iter();
-    let image = image_of(files.map(|spec| runs(spec.name, file(spec))).collect());
+    let mut all = Packer::new();
+    places_for(timed.tree.as_slice(), &mut all);
+    let image = packed(all, files.map(|spec| runs(spec.name, file(spec))).collect());
     let words: Vec<_> = words.iter().map(|word| text(word)).collect();
-    Ok(with_output(by_its_name(
+    Ok(with_output(with_trees(
+        timed.tree.as_slice(),
         Features::default(),
         image,
         &words,
