@@ -810,10 +810,12 @@ impl<S: Sys> Socket<S> {
             Place::Nowhere => Before(None),
             Place::Had(had) => Before(Some(*had)),
         };
+        Ok((self.new_port(at, bound)?, Named::ByUs, Some(before)))
+    }
+    fn new_port(&self, at: &mut At<'_, NameL>, bound: IpAddr) -> Result<ItsClaim<S>, Early> {
         let ours = must(Ours::new(or_here(bound)).ok(), "a socket is at one of ours");
         let claim = self.claims(at, (Host::One(ours), Which::AnyOf(FREE)))?;
-        let claim = claim.or(Err(Errno::EADDRNOTAVAIL))?;
-        Ok((claim, Named::ByUs, Some(before)))
+        Ok(claim.or(Err(Errno::EADDRNOTAVAIL))?)
     }
     fn reaches(
         &self,
