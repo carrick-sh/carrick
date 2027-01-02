@@ -6,6 +6,8 @@ carrick_wire::mistakes! {
     AMountHasTheUsualRights => ["carrick-guest-linux mounting::tests::a_mount_goes_into_another_one" says "the mount that a link leads to"];
     /// A container's programs should be able to write to their root, and it's the image as it is.
     EveryRootIsTheImage => ["carrick-guest-linux mounting::tests::root::programs_change_their_root" says "what programs may do in their root"];
+    /// What a container writes into its root counts for nobody.
+    ARootCountsForNobody => ["carrick-ladder uses::a_root_counts_for_its_container" says "what is in a file of the root"];
     /// The folder where a program begins isn't in the image, and nobody makes it.
     NobodyMakesTheFirstFolder => ["carrick-guest-linux mounting::tests::root::a_launch_makes_its_folders" says "left: NotStarted(NotFound)"];
     /// Nobody may write in a mount, whatever its rights say.

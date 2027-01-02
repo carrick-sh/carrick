@@ -122,6 +122,34 @@ carrick_wire::mistakes! {
     ACutSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look at a cut sees"];
     /// The host brings what lies behind a file in its image, and nobody has asked for it.
     AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
+    /// Somebody copies from a file's end on. Nothing comes, and the other file has a new time.
+    ACopyOfNothingSetsTheTimes => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "the time after a copy of nothing"];
+    /// A copy takes the same bytes of the other file for each page.
+    ACopyReadsOnePlace => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "up to the end"];
+    /// The file that is copied can't be read, and whoever copies it hears that it's empty.
+    ADamagedFileIsAnEmptyOne => ["carrick-ladder shelf::a_copy_hears_of_damage" says "nothing of it can be read"];
+    /// The same for what has no bytes at all.
+    AFolderIsCopiedAsAnEmptyFile => ["carrick-ladder bytes::a_copy_says_which_file_is_at_fault" says "a folder has no bytes"];
+    /// Somebody copies a file of an image, and the host hears of no page before it's touched.
+    ACopyTellsTheHostNothing => ["carrick-ladder objects::soon::a_copy_says_what_it_will_read" says "the stretches of a copy"];
+    /// Pages come from a file, and another writer fills the pipe first. They still count as gone, and the next call goes on behind them.
+    WhatWasReadCounts => ["carrick-ladder piped::somebody_is_faster_than_a_files_pages" says "nothing went"];
+    /// A tree is full in the middle of a pipe's bytes. What had no room is in neither of the two.
+    WhatTheFileDoesntTakeIsLost => ["carrick-ladder piped::a_pipe_goes_into_a_file" says "the tree is full"];
+    /// Whoever puts a pipe's bytes into a file takes the file's turn before it has seen that there are any. So it waits for somebody's long write, although it mustn't wait.
+    ASpliceAsksTheFileFirst => ["carrick-ladder piped::an_empty_pipe_is_seen_without_the_file" says "it waits for somebody's write to the file"];
+    /// Somebody has seen bytes in a pipe, and a reader takes them before it has the file's turn. It says 0, and a program takes that for the end of the pipe.
+    WhoeverComesTooLateHearsOfAnEnd => ["carrick-ladder piped::a_reader_is_faster_than_the_files_turn" says "nothing went"];
+    /// There was room for two pages of a file, and only one goes in. The call waits for a reader with the other one.
+    ItWaitsWithItsSecondPage => ["carrick-ladder piped::one_page_of_two_goes_in" says "it waits, and a page has gone in"];
+    /// The same, and the call says that it has to wait, as if nothing had gone.
+    PartOfAFileIsNothing => ["carrick-ladder piped::one_page_of_two_goes_in" says "4096 bytes"];
+    /// A file's second page can't be read, and so nobody gets the first one either.
+    ABadPageTakesTheOthersAlong => ["carrick-ladder piped::a_bad_page_comes_after_a_good_one" says "4096 bytes"];
+    /// Whoever sleeps at an empty pipe for a file hears no signal there.
+    ASleepAtAPipeHearsNoSignal => ["carrick-ladder piped::a_signal_ends_a_sleep_at_a_pipe" says "it sleeps, and a signal is there"];
+    /// One call puts a whole file into a pipe, however long that is.
+    ALongFileNeverPauses => ["carrick-ladder piped::a_call_takes_no_more_than_the_largest_pipe" says "1048576 bytes"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// A link in a tree in memory or in a layer says that it's empty.
@@ -167,6 +195,10 @@ carrick_wire::mistakes! {
     TheWayUpEndsAtTheNextGap => ["carrick-ladder memory::names_come_and_go" says "the way up from one that was in one that has gone too"];
     /// Removed folders that keep each other all end at once, as the last one goes. However many there are, nobody else gets the CPU.
     TheWayUpEndsAtOnce => ["carrick-ladder memory::a_long_way_up_ends_in_parts" says "the way up ends in one go"];
+    /// All files in memory have as much as they may, and somebody still makes one more.
+    ANewNameNeedsNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "there is always room for one more"];
+    /// The same for a longer name. Each rename takes a little more, and nobody ever says no.
+    ALongerNameNeedsNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "there is always room for a longer name"];
     /// A name's own bytes count for nobody. A rename to a long one takes memory that nobody pays for.
     ANameCountsNothing => ["carrick-ladder memory::every_byte_is_counted" says "a longer name after a rename"];
     /// The record of a folder, with its two maps, counts for nobody.
@@ -493,6 +525,10 @@ carrick_wire::mistakes! {
     ALayersSizeIsItsImages => ["carrick-ladder layer::first_open::a_copy_counts_for_the_container" says "how much is in it"];
     /// A damaged image has less of a file than it says, and a program gets zeros for the rest.
     AFileThatIsTooShortEndsInZeros => ["carrick-ladder layer::first_open::a_copy_says_why_it_failed" says "half a copy"];
+    /// Somebody opens a file and changes it by that, and the look hears of no entry, as if its name had gone.
+    AChangeHearsOfNoEntry => ["carrick-ladder layer::rights::what_has_no_name_can_change" says "the entry by which it's open"];
+    /// A damaged image has half a page less of a file than it says, and a program hears that there is no room.
+    HalfAPageIsAPage => ["carrick-ladder layer::first_open::a_copy_says_why_it_failed" says "why there is no copy, 2048 bytes on"];
     /// The tree below can't read a page, and a program gets zeros for it.
     ACopyLosesAReadError => ["carrick-ladder layer::first_open::a_copy_says_why_it_failed" says "half a copy"];
     /// Whoever copies is killed, and hears that the disk is full.
@@ -514,4 +550,6 @@ carrick_wire::mistakes! {
     AFoundFileIsKeptInALaterHold => [
         "carrick-files a_file_is_kept::many::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened",
         "carrick-files a_file_is_kept::ships::an_open_or_make_beside_a_remove" says "a name was found, and its file can't be opened"];
+    /// Nobody keeps what a walk finds. Somebody removes it before the next step, and the program hears ESRCH: no such process.
+    AWalkFindsOnlyANumber => ["carrick-guest-linux paths::tests::a_name_goes_while_somebody_walks" says "it has gone, and the walk says"];
 }

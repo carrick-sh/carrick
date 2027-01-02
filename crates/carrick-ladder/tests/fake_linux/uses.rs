@@ -2,6 +2,8 @@
 //!
 //! The programs run on one CPU and the clock stands. So whoever asks runs alone, and all others sleep or have gone.
 use super::*;
+use carrick_ladder::hosted::linux_first;
+use carrick_linux_abi::{First, MountList, RootIs};
 
 /// Linux, and one call more. A program asks with it how much its container uses, and hears nothing.
 struct Uses {
@@ -133,6 +135,70 @@ fn a_pipe_counts_for_its_container() {
         assert_eq!(larger, two, "a larger pipe holds the same");
         assert_eq!(one, empty + 1, "somebody has read one of them");
         assert_eq!(closed, empty, "the pipe has gone")
+    })
+}
+/// What is in a container's root beside its image counts for the container: what a program writes, and the copy of a file of the image that it opens to write.
+/// A folder or a file without bytes takes a record, and no page for each.
+#[test]
+fn a_root_counts_for_its_container() {
+    const OPEN: u64 = 2;
+    const MAKES: u64 = 0o102;
+    const BOTH: u64 = 2;
+    const UNLINK: u64 = 87;
+    const LONG: usize = 3 * PAGE;
+    alone("uses::a_root_counts_for_its_container", || {
+        let page = PAGE as u32;
+        let [new, there] = [0, 8].map(|at| u32::try_from(FAR + at).expect("half a register"));
+        let mut all = Family::new();
+        let begins = all.here();
+        let opens = |all: &mut Family, path, flags, fd| {
+            let fd = Fd::new(fd).expect("a number");
+            all.asks([OPEN, with_a_third(path, 0o644), flags], fd.into())
+        };
+        all.asks_what_is_used();
+        opens(&mut all, new, MAKES, 3);
+        all.hands_over(WRITE, 3, 2 * page, AT);
+        all.asks_what_is_used();
+        opens(&mut all, there, BOTH, 4);
+        all.asks_what_is_used();
+        for fd in [3, 4] {
+            all.asks([CLOSE, fd, 0], ().into())
+        }
+        for path in [new, there] {
+            all.asks([UNLINK, path.into(), 0], ().into())
+        }
+        all.asks_what_is_used();
+        all.ends();
+        let first = file(b"/new\0\0\0\0/there\0", &all.0, begins.0);
+        let files = [
+            File::unnamed(&first),
+            File {
+                path: c"/there",
+                runs: false,
+                bytes: &[7; LONG],
+            },
+        ];
+        let first = First {
+            path: files[0].path,
+            folder: c"/",
+            features: Features::default(),
+            root: RootIs::Writable,
+            mounts: MountList::default(),
+        };
+        let heard = hears(&linux_first(&first, &[c"it"], &[], &files));
+        let [empty, written, copied, gone] = heard[..] else {
+            panic!("it asks four times: {heard:?}")
+        };
+        println!("pages in use: {heard:?}");
+        assert!(
+            written >= empty + 2,
+            "what is in a file of the root: {heard:?}"
+        );
+        assert!(
+            copied >= written + 3,
+            "a copy of a file of the image: {heard:?}"
+        );
+        assert!(gone < written, "both have gone: {heard:?}")
     })
 }
 /// Two children sleep in `poll`, one after the other. One of them has a thousand descriptors in its list. What the kernel keeps for it is in

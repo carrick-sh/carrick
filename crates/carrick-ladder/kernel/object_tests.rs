@@ -65,6 +65,7 @@ pub fn show(
         object,
         first: PageNr(0),
         most: ALL,
+        keeps: None,
     };
     let new = NewMapping {
         rights: Some(rights),
@@ -447,6 +448,7 @@ fn a_program_reads_a_page_of_the_kernel(cx: &mut Cx) {
             object,
             first: PageNr(0),
             most: RUN,
+            keeps: None,
         };
         let new = NewMapping {
             rights: Some(RUN),

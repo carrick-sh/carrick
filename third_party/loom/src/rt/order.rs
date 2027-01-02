@@ -53,34 +53,36 @@ impl Order {
         if !wrong!(StoreGetsLost) {
             self.next[store] = Some(rmw as u8);
         }
-        self.later[store] |= 1 << rmw;
+        self.comes_after(1 << store, rmw);
         self.complete();
     }
 
     /// Each of `earlier` comes before `store`, or is `store`.
     pub(super) fn add(&mut self, earlier: Stores, store: usize) {
-        for a in bits(earlier & !(1 << store)) {
-            self.later[a] |= 1 << store;
+        let earlier = earlier & !(1 << store);
+        // Otherwise all that follows is there already.
+        if bits(earlier).any(|a| self.later[a] & 1 << store == 0) {
+            self.comes_after(earlier, store);
+            if !wrong!(NobodyAsksWhatFollows) {
+                self.complete();
+            }
         }
-
-        self.complete();
     }
 
-    /// Adds everything that follows from what is known.
+    /// Whatever is one of `earlier` or comes before one of them, comes before `store` and all that is later.
+    fn comes_after(&mut self, earlier: Stores, store: usize) {
+        let new = 1 << store | self.later[store];
+        for a in 0..self.len {
+            if (1 << a | self.later[a]) & earlier != 0 {
+                self.later[a] |= new;
+            }
+        }
+    }
+
+    /// Adds everything that follows from what is known. Whatever comes before one that comes before a third is known to come before that, too.
     fn complete(&mut self) {
         loop {
             let old = self.later;
-
-            for b in 0..self.len {
-                if self.later[b] == 0 {
-                    continue;
-                }
-                for a in 0..self.len {
-                    if self.later[a] & 1 << b != 0 {
-                        self.later[a] |= self.later[b];
-                    }
-                }
-            }
 
             // Nothing comes between a store and the read-modify-write that follows it at once.
             for store in 0..self.len {
@@ -97,6 +99,17 @@ impl Order {
 
             if self.later == old {
                 break;
+            }
+
+            for b in 0..self.len {
+                if self.later[b] == 0 {
+                    continue;
+                }
+                for a in 0..self.len {
+                    if self.later[a] & 1 << b != 0 {
+                        self.later[a] |= self.later[b];
+                    }
+                }
             }
         }
 

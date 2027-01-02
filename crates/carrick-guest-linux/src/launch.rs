@@ -37,6 +37,7 @@ where
     let from = WalkFrom {
         mounts: &mounts,
         location: &location,
+        at_files: &me.process.linux.at_files,
     };
     let found = find(&mut by, &from, payload)?;
     let start = enter(&mut by, me, &from, found, payload)?;
@@ -70,7 +71,7 @@ where
     if !wrong!(TheFirstProgramHasNoName) {
         me.signals().set_name(&mut by.cx.at, chain.name)
     }
-    me.about().set_exe(&mut by.cx.at, chain.exe.clone());
+    me.about().runs(&mut by.cx.at, chain.loaded.its.clone());
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
     let space = by.cx.space.share();
@@ -166,7 +167,7 @@ fn find_direct<S: Sys>(
     name: &[u8],
 ) -> Result<Found<S>, StartError> {
     let path = path_of(by, &[name])?;
-    let ran = look_up(by, from.mounts, from.location.clone(), &path).map_err(no_file)?;
+    let ran = look_up(by, from, from.location.clone(), &path).map_err(no_file)?;
     Ok(Found { path, ran })
 }
 /// `None` if it isn't there, or if nobody may run it. A later folder may have a better one.
@@ -185,7 +186,7 @@ fn find_in<S: Sys>(
     let Some(path) = path? else {
         return Ok(None);
     };
-    match look_up(by, from.mounts, from.location.clone(), &path) {
+    match look_up(by, from, from.location.clone(), &path) {
         Ok(ran) => Ok(Some(Found { path, ran })),
         Err(WalkEnd::Refused(why)) if why != Errno::ENOMEM => Ok(None),
         Err(why) => Err(no_file(why)),

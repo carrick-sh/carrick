@@ -18,8 +18,8 @@ use std::{boxed::Box, cell::Cell};
 #[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
-use super::{bells::bell, counters::counter, news};
-use around::{devices, epoll, node, pidfd, pipe, signal};
+use super::{at_file, bells::bell, counters::counter, news};
+use around::{devices, epoll, node, pidfd, pipe, signal, streams};
 #[cfg(carrick_planted)]
 use node::Attr;
 
@@ -68,6 +68,22 @@ mod around {
         #[derive(Clone, Copy)]
         pub(in super::super) struct Attr;
     }
+    pub(super) mod streams {
+        use carrick_linux_abi::PollEvents;
+        use carrick_mem::{Pooled, Sys};
+        use carrick_sync::{At, Drain, Level};
+        use std::marker::PhantomData;
+        /// Nobody makes one here.
+        pub(in super::super) struct Socket<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Pooled for Socket<S> {
+            fn last(&mut self, _: &mut At<'_, Drain>) {}
+        }
+        impl<S: Sys> Socket<S> {
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvents::NONE
+            }
+        }
+    }
     pub(super) mod signal {
         pub(in super::super) use super::super::super::signal::until_a_signal;
         use carrick_sync::Until;
@@ -105,11 +121,31 @@ mod around {
             pub(in super::super) usize,
             pub(in super::super) PhantomData<fn() -> S>,
         );
-        /// Nobody opens one here.
+        /// Nobody opens one here, and none with a name.
         pub(in super::super) struct Writing<S: Sys>(Reading<S>);
+        pub(in super::super) struct Named<S: Sys>(Reading<S>, super::node::Place<S>);
+        impl<S: Sys> Named<S> {
+            pub(in super::super) fn place(&self) -> &super::node::Place<S> {
+                &self.1
+            }
+            pub(in super::super) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
+                self.0.look(at)
+            }
+            pub(in super::super) fn close(&self, at: &mut At<'_, Drain>) {
+                self.0.close(at)
+            }
+        }
+        impl<S: Sys> Writing<S> {
+            pub(in super::super) fn puts(&self) -> &Reading<S> {
+                &self.0
+            }
+        }
         impl<S: Sys> Reading<S> {
             pub(in super::super) fn id(&self) -> PipeId {
                 PipeId(self.0 as u64)
+            }
+            pub(in super::super) fn takes(&self) -> &Self {
+                self
             }
             pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvent::IN.into()

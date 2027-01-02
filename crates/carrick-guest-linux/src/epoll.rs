@@ -63,6 +63,8 @@ pub(crate) struct Watched<S: Sys> {
 enum Behind<S: Sys> {
     /// One end of a pipe. It has one gate for all that its side sees.
     Pipe(Side<S>),
+    /// Both ends of a pipe with a name, by one open file: first the one that reads. Each has its gate.
+    BothEnds(Side<S>, Side<S>),
     /// An eventfd. It has a gate for whoever reads, and one for whoever writes.
     Counter(Ref<Counter<S>>),
 }
@@ -76,6 +78,8 @@ fn side_of(gate: Nth) -> ToSee {
 /// The places of an entry. It uses those of its own sort.
 pub(crate) struct Places<S: Sys> {
     pipe: Node<Seen, ObjectL, S>,
+    /// For whoever has both ends.
+    writes: Node<Seen, ObjectL, S>,
     first: Node<Shown<There>, ObjectL, S>,
     second: Node<Shown<There>, ObjectL, S>,
 }
@@ -83,6 +87,7 @@ impl<S: Sys> Default for Places<S> {
     fn default() -> Self {
         Places {
             pipe: Node::default(),
+            writes: Node::default(),
             first: Node::default(),
             second: Node::default(),
         }
@@ -108,7 +113,9 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
     type Counts = Counts;
     fn counts(&self, gate: Nth, signs: PollEvents) -> Option<Counts> {
         match (&self.behind, gate) {
-            (Behind::Pipe(side), Nth::First) => side.counts(signs),
+            (Behind::Pipe(side) | Behind::BothEnds(side, _), Nth::First) => side.counts(signs),
+            (Behind::BothEnds(..), Nth::Second) if wrong!(OnlyOneEndIsWatched) => None,
+            (Behind::BothEnds(_, side), Nth::Second) => side.counts(signs),
             (Behind::Pipe(_), Nth::Second) => None,
             (Behind::Counter(_), gate) => {
                 let sign = eventfd::sign(side_of(gate));
@@ -120,6 +127,10 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
     fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, counts: Counts) -> Saw<PollEvents> {
         match &self.behind {
             Behind::Pipe(side) => side.looks(at, counts),
+            Behind::BothEnds(takes, puts) => match gate {
+                Nth::First => takes.looks(at, counts),
+                Nth::Second => puts.looks(at, counts),
+            },
             Behind::Counter(counter) => {
                 let of = side_of(gate);
                 let sight = counter.looks(at, of);
@@ -142,6 +153,9 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
         fn pipe<S: Sys>(entry: &E<S>) -> &Node<Seen, ObjectL, S> {
             &entry.places.pipe
         }
+        fn writes<S: Sys>(entry: &E<S>) -> &Node<Seen, ObjectL, S> {
+            &entry.places.writes
+        }
         fn first<S: Sys>(entry: &E<S>) -> &Node<Shown<There>, ObjectL, S> {
             entry.places.nth(Nth::First)
         }
@@ -150,6 +164,10 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
         }
         match &entry.thing.behind {
             Behind::Pipe(side) => side.enrol::<E<S>>(at, entry, pipe, (counts, until)),
+            Behind::BothEnds(takes, puts) => match gate {
+                Nth::First => takes.enrol::<E<S>>(at, entry, pipe, (counts, until)),
+                Nth::Second => puts.enrol::<E<S>>(at, entry, writes, (counts, until)),
+            },
             Behind::Counter(counter) => {
                 let counts = There::Something;
                 let wants = Wants { counts, until };
@@ -163,7 +181,10 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
     }
     fn withdraws(entry: &Entry<Sets, S>, gate: Nth, at: &mut At<'_, WatchL>) {
         match (&entry.thing.behind, gate) {
-            (Behind::Pipe(side), Nth::First) => side.withdraw(at, &entry.places.pipe),
+            (Behind::Pipe(side) | Behind::BothEnds(side, _), Nth::First) => {
+                side.withdraw(at, &entry.places.pipe)
+            }
+            (Behind::BothEnds(_, side), Nth::Second) => side.withdraw(at, &entry.places.writes),
             (Behind::Pipe(_), Nth::Second) => {}
             (Behind::Counter(counter), gate) => {
                 (counter.watching(side_of(gate))).withdraw(at, entry.places.nth(gate))
@@ -172,7 +193,10 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
     }
     fn audits(entry: &Entry<Sets, S>, gate: Nth, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         match (&entry.thing.behind, gate) {
-            (Behind::Pipe(side), Nth::First) => side.audit(idle, &entry.places.pipe),
+            (Behind::Pipe(side) | Behind::BothEnds(side, _), Nth::First) => {
+                side.audit(idle, &entry.places.pipe)
+            }
+            (Behind::BothEnds(_, side), Nth::Second) => side.audit(idle, &entry.places.writes),
             (Behind::Pipe(_), Nth::Second) => Ok(()),
             (Behind::Counter(counter), gate) => {
                 (counter.watching(side_of(gate))).audit(idle, entry.places.nth(gate))
@@ -332,6 +356,18 @@ where
         None => None,
     };
     let behind = behind?;
+    changes(cx, me, of, (&file, fd), (change, asked), behind)
+}
+/// The change itself, once nothing else can be wrong.
+#[inline(never)]
+fn changes<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    of: &Ref<Lookout<Sets, S>>,
+    (file, fd): (&OpenFile<S>, Fd),
+    (change, asked): (EpollChange, Option<(EpollAsks, Word)>),
+    behind: Behind<S>,
+) -> Result<(), Early> {
     let by = if change == EpollChange::Add {
         Some(file.watchers().or_new(&mut cx.at, &me.process.linux.sets)?)
     } else {
@@ -388,8 +424,17 @@ impl From<NotAdded> for Early {
 /// has written yet how to watch it.
 fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Behind<S>, Early>, Errno> {
     match file.what() {
-        What::Reading(end) => Ok(Ok(Behind::Pipe(end.side()))),
-        What::Writing(end) => Ok(Ok(Behind::Pipe(end.side()))),
+        What::Reading(end) => Ok(Ok(Behind::Pipe(end.takes().side()))),
+        What::Writing(end) => Ok(Ok(Behind::Pipe(end.puts().side()))),
+        What::Named(named) => {
+            let (takes, puts) = (named.takes(), named.puts());
+            let sides = (takes.map(|end| end.side()), puts.map(|end| end.side()));
+            Ok(match sides {
+                (Some(takes), Some(puts)) => Ok(Behind::BothEnds(takes, puts)),
+                (Some(one), None) | (None, Some(one)) => Ok(Behind::Pipe(one)),
+                (None, None) => Err(Early::Unwritten),
+            })
+        }
         What::Counter(counter) => Ok(Ok(Behind::Counter(counter.clone()))),
         // The only one of its like that can be watched *(Linux 6.12)*.
         What::Device(MemDevice::Random, _)
@@ -397,6 +442,7 @@ fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Behind<S>, Early>, Err
         | What::Signals(_)
         | What::Timer(_)
         | What::Set(_)
+        | What::Socket(_)
         | What::Input(_)
         | What::Output(_) => Ok(Err(Early::Unwritten)),
         What::Device(..) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),

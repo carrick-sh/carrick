@@ -240,6 +240,11 @@ impl<T, L: crate::level::MayAllocate, P: Platform> Mutex<T, L, P> {
         self.turn.with(at, |t, _| t.give_back());
         Ok(r)
     }
+    /// For a destructor, which has the value to itself.
+    pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: we have the only reference.
+        self.value.with(|v| f(unsafe { &mut *v }))
+    }
 }
 
 /// Only at `ChangeL`, whose holder may allocate and flush but never waits for the host or a program.

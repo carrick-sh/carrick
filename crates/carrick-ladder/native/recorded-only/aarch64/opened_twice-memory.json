@@ -1,0 +1,40 @@
+{
+  "program": "opened_twice",
+  "arch": "aarch64",
+  "program_sha256": "18b4521bd9cc53cdd4f38213b7ccfd5df02bd7c08ba7c34d749aa68a6701ca29",
+  "args": [
+    "memory"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1333,
+  "stdout_sha256": "e505a00cfe585a47557b59f50f11e291fa84c2c817b49e582d57877d9f4a5531",
+  "stdout": "private\n  from one open file 0\n  from it and its `dup` 0\n  from two open files -14\n  the second one first -14\n  its number is given again 1\n  closed, and opened again -14\n  one may be read, the other one not -14\n  closed after both 0\n  a child goes on where its parent was 0\n  its parent takes the other open file -14\n  and nobody has changed their rights:\n  from one open file 0\n  from it and its `dup` 0\n  from two open files -14\n  the second one first -14\n  its number is given again 1\n  closed, and opened again -14\n  one may be read, the other one not -14\n  closed after both 0\n  a child goes on where its parent was 0\n  its parent takes the other open file -14\nshared\n  from one open file 0\n  from it and its `dup` 0\n  from two open files -14\n  the second one first -14\n  its number is given again 1\n  closed, and opened again -14\n  one may be read, the other one not -14\n  closed after both 0\n  a child goes on where its parent was 0\n  its parent takes the other open file -14\n  and nobody has changed their rights:\n  from one open file 0\n  from it and its `dup` 0\n  from two open files -14\n  the second one first -14\n  its number is given again 1\n  closed, and opened again -14\n  one may be read, the other one not -14\n  closed after both 0\n  a child goes on where its parent was 0\n  its parent takes the other open file -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d908d0cacb25c0a7e5dcb21d1619997a427c82e58be42d0d5e0bba61035a786c",
+    "noticed": [
+      23,
+      46,
+      56,
+      57,
+      64,
+      215,
+      216,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

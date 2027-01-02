@@ -29,9 +29,9 @@ mod stands;
 
 /// A thread of the kernel, which counts its steps.
 pub(crate) struct By<'a, 'b, 'c> {
-    at: &'a mut At<'b, Top>,
-    me: &'a Current<'c, Fake>,
-    steps: usize,
+    pub(crate) at: &'a mut At<'b, Top>,
+    pub(crate) me: &'a Current<'c, Fake>,
+    pub(crate) steps: usize,
 }
 impl Loader<Fake> for By<'_, '_, '_> {
     fn with<R>(&mut self, what: impl FnOnce(&mut At<'_, Top>, &Current<'_, Fake>) -> R) -> R {
@@ -93,7 +93,12 @@ impl By<'_, '_, '_> {
         }
     }
     /// A folder below that one, by its plain names.
-    fn below(&mut self, mounts: &Mounts<Fake>, above: &Place<Fake>, path: &str) -> Place<Fake> {
+    pub(crate) fn below(
+        &mut self,
+        mounts: &Mounts<Fake>,
+        above: &Place<Fake>,
+        path: &str,
+    ) -> Place<Fake> {
         let names = path.split('/').filter(|name| !name.is_empty());
         names.fold(above.clone(), |here, name| {
             let name = Name::new(name.as_bytes()).expect("a name");
@@ -504,9 +509,12 @@ fn a_long_walk_breathes() {
             let found = by.walk(&mounts, &place, path, Last::Follow);
             found.expect("a long way to the root");
             let steps = by.steps;
-            assert!(steps >= names, "{names} names in {steps} steps");
             assert!(
-                steps <= names + 40 * A_LINK_COSTS + 1,
+                steps >= names * A_NAME_COSTS,
+                "{names} names in {steps} steps"
+            );
+            assert!(
+                steps <= names * A_NAME_COSTS + 40 * A_LINK_COSTS + A_NAME_COSTS,
                 "{names} names in {steps} steps"
             );
         }

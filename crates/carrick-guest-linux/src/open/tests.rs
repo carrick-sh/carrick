@@ -4,24 +4,25 @@ extern crate std;
 use super::*;
 use crate::{
     Linux,
-    calls::{DATA, F_SETFL, Texts, boot_on, call, file, forks, no, program, runs_in},
+    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, file, forks, no, program, runs_in},
+    fifo::Fifos,
     mounting::tests::{STAT, at, image, mounted, says},
-    names::tests::times_of,
+    names::tests::{Row, each_says, times_of},
     node::Mounts,
     paths::{
         Location,
         tests::{By, Is, Tree, in_the_kernel, root_of},
         walk,
     },
+    pipe::Pipes,
     read::tests::numbers,
 };
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, Trouble,
-    run,
+    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
 };
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::{Fake, FakeCpu, Host},
+    fake_cpu::{Fake, FakeCpu, Host, Refuse},
     hoard::{Free, Hoard, SIZES},
     hosted::{File, boot_with, linux_files, stop},
 };
@@ -29,10 +30,15 @@ use carrick_linux::{About, Contents, TreePath};
 use carrick_linux_abi::{
     Aarch64, Features, FromAnyArg, Gid, LINUX, Limit, Mode, Rlimit, Uid, X86_64, x86_64::*,
 };
-use carrick_mem::{Bytes, Pool};
+use carrick_mem::{Bytes, Pool, Ref, Tally};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{PersonalityName, StartError, WallTime, bytes_of};
-use std::{string::ToString, vec::Vec};
+use std::{
+    iter,
+    string::{String, ToString},
+    sync::LazyLock,
+    vec::Vec,
+};
 
 /// What Linux 7.0.14 (x86-64) said to each of the 1,024 ways to open each of these, on a root that can only be read.
 ///
@@ -155,7 +161,10 @@ fn open_says_what_linux_said() {
         };
         let path = by.path(path);
         letter(&match walk(by, mounts, from.clone(), &path, last(how)) {
-            Ok(found) => opened(found, how, flags),
+            Ok(found) => opened(found, how, flags).map(|end| match end {
+                AtTheEnd::Open(file) => file,
+                AtTheEnd::Pipe(..) => panic!("no name here is a pipe"),
+            }),
             Err(why) => Err(by.early(why)),
         })
     }
@@ -597,7 +606,7 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 impl carrick_mem::Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl Named for ShortOpen {
+impl carrick_kernel::Named for ShortOpen {
     const NAME: PersonalityName = LINUX;
 }
 impl Personality<Real<FakeCpu>> for ShortOpen {
@@ -843,5 +852,138 @@ fn a_refused_open_empties_nothing() {
         assert!(refused > 0, "there was memory each time");
         assert!(opened > 0, "there was never enough");
         stop(host)
+    })
+}
+
+/// A pipe with a name, in a tree in memory. Linux says the same: `fifonode`, `fifoepolleof` and `named_pipes` in the ladder have its answers, but not those
+/// of a pipe that is full.
+#[test]
+fn a_pipe_with_a_name_has_the_ends_that_it_was_opened_for() {
+    alone(
+        "open::tests::a_pipe_with_a_name_has_the_ends_that_it_was_opened_for",
+        || {
+            let mut host = boot_on(1);
+            let mut texts = Texts::default();
+            let path = texts.at("pipe");
+            const TO: u32 = DATA + PAGE as u32;
+            let some = texts.at("five!");
+            // `struct pollfd`: a descriptor, what counts there, and room for what there is.
+            let mut polls = |fd: u32, counts: u16| {
+                let at = texts.at("");
+                texts.0.extend(bytes_of(&[fd]));
+                texts.0.extend(bytes_of(&[counts, 0]));
+                call(SYS_POLL, [at + 1, 1, 0])
+            };
+            let [may_read, may_write] = [1, 4].map(|counts| polls(3, counts));
+            // `struct epoll_event`.
+            let mut event = |counts: u32| {
+                let at = texts.at("");
+                texts.0.extend(bytes_of(&[counts, 0, 0]));
+                at + 1
+            };
+            let [to_read, to_write] = [1, 4].map(&mut event);
+            let heard = event(0);
+            const WRITES: u32 = 1;
+            const BOTH: u32 = 2;
+            const AT_ONCE: u32 = 0o4000;
+            const GETPIPE_SZ: u32 = 1032;
+            let open = |flags| call(SYS_OPEN, [path, flags, 0]);
+            let read = |file, len| call(SYS_READ, [file, TO, len]);
+            let write = |file, len| call(SYS_WRITE, [file, TO, len]);
+            let close = |file| call(SYS_CLOSE, [file]);
+            let (again, closed) = (no(Errno::EAGAIN), no(Errno::EBADF));
+            let (nobody, page) = (no(Errno::ENXIO), PAGE as u32);
+            let mut rows: Vec<Row> = std::vec![
+                ("a pipe is made", call(SYS_MKNOD, [path, 0o010_644, 0]), 0),
+                ("to write, and nobody reads", open(WRITES | AT_ONCE), nobody),
+                ("access 3", open(3 | AT_ONCE), no(Errno::EINVAL)),
+                ("O_DIRECT", open(BOTH | 0o40000), no(Errno::EINVAL)),
+                ("both ends", open(BOTH), 3),
+                ("an empty one: to read", may_read, 0),
+                ("an empty one: to write", may_write, 1),
+                ("five bytes", call(SYS_WRITE, [3, some, 5]), 5),
+                ("with bytes: to read", may_read, 1),
+                ("with bytes: to write", may_write, 1),
+                (
+                    "it has places?",
+                    call(SYS_LSEEK, [3, 0, 0]),
+                    no(Errno::ESPIPE)
+                ),
+                ("its size", call(SYS_FCNTL, [3, GETPIPE_SZ]), 65536),
+                ("a reader finds a writer", open(0), 4),
+                ("a reader writes", write(4, 1), closed),
+                ("a reader reads", read(4, 9), 5),
+                ("both ends go", close(3), 0),
+                ("then it's the end", read(4, 9), 0),
+                ("a writer finds a reader", open(WRITES), 3),
+                ("a writer reads", read(3, 9), closed),
+                ("and writes", write(3, 9), 9),
+                ("the reader goes", close(4), 0),
+                ("the writer goes", close(3), 0),
+                ("nobody reads again", open(WRITES | AT_ONCE), nobody),
+                ("a new reader", open(AT_ONCE), 3),
+                ("nothing is left", read(3, 9), 0),
+                ("it goes", close(3), 0),
+                ("a set", call(SYS_EPOLL_CREATE, [1]), 3),
+                ("both ends again", open(BOTH | AT_ONCE), 4),
+            ];
+            let waits = || call(SYS_EPOLL_WAIT, [3, heard, 1, 0]);
+            let adds = |event| call(SYS_EPOLL_CTL, [3, 1, 4, event]);
+            let goes = call(SYS_EPOLL_CTL, [3, 2, 4, 0]);
+            rows.extend([
+                ("the set hears of bytes", adds(to_read), 0),
+                ("there are none", waits(), 0),
+                ("now there are", write(4, 1), 1),
+                ("and it hears", waits(), 1),
+                ("they go", read(4, 1), 1),
+                ("and it doesn't any more", waits(), 0),
+                ("nothing is there", read(4, 1), again),
+                ("no more of bytes", goes, 0),
+                ("the set hears of room", adds(to_write), 0),
+                ("there is some", waits(), 1),
+            ]);
+            rows.extend((0..16).map(|_| ("it gets full", write(4, page), PAGE as i64)));
+            rows.extend([
+                ("full", write(4, 1), again),
+                ("no room", waits(), 0),
+                ("a page goes", read(4, page), PAGE as i64),
+                ("room again", waits(), 1),
+            ]);
+            each_says(&mut host, (image(), 1), &rows, &texts);
+            stop(host)
+        },
+    )
+}
+/// Whoever waits for the other end of a pipe already knows of an `open` that finds no memory for its file. So that has to close what it has.
+#[test]
+fn an_open_without_memory_leaves_no_end() {
+    static FIFOS: LazyLock<Fifos<Fake>> = LazyLock::new(Fifos::default);
+    static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
+    static FILES: Pool<OpenFile<Fake>> = Pool::new::<Fake>();
+    let tree = Tree::from([(String::new(), Is::Folder)]);
+    in_the_kernel("open::tests::an_open_without_memory_leaves_no_end", |by| {
+        let place = root_of(&tree, |_| 0o700).root();
+        let tally = Tally::new(by.at).expect("there is memory");
+        let fifo = Fifo::new(by.at, &FIFOS).expect("there is memory");
+        let new = PIPES.with_a_name(&tally);
+        let opened = Fifo::opens(&fifo, by.at, by.me, OpensTo::ReadAndWrite, &new, None);
+        let named = Named::new(place.clone(), opened.expect("it never waits"), place.node());
+        let file = OpenFile::new(What::Named(named), Access::Both);
+        let (refused, _) = Refuse::From(0).during(|| {
+            // What the heap still has goes to others first.
+            let others = iter::from_fn(|| {
+                let other = OpenFile::new(What::Place(place.clone()), Access::Neither);
+                other.has_a_place(by.at, &FILES).ok()
+            });
+            let others: Vec<_> = others.collect();
+            (file.has_a_place(by.at, &FILES), others).0
+        });
+        assert!(refused.is_err(), "there is no memory");
+        assert!(
+            fifo.is_unused(by.at),
+            "nobody has it open, and its pipe is still there"
+        );
+        let writer = Fifo::opens(&fifo, by.at, by.me, OpensTo::Write, &new, None);
+        assert!(matches!(writer, Err(OpenEnd::NobodyReads)), "nobody reads")
     })
 }

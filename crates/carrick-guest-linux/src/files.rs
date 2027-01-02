@@ -130,9 +130,11 @@ fn cannot_read<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Signals(_)
+        | What::Socket(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_) => false,
@@ -225,35 +227,26 @@ fn take<S: Sys>(
     match file.what() {
         What::Device(device, _) => devices::read(cx, me, *device, buffers),
         What::Reading(end) => {
-            let len = if wrong!(AReadEndsWithAPage) {
-                len.min(PAGE)
-            } else {
-                len
-            };
-            let got = waits(cx, me, Cut::Restarts, |cx| {
-                let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
-                let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
-                got.map_err(|why| why.early(cx, me))
-            });
+            let got = take_from_a_pipe(cx, me, file, end.takes(), len, buffers.clone());
             #[cfg(carrick_planted)]
             if wrong!(ReadLooksUpFdAgain)
                 && let Ok(other) = me.process.files.open.get(&mut cx.at, fd)
                 && let What::Reading(other_end) = other.what()
                 && other_end.id() != end.id()
             {
-                let other_got = waits(cx, me, Cut::Restarts, |cx| {
-                    let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
-                    other_end
-                        .read(&mut cx.at, &cx.me, &mut to, |at| other.waits(at))
-                        .map_err(|why| why.early(cx, me))
-                });
-                return other_got.map(ByteCount::capped);
+                return take_from_a_pipe(cx, me, &other, other_end.takes(), len, buffers);
             }
-            got.map(ByteCount::capped)
+            got
+        }
+        What::Named(named) => {
+            let end = named.takes().ok_or(Errno::EBADF)?;
+            take_from_a_pipe(cx, me, file, end, len, buffers)
         }
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
         What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
+        // Bytes come with the next piece (#5840).
+        What::Socket(_) => Err(Early::Unwritten),
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
@@ -274,6 +267,27 @@ fn take<S: Sys>(
         // They are never open for reading.
         What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
     }
+}
+/// Bare: a count of bytes.
+fn take_from_a_pipe<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    end: pipe::Takes<'_, S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange> + Clone,
+) -> Result<ByteCount, Early> {
+    let len = if wrong!(AReadEndsWithAPage) {
+        len.min(PAGE)
+    } else {
+        len
+    };
+    let got = waits(cx, me, Cut::Restarts, |cx| {
+        let mut to = Transfer::of_pieces(&cx.space, buffers.clone(), len);
+        let got = end.read(&mut cx.at, &cx.me, &mut to, |at| file.waits(at));
+        got.map_err(|why| why.early(cx, me))
+    });
+    got.map(ByteCount::capped)
 }
 arguments! {
     pub(crate) struct CloseArgs {
@@ -540,8 +554,8 @@ where
 {
     let (now, kept) = (file.flags(&mut cx.at), file.kept());
     let (access, more) = match file.what() {
-        // Whoever has opened it is a 64-bit program. Nobody opens a pipe.
-        What::Device(..) | What::File(..) | What::Folder(..) => {
+        // Whoever has opened it is a 64-bit program. Nobody opens a pipe without a name.
+        What::Device(..) | What::File(..) | What::Folder(..) | What::Named(_) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
         What::Input(_)
@@ -551,6 +565,7 @@ where
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
+        | What::Socket(_)
         | What::Signals(_) => (file.access(), None),
         What::Somebody(one) => (file.access(), one.flag()),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
@@ -590,10 +605,12 @@ fn set_flags<S: Sys, C: Cpu>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
+        | What::Socket(_)
         | What::Signals(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
@@ -687,7 +704,7 @@ pub(crate) fn ioctl<S: Sys>(
         IoctlOne::Ready(file) => {
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
-                What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
+                What::Reading(_) | What::Writing(_) | What::Named(_) => pipe::ready(cx, &file)?,
                 What::Device(device, _) => return Err(device.unknown_control().into()),
                 What::Folder(..) | What::Place(_) => {
                     return Err(Errno::ENOTTY.into());
@@ -699,6 +716,7 @@ pub(crate) fn ioctl<S: Sys>(
                 | What::Timer(_)
                 | What::Set(_)
                 | What::Somebody(_)
+                | What::Socket(_)
                 | What::Signals(_) => {
                     return Err(Early::Unwritten);
                 }
@@ -777,10 +795,15 @@ pub(crate) fn fadvise64<S: Sys>(
     match file.what() {
         What::Device(..) | What::File(..) | What::Folder(..) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Named(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::Counter(_) | What::Timer(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
+        What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Socket(_)
+        | What::Signals(_) => {
             return Err(Early::Unwritten);
         }
     }
