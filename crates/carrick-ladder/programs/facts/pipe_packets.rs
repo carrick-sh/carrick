@@ -1,0 +1,13 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::manual(
+    "pipe_packets",
+    &[Facts {
+        due: Due::With(Slice(6)),
+        after: After::ends(
+            &[exits(0), exits(1)],
+            "it says what each call has answered, and goes on",
+        ),
+        ..Facts::of(Case::plain("pipe_packets"))
+    }],
+);
