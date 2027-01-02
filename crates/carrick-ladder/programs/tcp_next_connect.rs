@@ -63,16 +63,17 @@ impl Busy {
         must(call(WAIT4, [self.0, 0, 0]));
     }
 }
-/// How often this child has given the CPU back: proc_pid_status(5). The two lines are the last ones.
+/// How often this child has got a CPU: the last of three numbers in `/proc/PID/schedstat`. How often it has given one back, as in proc_pid_status(5), is too
+/// little: it may be running just now.
 #[track_caller]
 fn has_run(child: u64) -> u64 {
-    let mut path = [0u8; 32];
+    let mut path = [0u8; 40];
     let mut from = path.len() - 1;
     let mut before = |words: &[u8]| {
         from -= words.len();
         path[from..][..words.len()].copy_from_slice(words)
     };
-    before(b"/status");
+    before(b"/schedstat");
     let mut rest = child;
     while rest != 0 {
         before(&[b'0' + (rest % 10) as u8]);
@@ -80,17 +81,19 @@ fn has_run(child: u64) -> u64 {
     }
     before(b"/proc/");
     let file = must(call(OPENAT, [0, path[from..].as_ptr() as u64, 0]));
-    let mut text = [0u8; 4096];
-    let len = must(call(READ, [file, text.as_mut_ptr() as u64, 4096])) as usize;
+    let mut text = [0u8; 128];
+    let len = must(call(READ, [file, text.as_mut_ptr() as u64, 128])) as usize;
     must(call(CLOSE, [file]));
-    let mut all = 0;
-    for line in text[..len].split(|byte| *byte == b'\n') {
-        if line.starts_with(b"voluntary_ctxt") || line.starts_with(b"nonvoluntary_ctxt") {
-            let digits = line.iter().filter(|byte| byte.is_ascii_digit());
-            all += digits.fold(0, |number, digit| number * 10 + u64::from(digit - b'0'))
-        }
+    let last = text[..len].split(|byte| *byte == b' ').next_back();
+    let digits = last
+        .unwrap_or_default()
+        .iter()
+        .filter(|byte| byte.is_ascii_digit());
+    let times = digits.fold(0, |number, digit| number * 10 + u64::from(digit - b'0'));
+    if times == 0 {
+        stop(b"  nobody counts how often a process has a CPU ", 0)
     }
-    all
+    times
 }
 /// Whether the socket shows one of these soon. If the child has run too early, and taken what was to be seen, this is in vain.
 fn comes(it: &Tcp, signs: i16) -> bool {
