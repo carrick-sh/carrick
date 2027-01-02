@@ -896,12 +896,15 @@ fn another_kind_is_an_answer() {
             let of_a_folder = [
                 cx.lookup(&node, b"c").err(),
                 cx.parent(&node).err(),
-                cx.called(&node).err(),
                 cx.list(&node, Mark::default(), 9).err(),
             ];
             for end in of_a_folder.map(is_other) {
                 assert_eq!(end, kind != Kind::Folder, "only a folder has names: {path}");
             }
+            // An image knows a file only by its number. In a layer whoever has found one has its entry.
+            let knows = cx.called(&node).is_ok();
+            let should = kind == Kind::Folder || cx.through != Through::Nothing;
+            assert_eq!(knows, should, "who knows the name of {path}");
         }
     })
 }
@@ -1707,6 +1710,36 @@ fn mounts_enforce_max_limit() {
             mounts.mount(cx.at, top, name, None, root, Writable::No),
             Err(MountError::TooMany),
             "exceeding MAX_MOUNTS is refused"
+        );
+    });
+}
+
+/// A tree that no path leads to: nobody finds it in the list of mounts, it takes no mount's room, and it counts as a file system of its own.
+#[test]
+fn a_tree_kept_apart_is_in_no_list() {
+    use carrick_files::{Mounts, Writable};
+    let img = packed(|p| {
+        p.folder(&at("/m"), ABOUT).unwrap();
+    });
+    in_the_kernel("a_tree_kept_apart_is_in_no_list", |cx| {
+        let root = root_of(&img);
+        let mut mounts = Mounts::new(root.clone(), Writable::No);
+        assert!(mounts.apart().is_none(), "nobody has made one");
+        mounts
+            .keeps_apart(cx.at, root.clone(), Writable::No)
+            .expect("there is room");
+        let (top, apart) = (mounts.root(), mounts.apart().expect("it's kept"));
+        assert!(apart.node().same(top.node()), "it's the tree that came");
+        assert!(!apart.same(&top), "another mount of the same tree");
+        let name = Name::new(b"m").unwrap();
+        for _ in 1..Mounts::<Fake>::MAX_MOUNTS {
+            mounts
+                .mount(cx.at, top.clone(), name, None, root.clone(), Writable::No)
+                .expect("the tree kept apart takes no mount's room");
+        }
+        assert!(
+            mounts.all().all(|one| !one.root.same(&apart)),
+            "the list of mounts has a tree that no path leads to"
         );
     });
 }

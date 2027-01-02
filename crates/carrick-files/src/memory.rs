@@ -4,12 +4,12 @@ use crate::{
     Asker, Asks, Attr, AttributeName, AttributeNames, AttributeText, Can, ChangeEnd, Custody, Data,
     Each, EachAttribute, FileEnd, FileId, FileNr, Finds, HasAttributes, Held, Keeps, Kind, Lasts,
     Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Makes, Mapped, Mark,
-    MayWrite, Move, Name, New, NewAttribute, NewKind, NewTimes, Node, OwnerBytes, ReadEnd, Removes,
-    SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
-    Whose, WriteAt, WriteEnd, WriteTo, Written,
+    MayWrite, Move, Name, New, NewAttribute, NewKind, NewNameless, NewTimes, Node, OwnerBytes,
+    ReadEnd, Removes, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId,
+    TreeSize, What, Which, Whose, WriteAt, WriteEnd, WriteTo, Written,
     attributes::{self, Counts},
     names::{
-        Aim, Another, Begins, Called, Few, File, Files, Full, Inside, Lists, Moves, NO_ENTRY,
+        Aim, Another, Begins, Called, Few, File, Files, Full, Gets, Inside, Lists, Moves, NO_ENTRY,
         Names, Opened, Shares, Was, Way,
     },
 };
@@ -384,6 +384,26 @@ fn data<S: Sys>(of: &Which) -> Result<&Ref<MemObject<S>>, FileEnd> {
 fn folder_to_change<S: Sys>(of: &Which) -> Result<&File<S>, ChangeEnd> {
     folder(of).map_err(|_| ChangeEnd::NoFolder)
 }
+/// Where a new link will lead. It comes before each hold, as all memory does.
+///
+/// Bare: only programs know what it means.
+#[inline(never)]
+pub(crate) fn way_to<S: Sys>(
+    at: &mut At<'_, PositionL>,
+    (ways, purse): (&'static Pool<Way<S>>, &Ref<Purse<S>>),
+    way: &[u8],
+) -> Result<Inside<S>, ChangeEnd> {
+    let fits = (1..=LONGEST_TARGET).contains(&way.len()) && !way.contains(&0);
+    if !fits && !wrong!(ALinkLeadsAnywhere) {
+        return Err(ChangeEnd::NotThisKind);
+    }
+    let all = size_of::<Way<S>>().saturating_add(way.len());
+    let its = Way {
+        way: Bytes::new(at, way)?,
+        _share: (!wrong!(AWayCountsNothing)).then(|| Purse::also(purse, all)),
+    };
+    Ok(Inside::Way(Ref::new(at, ways, its)?))
+}
 impl<S: Sys> MemoryTree<S> {
     fn aim<'a>(&self, what: What<'a>) -> Result<Aim<'a, LongName<S>>, ChangeEnd> {
         Ok(match what {
@@ -399,22 +419,6 @@ impl<S: Sys> MemoryTree<S> {
         let wanted = (self.wanted(name), self.names_by.1);
         LongName::new(at, self.called, &self.purse, wanted)
     }
-    /// Where a link will lead. It comes before each hold too.
-    ///
-    /// Bare: only programs know what it means.
-    #[inline(never)]
-    fn way(&self, at: &mut At<'_, PositionL>, way: &[u8]) -> Result<Inside<S>, ChangeEnd> {
-        let fits = (1..=LONGEST_TARGET).contains(&way.len()) && !way.contains(&0);
-        if !fits && !wrong!(ALinkLeadsAnywhere) {
-            return Err(ChangeEnd::NotThisKind);
-        }
-        let all = size_of::<Way<S>>().saturating_add(way.len());
-        let its = Way {
-            way: Bytes::new(at, way)?,
-            _share: (!wrong!(AWayCountsNothing)).then(|| Purse::also(&self.purse, all)),
-        };
-        Ok(Inside::Way(Ref::new(at, self.ways, its)?))
-    }
     /// What is in something new.
     #[inline(never)]
     fn inside(
@@ -427,7 +431,7 @@ impl<S: Sys> MemoryTree<S> {
                 let by = Some(&self.by).filter(|_| !wrong!(ATreesBytesCountForNobody));
                 Inside::Bytes(MemObject::of_bytes(at, self.room.clone(), by)?)
             }
-            NewKind::Link(way) => self.way(at, way)?,
+            NewKind::Link(way) => way_to(at, (self.ways, &self.purse), way)?,
             NewKind::Folder | NewKind::Special => Inside::Nothing,
         })
     }
@@ -443,10 +447,15 @@ impl<S: Sys> MemoryTree<S> {
     fn place(&self) -> Result<Share<S>, Full> {
         let each = ItsNames::<S>::each_name();
         let share = Purse::some_more(&self.purse, each, A_FILE, self.most()).ok_or(Full)?;
+        self.has_room()?;
+        Ok(share)
+    }
+    /// Among all files in memory, for what counts there already.
+    fn has_room(&self) -> Result<(), Full> {
         if self.purse.is_over() && !wrong!(ANewNameNeedsNoRoom) {
             return Err(Full);
         }
-        Ok(share)
+        Ok(())
     }
     /// Its limit of files, as the purse counts it.
     ///
@@ -492,7 +501,7 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
                 folders: true,
                 links: true,
                 special: true,
-                ..Makes::NOTHING
+                nameless: true,
             },
             removes_now: Removes::Yes,
             finds: match self.names_by.1 {
@@ -585,7 +594,8 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
         _: Until,
     ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
         let entry = of.held().0;
-        if entry == NO_ENTRY {
+        let is_the_root = file::<S>(of).nr == FileNr::ROOT || wrong!(ANamelessFileIsTheRoot);
+        if entry == NO_ENTRY && is_the_root {
             return Ok(None);
         }
         if wrong!(OnlyAFolderKnowsItsName) {
@@ -697,6 +707,31 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             Was::There => Made::There(which(is)),
         })
     }
+    fn make_nameless(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        new: NewNameless,
+        _: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Which, ChangeEnd> {
+        let begins = Begins {
+            kind: Kind::File,
+            runnable: new.runnable,
+            owner: new.owner,
+            stamps: Stamps {
+                folder: NewTimes::default(),
+                node: new.times,
+            },
+        };
+        let folder = folder_to_change::<S>(of)?;
+        let has = self.inside(at, NewKind::File)?;
+        let new = ((begins, new.later), by.whose, has);
+        let room = &|| self.shares(Kind::File);
+        let made = self.names.make_nameless(at, folder, new, room, look)?;
+        Ok(which(made))
+    }
     fn ask(
         &self,
         at: &mut At<'_, PositionL>,
@@ -775,11 +810,10 @@ impl<S: Sys> Tree<S> for MemoryTree<S> {
             stamps: what.stamps,
             whose: by.whose,
         };
-        let room = &|| {
-            if wrong!(ASecondNameCountsNothing) {
-                return Ok(None);
-            }
-            self.place().map(Some)
+        let room = &|gets| match gets {
+            Gets::ItsFirst if !wrong!(AFirstNameTakesAPlaceToo) => self.has_room().map(|()| None),
+            Gets::OneMore if wrong!(ASecondNameCountsNothing) => Ok(None),
+            Gets::ItsFirst | Gets::OneMore => self.place().map(Some),
         };
         self.names.link(at, another, room, look)
     }

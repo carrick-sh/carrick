@@ -27,7 +27,7 @@ use crate::{
     streams::{self, Streams},
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::AsTree;
+use carrick_files::{AsTree, Layers};
 use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
@@ -101,7 +101,13 @@ impl<S: Sys> Linux<S> {
     #[inline(never)]
     fn keeps_trees(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<&'static Trees<S>, TakeError> {
         let secret = kinds.random(at);
-        S::memory().keep(at, Trees::new(secret))
+        let layers = Self::keeps_layers(at)?;
+        S::memory().keep(at, Trees::new(layers, secret))
+    }
+    /// By themselves, or both kinds of trees would be on the stack at once.
+    #[inline(never)]
+    fn keeps_layers(at: &mut At<'_, Top>) -> Result<&'static Layers<S>, TakeError> {
+        S::memory().keep(at, Layers::new())
     }
     /// All but these is there without memory.
     fn with(

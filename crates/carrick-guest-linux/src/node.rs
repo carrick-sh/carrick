@@ -16,10 +16,11 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
-    Name, New, NewTimes, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel,
-    TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Layers,
+    Listed, ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs,
+    MountWord, Name, New, NewLayer, NewNameless, NewTimes, NoLayer, PlaceCalled, ReadEnd, Refused,
+    SaysTimes, Seen, Stamps, SyncLevel, TakesNotes, Target, TreeSize, Writable, WriteAt, WriteEnd,
+    WriteTo, Written,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
@@ -104,10 +105,6 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
-    /// Whether something there may go by itself, as what is told of a process.
-    pub(crate) fn may_go(&self) -> bool {
-        self.can().nodes == carrick_files::Lasts::MayGo
-    }
     /// What its tree can do.
     pub(crate) fn can(&self) -> Can {
         self.0.node().can()
@@ -125,6 +122,20 @@ impl<S: Sys> Place<S> {
         wait_to_change(at, me, |tok, asker, until| {
             let made = self.0.make(tok, asker, new, until, look)?;
             Ok(made.map(Place))
+        })
+    }
+    /// Makes a file that no folder has, in the tree of this one.
+    ///
+    /// Bare: `look` is the caller's own code, and nothing in it is a number.
+    pub(crate) fn make_nameless<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        new: NewNameless,
+        look: &mut Look<'_>,
+    ) -> Result<Place<S>, NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            (self.0.make_nameless(tok, asker, new, until, look)).map(Place)
         })
     }
     /// Takes a name out of this folder.
@@ -213,17 +224,6 @@ impl<S: Sys> Place<S> {
             kept.change(tok, asker, until, look)
         })
     }
-    /// What a walk gives out may be only a number. This is the file itself, where it was found, and it can't end as long as somebody has it, whatever becomes of its
-    /// names.
-    pub(crate) fn is_kept<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-    ) -> Result<Place<S>, NodeStays> {
-        wait_to_change(at, me, |tok, asker, until| {
-            self.0.keeps(tok, asker, until).map(Place)
-        })
-    }
     /// For somebody who keeps it and opens it for writing. The file has bytes then that may change. `times` are only for the first time.
     pub(crate) fn for_writing<W: AtWait<S>>(
         &self,
@@ -234,14 +234,6 @@ impl<S: Sys> Place<S> {
         wait_to_change(at, me, |tok, asker, until| {
             self.0.node().for_writing(tok, asker, times, until)
         })
-    }
-    /// The same for whoever changes more than one thing of it.
-    pub(crate) fn keeps<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-    ) -> Result<Node<S>, NodeStays> {
-        self.kept(at, me).map(Node)
     }
     /// How its bytes are read.
     pub(crate) fn data(&self) -> Data {
@@ -398,8 +390,9 @@ impl<S: Sys> Place<S> {
 }
 
 /// What Linux mounts.
-const MOUNTED: [FileSystemKind; 4] = [
+const MOUNTED: [FileSystemKind; 5] = [
     FileSystemKind::Image,
+    FileSystemKind::Layer,
     FileSystemKind::Proc,
     FileSystemKind::Memory,
     FileSystemKind::Devices,
@@ -438,7 +431,11 @@ impl<S: Sys> Pooled for Mounts<S> {
 }
 impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
-        let word = word_of(FileSystemKind::Image.into());
+        let is = match writable {
+            Writable::Yes => FileSystemKind::Layer,
+            Writable::No => FileSystemKind::Image,
+        };
+        let word = word_of(is.into());
         Mounts(carrick_files::Mounts::new(
             root.0,
             MountAs { writable, word },
@@ -470,6 +467,23 @@ impl<S: Sys> Mounts<S> {
         self.0
             .all()
             .map(|carrick_files::Mounted { root, on }| (Place(root), on))
+    }
+    /// A tree that no path leads to: [`carrick_files::Mounts::keeps_apart`].
+    pub(crate) fn keeps_apart(
+        &mut self,
+        at: &mut At<'_, impl carrick_sync::MayAllocate>,
+        root: Node<S>,
+        kind: impl Into<MountKind>,
+    ) -> Result<(), carrick_files::MountError> {
+        let how = MountAs {
+            writable: Writable::Yes,
+            word: word_of(kind.into()),
+        };
+        self.0.keeps_apart(at, root.0, how)
+    }
+    /// Its root.
+    pub(crate) fn apart(&self) -> Option<Place<S>> {
+        self.0.apart().map(Place)
     }
     /// Whether anybody may run a file of this mount. Nobody else decides that: `execve`, `access` and `mmap` ask here.
     pub(crate) fn programs(&self, place: &Place<S>) -> Programs {
@@ -684,6 +698,15 @@ impl<S: Sys> Node<S> {
     }
     pub(crate) fn id(&self) -> FileId {
         self.0.id()
+    }
+    /// The root of an empty [layer](Layers) over the tree of this one.
+    pub(crate) fn with_a_layer<H: carrick_sync::MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        layers: &'static Layers<S>,
+        new: NewLayer<S>,
+    ) -> Result<Node<S>, NoLayer> {
+        layers.over(at, &self.0, new).map(Node)
     }
     /// Only for the public `Opened::read` entry point used by standalone loader tests.
     pub(crate) fn from_raw(inner: carrick_files::Node<S>) -> Node<S> {

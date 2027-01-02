@@ -43,6 +43,7 @@ mod itimer;
 mod lock;
 mod machine;
 mod mapping;
+mod memfd;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 mod moving;
@@ -110,10 +111,13 @@ pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
     MoveFlags, NewRights, PageSize, Stretch, SyncFlags,
 };
+pub use memfd::MemfdFlags;
 pub use moving::{CopyFlags, SpliceFlags, ToMove};
 pub use open::{How, Make, Offset, Position, RelativeTo, Whence};
 pub use owner::{FileKind, Owner};
-pub use payload::{First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, Told, TreeLimit};
+pub use payload::{
+    First, MOST_MOUNTS, MountAt, MountList, Payload, Programs, RootIs, Told, TreeLimit,
+};
 pub use pid::{
     ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
     WaitidOptions, WaitsFor, Whom,

@@ -4,11 +4,11 @@
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
 use crate::{
-    Asker, Called, ChangeEnd, FileEnd, FileId, Keeps, Lasts, Look, Made, Name, New, Node, Seen,
+    Asker, Called, ChangeEnd, FileEnd, FileId, Lasts, Look, Made, Name, New, NewNameless, Node,
 };
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
-use carrick_wire::{must, wrong};
+use carrick_wire::{check, must, wrong};
 
 /// Unique sequence number of a mount in a [`Mounts`] table, never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,15 +96,16 @@ impl<S: Sys> Place<S> {
         let mount = self.mount;
         Ok(made.map(|node| Place { mount, node }))
     }
-    /// The same place, [kept](crate::Tree::ask): the file can't end as long as somebody has it.
-    pub fn keeps<H: MayWaitForever>(
+    /// [`Node::make_nameless`] for this folder. Its first name has to be in the same mount, as for any other file.
+    pub fn make_nameless<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
+        new: NewNameless,
         until: Until,
+        look: &mut Look<'_>,
     ) -> Result<Place<S>, ChangeEnd> {
-        let sees_nothing = &mut |_: &mut At<'_, _>, _: Seen<'_>| Ok(());
-        let node = (self.node).ask(at, by, None, Keeps::File, until, sees_nothing)?;
+        let node = self.node.make_nameless(at, by, new, until, look)?;
         let mount = self.mount;
         Ok(Place { mount, node })
     }
@@ -165,7 +166,7 @@ impl From<TakeError> for MountError {
 ///
 /// The root mount is stored inline so a container with only `/` allocates no extra array.
 /// Bounded to [`MAX_MOUNTS`](Self::MAX_MOUNTS) entries so every lookup and reverse lookup
-/// scans at most 63 mounts in one step.
+/// scans at most 64 mounts in one step.
 pub struct Mounts<S: Sys> {
     root: Mount<S>,
     others: Array<Mount<S>, S>,
@@ -178,7 +179,7 @@ impl<S: Sys> Pooled for Mounts<S> {
 
 impl<S: Sys> Mounts<S> {
     /// Maximum number of mounts in one table (including `/`). Bounds `mounted_on` and
-    /// `find_mount` to at most 63 comparisons per step.
+    /// `find_mount` to at most 64 comparisons per step.
     pub const MAX_MOUNTS: usize = 64;
 
     /// Creates a mount table with only `/` mounted. Performs no heap allocation.
@@ -203,11 +204,16 @@ impl<S: Sys> Mounts<S> {
         }
     }
 
-    /// Number of mounts in the table (including `/`).
+    /// Number of mounts in the table (including `/`), without the tree that is [kept apart](Self::keeps_apart).
     ///
     /// Bare: count of mounts.
     pub fn count(&self) -> usize {
-        1usize.saturating_add(self.others.len())
+        1usize.saturating_add(
+            self.others
+                .iter()
+                .filter(|mount| mount.on.is_some())
+                .count(),
+        )
     }
 
     /// Mounts `root` on entry `name` inside folder `parent`, covering `covered`. Whoever mounts in a tree where
@@ -241,26 +247,48 @@ impl<S: Sys> Mounts<S> {
             return Err(MountError::TooMany);
         }
         let name = Bytes::new(at, name.bytes())?;
+        self.comes(at, Some(MountPoint { parent, name }), root, how.into())
+    }
+
+    /// Keeps this tree with the others, and no path leads there. So [`all`](Self::all) doesn't have it, and nobody mounts anything on it. It has a number of
+    /// its own: a file never gets a name from there in another mount. There is one at most, and [`MAX_MOUNTS`](Self::MAX_MOUNTS) doesn't
+    /// count it.
+    pub fn keeps_apart<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        root: Node<S>,
+        how: impl Into<MountAs>,
+    ) -> Result<(), MountError> {
+        check(self.apart().is_none(), "a table keeps one tree apart");
+        self.comes(at, None, root, how.into()).map(drop)
+    }
+    /// The root of that tree.
+    pub fn apart(&self) -> Option<Place<S>> {
+        let apart = self.others.iter().find(|mount| mount.on.is_none());
+        apart.map(|apart| Place {
+            mount: apart.nr,
+            node: apart.root.clone(),
+        })
+    }
+    fn comes<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        on: Option<MountPoint<S>>,
+        root: Node<S>,
+        how: MountAs,
+    ) -> Result<MountNr, MountError> {
         self.others.reserve(at, 1)?;
         let nr = MountNr(self.next);
         self.next = self.next.saturating_add(1);
-        must(
-            self.others
-                .push(Mount {
-                    nr,
-                    on: Some(MountPoint { parent, name }),
-                    root,
-                    how: how.into(),
-                })
-                .ok(),
-            "reserved room for mount",
-        );
+        let mount = Mount { nr, on, root, how };
+        must(self.others.push(mount).ok(), "reserved room for mount");
         Ok(nr)
     }
-
     /// All of them, in the order in which they were mounted. `/` is the first.
     pub fn all(&self) -> impl Iterator<Item = Mounted<S>> {
-        let all = core::iter::once(&self.root).chain(self.others.iter());
+        let others = (self.others.iter())
+            .filter(|mount| mount.on.is_some() || wrong!(ATreeKeptApartIsListed));
+        let all = core::iter::once(&self.root).chain(others);
         all.map(|mount| Mounted {
             root: Place {
                 mount: mount.nr,

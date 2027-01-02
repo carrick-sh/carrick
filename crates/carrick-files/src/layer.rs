@@ -1,25 +1,24 @@
 //! A container's root: a layer over a tree that nobody changes (plan of 6.6 on #5819). Each container has its own, and together they have one tree below.
 //!
-//! **Files and folders can be made and removed.** What a file has in it isn't built yet, so a new one is empty, and every other change is
-//! [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
+//! **Files, folders and links can be made and removed, a file can be written, and it can get other attributes and more names.** To move a name, and to make a
+//! file without one, is still [`ChangeEnd::ReadOnly`]. Who has which name, and who keeps which file, is in `over.rs`.
 //!
-//! **A look-up gives a number:** the one that the tree below has for a file, or a new one above all of those. It takes no memory and leaves nothing.
-//! Whoever keeps a file has it as [`Which::Held`].
+//! **Whoever finds a file keeps it from that same hold on,** and has it as [`Which::Held`]. Only the root, and what a list or a path to the top says, goes by number:
+//! the one that the tree below has for a file, or a new one above all of those.
 //!
 //! **Everything that the tree below has to say comes before a hold,** and so does all memory. Only [`Frozen`] is asked in one.
 use crate::{
     Asker, Asks, Attr, Can, ChangeEnd, Custody, Each, EntryNr, FileEnd, FileId, FileNr, Found,
-    Frozen, Held, Keeps, Key, Kind, Lasts, Listed, ListedEnd, Look, LookAtCut, Made, Makes, Mapped,
-    Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node, ReadEnd, Removes, RowNr, SameNames,
-    SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes, Tree, TreeId, TreeSize, What, Which,
-    Whose, WriteEnd, WriteTo, Written,
-    memory::{FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, writes},
-    names::{Begins, NO_ENTRY, Was},
-    node::APage,
-    over::{
-        self, Above, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets,
-        Wants,
+    Frozen, Held, Keeps, Key, Kind, Lasts, Link, Listed, ListedEnd, Look, LookAtChange, LookAtCut,
+    LookAtMove, Made, Makes, Mapped, Mark, MayWrite, Name, Named, New, NewKind, NewTimes, Node,
+    ReadEnd, Removes, RowNr, SameNames, SaysTimes, SeenCut, Source, Stamps, Takes, TakesNotes,
+    Tree, TreeId, TreeSize, What, Which, Whose, WriteEnd, WriteTo, Written,
+    memory::{
+        FEW, ItsBytes, LISTS, LongName, One, Wanted, bytes_of, cuts, free, reads, way_to, writes,
     },
+    names::{Begins, Inside, NO_ENTRY, Was, Way},
+    node::APage,
+    over::{self, Aim, Before, Below, Came, Has, Names, Over, Parts, Place, Removals, Sets, Wants},
     wrong,
 };
 use carrick_arch::Pages;
@@ -31,7 +30,7 @@ use carrick_mem::{
 use carrick_sync::{
     At, Current, Drain, Ended, MayAllocate, NameL, PagesL, PositionL, SizeL, StreamL, Top, Until,
 };
-use carrick_wire::{Racy, check, must};
+use carrick_wire::{Racy, Ticks, check, must};
 use core::{any::Any, num::NonZeroU64, ops::ControlFlow};
 
 /// The root of the tree below. Only that tree is asked for.
@@ -41,19 +40,38 @@ impl<S: Sys> Under<S> {
         must(self.0.frozen(), "a layer lies over what never changes")
     }
 }
-impl<S: Sys> over::ItsBytes for Ref<MemObject<S>> {
+impl<S: Sys> over::ItsBytes for Inside<S> {
     fn length_at_a_glance(&self) -> u64 {
-        MemObject::length_at_a_glance(self)
+        match self {
+            Inside::Nothing => 0,
+            Inside::Bytes(bytes) => bytes.length_at_a_glance(),
+            Inside::Way(_) if wrong!(ANewLinkHasNoSize) => 0,
+            Inside::Way(way) => way.way.len() as u64,
+        }
     }
     fn mapped(&self) -> Mapped {
-        match self.is_mapped() {
-            Maps::Somebody => Mapped::Yes,
-            Maps::Nobody => Mapped::No,
+        match self {
+            Inside::Bytes(_) if wrong!(NobodyMapsALayersFile) => Mapped::No,
+            Inside::Bytes(bytes) if bytes.is_mapped() == Maps::Somebody => Mapped::Yes,
+            Inside::Bytes(_) | Inside::Nothing | Inside::Way(_) => Mapped::No,
+        }
+    }
+    fn last_touch(&self) -> Ticks {
+        match self {
+            Inside::Bytes(bytes) => bytes.last_touch(),
+            Inside::Nothing | Inside::Way(_) => Ticks(0),
         }
     }
 }
+/// Only a file can be read, written, cut and mapped.
+fn object_of<S: Sys>(inside: Inside<S>) -> Result<Ref<MemObject<S>>, FileEnd> {
+    match inside {
+        Inside::Bytes(bytes) => Ok(bytes),
+        Inside::Nothing | Inside::Way(_) => Err(FileEnd::OtherKind),
+    }
+}
 impl<S: Sys> Below for Under<S> {
-    type Bytes = Ref<MemObject<S>>;
+    type Bytes = Inside<S>;
     fn free_numbers(&self) -> Found {
         self.frozen().free_numbers()
     }
@@ -96,6 +114,7 @@ pub struct Layers<S: Sys> {
     names: Pool<Portions<ItsNames<S>, S>>,
     parts: Parts<LongName<S>, Under<S>, S>,
     called: Pool<ItsBytes<S>>,
+    ways: Pool<Way<S>>,
     purses: Pool<Purse<S>>,
 }
 impl<S: Sys> Layers<S> {
@@ -107,6 +126,10 @@ impl<S: Sys> Layers<S> {
     ///
     /// Bare: bytes.
     pub const RECORDS: [usize; 4] = ItsNames::<S>::SIZES;
+    /// What counts for one more name of a file, beside [what each name has](Self::A_NAME).
+    ///
+    /// Bare: bytes.
+    pub const A_SECOND_NAME: usize = ItsNames::<S>::A_NAME;
     /// What counts for a name beside its own bytes.
     ///
     /// Bare: bytes.
@@ -118,6 +141,7 @@ impl<S: Sys> Layers<S> {
             names: Pool::new::<S>(),
             parts: Parts::new(),
             called: Pool::new::<S>(),
+            ways: Pool::new::<S>(),
             purses: Pool::new::<S>(),
         }
     }
@@ -143,6 +167,7 @@ impl<S: Sys> Layers<S> {
             id: new.id,
             names,
             called: &self.called,
+            ways: &self.ways,
             purse,
             room,
             by: new.by,
@@ -172,6 +197,7 @@ struct Layer<S: Sys> {
     id: TreeId,
     names: Names<LongName<S>, Under<S>, S>,
     called: &'static Pool<ItsBytes<S>>,
+    ways: &'static Pool<Way<S>>,
     purse: Ref<Purse<S>>,
     /// The pages of its files.
     room: Ref<TreeRoom<S>>,
@@ -185,12 +211,12 @@ impl<S: Sys> Pooled for Layer<S> {
         Portions::ends(self.names.clone(), at)
     }
 }
-/// What somebody has who has only looked a file up. It's the same for one from below and for a new one.
+/// What somebody has who knows only a file's number. It's the same for one from below and for a new one.
 fn key(file: FileNr) -> Which {
     let nr = must(NonZeroU64::new(file.0), "a file has a number");
     Which::Key(Key::new(RowNr::new(0), Some(Named::new(0, nr)), None))
 }
-/// What somebody has who keeps a file. `None` for what has only been looked up.
+/// What somebody has who keeps a file. `None` for a number.
 fn keeper<S: Sys>(of: &Which) -> Option<(EntryNr, &Keeper<S>)> {
     match of {
         Which::Key(_) => None,
@@ -220,7 +246,7 @@ fn has(of: &Which) -> Has {
 /// Bare: a file's length in bytes.
 type CutTo<'a, 'b> = (u64, &'a mut LookAtCut<'b>);
 /// How it begins, and the bytes of a file.
-type NewNode<'a, S> = (&'a mut Begins, Option<Ref<MemObject<S>>>);
+type NewNode<'a, S> = (&'a mut Begins, Option<Inside<S>>);
 /// A name in a folder, and what the tree below says of both.
 struct Asked<'a> {
     folder: FileNr,
@@ -345,6 +371,18 @@ impl<S: Sys> Layer<S> {
         let name = self.below().called(entry)?;
         self.asks(at, by, (folder, name), until).map(Some)
     }
+    /// `None` if the tree below says it.
+    #[inline(never)]
+    fn above_one_of_its_own(
+        &self,
+        at: &mut At<'_, PositionL>,
+        folder: FileNr,
+    ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
+        let Some((above, name)) = self.names.called(at, folder)? else {
+            return Ok(None);
+        };
+        Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)))
+    }
     #[inline(never)]
     fn above_a_folder(
         &self,
@@ -353,14 +391,25 @@ impl<S: Sys> Layer<S> {
         folder: FileNr,
         until: Until,
     ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
-        if let Some((above, name)) = self.names.called(at, folder)? {
-            return Ok(Some((key(above), Bytes::new(at, name.name().bytes())?)));
+        match self.above_one_of_its_own(at, folder) {
+            Ok(None) => self.above_as_below(at, by, folder, until),
+            above => above,
         }
+    }
+    /// What the tree below says of it.
+    #[inline(never)]
+    fn above_as_below(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        folder: FileNr,
+        until: Until,
+    ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
         let which = must(self.is_below(folder), "the layer knows where its own are");
         let above = self.below().above(at, by, &which, until)?;
         Ok(above.map(|(which, name)| (key(FileNr(self.below().id(&which).nr)), name)))
     }
-    /// Where the entry is by which a file was opened. Whoever has only looked it up has none.
+    /// Where the entry is by which a file was opened. Whoever knows only its number has none.
     #[inline(never)]
     fn above_an_entry(
         &self,
@@ -405,7 +454,7 @@ impl<S: Sys> Layer<S> {
         (of, mut cut): (&Which, Option<CutTo<'_, '_>>),
         times: (Sets, &SaysTimes<'_>),
         until: Until,
-    ) -> Result<Came<Ref<MemObject<S>>>, ChangeEnd> {
+    ) -> Result<Came<Inside<S>>, ChangeEnd> {
         let (_, keeper) = must(keeper::<S>(of), "whoever changes a file has it open");
         let file = keeper.file();
         let below = self.attr_below(at, by, file, until)?;
@@ -415,9 +464,13 @@ impl<S: Sys> Layer<S> {
             return Err(FileEnd::OtherKind.into());
         }
         let copies = &mut |at: &mut At<'_, NameL>| {
-            let which = must(self.is_below(file), "one of the layer's own has its bytes");
-            let size = must(below.as_ref(), "it's below").size;
-            self.copies(at, by.me, (&which, size), cut.as_mut(), until)
+            // A new file has its bytes from its first day. So this is a new folder or a new link.
+            let (Some(which), Some(below)) = (self.is_below(file), &below) else {
+                return Err(FileEnd::OtherKind.into());
+            };
+            let its = (&which, below.size);
+            let copy = self.copies(at, by.me, its, cut.as_mut(), until)?;
+            Ok::<_, ChangeEnd>(Inside::Bytes(copy))
         };
         let its = (file, below.as_ref());
         (self.names).gets_its_own(at, by.me, its, times, until, copies)
@@ -473,14 +526,22 @@ impl<S: Sys> Layer<S> {
             place = place.saturating_add(into.done as u64);
             let end = match read {
                 // The tree below has less than it says.
-                Ok(_) if into.done < to.len() => {
-                    ended = Err(FileEnd::Damaged);
+                Ok(_) if into.done < to.len() && !(into.done > 0 && wrong!(HalfAPageIsAPage)) => {
+                    if wrong!(AFileThatIsTooShortEndsInZeros) {
+                        into.done = to.len();
+                    } else {
+                        ended = Err(FileEnd::Damaged);
+                    }
                     Ok(())
                 }
                 Ok(_) => Ok(()),
                 Err(ReadEnd::Memory(why)) => Err(why),
                 Err(ReadEnd::File(why)) => {
-                    ended = Err(why);
+                    if wrong!(ACopyLosesAReadError) {
+                        into.done = to.len();
+                    } else {
+                        ended = Err(why);
+                    }
                     Ok(())
                 }
             };
@@ -497,8 +558,10 @@ impl<S: Sys> Layer<S> {
             Ok(written) if written.count == all || wrong!(AShortCopyIsACopy) => return Ok(()),
             // It ends early for a kill, or for want of room.
             Ok(_) => match me.word().alive() {
-                Err(why) => FileEnd::Ended(Ended::Killed(why)).into(),
-                Ok(()) => ChangeEnd::NoRoom,
+                Err(why) if !wrong!(AKillInACopyIsNoRoom) => {
+                    FileEnd::Ended(Ended::Killed(why)).into()
+                }
+                Err(_) | Ok(()) => ChangeEnd::NoRoom,
             },
             Err(carrick_mem::WriteEnd::NoRoom) => ChangeEnd::NoRoom,
             Err(carrick_mem::WriteEnd::TooLarge) => ChangeEnd::TooLarge,
@@ -532,15 +595,38 @@ impl<S: Sys> Layer<S> {
     fn asks_by_name(
         &self,
         at: &mut At<'_, PositionL>,
-        whose: Whose,
-        (asked, keeps): (&Asked<'_>, Keeps),
+        by: &Asker<'_, S>,
+        (place, keeps): ((FileNr, Name<'_>), Keeps),
+        until: Until,
         look: &mut Look<'_>,
     ) -> Result<Which, ChangeEnd> {
+        // As in `asks_open`.
+        let asked = self.asks_to_change(at, by, place, until);
+        let asked = match asked {
+            Ok(ref asked) => asked,
+            Err(why) => return Err(why),
+        };
         let needs = self.removal(at, asked, keeps)?;
         let wants = Wants::Name(asked.place());
-        let (entry, keeper) = Over::ask(&self.names, at, &wants, whose, look)?;
+        let (entry, keeper) = Over::ask(&self.names, at, &wants, by.whose, look)?;
         keeper.removes_later(at, entry, needs);
         Ok(which(entry, keeper))
+    }
+    /// What something new has in it on its first day.
+    #[inline(never)]
+    fn inside(
+        &self,
+        at: &mut At<'_, PositionL>,
+        kind: NewKind<'_>,
+    ) -> Result<Option<Inside<S>>, ChangeEnd> {
+        Ok(match kind {
+            NewKind::File => {
+                let bytes = MemObject::of_bytes(at, self.room.clone(), self.whose())?;
+                Some(Inside::Bytes(bytes))
+            }
+            NewKind::Link(way) => Some(way_to(at, (self.ways, &self.purse), way)?),
+            NewKind::Folder | NewKind::Special => None,
+        })
     }
     #[inline(never)]
     fn makes(
@@ -595,7 +681,7 @@ impl<S: Sys> Layer<S> {
         let rooms = needs.first_mut().map(|it| &mut it.rooms);
         (self.names).remove(at, &aim, rooms, stamps, look)
     }
-    /// Somebody has looked it up, and keeps it from now on.
+    /// Somebody knows its number, and keeps it from now on.
     #[inline(never)]
     fn asks_by_number(
         &self,
@@ -623,13 +709,17 @@ impl<S: Sys> Layer<S> {
         let Some((entry, keeper)) = keeper::<S>(of) else {
             return Ok(());
         };
-        let asked = self.asks_entry(at, by, of, until)?;
-        let needs = match &asked {
+        // It's large, and a `?` would have a copy of its own here (#6012).
+        let asked = self.asks_entry(at, by, of, until);
+        let asked = match asked {
+            Ok(ref asked) => asked.as_ref(),
+            Err(why) => return Err(why.into()),
+        };
+        let needs = match asked {
             Some(asked) => self.removal(at, asked, keeps)?,
             None => Array::new(),
         };
-        let place = asked.as_ref().map(Asked::place::<S>);
-        self.looks_at_open(at, by, (entry, keeper, place), until, look)?;
+        self.looks_at_open(at, by, (entry, keeper, asked), until, look)?;
         keeper.removes_later(at, entry, needs);
         Ok(())
     }
@@ -638,14 +728,45 @@ impl<S: Sys> Layer<S> {
         &self,
         at: &mut At<'_, PositionL>,
         by: &Asker<'_, S>,
-        (entry, keeper, place): (EntryNr, &Keeper<S>, Option<Place<'_, LongName<S>>>),
+        (entry, keeper, asked): (EntryNr, &Keeper<S>, Option<&Asked<'_>>),
         until: Until,
         look: &mut Look<'_>,
     ) -> Result<(), ChangeEnd> {
         let file = keeper.file();
         let below = self.attr_below(at, by, file, until)?;
-        let aim = Aim::Entry(entry, place);
+        let aim = Aim::Entry(entry, asked.map(Asked::place::<S>));
         (self.names).ask_open(at, (file, below.as_ref()), &aim, by.whose, look)
+    }
+    /// The same, and they say what becomes of the attributes.
+    #[inline(never)]
+    fn changes(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (of, asked): (&Which, Option<&Asked<'_>>),
+        until: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let (entry, keeper) = must(keeper::<S>(of), "whoever changes a file has it open");
+        let file = keeper.file();
+        let below = self.attr_below(at, by, file, until)?;
+        let aim = Aim::Entry(entry, asked.map(Asked::place::<S>));
+        (self.names).change(at, (file, below.as_ref()), &aim, by.whose, look)
+    }
+    #[inline(never)]
+    fn links(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        (file, asked): (FileNr, &Asked<'_>),
+        stamps: Stamps,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let below = self.attr_below(at, by, file, until)?;
+        let what = (self.name(at, asked.name)?, stamps, by.whose);
+        let its = (file, below.as_ref());
+        (self.names).link(at, &asked.place(), its, what, look)
     }
     /// What one hold of a list finds, and where to go on.
     #[inline(never)]
@@ -716,6 +837,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
             makes: Makes {
                 files: true,
                 folders: true,
+                links: true,
+                special: true,
                 ..Makes::NOTHING
             },
             removes_now: Removes::Yes,
@@ -746,7 +869,9 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let (made, lost) = self.names.files(at);
         size.files = size.files.saturating_add(made).saturating_sub(lost);
         let taken = bytes_of(self.room.taken());
-        size.bytes = size.bytes.saturating_add(taken);
+        if !wrong!(ALayersSizeIsItsImages) {
+            size.bytes = size.bytes.saturating_add(taken);
+        }
         size.free = free::<S>(at, Pages(usize::MAX));
         Ok(size)
     }
@@ -786,14 +911,13 @@ impl<S: Sys> Tree<S> for Layer<S> {
             Some(_) => self.below().entry(folder, name)?,
             None => None,
         };
-        let found = (self.names).find(at, folder, self.wanted(name), below)?;
-        #[cfg(carrick_planted)]
-        if let Some(found) = found
-            && wrong!(ALookUpLeavesARecord)
-        {
-            self.names.leaves_a_record(at, found)?
-        }
-        Ok(found.map(key))
+        let found = Over::find(&self.names, at, folder, self.wanted(name), below)?;
+        Ok(found.map(|(entry, keeper)| {
+            if wrong!(AWalkFindsOnlyANumber) {
+                return key(keeper.file());
+            }
+            which(entry, keeper)
+        }))
     }
     fn parent(
         &self,
@@ -805,10 +929,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let folder = nr::<S>(of);
         // Before the hold, because the tree below may have to wait for its host.
         let below = (self.is_below(folder)).map(|_| self.below().folder_above(folder));
-        Ok(match self.names.above(at, (folder, has(of)), below)? {
-            Above::Is(folder) => key(folder),
-            Above::Was(keeper) => which(NO_ENTRY, keeper),
-        })
+        let above = Over::above(&self.names, at, (folder, has(of)), below)?;
+        Ok(which(NO_ENTRY, above))
     }
     fn above(
         &self,
@@ -866,7 +988,6 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<Mark, FileEnd> {
         self.names.last_mark(at, nr::<S>(folder))
     }
-    /// Only the tree below has links.
     fn target(
         &self,
         at: &mut At<'_, PositionL>,
@@ -874,8 +995,14 @@ impl<S: Sys> Tree<S> for Layer<S> {
         of: &Which,
         until: Until,
     ) -> Result<Bytes<S>, FileEnd> {
-        let which = self.is_below(nr::<S>(of)).ok_or(FileEnd::OtherKind)?;
-        self.below().target(at, by, &which, until)
+        let file = nr::<S>(of);
+        if let Some(which) = self.is_below(file) {
+            return self.below().target(at, by, &which, until);
+        }
+        match self.names.bytes(at, file) {
+            Some(Inside::Way(way)) => Ok(Bytes::new(at, &way.way)?),
+            Some(Inside::Bytes(_) | Inside::Nothing) | None => Err(FileEnd::OtherKind),
+        }
     }
     /// A new file has nothing yet.
     fn wanted_soon(&self, at: &mut At<'_, Top>, of: &Which, from: u64, len: usize) {
@@ -899,6 +1026,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
     ) -> Result<usize, ReadEnd> {
         let file = nr::<S>(of);
         if let Some(bytes) = self.names.bytes(at, file) {
+            let bytes = object_of(bytes)?;
             return reads(&bytes, at, me, (from, to));
         }
         let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
@@ -917,7 +1045,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
         if let Some(bytes) = self.names.bytes(at, file)
             && !wrong!(AMappingTakesTheImagesPages)
         {
-            return Ok(bytes);
+            return Ok(object_of(bytes)?);
         }
         let which = self.is_below(file).ok_or(FileEnd::OtherKind)?;
         let object = self.below().object(at, by, &which, MayWrite::No, until)?;
@@ -926,6 +1054,35 @@ impl<S: Sys> Tree<S> for Layer<S> {
             "somebody maps a file to write, and nobody has opened it for writing",
         );
         Ok(object)
+    }
+    fn change(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        until: Until,
+        look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let asked = self.asks_entry(at, by, of, until)?;
+        self.changes(at, by, (of, asked.as_ref()), until, look)
+    }
+    /// One of the image gets a record for it, and no bytes of its own.
+    fn link(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        what: Link<'_>,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        let (_, keeper) = must(
+            keeper::<S>(what.file),
+            "whoever gives a file a name has it open",
+        );
+        let place = (nr::<S>(what.folder), what.name);
+        let asked = self.asks_to_change(at, by, place, until)?;
+        let its = (keeper.file(), &asked);
+        self.links(at, by, its, what.stamps, until, look)
     }
     fn for_writing(
         &self,
@@ -956,6 +1113,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             bytes,
             "somebody writes to a file that nobody has opened for writing",
         );
+        let bytes = object_of(bytes).map_err(ChangeEnd::from)?;
         let stamps = |at: &mut At<'_, StreamL>, times| self.names.stamps(at, file, times);
         writes(&bytes, at, by.me, (to, from), until, &stamps)
     }
@@ -974,6 +1132,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
         match self.gets_its_own(at, by, (of, cut), sets, until)? {
             Came::Now => Ok(()),
             Came::Before(bytes) => {
+                let bytes = object_of(bytes)?;
                 let file = nr::<S>(of);
                 let stamps = |at: &mut At<'_, SizeL>, times| self.names.stamps(at, file, times);
                 cuts(&bytes, at, by.me, (to, times), until, look, &stamps)
@@ -1001,8 +1160,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
                 return Ok(of.clone());
             }
         };
-        let asked = self.asks_to_change(at, by, (folder, name), until)?;
-        self.asks_by_name(at, by.whose, (&asked, keeps), look)
+        self.asks_by_name(at, by, ((folder, name), keeps), until, look)
     }
     fn make(
         &self,
@@ -1016,7 +1174,8 @@ impl<S: Sys> Tree<S> for Layer<S> {
         let kind = match new.kind {
             NewKind::File => Kind::File,
             NewKind::Folder => Kind::Folder,
-            NewKind::Link(_) | NewKind::Special => return Err(ChangeEnd::NotThisKind),
+            NewKind::Link(_) => Kind::Link,
+            NewKind::Special => Kind::Special,
         };
         let asked = self.asks_to_change(at, by, (nr::<S>(folder), new.name), until)?;
         let mut begins = Begins {
@@ -1025,10 +1184,7 @@ impl<S: Sys> Tree<S> for Layer<S> {
             owner: new.owner,
             stamps: new.stamps,
         };
-        let bytes = match kind {
-            Kind::File => Some(MemObject::of_bytes(at, self.room.clone(), self.whose())?),
-            Kind::Folder | Kind::Link | Kind::Special => None,
-        };
+        let bytes = self.inside(at, new.kind)?;
         self.makes(at, &asked, ((&mut begins, bytes), by.whose), look)
     }
     fn remove(

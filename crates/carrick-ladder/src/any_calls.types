@@ -44,6 +44,7 @@ MarkedVa = Pages
 MaskBytes = Length, Record
 MaskChange = Choice
 MayReplace = Choice
+MemfdFlags = Choice
 MessageFlags = Choice
 MoveFlags = Choice
 NamedAddress = Record, Length

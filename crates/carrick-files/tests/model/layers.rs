@@ -1,5 +1,5 @@
 //! A container's root: a tree in memory over an image. A sketch that comes before the code (plan of 6.6 on #5819), for
-//! what isn't built yet: writes, rights and renames. The rest runs in `real.rs`. It has the lock, the maps and the
+//! what isn't built yet: renames. The rest runs in `real.rs`. It has the lock, the maps and the
 //! order of each step as they are planned, on `carrick-mem`'s own maps and `carrick-sync`'s own locks.
 //!
 //! **Files go by number:** the one that the image gives them, or a new one above all of those. No number comes twice. So whoever looks something up gets

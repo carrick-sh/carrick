@@ -30,13 +30,14 @@ use super::{
     real::{self, Real, finishes},
     wrong,
 };
-use carrick_files::{Attr, Mapped, NewTimes, WallTime};
+use carrick_files::{Attr, Change, Mapped, NewTimes, WallTime};
 use carrick_kernel::model::{
     machine::join_all,
     platform::{Loom, World, top, whole},
 };
 use carrick_mem::TakeError;
 use carrick_sync::{At, Ended, Law, Level, Locked, Mutex, NameL, PagesL, SizeL, Until};
+use carrick_wire::Ticks;
 use loom::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use real::Has as Keeps;
 use std::sync::Arc;
@@ -47,6 +48,8 @@ carrick_kernel::scenarios! {
     a_mapping_beside_a_first_open = a_mapping_beside_an_open::<SHIPS>, Some(2), Some(2);
     a_name_goes_in_the_middle_of_a_copy = a_name_goes::<SHIPS>, Some(3), Some(3);
     another_name_goes_in_the_middle_of_a_copy = another_name_goes::<SHIPS>, Some(3), Some(3);
+    another_name_comes_in_the_middle_of_a_copy = another_name_comes::<SHIPS>, Some(3), Some(3);
+    its_rights_change_in_the_middle_of_a_copy = its_rights_change::<SHIPS>, Some(3), Some(3);
     a_look_refuses_after_the_copy = a_look_refuses::<SHIPS>, Some(2), Some(2);
     somebody_found_the_turn_and_stands_still = somebody_found_the_turn::<SHIPS>, Some(3), Some(3);
     a_reader_beside_a_first_write = a_reader::<SHIPS>, Some(3), Some(3);
@@ -153,6 +156,9 @@ impl<const SHIPS: bool> ItsBytes for Bytes<SHIPS> {
     fn mapped(&self) -> Mapped {
         Mapped::No
     }
+    fn last_touch(&self) -> Ticks {
+        Ticks(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +227,8 @@ const TWO_NAMES: Image<char> = Image(&[(F.0, F.1, FILE, Kind::File), (G.0, G.1, 
 /// When somebody opens the file for writing, and when somebody cuts it.
 const OPENED: WallTime = WallTime(1);
 const CUT: WallTime = WallTime(2);
+/// When somebody changes its rights.
+const RIGHTS: WallTime = WallTime(3);
 
 struct File<const SHIPS: bool> {
     layer: Real<SHIPS>,
@@ -809,6 +817,47 @@ fn another_name_goes<const SHIPS: bool>() {
             )
         },
         |file: &File<SHIPS>| assert!(file.own(&mut top()).is_some(), "it still has a name"),
+    )
+}
+/// The file gets a second name in the middle of the copy. That changes the file too, and both names stay.
+fn another_name_comes<const SHIPS: bool>() {
+    let stays = |file: &File<SHIPS>| {
+        let attr = file.attr();
+        assert_eq!(attr.links, 2, "a second name is lost");
+        let before = WallTime(0);
+        assert_eq!(
+            attr.times.changed, before,
+            "an open changes a file that has changed"
+        )
+    };
+    while_somebody_copies(
+        ONE_NAME,
+        |file: &File<SHIPS>| with_it_open(file, || assert_eq!(file.layer.links(FILE, G), Ok(()))),
+        stays,
+        stays,
+    )
+}
+/// Somebody changes the file's rights in the middle of the copy. They stay, and so does the time that came with them.
+fn its_rights_change<const SHIPS: bool>() {
+    let stay = |file: &File<SHIPS>| {
+        let attr = file.attr();
+        assert!(attr.runnable, "the rights are what they were before");
+        assert_eq!(attr.times.changed, RIGHTS, "when it has changed")
+    };
+    while_somebody_copies(
+        ONE_NAME,
+        |file: &File<SHIPS>| {
+            let change = Change {
+                runnable: Some(true),
+                times: changed(RIGHTS),
+                ..Change::default()
+            };
+            with_it_open(file, || {
+                assert_eq!(file.layer.changes(FILE, change), Ok(()))
+            })
+        },
+        stay,
+        stay,
     )
 }
 /// Somebody opens the file for writing and stands still in the middle of the copy. `open` looks once they have it, and `closed` after.

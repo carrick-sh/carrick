@@ -2,6 +2,7 @@
 //! times, its limit, and whose memory it is.
 use super::{
     ABOUT, Cx, Node, Through, at as path, here, in_the_kernel,
+    layer::over,
     memory::{NO_LIMIT, grows_for},
     packed, range, root_of,
 };
@@ -510,132 +511,148 @@ fn whoever_is_later_brings_a_later_time() {
     })
 }
 
-/// Whoever wants to change a file, or a name of it, hears whether a program has it mapped.
+/// Whoever wants to change a file, or a name of it, hears whether a program has it mapped. So it is in a container's root too.
 #[test]
 fn a_look_says_whether_it_is_mapped() {
     in_the_kernel("bytes::a_look_says_whether_it_is_mapped", |cx| {
-        let root = cx.tree();
-        let file = cx.file(&root, "file");
-        cx.cuts(&file, PAGE as u64, NewTimes::default());
-        let object = {
-            let by = &Asker::nobody(cx.me);
-            file.object(cx.at, by, MayWrite::Yes, Until::default())
-        };
-        let what = carrick_mem::Mapped::Shared(Source {
-            object: object.expect("a file can be mapped"),
-            first: PageNr(0),
-            most: Rights {
-                write: true,
-                execute: false,
-            },
-            keeps: None,
-        });
-        let (rights, mark) = (None, Mark::default());
-        let new = NewMapping { rights, mark, what };
-        let all = VaRange {
-            start: UserVa::new(START).expect("an address of a program"),
-            pages: Pages(1),
-        };
-        let space = Space::<Fake>::new(cx.at).expect("there is memory");
-        let (at, me) = (&mut *cx.at, cx.me);
-        let mapped = space.change(at, me, |list, at| list.map(at, me, all, new));
-        mapped.expect("there is memory");
-        let sees = |cx: &mut Cx<'_, '_, '_>, want| {
-            let mut saw = None;
-            let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
-                saw = seen.node.map(|node| node.mapped);
-                Err(Refused)
-            };
-            let by = &Asker::nobody(cx.me);
-            let name = carrick_files::Name::new(b"file").expect("a name");
-            let what = (Some(name), Stamps::default());
-            let no = root.remove(cx.at, by, what, Until::default(), looks);
-            assert!(matches!(no, Err(ChangeEnd::Refused(_))), "{no:?}");
-            assert_eq!(saw, Some(want), "what a look sees");
-            let no = (PAGE as u64, NewTimes::default());
-            let (saw, _) = cx.cuts_if(&file, no, Err(Refused));
-            let saw = saw.map(|seen| seen.mapped);
-            assert_eq!(saw, Some(want), "what a look at a cut sees")
-        };
-        sees(cx, Mapped::Yes);
-        drop(space);
-        cx.settles();
-        sees(cx, Mapped::No)
+        let tree = cx.tree();
+        says_whether_it_is_mapped(cx, &tree);
+        let image = root_of(&packed(|_| ()));
+        let root = over(cx, &image);
+        says_whether_it_is_mapped(cx, &root)
     })
+}
+fn says_whether_it_is_mapped(cx: &mut Cx<'_, '_, '_>, root: &Node) {
+    let file = cx.file(root, "file");
+    cx.cuts(&file, PAGE as u64, NewTimes::default());
+    let object = {
+        let by = &Asker::nobody(cx.me);
+        file.object(cx.at, by, MayWrite::Yes, Until::default())
+    };
+    let what = carrick_mem::Mapped::Shared(Source {
+        object: object.expect("a file can be mapped"),
+        first: PageNr(0),
+        most: Rights {
+            write: true,
+            execute: false,
+        },
+        keeps: None,
+    });
+    let (rights, mark) = (None, Mark::default());
+    let new = NewMapping { rights, mark, what };
+    let all = VaRange {
+        start: UserVa::new(START).expect("an address of a program"),
+        pages: Pages(1),
+    };
+    let space = Space::<Fake>::new(cx.at).expect("there is memory");
+    let (at, me) = (&mut *cx.at, cx.me);
+    let mapped = space.change(at, me, |list, at| list.map(at, me, all, new));
+    mapped.expect("there is memory");
+    let sees = |cx: &mut Cx<'_, '_, '_>, want| {
+        let mut saw = None;
+        let looks = &mut |_: &mut At<'_, TreeL>, seen: Seen<'_>| {
+            saw = seen.node.map(|node| node.mapped);
+            Err(Refused)
+        };
+        let by = &Asker::nobody(cx.me);
+        let name = carrick_files::Name::new(b"file").expect("a name");
+        let what = (Some(name), Stamps::default());
+        let no = root.remove(cx.at, by, what, Until::default(), looks);
+        assert!(matches!(no, Err(ChangeEnd::Refused(_))), "{no:?}");
+        assert_eq!(saw, Some(want), "what a look sees");
+        let no = (PAGE as u64, NewTimes::default());
+        let (saw, _) = cx.cuts_if(&file, no, Err(Refused));
+        let saw = saw.map(|seen| seen.mapped);
+        assert_eq!(saw, Some(want), "what a look at a cut sees")
+    };
+    sees(cx, Mapped::Yes);
+    drop(space);
+    cx.settles();
+    sees(cx, Mapped::No)
 }
 
 /// A program touches a file's page through a mapping, to write there. So the file has been written, and whoever looks next knows when. It goes by the
 /// touch, as on a tmpfs of Linux: one more write to a page that the program has already doesn't count.
 #[test]
 fn a_write_through_a_mapping_has_a_time() {
+    in_the_kernel("bytes::a_write_through_a_mapping_has_a_time", |cx| {
+        let tree = cx.tree();
+        let new = cx.file(&tree, "file");
+        a_write_through_a_mapping(cx, &new);
+        let image = root_of(&packed(|packer| {
+            let text = here(b"what the image has");
+            packer.file(&path("/file"), ABOUT, text).expect("new")
+        }));
+        let root = over(cx, &image);
+        let of_the_image = cx.keeps(&root, Some("file")).expect("it's there");
+        a_write_through_a_mapping(cx, &of_the_image)
+    })
+}
+fn a_write_through_a_mapping(cx: &mut Cx<'_, '_, '_>, file: &Node) {
     const PAGES: usize = 5;
     let hand = |written: i64| NewTimes {
         written: Some(WallTime(written)),
         changed: Some(WallTime(written)),
         ..NewTimes::default()
     };
-    in_the_kernel("bytes::a_write_through_a_mapping_has_a_time", |cx| {
-        let root = cx.tree();
-        let file = cx.file(&root, "file");
-        cx.cuts(&file, (PAGES * PAGE) as u64, hand(-5));
-        let shared = mapped(cx, &file, carrick_mem::Mapped::Shared, PAGES);
-        let own = mapped(
-            cx,
-            &file,
-            |source| carrick_mem::Mapped::Private(Some(source)),
-            PAGES,
-        );
-        let times = |cx: &mut Cx<'_, '_, '_>| {
-            let times = cx.attr(&file).expect("it's there").times;
-            (times.written, times.changed)
-        };
-        let both = |at: i64| (WallTime(at), WallTime(at));
-        // The clock stands still by itself. So each step has a time of its own only if the test sees to it.
-        FakeCpu::let_the_clock_run();
-        let later = || {
-            let Ticks(now) = FakeCpu::now();
-            FakeCpu::skip_to(Ticks(now + FakeCpu::HZ));
-            Fake::wall_at(FakeCpu::now())
-        };
+    cx.cuts(file, (PAGES * PAGE) as u64, hand(-5));
+    let shared = mapped(cx, file, carrick_mem::Mapped::Shared, PAGES);
+    let own = mapped(
+        cx,
+        file,
+        |source| carrick_mem::Mapped::Private(Some(source)),
+        PAGES,
+    );
+    let times = |cx: &mut Cx<'_, '_, '_>| {
+        let times = cx.attr(file).expect("it's there").times;
+        (times.written, times.changed)
+    };
+    let both = |at: i64| (WallTime(at), WallTime(at));
+    // The clock stands still by itself. So each step has a time of its own only if the test sees to it.
+    FakeCpu::let_the_clock_run();
+    let later = || {
+        let Ticks(now) = FakeCpu::now();
+        FakeCpu::skip_to(Ticks(now + FakeCpu::HZ));
+        Fake::wall_at(FakeCpu::now())
+    };
 
-        later();
-        writes_to(cx, &own, 0);
-        assert_eq!(times(cx), both(-5), "only its program sees that");
+    later();
+    writes_to(cx, &own, 0);
+    assert_eq!(times(cx), both(-5), "only its program sees that");
 
-        let before = later();
-        writes_to(cx, &shared, 0);
-        let after = later();
-        let (first, changed) = times(cx);
-        assert!(
-            (before..after).contains(&first) && changed == first,
-            "the first write to a page: {before:?}, {first:?}, {changed:?}, {after:?}"
-        );
-        writes_to(cx, &shared, 0);
-        assert_eq!(times(cx), (first, first), "one more to the same page");
-        reads_from(cx, &shared, 1);
-        later();
-        writes_to(cx, &shared, 1);
-        assert_eq!(times(cx), (first, first), "it has read that page before");
+    let before = later();
+    writes_to(cx, &shared, 0);
+    let after = later();
+    let (first, changed) = times(cx);
+    assert!(
+        (before..after).contains(&first) && changed == first,
+        "the first write to a page: {before:?}, {first:?}, {changed:?}, {after:?}"
+    );
+    writes_to(cx, &shared, 0);
+    assert_eq!(times(cx), (first, first), "one more to the same page");
+    reads_from(cx, &shared, 1);
+    later();
+    writes_to(cx, &shared, 1);
+    assert_eq!(times(cx), (first, first), "it has read that page before");
 
-        // Nobody looks in between. A cut doesn't either, and `change` does.
-        later();
-        writes_to(cx, &shared, 2);
-        cx.cuts(&file, (PAGES * PAGE) as u64, hand(7));
-        assert_eq!(times(cx), both(7), "the one that was set last");
-        let last = later();
-        writes_to(cx, &shared, 3);
-        let only_changed = NewTimes {
-            changed: Some(WallTime(9)),
-            ..NewTimes::default()
-        };
-        changes(cx, &file, only_changed);
-        let (written, changed) = times(cx);
-        assert!(written >= last, "the touch before that counts: {written:?}");
-        assert_eq!(changed, WallTime(9), "this one was set by hand");
+    // Nobody looks in between. A cut doesn't either, and `change` does.
+    later();
+    writes_to(cx, &shared, 2);
+    cx.cuts(file, (PAGES * PAGE) as u64, hand(7));
+    assert_eq!(times(cx), both(7), "the one that was set last");
+    let last = later();
+    writes_to(cx, &shared, 3);
+    let only_changed = NewTimes {
+        changed: Some(WallTime(9)),
+        ..NewTimes::default()
+    };
+    changes(cx, file, only_changed);
+    let (written, changed) = times(cx);
+    assert!(written >= last, "the touch before that counts: {written:?}");
+    assert_eq!(changed, WallTime(9), "this one was set by hand");
 
-        drop((shared, own));
-        cx.settles()
-    })
+    drop((shared, own));
+    cx.settles()
 }
 /// All of a file, for a program that may write there.
 fn mapped(
