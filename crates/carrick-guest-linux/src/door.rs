@@ -157,6 +157,7 @@ where
         | Call::Ftruncate
         | Call::Fsync
         | Call::Fdatasync
+        | Call::SyncFileRange
         | Call::Sync
         | Call::Listxattr
         | Call::Llistxattr
@@ -410,6 +411,7 @@ where
             passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::DataAndAttributes))
         }
         Call::Fdatasync => passed.to(|args| write_file::fsync(cx, me, args, SyncLevel::Data)),
+        Call::SyncFileRange => passed.to(|args| write_file::sync_file_range(cx, me, args)),
         Call::Sync => answer(change::sync()),
         Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
         Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),

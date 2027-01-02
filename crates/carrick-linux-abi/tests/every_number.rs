@@ -86,7 +86,7 @@ mod libcs {
             SYS_RT_SIGRETURN SYS_rt_sigreturn,
             SYS_OPENAT SYS_openat, SYS_LSEEK SYS_lseek, SYS_PREAD64 SYS_pread64, SYS_PWRITE64 SYS_pwrite64,
             SYS_PREADV SYS_preadv, SYS_PWRITEV SYS_pwritev, SYS_TRUNCATE SYS_truncate,
-            SYS_FTRUNCATE SYS_ftruncate, SYS_FSYNC SYS_fsync, SYS_FDATASYNC SYS_fdatasync, SYS_CHDIR SYS_chdir, SYS_FCHDIR SYS_fchdir,
+            SYS_FTRUNCATE SYS_ftruncate, SYS_FSYNC SYS_fsync, SYS_FDATASYNC SYS_fdatasync, SYS_SYNC_FILE_RANGE SYS_sync_file_range, SYS_CHDIR SYS_chdir, SYS_FCHDIR SYS_fchdir,
             SYS_GETCWD SYS_getcwd, SYS_READLINKAT SYS_readlinkat,
             SYS_READV SYS_readv, SYS_WRITEV SYS_writev, SYS_SCHED_YIELD SYS_sched_yield, SYS_DUP SYS_dup,
             SYS_GETPID SYS_getpid, SYS_CLONE SYS_clone, SYS_CLONE3 SYS_clone3, SYS_EXECVE SYS_execve, SYS_EXIT SYS_exit,

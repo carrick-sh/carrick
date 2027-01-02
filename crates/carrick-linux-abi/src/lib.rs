@@ -88,7 +88,7 @@ pub use errno::{Errno, Refusal, or};
 pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
-    OpenFlags, PipeFlags, PipeSize,
+    OpenFlags, PipeFlags, PipeSize, SyncFileRangeFlags,
 };
 pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use file_system::{FileSystem, FileSystemKind, Statfs};

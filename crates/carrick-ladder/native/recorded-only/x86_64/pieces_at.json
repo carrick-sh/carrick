@@ -1,0 +1,46 @@
+{
+  "program": "pieces_at",
+  "arch": "x86_64",
+  "program_sha256": "496b5071e379c13646dd2073e0aa2eb687b132d16a814096fdd4934b0132f433",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3781,
+  "stdout_sha256": "dcc7d1c5edfc1506997c5716b4e88c7cb947a5e63137bf3c97023326700fa68e",
+  "stdout": "pread, preadv, pwrite, pwritev and sync_file_range of each kind:\n  a file to read \n    pread 4\n    preadv 4\n    pwrite -9\n    pwritev -9\n    sync_file_range 0\n  a file to write \n    pread -9\n    preadv -9\n    pwrite 4\n    pwritev 4\n    sync_file_range 0\n  O_PATH \n    pread -9\n    preadv -9\n    pwrite -9\n    pwritev -9\n    sync_file_range -9\n  a folder \n    pread -21\n    preadv -21\n    pwrite -9\n    pwritev -9\n    sync_file_range 0\n  /dev/null to read \n    pread 0\n    preadv 0\n    pwrite -9\n    pwritev -9\n    sync_file_range -29\n  /dev/null to write \n    pread -9\n    preadv -9\n    pwrite 4\n    pwritev 4\n    sync_file_range -29\n  a file of /proc to read \n    pread 4\n    preadv 4\n    pwrite -29\n    pwritev -29\n    sync_file_range 0\n  the end of a pipe that reads \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\n  the end of a pipe that writes \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\n  an eventfd \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\n  a timerfd \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\n  a signalfd \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\n  an epoll set \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\n  a pidfd \n    pread -22\n    preadv -22\n    pwrite -22\n    pwritev -22\n    sync_file_range 0\n  a socket \n    pread -29\n    preadv -29\n    pwrite -29\n    pwritev -29\n    sync_file_range -29\nwhat comes first:\n  preadv\n    below 0 -22\n    that, and no such file -22\n    that, and a pipe -22\n    no such file, and no list -9\n    a pipe, and no list -29\n    open for the other, and no list -9\n    that, and too many -9\n    that, and none -9\n    no list -14\n    that, and too many -22\n    that, and none 0\n    less than none -22\n    a piece that is too long -22\n    that, at the last place -22\n    at the last place -22\n    so that the last place is its end 0\n  pwritev\n    below 0 -22\n    that, and no such file -22\n    that, and a pipe -22\n    no such file, and no list -9\n    a pipe, and no list -29\n    open for the other, and no list -9\n    that, and too many -9\n    that, and none -9\n    no list -14\n    that, and too many -22\n    that, and none 0\n    less than none -22\n    a piece that is too long -22\n    that, at the last place -22\n    at the last place -22\n    so that the last place is its end 8\n    its size 9223372036854775807\n    its first bytes 102030405060708\npieces:\n  two, from 2 on 6\n    the first has 304050000000000\n    the second has 607080000000000\n  from the end on 0\n  behind the end 0\n  the first leads nowhere -14\n  the second leads nowhere 3\n  that, behind the end 3\n  the place in the file is 3\n  a second half of 1 3\n    it has 203040000000000\n  a second half without a 0 3\n    it has 203040000000000\n  and to write\n  two, from 2 on 7\n    its size 9\n    its first bytes 102111213192021\n  the first leads nowhere -14\n  the second leads nowhere 3\n    its size 9\n    its first bytes 1112131213192021\n  a second half without a 0 4\n    its size 9\n    its first bytes 1119202122192021\n  none at all 0\n  none with a byte 0\n    its size 9\n    its first bytes 1119202122192021\n  the place in the file is 3\n  O_APPEND, and at 0 3\n    its size 12\n    its first bytes 1119202122192021\n  the place in the file is 0\nwith a limit of 5000 bytes on a file's length:\n  two pieces over it 10\n  behind it -27\n  none at all behind it 0\nsync_file_range:\n  all three 0\n  a flag that nobody knows -22\n  that, and no such file -9\n  that, and a pipe -22\n  below 0, and no such file -9\n  below 0, and a pipe -22\n  less than none, and a pipe -22\n  as far as the last place 0\n  one more -22\n  a flag in the upper half 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ffef96581d8b3ae8ca3ef7367b55807c0722ee72e4346e1b803dce20a7ca0c12",
+    "noticed": [
+      1,
+      3,
+      5,
+      8,
+      13,
+      17,
+      18,
+      39,
+      41,
+      257,
+      277,
+      283,
+      289,
+      290,
+      291,
+      293,
+      295,
+      296,
+      302,
+      434
+    ],
+    "unnoticed": []
+  }
+}

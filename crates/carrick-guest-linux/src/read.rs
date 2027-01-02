@@ -345,14 +345,15 @@ pub(crate) fn pread64<S: Sys>(
     | What::Reading(_)
     | What::Writing(_)
     | What::Counter(_)
+    | What::Timer(_)
+    | What::Set(_)
     | What::Signals(_)
     | What::Socket(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }
-    // EINVAL on Linux 6.12, and there is no record of it yet.
     if let What::Somebody(_) = open.what() {
-        return Err(Early::Unwritten);
+        return Err(Errno::EINVAL.into());
     }
     if !open.access().reads() {
         return Err(Errno::EBADF.into());
@@ -416,13 +417,15 @@ pub(crate) fn preadv<S: Sys>(
     | What::Reading(_)
     | What::Writing(_)
     | What::Counter(_)
+    | What::Timer(_)
+    | What::Set(_)
     | What::Signals(_)
     | What::Socket(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }
     if let What::Somebody(_) = open.what() {
-        return Err(Early::Unwritten);
+        return Err(Errno::EINVAL.into());
     }
     if !open.access().reads() {
         return Err(Errno::EBADF.into());

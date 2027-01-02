@@ -292,6 +292,22 @@ impl FromArg for CloseRangeFlags {
     }
 }
 
+/// What sync_file_range(2) takes: `SYNC_FILE_RANGE_WAIT_BEFORE` (1), `SYNC_FILE_RANGE_WRITE` (2),
+/// and `SYNC_FILE_RANGE_WAIT_AFTER` (4). Anything else in the low 32 bits is EINVAL; the upper
+/// 32 bits are ignored *(record: `pieces_at`)*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncFileRangeFlags(u32);
+impl SyncFileRangeFlags {
+    const ALL: u32 = 1 | 2 | 4;
+}
+impl OnlyHere for SyncFileRangeFlags {}
+impl FromArg for SyncFileRangeFlags {
+    fn from_arg(raw: u64) -> Option<Self> {
+        let flags = low_half(raw);
+        (flags & !Self::ALL == 0).then_some(SyncFileRangeFlags(flags))
+    }
+}
+
 /// What fcntl(2) can be asked. Any other number is EINVAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileCommand {
