@@ -1,7 +1,7 @@
 {
   "program": "second_names",
   "arch": "x86_64",
-  "program_sha256": "ec989a4ae64313c6b931a517165d0b1ef0168186d54b6ec47f4b43068b2e5b4f",
+  "program_sha256": "c41f35ce6d9c04d4156f50f30b7053d49405379f27588d863242120247e3ced9",
   "args": [
     "root"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ba4a546121f98042fc0a3f67421a54cecdaad7803dd7f28e104b78387c860da5",
+    "by_sha256": "03813f84290047bcccfeea43330687757e9fe770a9ab5bdfefd75c7f2a6abc0f",
     "noticed": [
       1,
       3,

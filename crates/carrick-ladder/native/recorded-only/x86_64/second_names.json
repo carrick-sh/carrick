@@ -1,7 +1,7 @@
 {
   "program": "second_names",
   "arch": "x86_64",
-  "program_sha256": "ec989a4ae64313c6b931a517165d0b1ef0168186d54b6ec47f4b43068b2e5b4f",
+  "program_sha256": "c41f35ce6d9c04d4156f50f30b7053d49405379f27588d863242120247e3ced9",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4bac5aedafc35aea471b2326c1c70a3a5815f00566dae89a784b8c694deca5b8",
+    "by_sha256": "2175b9c88643d18acef1bc752dabbb852b2c67af0ed8777bbf96b226b3a618d5",
     "noticed": [
       1,
       3,
