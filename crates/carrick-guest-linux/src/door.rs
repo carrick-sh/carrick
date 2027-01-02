@@ -159,6 +159,7 @@ where
         | Call::CopyFileRange
         | Call::Sendfile
         | Call::Splice
+        | Call::Tee
         | Call::Sync
         | Call::Listxattr
         | Call::Llistxattr
@@ -413,6 +414,7 @@ where
         Call::CopyFileRange => passed.to(|args| between::copy_file_range(cx, me, args)),
         Call::Sendfile => passed.to(|args| between::sendfile(cx, me, args)),
         Call::Splice => passed.to(|args| between::splice(cx, me, args)),
+        Call::Tee => passed.to(|args| between::tee(cx, me, args)),
         Call::Sync => answer(change::sync()),
         Call::Listxattr => passed.to(|args| attributes::listxattr(cx, me, args)),
         Call::Llistxattr => passed.to(|args| attributes::llistxattr(cx, me, args)),

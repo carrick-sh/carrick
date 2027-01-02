@@ -170,7 +170,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`sendfile`:** From a file into another file, into a pipe and into `/dev/null` *(the same records)*. From every other device, and into the program's own input or output that the host has, another device, a socket, an eventfd or a file of `/proc`, it's ENOSYS, and that is counted.
 
-- **`splice`:** From a file into a pipe, and from a pipe into a file *(records: `moving_arguments`, `filetopipe`)*. From one pipe into another one, and with a device, a socket or what the host has, it's ENOSYS, and that is counted.
+- **`tee`:** All of it *(record: `pipetopipe`)*.
+
+- **`splice`:** From a file into a pipe, from a pipe into a file, and from one pipe into another *(records: `moving_arguments`, `filetopipe`, `pipetopipe`)*. With a device, a socket or what the host has, it's ENOSYS, and that is counted.
 
 - **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
 

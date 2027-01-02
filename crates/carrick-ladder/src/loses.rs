@@ -75,7 +75,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_signalfd4, "signalfd4"),
     (libc::SYS_statfs, "statfs"),
     (libc::SYS_sync_file_range, "sync_file_range"),
-    (libc::SYS_tee, "tee"),
     (libc::SYS_timer_create, "timer_create"),
     (libc::SYS_umount2, "umount2"),
     (libc::SYS_unshare, "unshare"),

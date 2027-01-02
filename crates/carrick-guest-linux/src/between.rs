@@ -1,6 +1,7 @@
-//! Bytes from one open file to another, and never through the program: copy_file_range(2), sendfile(2) and splice(2).
+//! Bytes from one open file to another, and never through the program: copy_file_range(2), sendfile(2), splice(2) and tee(2).
 //!
-//! Each of the three names its mistakes in an order of its own, and refuses other things *(records: `moving_arguments`, `filetofile`, `filetopipe`)*. How
+//! Each of them names its mistakes in an order of its own, and refuses other things *(records: `moving_arguments`, `filetofile`, `filetopipe`,
+//! `pipetopipe`)*. How
 //! the bytes go is the same: [`Place::copies`], [`Piece::goes_into`] and [`Place::takes_from`].
 //!
 //! **A call looks at a file's position when it begins, and sets it once the bytes have gone,** to where it began and so many bytes further. Nobody has
@@ -355,7 +356,7 @@ arguments! {
         flags: SpliceFlags | EINVAL,
     }
 }
-/// splice(2): from a file into a pipe, or from a pipe into a file.
+/// splice(2): from a file into a pipe, from a pipe into a file, or from one pipe into another.
 ///
 /// Linux's order *(records: `moving_arguments`, `filetopipe`)*: no bytes are 0 before anything else. Then the flags (EINVAL), both descriptors (EBADF), a
 /// place for a pipe (ESPIPE), both places (EFAULT), the rights (EBADF), and only then what the two are and where it begins (EINVAL).
@@ -398,6 +399,44 @@ pub(crate) fn splice<S: Sys>(
             Err(Early::Unwritten)
         }
         // Neither is a pipe, or the other one can't.
+        _ => Err(Errno::EINVAL.into()),
+    }
+}
+arguments! {
+    pub(crate) struct TeeArgs {
+        from: Fd | EBADF,
+        to: Fd | EBADF,
+        len: ToMove,
+        flags: SpliceFlags | EINVAL,
+    }
+}
+/// tee(2): what is in one pipe is in another one too.
+///
+/// Linux's order *(record: `pipetopipe`)*: the flags (EINVAL), also for no bytes, which are 0 then. Then both descriptors and their rights (EBADF), and
+/// only then whether both are pipes, and not the same one (EINVAL).
+pub(crate) fn tee<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TeeArgs,
+) -> Result<ByteCount, Early> {
+    let len = args.len.read();
+    if len.is_nothing() && wrong!(ATeeOfNothingIsAlwaysFine) {
+        return Ok(ByteCount::capped(0));
+    }
+    let flags = args.flags.read()?;
+    if len.is_nothing() {
+        return Ok(ByteCount::capped(0));
+    }
+    let source = opened(cx, me, args.from.read()?)?;
+    let target = opened(cx, me, args.to.read()?)?;
+    if !source.access().reads() || !target.access().writes() {
+        return Err(Errno::EBADF.into());
+    }
+    match (&Is::of(&source), &Is::of(&target)) {
+        (Is::Out(one), Is::Into(other)) if one.id() != other.id() => {
+            let ends = ((&source, *one), (&target, *other));
+            from_pipe_to_pipe(cx, me, ends, (len, flags), Stay::There)
+        }
         _ => Err(Errno::EINVAL.into()),
     }
 }

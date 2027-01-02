@@ -774,7 +774,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // None of them is a file with bytes.
         Call::Ftruncate | Call::Fsync | Call::Fdatasync => false,
         // Nor is any of them a pipe.
-        Call::CopyFileRange | Call::Sendfile | Call::Splice => false,
+        Call::CopyFileRange | Call::Sendfile | Call::Splice | Call::Tee => false,
         // None of them is a folder.
         Call::Fchdir => false,
         // None of them is a file with a name, but for the null device. What is known of that one changes nothing for the program.

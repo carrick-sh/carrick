@@ -250,3 +250,47 @@ fn nobody_has_to_wait() {
         stop(host)
     })
 }
+
+/// Two pipes. What `tee` shows stays in the first one, and what `splice` takes doesn't. Nobody writes into the other one's page.
+#[test]
+fn bytes_go_from_pipe_to_pipe() {
+    alone("between::tests::bytes_go_from_pipe_to_pipe", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let ends = texts.at(PLACES);
+        let [text, more] = ["abcd", "X"].map(|text| texts.at(text));
+        let [out, into, its_out, its_into] = [3, 4, 5, 6];
+        const NO_FLAG: u32 = 16;
+        let tees = |from, to, len, flags| call(SYS_TEE, [from, to, len, flags]);
+        let goes = |len| moves(SYS_SPLICE, [out, 0], [its_into, 0], len, DOESNT_WAIT);
+        let (refused, bad) = (no(Errno::EINVAL), no(Errno::EBADF));
+        let rows = [
+            ("pipe", call(SYS_PIPE, [ends]), 0),
+            ("another one", call(SYS_PIPE, [ends]), 0),
+            ("no bytes of nothing", tees(99, 98, 0, 0), 0),
+            (
+                "a flag that nobody knows",
+                tees(99, 98, 0, NO_FLAG),
+                refused,
+            ),
+            ("the wrong ends", tees(into, out, 9, 0), bad),
+            ("into the same pipe", tees(out, into, 9, 0), refused),
+            (
+                "an empty one",
+                tees(out, its_into, 9, DOESNT_WAIT.into()),
+                no(Errno::EAGAIN),
+            ),
+            writes("four bytes", into, text, 4),
+            ("two are shown", tees(out, its_into, 2, 0), 2),
+            writes("one more there", its_into, more, 1),
+            ("three go", goes(3), 3),
+            ("the rest goes", goes(9), 1),
+            ("nothing is left", goes(9), no(Errno::EAGAIN)),
+            ("all of it", call(SYS_READ, [its_out, TO, 99]), 7),
+            writes("it's shown", 1, TO, 7),
+        ];
+        let said = each_says(&mut host, (image(), 1), &rows, &texts);
+        assert_eq!(said, b"abXabcd", "what is in");
+        stop(host)
+    })
+}

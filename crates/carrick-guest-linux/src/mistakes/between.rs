@@ -12,6 +12,8 @@ carrick_wire::mistakes! {
     AMoveGoesIntoALog => [
         "carrick-guest-linux between::tests::what_a_copy_refuses" says "into a log",
         "carrick-guest-linux between::tests::bytes_go_through_a_pipe" says "into a log"];
+    /// `tee` of no bytes looks at nothing, and not even at a flag that nobody knows.
+    ATeeOfNothingIsAlwaysFine => ["carrick-guest-linux between::tests::bytes_go_from_pipe_to_pipe" says "a flag that nobody knows"];
     /// `SPLICE_F_NONBLOCK` says nothing, and the call sleeps at an empty pipe.
     ASpliceWaitsAnyway => ["carrick-guest-linux between::tests::nobody_has_to_wait" says "it waits, after [3, 0]"];
 }
