@@ -181,8 +181,9 @@ fn others_come() {
         RENAMEAT2,
         [AT_FDCWD, at(c"second"), AT_FDCWD, at(c"third"), 0],
     ));
-    let writer = open(c"third", O_WRONLY | O_NONBLOCK);
-    say(b"  a writer comes by another name ", opens(writer));
+    // If nobody comes, the other one waits for ever.
+    let writer = opened(c"third", O_WRONLY | O_NONBLOCK);
+    say(b"  a writer comes by another name ", opens(writer as i64));
     say(b"  it's done ", opens(one.answer()));
 
     title(b"its last name goes, and a new pipe gets that name:");
