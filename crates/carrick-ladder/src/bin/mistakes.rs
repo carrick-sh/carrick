@@ -13,7 +13,7 @@ fn main() -> ExitCode {
     use carrick_bare::HangLimit;
     use carrick_ladder::lanes::{LANES, misplaced};
     use carrick_ladder::named::{
-        LEFT_OUT, NewCase, NewCases, case_of, check_new_cases, never_run, new_cases,
+        LEFT_OUT, NewCases, case_of, check_new_cases, never_run, new_cases,
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
@@ -169,19 +169,20 @@ fn main() -> ExitCode {
     let part = asked.as_deref().and_then(Part::named);
     let part = part.filter(|part| matches!(part, Part::OneOf { .. }));
     match asked.as_deref() {
-        None | Some("check") => {}
-        // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
-        Some("list") if since.is_some() => {
-            for (name, why) in &reached {
-                match why {
-                    Some(why) => println!("try     {name}: {why}"),
-                    None => println!("leave   {name}"),
+        None | Some("check") => {
+            if check_only {
+                if !wrong.is_empty() {
+                    wrong.iter().for_each(|error| eprintln!("{error}"));
+                    return ExitCode::FAILURE;
+                }
+                if since.is_some() {
+                    print_reached(&reached, &alone, &new, arch);
                 }
             }
-            alone.iter().for_each(|test| println!("healthy {test}"));
-            for NewCase { test, case } in new_cases(&new, arch, Part::All).ours {
-                println!("new     {test}, {case}")
-            }
+        }
+        // To compare two trees with. So each line says all of it, and it doesn't matter where the list is.
+        Some("list") if since.is_some() => {
+            print_reached(&reached, &alone, &new, arch);
             wrong.iter().for_each(|error| eprintln!("{error}"));
             return ExitCode::from(u8::from(!wrong.is_empty()));
         }
@@ -229,6 +230,13 @@ fn main() -> ExitCode {
     let left_to_others = all.iter().filter(is_for_others).count();
     all.retain(|mistake| try_all || !is_left_out(mistake.name));
     let mut only = Vec::new();
+    let note = |line: String| {
+        if check_only {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
     if let Some(commit) = &since {
         let left = could - all.len() - left_to_others;
         if left + left_to_others > 0 {
@@ -237,25 +245,25 @@ fn main() -> ExitCode {
         let of_all = |why: &&Why| matches!(why, Why::Everything(_));
         match reached.values().flatten().find(of_all) {
             Some(why) if left == 0 && !try_all => {
-                println!("All {could} mistakes are tried: {why}.")
+                note(format!("All {could} mistakes are tried: {why}."))
             }
-            _ if try_all => println!(
+            _ if try_all => note(format!(
                 "All {could} mistakes are tried. A full run of a pull request would leave {} out, and a quick one more.",
                 reached.values().filter(|why| why.is_none()).count()
-            ),
+            )),
             _ if left == 0 && left_to_others > 0 => {}
-            Some(_) | None => println!(
+            Some(_) | None => note(format!(
                 "{left} of {could} mistakes are left out, because we know each file that has changed, and none of them reaches these. \
                  `scripts/mistakes.sh list --since {commit}` names them, and says why the others are tried. A batch and the night try \
                  them all."
-            ),
+            )),
         }
     }
     if left_to_others > 0 {
-        println!(
+        note(format!(
             "{LEFT_OUT}{left_to_others} planted mistakes that this change may reach. It isn't about them, nor about their tests. The \
              full set tries them"
-        )
+        ))
     }
     let ours = part.unwrap_or(Part::All);
     let all = share(all, ours, SLOW);
@@ -276,7 +284,9 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if all.is_empty() && alone.is_empty() && new_ones.is_empty() {
-        println!("\nNOT A WHOLE RUN: this change can reach none of the mistakes in this part.");
+        if !check_only {
+            println!("\nNOT A WHOLE RUN: this change can reach none of the mistakes in this part.");
+        }
         return ExitCode::from(u8::from(!wrong.is_empty()));
     }
     only.extend(lane.map(|lane| format!("lane {}", lane.name)));
@@ -447,12 +457,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if check_only {
-        for err in &wrong {
-            eprintln!("mistakes.sh: {err}");
-        }
-        if !wrong.is_empty() {
-            return ExitCode::FAILURE;
-        }
         let checked = all
             .iter()
             .filter(|m| m.only_on.is_none_or(|only| only == cpu))
@@ -461,7 +465,7 @@ fn main() -> ExitCode {
             .count()
             + alone.len()
             + new_test_names.len();
-        println!("mistakes.sh check: all {checked} witness test(s) exist in the compiled list.");
+        eprintln!("mistakes.sh check: all {checked} witness test(s) exist in the compiled list.");
         return ExitCode::SUCCESS;
     }
 
@@ -643,6 +647,29 @@ fn main() -> ExitCode {
         );
     }
     outcome(whole, part, &report)
+}
+
+/// Prints the per-mistake reachability, healthy tests, and new cases in the exact format shared by
+/// `mistakes.sh list --since` and `mistakes.sh check --since`.
+#[cfg(carrick_planted)]
+fn print_reached(
+    reached: &std::collections::BTreeMap<&str, Option<carrick_ladder::reach::Why>>,
+    alone: &[&str],
+    new: &[&str],
+    arch: carrick_ladder::programs::TargetArch,
+) {
+    use carrick_ladder::named::{NewCase, new_cases};
+    use carrick_ladder::part::Part;
+    for (name, why) in reached {
+        match why {
+            Some(why) => println!("try     {name}: {why}"),
+            None => println!("leave   {name}"),
+        }
+    }
+    alone.iter().for_each(|test| println!("healthy {test}"));
+    for NewCase { test, case } in new_cases(new, arch, Part::All).ours {
+        println!("new     {test}, {case}")
+    }
 }
 
 /// What is wrong, and the sum. The last line is the same for every way to run, but for a single lane or part: whoever looks
