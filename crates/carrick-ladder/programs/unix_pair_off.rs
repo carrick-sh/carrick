@@ -23,6 +23,7 @@ const O_NONBLOCK: u64 = 0o4000;
 const SIGIO: u64 = 29;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_RESTART: u64 = 0x1000_0000;
+const EAGAIN: i64 = -11;
 const ROUNDS: u32 = 100;
 /// Each of these needs a pair and a process of its own.
 const CLOSES: u32 = 30;
@@ -70,7 +71,11 @@ fn until_one_comes(end: u64) {
     let mut room = [0u8; PAGE];
     let at = room.as_mut_ptr() as u64;
     until(|| {
-        call(READ, [end, at, PAGE as u64]);
+        // Nothing is there just now, or some bytes are. With any other answer nobody would make room, and this would go on for ever.
+        let got = call(READ, [end, at, PAGE as u64]);
+        if got != EAGAIN {
+            must(got);
+        }
         HAS_HEARD.load(Relaxed) != before
     })
 }
