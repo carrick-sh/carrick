@@ -92,10 +92,15 @@ impl<S: Sys> File<S> {
     /// Only a place in the tree is EBADF. Whether it was opened for reading or for writing doesn't matter.
     fn open(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<File<S>, Early> {
         let file = me.process.files.open.get(&mut cx.at, fd)?;
-        let place = match file.what() {
-            What::Place(_) if !wrong!(APlaceHasAttributes) => return Err(Errno::EBADF.into()),
-            What::Device(_, Some(place)) => Some(place.clone()),
-            _ => place_of(&file),
+        if let What::Place(_) = file.what()
+            && !wrong!(APlaceHasAttributes)
+        {
+            return Err(Errno::EBADF.into());
+        }
+        let place = if let What::Device(_, Some(place)) = file.what() {
+            Some(place.clone())
+        } else {
+            place_of(&file)
         };
         let Some(place) = place else {
             let (place, kind) = (None, FileKind::Pipe);
