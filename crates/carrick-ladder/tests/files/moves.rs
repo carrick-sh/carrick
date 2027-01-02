@@ -217,7 +217,14 @@ fn two_names_of_one_file() {
                 let Some(SeenThere::ItIsTheSame(entry)) = seen.there else {
                     panic!("two names of one file are two files")
                 };
-                heard = Some(seen.node.entry == Some(entry));
+                heard = Some(seen.node.entry == Some(entry.nr));
+                let both = [seen.node.name, entry.name];
+                let both = both.map(|it| it.expect("an entry has a name").bytes());
+                assert_eq!(
+                    both,
+                    [called, other].map(str::as_bytes),
+                    "what both are called"
+                );
                 if is_entry { Ok(()) } else { Err(Refused) }
             };
             let to = Target {
@@ -272,6 +279,9 @@ fn a_look_decides_on_a_move() {
                 let sees = [*seen.node.attr, *there.attr];
                 assert_eq!(sees, [before[2], before[3]], "what a look sees");
                 assert!(seen.node.entry.is_some() && there.entry.is_some());
+                let both = [seen.node.name, there.name];
+                let both = both.map(|it| it.expect("an entry has a name").bytes());
+                assert_eq!(both, [&b"one"[..], b"two"], "what both are called");
                 let notes = seen.node.notes.expect("a layer has them");
                 assert!(notes.of(Whose::First).is_some(), "its note has gone");
                 assert!(there.notes.is_some());

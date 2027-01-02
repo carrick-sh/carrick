@@ -10,9 +10,9 @@
 use super::{
     Aim, All, Attr, Below, Called, ChangeEnd, FileEnd, FileNr, ForAName, Found, Here, Kind, Left,
     LookAtMove, Named, Names, NewTimes, Notes, Out, Over, Place, Removals, Replaced, Rooms,
-    SeenMove, Sees, Stamps, Whose, its_record, of_this, wrong,
+    SeenMove, Sees, Stamps, Whose, its_record, of_this, shown, wrong,
 };
-use crate::{HasNames, IfThere, Mark, SeenThere};
+use crate::{HasNames, IfThere, Mark, SeenEntry, SeenThere};
 use carrick_kernel::parts::Portions;
 use carrick_mem::{Sys, TakeError, Vacant};
 use carrick_sync::{At, Current, Level, MayWaitForever, TreeL, Until};
@@ -253,20 +253,28 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
     ) -> Result<HasNames, ChangeEnd> {
         let from = place_of(&what.from);
         let its = of_this(here, from);
-        let sees = self.sees(all, (here.file, Some(here.entry)), its, None, what.whose)?;
-        let (same, another) = match over {
-            Some(over) if over.file == here.file && !wrong!(TwoNamesOfOneFileAreTwoFiles) => {
-                (Some(SeenThere::ItIsTheSame(over.entry)), None)
-            }
-            over => (None, over),
-        };
-        let another = match another {
-            Some(over) => {
+        let sees = self.sees(
+            all,
+            (here.file, Some((here.entry, here.name.clone()))),
+            its,
+            None,
+            what.whose,
+        )?;
+        let same = over.filter(|over| over.file == here.file);
+        let same = same.filter(|_| !wrong!(TwoNamesOfOneFileAreTwoFiles));
+        let same = same.map(|over| {
+            SeenThere::ItIsTheSame(SeenEntry {
+                nr: over.entry,
+                name: shown(&self.below, over.entry, over.name.as_ref()),
+            })
+        });
+        let another = match over {
+            Some(over) if same.is_none() => {
                 let its = of_this(over, Some(&what.to));
-                let entry = (over.file, Some(over.entry));
+                let entry = (over.file, Some((over.entry, over.name.clone())));
                 Some(self.sees(all, entry, its, None, what.whose)?)
             }
-            None => None,
+            Some(_) | None => None,
         };
         let names = match &another {
             Some(over) if wrong!(ARenameCountsOnlyTheLayersNames) => all.has_own(over.file()),
@@ -284,7 +292,7 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         all: &mut All<N, B, S>,
         at: &mut At<'_, TreeL>,
         (from, its): (FileNr, Option<&Attr>),
-        (sees, same, another): (&Sees, Option<SeenThere<'_>>, Option<&Sees>),
+        (sees, same, another): (&Sees<N>, Option<SeenThere<'_>>, Option<&Sees<N>>),
         what: &Moves<'_, N>,
         look: &mut LookAtMove<'_>,
     ) -> Result<(), ChangeEnd> {
@@ -292,14 +300,13 @@ impl<N: Called, B: Below, S: Sys> Over<N, B, S> {
         let to = all.attr(self.id, what.to.folder, what.to.its, what.whose);
         let mut notes = all.lends_notes(sees.file());
         let mut theirs = another.map(|over| all.lends_notes(over.file()));
-        let there = match (another, &mut theirs) {
-            (Some(over), Some(theirs)) => Some(SeenThere::Another(over.node(theirs))),
-            (None, _) | (_, None) => same,
-        };
+        let there = another.zip(theirs.as_mut());
+        let there = there.map(|(over, theirs)| SeenThere::Another(over.node(&self.below, theirs)));
+        let there = there.or(same);
         let seen = SeenMove {
             from: Some(&from),
             to: &to,
-            node: sees.node(&mut notes),
+            node: sees.node(&self.below, &mut notes),
             there,
         };
         let says = look(at, seen);

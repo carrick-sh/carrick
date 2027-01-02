@@ -11,7 +11,7 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
-    signalfd, timers,
+    signalfd, streams, timers,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -245,8 +245,10 @@ fn take<S: Sys>(
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
         What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
-        // Bytes come with the next piece (#5840).
-        What::Socket(_) => Err(Early::Unwritten),
+        What::Socket(socket) => {
+            let by = streams::bytes::By::ReadOrWrite;
+            socket.receives(cx, me, streams::bytes::Moves { file, by }, len, buffers)
+        }
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
@@ -710,13 +712,13 @@ pub(crate) fn ioctl<S: Sys>(
                     return Err(Errno::ENOTTY.into());
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
+                What::Socket(socket) => socket.ready(cx, me)?,
                 // How much of its output nobody has taken yet.
                 What::Output(_)
                 | What::Counter(_)
                 | What::Timer(_)
                 | What::Set(_)
                 | What::Somebody(_)
-                | What::Socket(_)
                 | What::Signals(_) => {
                     return Err(Early::Unwritten);
                 }

@@ -78,6 +78,9 @@ impl<S: Sys> Below for Under<S> {
     fn folder_above(&self, folder: FileNr) -> Result<FileNr, FileEnd> {
         self.frozen().folder_above(folder)
     }
+    fn called(&self, entry: EntryNr) -> Option<Name<'_>> {
+        self.frozen().called(entry).ok()
+    }
 }
 type Keeper<S> = over::Keeper<LongName<S>, Under<S>, S>;
 type ItsNames<S> = Over<LongName<S>, Under<S>, S>;
