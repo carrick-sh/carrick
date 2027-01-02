@@ -96,6 +96,7 @@ mod turns;
 mod usage;
 mod users;
 mod write;
+mod write_file;
 
 pub use about::first_limit;
 pub use args::{

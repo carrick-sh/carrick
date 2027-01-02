@@ -172,7 +172,11 @@ pub(crate) struct Turn<'a, 'c, S: Sys> {
     process: &'a Process<S>,
     thread: &'a Thread<S>,
 }
-impl<S: Sys> Turn<'_, '_, S> {
+impl<'a, S: Sys> Turn<'a, '_, S> {
+    /// The memory of the program whose turn it is.
+    pub(crate) fn space(&self) -> &'a Space<S> {
+        self.space
+    }
     /// Copies `bytes` into `buffers` in the caller's address space, returning `(copied, result)`.
     ///
     /// Bare: raw bytes to copy to user memory, and count of bytes copied before any fault.

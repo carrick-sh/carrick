@@ -96,7 +96,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** With `O_CLOEXEC` and `O_NONBLOCK`. ENOSYS for `O_DIRECT`, which makes a pipe of packets.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, `O_TMPFILE` is ENOSYS, and nobody can put a byte into a file yet. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT` and `O_TRUNC` work, and `O_TMPFILE` is ENOSYS. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device, and a named pipe, is ENXIO, and is counted like a call without code. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -160,6 +160,16 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pread64`:** All of it.
 
+- **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
+
+- **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fsync`:** Nothing waits to be written anywhere, so there is nothing to do for a file or a folder. A pipe or a device is EINVAL, as on Linux. For a file of `/proc` it's ENOSYS, and that is counted.
+
+- **`fdatasync`:** The same.
+
 - **`chdir`:** All of it.
 
 - **`fchdir`:** All of it.
@@ -170,7 +180,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`readlinkat`:** All of it.
 
-- **`write`:** To any descriptor that is open for writing. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in.
+- **`write`:** To any descriptor that is open for writing. What one call writes into a file goes in as one piece, and `RLIMIT_FSIZE` holds: whoever goes behind it gets SIGXFSZ and EFBIG *(record: `writes_files`)*. An output is like a pipe, or like `/dev/null` if nobody wants it. With `O_NONBLOCK`, a `write` that would wait answers EAGAIN, or how much went in.
 
 - **`writev`:** Like one `write` of all its pieces.
 

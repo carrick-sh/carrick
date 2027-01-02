@@ -86,7 +86,7 @@ pub(crate) enum What<S: Sys> {
 }
 /// Per-open read state for [`What::File`]: in-place (image) or generated text (made-up).
 pub(crate) enum Reads<S: Sys> {
-    InPlace(Locked<Next, ObjectL, S>),
+    InPlace(Mutex<Next, PositionL, S>),
     Text(Mutex<TextState<S>, PositionL, S>),
 }
 /// Buffered generated text and current read position for one open made-up file.

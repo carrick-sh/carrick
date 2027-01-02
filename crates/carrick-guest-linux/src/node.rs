@@ -10,20 +10,23 @@ use crate::{
     load::{Loader, Steps},
     paths::WalkEnd,
     signal::{self, AtWait},
+    write_file::Unwritten,
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, IfThere, Keeps, Listed,
-    ListedEnd, Look, LookAtChange, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord, Name, New,
-    PlaceCalled, ReadEnd, Refused, Seen, Stamps, TakesNotes, Target, TreeSize, Writable,
+    Asker, Attr, BadImage, Can, ChangeEnd, Data, FileEnd, FileId, Gives, IfThere, Keeps, Listed,
+    ListedEnd, Look, LookAtChange, LookAtCut, LookAtMove, Made, Mark, MayWrite, MountAs, MountWord,
+    Name, New, PlaceCalled, ReadEnd, Refused, SaysTimes, Seen, Stamps, SyncLevel, TakesNotes,
+    Target, TreeSize, Writable, WriteAt, WriteEnd, WriteTo, Written,
 };
 use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Errno, FileSystemKind, Pid, Programs, Tid};
 use carrick_mem::{
-    AccessError, Bytes, ImageBytes, MemObject, Pool, Pooled, Ref, Sys, Transfer, UserRange,
+    AccessError, Bytes, ImageBytes, MemObject, NoMemory, Pool, Pooled, Ref, Sys, Transfer,
+    UserRange,
 };
-use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, Top, TreeL, Until};
-use carrick_wire::{StartError, must, stop, wrong};
+use carrick_sync::{At, Current, Drain, MayWaitForever, PositionL, StreamL, Top, TreeL, Until};
+use carrick_wire::{Racy, StartError, must, stop, wrong};
 use core::ops::ControlFlow;
 
 /// Context passed through [`Asker::who`] when generating a made-up file's text.
@@ -179,6 +182,14 @@ impl<S: Sys> Place<S> {
         wait_to_change(at, me, |tok, asker, until| {
             kept.change(tok, asker, until, look)
         })
+    }
+    /// The same for whoever changes more than one thing of it.
+    pub(crate) fn keeps<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+    ) -> Result<Node<S>, NodeStays> {
+        self.kept(at, me).map(Node)
     }
     /// How its bytes are read.
     pub(crate) fn data(&self) -> Data {
@@ -547,6 +558,28 @@ pub(crate) enum NodeReadEnd {
     Node(NodeEnd),
 }
 
+/// A program's bytes on their way into a file, and whether a page of the program had no memory.
+struct Notes<F> {
+    from: F,
+    lacks: Option<NoMemory>,
+}
+impl<S: Sys, F: Gives<S>> Gives<S> for Notes<F> {
+    fn left(&self) -> usize {
+        self.from.left()
+    }
+    fn gives(
+        &mut self,
+        at: &mut At<'_, SizeL>,
+        me: &Current<'_, S>,
+        to: &Racy<'_>,
+    ) -> Result<(), AccessError> {
+        let done = self.from.gives(at, me, to);
+        if matches!(done, Err(AccessError::NoMemory)) && !wrong!(AWriteForgetsWhyItEnded) {
+            self.lacks = Some(NoMemory);
+        }
+        done
+    }
+}
 fn until_for_file(until: Until) -> Until {
     if wrong!(AFileWaitIsDeafToSignals) {
         Until::default()
@@ -733,6 +766,74 @@ impl<S: Sys> Node<S> {
             self.0.list(tok, asker, after, until, |tok, one| {
                 each(tok, asker.me, one)
             })
+        })
+    }
+    /// [`carrick_files::Node::write`]: where to, how long the file may get by it, and its new times. `from` gives all of the bytes each time: if a wait
+    /// has ended before the first one was in, it begins again.
+    ///
+    /// Beside what is in, it says whether a page of the program had no memory. That ends the program, also if some bytes are in.
+    ///
+    /// Bare: a file's length in bytes.
+    pub(crate) fn write<'s, W: AtWait<S>, L: Iterator<Item = UserRange>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        (to, most, times): (WriteAt, u64, &SaysTimes<'_>),
+        from: &mut dyn FnMut() -> Transfer<'s, S, L>,
+    ) -> Result<(Written, Option<NoMemory>), Unwritten>
+    where
+        S: 's,
+    {
+        let mut memory = None;
+        let done = wait_to_change(at, me, |tok, asker, until| {
+            let to = WriteTo {
+                at: to,
+                most,
+                times,
+            };
+            let mut from = Notes {
+                from: from(),
+                lacks: None,
+            };
+            let done = self.0.write(tok, asker, to, &mut from, until);
+            match done {
+                Ok(done) => Ok(Some((done, from.lacks))),
+                Err(WriteEnd::Change(why)) => Err(why),
+                Err(WriteEnd::Memory(why)) => {
+                    memory = Some(why);
+                    Ok(None)
+                }
+            }
+        });
+        match done {
+            Ok(Some(done)) => Ok(done),
+            Ok(None) => Err(Unwritten::Memory(must(memory, "it has said why"))),
+            Err(why) => Err(Unwritten::Stays(why)),
+        }
+    }
+    /// [`carrick_files::Node::cut`].
+    ///
+    /// Bare: a file's length in bytes.
+    pub(crate) fn cut<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        to: (u64, &SaysTimes<'_>),
+        look: &mut LookAtCut<'_>,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.cut(tok, asker, to, until, look)
+        })
+    }
+    /// [`carrick_files::Node::sync`].
+    pub(crate) fn sync<W: AtWait<S, Level = Top>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        level: SyncLevel,
+    ) -> Result<(), NodeStays> {
+        wait_to_change(at, me, |tok, asker, until| {
+            self.0.sync(tok, asker, level, until)
         })
     }
     /// `Ended` only comes before anything has been handed out, so retrying from `from` after a
