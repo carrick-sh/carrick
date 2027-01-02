@@ -28,6 +28,7 @@ mod linux;
 mod listed;
 mod load;
 mod machine;
+mod memfd;
 mod memory;
 mod mounting;
 mod moves;
@@ -86,6 +87,7 @@ carrick_wire::mistakes_of!(
     listed,
     load,
     machine,
+    memfd,
     memory,
     mounting,
     moves,

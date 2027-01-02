@@ -23,7 +23,13 @@ const O_TMPFILE: u32 = 0o20_200_000;
 const PIPE: u32 = 0o010_000;
 const EROFS: i64 = -30;
 const ENOENT: i64 = -2;
-const ENOSYS: i64 = -38;
+const EPERM: i64 = -1;
+const EXDEV: i64 = -18;
+const EOPNOTSUPP: i64 = -95;
+/// The current folder, for a path that begins there.
+const HERE: u32 = -100_i32 as u32;
+/// linkat(2) with `AT_EMPTY_PATH`: the file is the one that is open.
+const WHAT_IS_OPEN: u32 = 0x1000;
 /// statfs(2): nobody can write there. The other two are that the flags are there, and that no reading changes a time.
 const READ_ONLY: u64 = 1;
 const USUAL: u64 = 0x420;
@@ -67,7 +73,7 @@ fn programs_change_their_root() {
             call(SYS_UNLINK, [covered]),
             call(SYS_RMDIR, [other]),
             call(SYS_STAT, [other, TO]),
-            // Nobody has written yet how a program makes a file without a name.
+            // A layer has no files without a name yet. Linux says the same of a file system without them.
             call(SYS_OPEN, [root, O_TMPFILE | O_RDWR, 0o600]),
             call(SYS_SYMLINK, [file, to_file]),
             call(SYS_LINK, [file, second]),
@@ -123,7 +129,7 @@ fn programs_change_their_root() {
                 assert_eq!(now, all);
                 continue;
             }
-            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, ENOSYS, 0, 0];
+            let want = [0, 0, 3, 0, 0, 4, 0, 0, ENOENT, EOPNOTSUPP, 0, 0];
             assert_eq!(answers[..12], want, "what programs may do in their root");
             assert_eq!(its(stat).mode, 0o100_600, "the container's file");
             assert_eq!(size[10], USUAL, "the flags of a root");
@@ -133,6 +139,35 @@ fn programs_change_their_root() {
             all.sort();
             assert_eq!(now, all, "what is in the root now")
         }
+        stop(host)
+    })
+}
+/// Whoever has a file of their root open gives it another name by its number, but only as long as it has one. A folder gets none, and a file from elsewhere neither.
+#[test]
+fn an_open_file_gets_a_name() {
+    alone("mounting::tests::root::an_open_file_gets_a_name", || {
+        let mut host = boot_on(1);
+        let mut texts = Texts::default();
+        let [root, file, second, third, nothing] =
+            ["/", "/other/covered", "/second", "/third", ""].map(|path| texts.at(path));
+        let links = |fd: u32, to: u32| call(SYS_LINKAT, [fd, nothing, HERE, to, WHAT_IS_OPEN]);
+        let steps = [
+            call(SYS_OPEN, [file, O_RDWR]),
+            links(3, second),
+            call(SYS_UNLINK, [file]),
+            links(3, file),
+            call(SYS_UNLINK, [file]),
+            call(SYS_UNLINK, [second]),
+            links(3, third),
+            call(SYS_OPEN, [root, 0]),
+            links(4, third),
+            call(SYS_MEMFD_CREATE, [file, 0]),
+            links(5, third),
+        ];
+        let what = with_a_root((RootIs::Writable, &[]), c"/", &steps, &texts);
+        let (_, answers) = runs_in(&mut host, image(), 1, &what);
+        let want = [3, 0, 0, 0, 0, 0, ENOENT, 4, EPERM, 5, EXDEV];
+        assert_eq!(answers[..11], want, "names for what is open");
         stop(host)
     })
 }

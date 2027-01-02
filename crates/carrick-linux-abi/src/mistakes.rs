@@ -21,6 +21,8 @@ carrick_wire::mistakes! {
     ASignalfdForgetsTheValue => ["carrick-linux-abi what_a_signalfd_says" says "SIGUSR1, -60"];
     /// `eventfd2` takes a flag that nobody has given a meaning.
     EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
+    /// `memfd_create` takes a flag that nobody has given a meaning.
+    MemfdTakesAnyFlag => ["carrick-linux-abi what_memfd_create_takes" says "0x18"];
     /// `timerfd_create` takes a flag that nobody has given a meaning.
     TimerfdTakesAnyFlag => ["carrick-linux-abi what_a_timerfd_takes" says "0x1"];
     /// Somebody starts a container whose root nobody may change, and programs may.
