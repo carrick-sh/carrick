@@ -162,6 +162,22 @@ impl<T: Pooled> Ref<T> {
         })
     }
 }
+/// An object whose type nobody here knows any more. Whoever has a `Ref` to it only keeps it there, and can ask whether it's the same as another
+/// one. That takes one word, and a `Ref<dyn Trait>` takes two.
+pub struct Kept(());
+impl<T: Pooled> Ref<T> {
+    /// Keeps the count, and forgets the type. No method, so that it hides none of `T`'s.
+    pub fn kept(this: Self) -> Ref<Kept> {
+        // An `Inner` begins with the same fields whatever is in it, and all that a `Kept` needs is there: the count, and how the object ends. That
+        // knows the type.
+        Ref(ManuallyDrop::new(this).0.cast())
+    }
+}
+impl Ref<Kept> {
+    pub(crate) fn is_the_same(&self, other: &Ref<Kept>) -> bool {
+        self.0 == other.0
+    }
+}
 impl<T: ?Sized> Clone for Ref<T> {
     fn clone(&self) -> Self {
         let old = self.inner().count.fetch_add(1, Relaxed);

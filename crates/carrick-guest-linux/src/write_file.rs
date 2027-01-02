@@ -349,15 +349,14 @@ fn kept<S: Sys>(
         why.into_early(None)
     })
 }
-/// `O_TRUNC`. Whoever asks for it has the file open to write already.
+/// `O_TRUNC`. Whoever asks for it keeps the file already, and counts as one who writes.
 pub(crate) fn is_cut<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     place: &Place<S>,
     len: Position,
 ) -> Result<(), Early> {
-    let kept = kept(cx, me, place)?;
-    cut(cx, me, &kept, len)
+    cut(cx, me, &place.node(), len)
 }
 /// Also if it stays as long, its times are new *(record: `writes_files`)*.
 fn cut<S: Sys>(

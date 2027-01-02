@@ -150,7 +150,7 @@ impl Cx<'_, '_, '_> {
     }
 }
 /// How many pieces of the heap are out.
-fn pieces() -> u64 {
+pub fn pieces() -> u64 {
     let counts = Fake::counts();
     counts[Count::PieceOut as usize] - counts[Count::PieceBack as usize]
 }
@@ -1000,6 +1000,26 @@ impl Gives<Fake> for Zeros {
         Ok(())
     }
 }
+impl Cx<'_, '_, '_> {
+    /// The file grows until all files in memory together have as much as they may.
+    pub fn fills_all(&mut self, large: &Node) {
+        let all = TreeRoom::<Fake>::of_all().0;
+        let by = &Asker::nobody(self.me);
+        loop {
+            let to = WriteTo {
+                at: WriteAt::End,
+                most: u64::MAX,
+                times: &NewTimes::default,
+            };
+            let zeros = &mut Zeros(all * PAGE);
+            match large.write(self.at, by, to, zeros, Until::default()) {
+                Ok(_) => {}
+                Err(WriteEnd::Change(ChangeEnd::NoRoom)) => break,
+                Err(why) => panic!("{why:?}"),
+            }
+        }
+    }
+}
 /// Names and records count among what all files in memory may have together. If that is full, nothing new comes and no name gets longer. What is there
 /// still opens, gets a shorter name, and goes.
 #[test]
@@ -1022,19 +1042,7 @@ fn names_take_room_as_pages_do() {
         // In its own tree only pages count, as a program sees it.
         let size = root.whole_tree(cx.at, by, Until::default());
         assert_eq!(size.expect("it's there").bytes, 0, "names are no bytes");
-        loop {
-            let to = WriteTo {
-                at: WriteAt::End,
-                most: u64::MAX,
-                times: &NewTimes::default,
-            };
-            let zeros = &mut Zeros(all * PAGE);
-            match large.write(cx.at, by, to, zeros, Until::default()) {
-                Ok(_) => {}
-                Err(WriteEnd::Change(ChangeEnd::NoRoom)) => break,
-                Err(why) => panic!("{why:?}"),
-            }
-        }
+        cx.fills_all(&large);
         assert!(taken() <= all && taken() + 2 > all, "it's full");
 
         let more = (0..MANY).map(|n| cx.makes(&root, &format!("new {n}"), NewKind::File));
@@ -1488,9 +1496,14 @@ fn without_memory_nothing_changes() {
                     NewKind::Folder
                 };
                 let count = cx.names(&root).len();
-                if let Err(why) = cx.makes(&root, &name, kind) {
-                    assert_eq!(cx.names(&root).len(), count, "half a file");
-                    return Err(file(why));
+                match cx.makes(&root, &name, kind) {
+                    Ok(Made::New(it) | Made::There(it)) => {
+                        cx.has_an_attribute_or_none(&it).map_err(file)?
+                    }
+                    Err(why) => {
+                        assert_eq!(cx.names(&root).len(), count, "half a file");
+                        return Err(file(why));
+                    }
                 }
                 let other = format!("{n} other");
                 let done = cx.renames((&root, &name), (&root, &other), IfThere::Refuse);

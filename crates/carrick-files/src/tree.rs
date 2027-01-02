@@ -8,8 +8,8 @@
 //!
 //! **A tree that can't be written has nothing to say about that:** each function of that half answers [`ChangeEnd::ReadOnly`] by itself.
 use crate::{
-    Asker, Asks, Attr, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name, OwnerBytes,
-    ReadEnd, TreeSize, WallTime,
+    Asker, Asks, Attr, AttributeText, FileEnd, FileId, Key, Kind, Listed, ListedEnd, Mark, Name,
+    OwnerBytes, ReadEnd, TreeSize, WallTime,
 };
 use carrick_arch::Pages;
 use carrick_mem::{
@@ -70,6 +70,8 @@ pub struct Can {
     pub removes_now: Removes,
     /// What a look-up of one name is sure to find.
     pub finds: Finds,
+    /// Whether its files have [attributes](Tree::attribute).
+    pub attributes: HasAttributes,
 }
 impl Can {
     /// Nobody can change it, and all that is in it stays.
@@ -80,7 +82,58 @@ impl Can {
         makes: Makes::NOTHING,
         removes_now: Removes::No,
         finds: Finds::TheExactName,
+        attributes: HasAttributes::Yes,
     };
+}
+/// Whether a file of a tree can have names with values beside its bytes. A tree with `Yes` may still be one that nobody can change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HasAttributes {
+    /// It makes up what is in it.
+    No,
+    Yes,
+}
+/// The name of an attribute. The tree knows nothing of what it means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttributeName<'a>(&'a [u8]);
+impl<'a> AttributeName<'a> {
+    /// Bare: a count of bytes.
+    pub const LONGEST: usize = 255;
+    /// `None` if it's empty, or longer than any may be.
+    ///
+    /// Bare: only programs know what it means.
+    pub fn new(name: &'a [u8]) -> Option<Self> {
+        (1..=Self::LONGEST)
+            .contains(&name.len())
+            .then_some(AttributeName(name))
+    }
+    /// Bare: as in [`new`](Self::new).
+    pub fn bytes(self) -> &'a [u8] {
+        self.0
+    }
+}
+/// All names of a file's attributes together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttributeNames {
+    /// Bare: how many they are.
+    pub many: usize,
+    /// Bare: so many bytes are in them.
+    pub bytes: usize,
+}
+/// What [`Tree::put_attribute`] does if the name is there, and if it isn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PutIf {
+    Always,
+    /// Or else it's [`ChangeEnd::Taken`].
+    Free,
+    /// Or else it's [`ChangeEnd::Missing`].
+    There,
+}
+/// What becomes of an attribute.
+pub struct NewAttribute<'a, S: Sys> {
+    pub name: AttributeName<'a>,
+    /// Bare: only programs know what it means. It has been copied from there already, and the tree keeps this very copy.
+    pub value: Bytes<S>,
+    pub when: PutIf,
 }
 /// Whether a tree finds a name that is there in other letters, such as `A` for `a`. It's for a personality whose programs expect that. In a tree that
 /// doesn't, it has to go through the folder's list.
@@ -510,6 +563,11 @@ impl From<FileEnd> for ChangeEnd {
         ChangeEnd::File(why)
     }
 }
+impl From<Ended> for ChangeEnd {
+    fn from(why: Ended) -> ChangeEnd {
+        ChangeEnd::File(FileEnd::Ended(why))
+    }
+}
 impl From<TakeError> for ChangeEnd {
     fn from(why: TakeError) -> ChangeEnd {
         ChangeEnd::File(why.into())
@@ -614,6 +672,9 @@ impl<S: Sys, L: Iterator<Item = UserRange>> Gives<S> for Transfer<'_, S, L> {
         self.get(at, me, to)
     }
 }
+/// Gets one name after the other, and breaks off when it has enough.
+pub type EachAttribute<'a> =
+    dyn FnMut(&mut At<'_, PositionL>, AttributeName<'_>) -> ControlFlow<()> + 'a;
 /// Gets one name after the other, and breaks off when it has enough.
 pub type Each<'a> = dyn FnMut(&mut At<'_, PositionL>, Listed<'_>) -> ControlFlow<()> + 'a;
 
@@ -962,6 +1023,84 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
+    // Attributes: names with a value each that a personality keeps at a file. Each sees only its own, for whoever [asks](Asker::whose).
+    //
+    // **The look comes first here,** before anybody hears whether the name is there or whether there is room. It doesn't hear that either, so it must leave
+    // no mark.
+    /// The value of one, if it's there. It never changes, so whoever has it reads it without a lock.
+    fn attribute(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _name: AttributeName<'_>,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Option<Ref<AttributeText<S>>>, ChangeEnd> {
+        self.ask(at, by, (What::Opened(of), Keeps::File), until, look)?;
+        Ok(None)
+    }
+    /// How long all names are, without going over them.
+    fn attribute_names(
+        &self,
+        _at: &mut At<'_, PositionL>,
+        _by: &Asker<'_, S>,
+        _of: &Which,
+        _until: Until,
+    ) -> Result<AttributeNames, FileEnd> {
+        Ok(AttributeNames::default())
+    }
+    /// All names. One that stays comes exactly once, whatever comes and goes meanwhile. So they may be more than [`Self::attribute_names`] has said.
+    /// No lock is held as `each` gets them.
+    fn attributes(
+        &self,
+        _at: &mut At<'_, PositionL>,
+        _by: &Asker<'_, S>,
+        _of: &Which,
+        _until: Until,
+        _each: &mut EachAttribute<'_>,
+    ) -> Result<ListedEnd<()>, FileEnd> {
+        Ok(ListedEnd::Done)
+    }
+    /// Only the times that the look gives back change with it, and what else it says.
+    fn put_attribute(
+        &self,
+        _at: &mut At<'_, PositionL>,
+        _by: &Asker<'_, S>,
+        _of: &Which,
+        _new: NewAttribute<'_, S>,
+        _until: Until,
+        _look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
+    }
+    /// [`ChangeEnd::Missing`] if it isn't there.
+    fn take_attribute(
+        &self,
+        _at: &mut At<'_, PositionL>,
+        _by: &Asker<'_, S>,
+        _of: &Which,
+        _name: AttributeName<'_>,
+        _until: Until,
+        _look: &mut LookAtChange<'_>,
+    ) -> Result<(), ChangeEnd> {
+        Err(ChangeEnd::ReadOnly)
+    }
+    /// Somebody opens a [kept](Self::ask) file for writing. **From here on it has bytes that may change:** only then may anybody [write](Self::write) to it, or
+    /// ask for an [object](Self::object) that may be written. Whoever [cuts](Self::cut) it has the same.
+    ///
+    /// A layer copies the file here, and only the first time. That may find no room, a damaged image or a kill, and then nothing has changed. So it comes
+    /// once nothing else can go wrong. `times` are for that first time: on Linux a file has changed by it.
+    ///
+    /// Nobody may leave it out, or a tree over another one would lose a write.
+    fn for_writing(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        times: &SaysTimes<'_>,
+        until: Until,
+    ) -> Result<(), ChangeEnd>;
     /// Writes what `from` has, one after the other, and says how much is in. That is less only if something came in the way, and an error only if
     /// nothing is in.
     ///
@@ -995,17 +1134,18 @@ pub trait Tree<S: Sys>: Any + Send + Sync {
     ) -> Result<(), ChangeEnd> {
         Err(ChangeEnd::ReadOnly)
     }
-    /// Keeps room for bytes that come later, in something [kept](Self::ask). If there isn't enough for all of it, nothing has changed, and no time has moved.
+    /// Keeps room for bytes that come later, in something that is [open for writing](Self::for_writing). If there isn't enough for all of it, nothing has
+    /// changed, and no time has moved.
+    ///
+    /// Nobody may leave it out, or a tree that takes bytes would say that nobody can write there.
     fn keeps_room(
         &self,
-        _at: &mut At<'_, PositionL>,
-        _by: &Asker<'_, S>,
-        _of: &Which,
-        (_room, _times): (KeptRoom, &SaysTimes<'_>),
-        _until: Until,
-    ) -> Result<(), ChangeEnd> {
-        Err(ChangeEnd::ReadOnly)
-    }
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        room: (KeptRoom, &SaysTimes<'_>),
+        until: Until,
+    ) -> Result<(), ChangeEnd>;
     /// Returns once it lasts as far as the tree does. A tree that nobody can change has nothing to do.
     fn sync(
         &self,

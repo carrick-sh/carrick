@@ -33,6 +33,9 @@ pub fn row(cx: &mut Cx, test: &str) -> bool {
         "a_longer_file_shows_zeros" => alone(cx, a_longer_file_shows_zeros),
         "a_full_tree_says_how_much_is_in" => alone(cx, a_full_tree_says_how_much_is_in),
         "there_is_room_for_all_or_none" => alone(cx, there_is_room_for_all_or_none),
+        "a_machine_without_room_takes_none_in_a_tree" => {
+            alone(cx, a_machine_without_room_takes_none_in_a_tree)
+        }
         "a_list_takes_room_too" => alone(cx, a_list_takes_room_too),
         "a_refusal_gives_room_back" => alone(cx, a_refusal_gives_room_back),
         "all_files_leave_some_memory" => alone(cx, all_files_leave_some_memory),
@@ -107,7 +110,7 @@ pub fn read(cx: &mut Cx, file: &File, from: u64, to: &mut [u8]) -> usize {
 pub fn cut(cx: &mut Cx, file: &File, to: u64) {
     let look = |_: &mut At<'_, PagesL>, _| Ok::<_, ()>(());
     let cut = file.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         to,
         Until::default(),
@@ -231,7 +234,7 @@ fn a_file_does_what_bytes_do(cx: &mut Cx) {
                 let refuses = cx.below(4) == 0;
                 let (from, to) = (len, if cx.below(5) == 0 { 0 } else { place });
                 let end = file.cut(
-                    &mut cx.at.lend(),
+                    &mut cx.at.lend::<PositionL>(),
                     &cx.me,
                     BEGINS + to as u64,
                     Until::default(),
@@ -360,7 +363,7 @@ fn same(one: &[u8], other: &[u8]) {
 fn a_longer_file_shows_zeros(cx: &mut Cx) {
     let room = room(cx, None);
     for short in [10, PAGE, PAGE + 10] {
-        for way in 0..3 {
+        for way in 0..4 {
             let file = file(cx, &room, None);
             write(cx, &file, WriteAt::End, &[9; 2 * PAGE]).expect("there is room");
             cut(cx, &file, short as u64);
@@ -372,6 +375,12 @@ fn a_longer_file_shows_zeros(cx: &mut Cx) {
                 1 => {
                     write(cx, &file, WriteAt::Place(short as u64 + 20), b"x").expect("room");
                     short + 20
+                }
+                2 => {
+                    let all = (0, 2 * PAGE);
+                    let (kept, _) = keeps_room(cx, &file, all, ANY, Grows::Yes);
+                    kept.expect("there is room");
+                    2 * PAGE
                 }
                 _ => {
                     write(cx, &file, WriteAt::Place(2 * PAGE as u64), b"x").expect("room");
@@ -440,6 +449,18 @@ fn there_is_room_for_all_or_none(cx: &mut Cx) {
     cx.drain();
     assert_eq!(room.taken(), Pages(0), "its room goes with it")
 }
+/// The tree has room for all pages, and the machine hasn't, because their lists take some too. Then the tree has all of its room back.
+fn a_machine_without_room_takes_none_in_a_tree(cx: &mut Cx) {
+    let Pages(all) = TreeRoom::<OneEach>::of_all();
+    let room = room(cx, None);
+    let file = file(cx, &room, None);
+    let (kept, moves) = keeps_room(cx, &file, (0, all * PAGE), ANY, Grows::Yes);
+    assert!(matches!(kept, Err(WriteEnd::NoRoom)), "{kept:?}");
+    assert!(!moves, "a time has moved");
+    assert_eq!(room.taken(), Pages(0), "the tree's room after a no");
+    let taken = TreeRoom::<OneEach>::taken_of_all();
+    assert_eq!(taken, Pages(0), "the machine's room after a no")
+}
 /// At the limit a write says how much is in, and the next one that there is no room. A page that is there can still be written. And there is room again
 /// once something has gone.
 fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {
@@ -465,7 +486,7 @@ fn a_full_tree_says_how_much_is_in(cx: &mut Cx) {
     let look = |_: &mut At<'_, PagesL>, _| Err::<(), _>("it's asked");
     let never = |_: &mut At<'_, SizeL>| unreachable!("it isn't cut");
     let end = (one.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         u64::MAX,
         Until::default(),
@@ -879,7 +900,7 @@ fn a_wait_for_the_turn_ends(cx: &mut Cx) {
                         }
                     } else {
                         let end = file.cut(
-                            &mut cx.at.lend(),
+                            &mut cx.at.lend::<PositionL>(),
                             &cx.me,
                             9,
                             until,

@@ -107,6 +107,10 @@ fn there_is_room_for_all_or_none() {
     passes("there_is_room_for_all_or_none", 50);
 }
 #[test]
+fn a_machine_without_room_takes_none_in_a_tree() {
+    passes("a_machine_without_room_takes_none_in_a_tree", 1);
+}
+#[test]
 fn a_program_writes_where_only_room_was() {
     passes("a_program_writes_where_only_room_was", 200);
 }

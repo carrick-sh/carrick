@@ -18,7 +18,7 @@ use carrick_mem::{
     AccessError, Cut, Goes, Grows, Leaves, Mapped, Maps, Mark, NewMapping, PageNr, Ref, Sought,
     Source, TouchError, Transfer, TreeRoom, WriteAt,
 };
-use carrick_sync::{Until, finishes};
+use carrick_sync::{PositionL, Until, finishes};
 use carrick_wire::Count;
 
 /// False if `test` isn't in this file.
@@ -72,7 +72,7 @@ fn frames_out() -> u64 {
 fn cut_and_ask(cx: &mut Cx, file: &File, to: usize) -> Maps {
     let mut maps = None;
     let cut = file.cut(
-        &mut cx.at.lend(),
+        &mut cx.at.lend::<PositionL>(),
         &cx.me,
         to as u64,
         Until::default(),
@@ -102,6 +102,7 @@ pub fn private(cx: &mut Cx, space: &Space, at: UserVa, file: &File, pages: usize
         object: file.clone(),
         first: PageNr(0),
         most: ALL,
+        keeps: None,
     };
     let what = Mapped::Private(Some(source));
     let (rights, mark) = (Some(WRITE), Mark::default());
@@ -438,6 +439,13 @@ fn a_mapping_ends_with_its_file(cx: &mut Cx) {
     assert_eq!(finds(cx, &space, end_of(1)), Some(0), "the old rest");
     assert_eq!(finds(cx, &space, place(2)), Some(0), "a hole");
     assert_eq!(finds(cx, &space, place(3)), Some(b'x'), "a new page");
+    // The same if only room makes the file longer.
+    write(cx, &space, end_of(3), 5).expect("the page is there");
+    let all = (0, 4 * PAGE);
+    let (kept, _) = file_tests::keeps_room(cx, &file, all, i64::MAX as u64, Grows::Yes);
+    kept.expect("there is room");
+    let rest = finds(cx, &space, end_of(3));
+    assert_eq!(rest, Some(0), "the old rest in a file with more room");
     write(cx, &space, place(2), 6).expect("it may be written");
     let mut byte = [0];
     for (page, want) in [(0, 8), (2, 6)] {
@@ -498,6 +506,7 @@ fn a_cut_takes_pages_from_programs(cx: &mut Cx) {
         object: file.clone(),
         first: PageNr(1),
         most: ALL,
+        keeps: None,
     };
     let again = NewMapping {
         rights: Some(READ),

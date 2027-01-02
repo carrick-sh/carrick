@@ -48,7 +48,7 @@ use carrick_arch::{Arch, OwnerCount, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
-use carrick_wire::{Count, Doing, Noted, Ticks};
+use carrick_wire::{Count, Doing, Noted, Ticks, WallTime};
 use core::sync::atomic::Ordering::SeqCst;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -71,6 +71,10 @@ pub trait Sys: Platform {
     /// no. On a machine, [`stumbles`](Platform::stumbles) does.
     fn may_allocate() -> bool {
         true
+    }
+    /// What the wall clock showed when the counter said that. The machine of a test without such a clock shows the counter.
+    fn wall_at(then: Ticks) -> WallTime {
+        WallTime(i64::try_from(then.0).unwrap_or(i64::MAX))
     }
     /// How many pages of an image one fault may bring: the one that somebody reads, and those around it. A power of two, and no
     /// more than a page table has. 1 brings no other, until programs have been measured with more (SLICE3.md, section 4, item 1).

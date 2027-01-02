@@ -246,7 +246,7 @@ impl SlotWord {
 }
 /// An `Option<PageRef>` in 8 bytes, because a list of one's own copies them all.
 #[repr(transparent)]
-pub(crate) struct PageSlot<S: Sys> {
+pub struct PageSlot<S: Sys> {
     /// 0, or four times the frame's number, and which [`PageRef`] it is. Frame 0 is never free memory.
     word: AtomicU64,
     from: PhantomData<fn() -> S>,
