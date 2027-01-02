@@ -2487,13 +2487,13 @@ fn a_file_in_memory_costs_exactly_this() {
         // `unlinkat` copies it once more. An empty file has no page.
         ("make", [3, 2, 0, 0]),
         ("write", [1, 1, 0, 0]),
-        // `pwrite64` brings the file's page, and the list for the pages of 2 MiB that this one is the first of. `ftruncate` lets both go.
+        // `pwrite64` brings the file's page. The second frame is the list for 2 MiB, and it goes with the cut, so nothing stays.
         ("grow", [2, 1, 2, 0]),
         ("read", [1, 1, 0, 0]),
         // Each of the two pages is copied once.
         ("across", [1, 2, 0, 0]),
-        // `lseek`, and `getdents64` until it says that there is no more. Each name's record is written in three parts: what is known of the
-        // file, its name, and the zero behind that. `.` and `..` are names too.
+        // `lseek`, and `getdents64` until it says that there is no more. Each name takes three copies: its head, its name and its zero go one by
+        // one, and each byte once. `.` and `..` are names too. An image has the same rule: `image_operations_work_counts`.
         ("list", [3, 3 * 7, 0, 0]),
         ("long", [5, 3 * 102, 0, 0]),
         // Two paths, there and back.
