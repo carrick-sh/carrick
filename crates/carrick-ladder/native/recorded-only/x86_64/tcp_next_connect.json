@@ -1,0 +1,57 @@
+{
+  "program": "tcp_next_connect",
+  "arch": "x86_64",
+  "program_sha256": "66895d6c14e8ada4b1d4d3e035ee060a6c7045e444589559ec43ed6c30c8c110",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 653,
+  "stdout_sha256": "5953ba479681d7c80c1b13d85bd391dcc955a1b0f075cd72250772f61a2e0496",
+  "stdout": "one sleeps in connect, another one calls it off:\n  it hears -104\n  poll 20\n  its error 0\nand it connects anew, which comes about:\n  the first one hears 0\n  poll 4\n  connect -106\n  and again -106\nit comes about, and breaks before it has come back:\n  it hears -104\n  poll 20\n  its error 0\n  read -107\none sleeps in recv, and the other end breaks off:\n  it hears -104\n  its error 0\nanother one connects it anew:\n  the first one hears -32\n  its error 0\n  poll 4\n  read -11\nand a byte comes there:\n  the first one hears -32\n  its error 0\n  poll 5\n  read 1\na socket connects to itself:\n  connect 0\n  poll 4\n  send 3\n  read 3\n  shutdown 0\n  poll 8213\n  read 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "14a8fea78e725dcf0bffbc364f80407aa04a33e7bdf19f3ec7308f8b8fcb5959",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      16,
+      24,
+      41,
+      42,
+      44,
+      45,
+      48,
+      49,
+      50,
+      51,
+      54,
+      55,
+      56,
+      61,
+      62,
+      72,
+      144,
+      157,
+      203,
+      204,
+      228,
+      247,
+      257,
+      271,
+      288,
+      293,
+      309
+    ],
+    "unnoticed": []
+  }
+}

@@ -162,13 +162,66 @@ The length and the pages of a file have one owner, its `MemObject`. Reads, write
 
 A tree of its own kind: memory above, any tree below. It holds only what differs.
 
-- **The first write copies a file up,** one copy at a time for each file, and the others wait. If the limit ends it, nothing has changed.
+- **The first open for writing copies a file up,** one copy at a time for each file, and the others wait. If the limit ends it, nothing has changed. The steps are below.
 - **The file's number stays,** and whoever had it open reads the new bytes *(record, #5813)*.
 - **A folder from the image may get another name.** Docker allows it on some machines and says EXDEV on others *(record, #5813)*.
 - **What earlier slices left for it:** each container has its own name and its own `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`; and a working folder that isn't there is made, as Docker does.
 - **It counts for the container,** and has no limit unless somebody sets one.
 
 **Done when** the programs of 6.4 and 6.5 agree with their records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
+
+**How a file of the image gets bytes of its own.** This comes before its code. The code is in `carrick-files/src/first_open.rs`, and the model in `carrick-files/tests/model/a_first_write.rs` runs it.
+
+**The copy comes with the open for writing,** as on Linux, and not with the first write. So whoever has a descriptor that may write has the file's own bytes. A write, `ftruncate`, `fallocate` and a mapping through it never take the turn and never copy. A mapping finds the right bytes by one look.
+
+*Who goes this way:*
+
+| | Copies |
+|---|---|
+| `open` with `O_WRONLY` or `O_RDWR`, also with `O_CREAT` that finds the file, and also of `/proc/self/fd/N`, whatever that one may do | the whole file |
+| `open` with `O_TRUNC`, also with `O_RDONLY`; `truncate` by a path | only what stays: with `O_TRUNC`, nothing |
+| `open` only for reading, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, `access` with `W_OK` | nothing *(asked once)* |
+| an open or a `truncate` that is refused: EMFILE, EACCES, EEXIST, ENOTDIR, ETXTBSY, EROFS, EINVAL for a length | nothing *(asked once, but for EROFS)* |
+| a device, a pipe with a name, a folder, a link | never: only files have bytes |
+| `chmod`, `chown`, `utimes`, `link`, `rename` | no bytes. Linux copies them here too: section 7 |
+
+So the order of an open is: its flags and the path's text, the descriptor's number, the walk, all checks, the memory for the open file's record, and then the copy. **Only the copy itself can fail there, and nothing after it.** Otherwise an open with `O_TRUNC` would say ENOMEM, and the file would be empty. An open may now hear ENOSPC, ENOMEM and EIO, and a kill ends it. A file that is made in the layer has its own bytes, none yet, from the hold on that makes it. So it never goes this way.
+
+1. *Kept first.* The open keeps the file, and has nobody's turn then. If `O_CREAT` finds the file, the folder's turn has ended before. The folder's turn and the copy's are at one level (`NameL`), so nobody can have both: that doesn't compile. From here on the file's name may go. The open still has the file, and copies it.
+2. *A short look.* Whoever finds that the file has bytes of its own is done, and never takes the turn.
+3. *The turn.* It's a lock of a kind that we have (`Mutex`, at `NameL`): in order, and a kill ends the wait. Whoever has to copy brings one, and a hold puts it into the file's record or finds the one that is there. In the turn they look once more. So whoever has waited copies nothing again.
+4. *The copy.* First comes **all that step 5 needs memory for**. Then they copy page by page into an object that nobody else knows, and take the room of each page as it comes. So a copy that fails in the middle has had some room for a moment, and somebody else may hear meanwhile that there is none. A write does the same. No short lock is held for that. After each page they pause and look for a kill. A page of the image may have to come from the host, and a kill ends that wait too.
+5. *One hold of the tree's lock (`TreeL`) puts the finished object in.* With that the file has its bytes and its length. Nobody can see one without the other. The turn leaves the record in the same hold: whoever still has it finds the bytes in step 3. **The hold writes back nothing that somebody has read before it.** Who may open the file, its times and its names may have changed during the copy, and they stay as they are then.
+6. *The turn is over.* Only then does anybody ask for the turn at the length (`SizeL`), which belongs to the new object. From there on all is as in a tree in memory.
+
+- **The times:** the clock is asked in the hold of step 5. A cut sets both. An open without one sets only the time of the last change, and only if the layer has changed nothing about the file before. **That is asked in this hold too:** a `chmod` may come during the copy. After a `chmod`, a `link` or a `rename` the open changes no time, and neither does a second open *(asked once)*.
+- **Who owns the length:** as long as the file has no bytes of its own, nobody changes its length without the turn of step 3. Once it has some, `SizeL` is the owner.
+- **A cut copies only what stays,** and a cut to nothing copies nothing. If it ends inside of a page, that page is copied up to there, and the rest of it is zeros. So is what lies behind the end of the file in its last page: nobody copies that from the image.
+- **A cut's look** comes in a hold of the object that is still private, just before step 5. What it sees can't change in between, because of the rule about the length. It says that nobody has *this object* mapped. Mappings of the image's pages stay the image's, and nobody counts those. If the look refuses, all goes as if step 4 had failed.
+- **If step 4 fails,** step 5 never comes. That may be for lack of room or of a frame, because the host can't read a page, or by a kill. The half copy and its room go, the turn is over, the file is as in the image, and whoever wanted to open it hears why, no longer keeps it, and their number is free. The next one gets the turn and tries for itself.
+- **Whoever reads, looks, maps or closes waits for nobody here.** A read finds out once where the bytes are. A descriptor that was opened for reading before the copy finds the new bytes at its next read *(record: `copyup`)*.
+- **A mapping finds the file's own bytes if it has some, and the image's pages otherwise.** It looks once, when it's made. So it agrees with every write, if somebody had opened the file for writing before *(asked once)*. One from before that keeps the image's pages *(record: `copyup`)*.
+- **The last one who closes the file** leaves its own bytes there as long as the file has a name, also if nobody has written a byte. Without a name they go in that same hold.
+- **What a hold takes out goes after it:** an old turn, the bytes of a file without a name.
+- **Whoever writes, cuts or maps for writing has asked for the file's own bytes before.** The tree says so in a method of its own without a body, so no tree can leave it out. A file without its own bytes there is a fault of the kernel, and stops it. So every way to a descriptor that may write goes through one place in the code. A test takes each line of the table above, and writes then or hears EBADF.
+
+*Open until a program's root is a layer:* `write`, `truncate` and `ftruncate` are built, but they have only met a tree in memory, and a mapping for writing isn't built yet. No program's root is a layer before commit 8. So the test of the table comes with commit 8. **Until then no program has gone through any of these:**
+- `O_WRONLY` and `O_RDWR` of a file of the image, the same with `O_CREAT` that finds it, and through `/proc/self/fd/N`
+- `O_TRUNC` of a file of the image, with `O_RDONLY` too, and `truncate` by a path
+- what copies nothing: `O_RDONLY`, `O_RDONLY` with `O_CREAT`, `O_PATH`, access mode 3, and `access` with `W_OK`
+- the refusals: EMFILE, EACCES, EEXIST, ENOTDIR, ETXTBSY, EROFS, and EINVAL for a length
+- a device, a pipe with a name, a folder and a link in the image
+- `chmod`, `chown`, `utimes`, `link` and `rename` of a file of the image
+
+What the tree does for them has its tests and its model in `carrick-files`. Of the calls, only one thing is tested, on a tree in memory: an open with `O_TRUNC` that hears ENOMEM leaves the file as it was.
+
+*Planted:* an open for writing that doesn't copy; a refused open that copies; the open file's record comes last, and there is no memory for it; step 5 sets the time though a `chmod` has come during the copy; a mapping that takes the image's pages though the file has its own bytes; the turn goes before the bytes come; step 5 writes back what was read before; whoever has waited copies again; a half copy stays with its room; the last user takes the bytes along; and those of the sketch from before.
+
+*Four mistakes of the sketch can't happen in the code,* so nobody plants them:
+- A failed copy keeps the turn. The turn is a lock that only a closure has, and it's back when that ends, however it ends.
+- The copy is put in too early. Whoever copies gives the finished object back, and only then does step 5 have something to put in.
+- The bytes come before the length. The file's length is asked of its bytes, and the record has none of its own beside them.
+- A refused open keeps the file. What keeps it belongs to the open, and goes with it, however it ends.
 
 **How a name moves in a container's root.** This comes before its code too. The steps run as a sketch in `carrick-files/tests/model/layers.rs`, and its meetings are in `a_folder_over_another.rs` and `a_file_is_kept.rs` beside it. The code goes to the layer's other names, in `carrick-files/src/over.rs`, which comes with #5948. The scenarios run that then.
 
@@ -224,6 +277,11 @@ Pipes with a name use the pipe that is there. An `open` that waits for the other
 
 A script and its output from Docker are in the tree, as the sessions of the earlier slices are. **It is run on real Linux and traced first,** so that a call that nobody has thought of is known before 6.6 is done.
 
+The two scripts are `debian-writes` and `alpine-writes` in `src/images/theirs.rs`. They were traced in Docker on Linux 6.12, with everything that their programs ask for:
+
+- **Four calls had no place in the kernel yet:** `copy_file_range` (`cat`, `cp`, `mv` and `install` of Debian), `sendfile` (`cat`, `cp`, `tar` and `zcat` of Alpine), and `fsetxattr` and `fgetxattr` (Debian's `sed -i`, and `install` for the first). All four are in 6.8 or 6.7.
+- **Three files under `/proc` aren't there yet:** `/proc/filesystems` (nine of Debian's programs, 42 times, to learn whether there is SELinux), `/proc/self/maps` (`grep`, `cmp` and `diff`), and `/proc/self/fd` (`xargs`). Alpine opens nothing under `/proc`. The first is this slice's. The others stay in slice 7 if the output is the same without them, which the first run in carrick shows.
+
 **Done when** the output is the same as Docker's on KVM and on a Mac, on both kinds of CPU, with no `UnknownCall`.
 
 ### 6.10 Under load
@@ -244,7 +302,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | 4 | How large may a node be? | 6.1 measures the stack |
 | 5 | Is one lock for all names of a tree too narrow for a build on many CPUs? | 6.10, by a trace. Nothing is done before that |
 | 6 | `pathflagmatrix` also asks for `openat2`, which has left the slice. Is that part cut out, or is a small `openat2` built? | 6.0, with the change that the program needs anyway |
-| 7 | Which files under `/proc` does the session read that aren't there, such as `/proc/<pid>/fd`? | 6.9's trace. Only what the session or the list opens is built |
+| 7 | Which files under `/proc` does the session read that aren't there, such as `/proc/<pid>/fd`? | 6.9's trace, done: `/proc/filesystems`, `/proc/self/maps` and `/proc/self/fd`. Only the first is built here, if the output doesn't need the others |
 
 ## 5. Where two CPUs meet
 
@@ -269,7 +327,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 3. A fork puts the child on the list of all memories before it asks each file for its length, and asks before it lets go of its parent.
 4. Frames go back only when no CPU can still reach them by an old entry.
 5. Whoever has a turn at `SizeL` waits for only three things: memory, a change of a memory's list that is under way (`ChangeL`), such as a long fork, and a pipe's turn (`StreamL`), whose holder asks for no file. It never sleeps until a pipe has room or bytes: for that it gives both turns back first. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
-6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`.
+6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`. In that turn they take only the locks of the new object, which nobody else knows yet, and the short one of the tree.
 7. No memory is asked for in a short hold. It comes before, and what a hold takes out is freed after it.
 
 **Whoever waits, and who wakes:** the next one at `NameL` and `SizeL` is woken by the one who goes. A writer that waits for a file to be copied up is woken when the copy is whole, or has failed. An `open` of a pipe with a name is woken by the other end, or by a signal. Nothing here polls.
@@ -294,6 +352,10 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | A full tmpfs gives a short write, then ENOSPC; a touch of a hole is SIGBUS, for a read too; `read` of the hole gives zeros | 6.3, 6.4 | #5809 |
 | tmpfs without a limit says 0 in `statfs` | 6.4 | 6.0 |
 | A byte that a mapping writes behind the end of a file, which then grows: it stays on a tmpfs, and is gone on Docker's root *(the second half has a record, #5813)*. We always clear it, a difference on purpose | 6.3 | 6.0 |
+| The open for writing copies a file of the image, and sets only the time of its last change. A refused open, `O_PATH`, access mode 3 and `access` change nothing, and neither does an open after a `chmod`, `link` or `rename` | 6.6 | `copyup`, a new part |
+| A file of the image is open for writing. Every mapping that is made from then on agrees with what is written, also a private one that nobody has touched, and also if the writer had closed it and somebody else writes later. The only exception is a descriptor from before the first open | 6.6 | `copyup`, a new part |
+| With `RLIMIT_FSIZE` below the file's length, an open for writing that has to copy is EFBIG, with SIGXFSZ. An open with `O_TRUNC` isn't. Ours would say nothing, a difference on purpose: the program writes nothing by that open, and hears nothing of the kind on any other file system | 6.6 | `copyup`, a new part |
+| A file of the image is open for reading and loses its name. `fstat` still says 1 link, and opening `/proc/self/fd/N` for writing is EEXIST. Ours would say 0 links, and open it, as on a tmpfs: a difference on purpose | 6.6 | `copyup`, a new part |
 
 **Never asked, on any Linux:**
 
@@ -301,7 +363,8 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 - What a cut does to a private copy of the very page in which the file now ends.
 - What `flock` says after a fork in which the child lets go first, as a thread waits for the lock.
 - What a program hears whose working folder has been removed, for each call that takes a path.
-- What Docker's root says when it is full in the middle of a copy up.
+- What Docker's root says when it is full in the middle of a copy up. There `chmod`, `link`, `rename` and a cut to nothing need room, except that the cut copies no bytes. Here none of the four copies any.
+- What a reader finds who goes from page to page in one `read`, beside a cut of a file that has its own bytes.
 
 ## 8. The end of the slice
 

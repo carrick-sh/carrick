@@ -16,8 +16,10 @@
 use crate::{
     Arg, CpuOf, LinuxRegs, Place, arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
+    fifo::{Ends, NewPipe, Opened},
     files,
     linux::{Early, LinuxThread},
+    node::{self, Node},
     signal::{self, NotYet},
     write,
 };
@@ -26,8 +28,8 @@ use carrick_kernel::{
     AllIdle, Cx, Finding, StreamEnd,
     lookout::{self, Saw},
     pipe::{
-        self, Awaits, Begins, Counts, End, Moved, NoRoom, Others, Reader, Seen, Sees, There, View,
-        Writer,
+        self, Awaits, Begins, Counts, End, Goes, Moved, NoRoom, Others, Reader, Seen, Sees, There,
+        View, Writer,
     },
 };
 use carrick_linux_abi::{
@@ -36,8 +38,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, Node, ObjectL, Observer,
-    StreamL, Top, Until, Watch, WatchL,
+    At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, Node as Waiting, ObjectL,
+    Observer, StreamL, Top, Until, Watch, WatchL,
 };
 use carrick_wire::{check, must, wrong};
 
@@ -75,6 +77,14 @@ impl<S: Sys> Pipes<S> {
             id
         });
         Ok((Reading { id, end }, Writing { id, end: other }))
+    }
+    /// What a pipe with a name is made of: pages for the same number of bytes as any other one.
+    pub(crate) fn with_a_name<'a>(&'static self, by: &'a Ref<Tally<S>>) -> NewPipe<'a, S> {
+        NewPipe {
+            from: &self.all,
+            room: Pages(PipeSize::FIRST.pages()),
+            by,
+        }
     }
 }
 
@@ -138,18 +148,18 @@ impl<S: Sys> Side<S> {
         &self,
         at: &mut At<'_, WatchL>,
         of: &O::Ref,
-        node: fn(&O) -> &Node<Seen, ObjectL, S>,
+        node: fn(&O) -> &Waiting<Seen, ObjectL, S>,
         (counts, awaits): (Counts, lookout::Awaits),
     ) {
         self.sees.enrol(at, of, node, Awaits::new(counts, awaits))
     }
-    pub(crate) fn withdraw(&self, at: &mut At<'_, WatchL>, node: &Node<Seen, ObjectL, S>) {
+    pub(crate) fn withdraw(&self, at: &mut At<'_, WatchL>, node: &Waiting<Seen, ObjectL, S>) {
         self.sees.withdraw(at, node)
     }
     pub(crate) fn audit(
         &self,
         idle: &mut AllIdle<'_, S>,
-        node: &Node<Seen, ObjectL, S>,
+        node: &Waiting<Seen, ObjectL, S>,
     ) -> Result<(), Finding> {
         self.sees.audit(idle, node)
     }
@@ -207,6 +217,16 @@ impl<S: Sys> Reading<S> {
     pub(crate) fn id(&self) -> PipeId {
         self.id
     }
+    pub(crate) fn takes(&self) -> Takes<'_, S> {
+        Takes(&self.end)
+    }
+    pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
+        self.end.close(at)
+    }
+}
+/// What an open file does at its reading end, whether or not the pipe has a name.
+pub(crate) struct Takes<'a, S: Sys>(&'a Reader<S>);
+impl<'a, S: Sys> Takes<'a, S> {
     /// Waits for bytes, and takes all that there are, if there's room for them. 0 is the end. With `None` from `until` it mustn't wait for a
     /// writer, and that is EAGAIN.
     ///
@@ -221,34 +241,31 @@ impl<S: Sys> Reading<S> {
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
     ) -> Result<usize, PipeEnd> {
-        so_far(self.end.read(at, me, to, Begins::New, until))
+        so_far(self.0.read(at, me, to, Begins::New, until))
     }
     const POLLED: Polled = Polled {
         there: PollEvent::IN.with(PollEvent::RDNORM),
         gone: PollEvent::HUP,
     };
     pub(crate) fn side(&self) -> Side<S> {
-        let (sees, says) = (self.end.sees(), &Self::POLLED);
+        let (sees, says) = (self.0.sees(), &Self::POLLED);
         Side { sees, says }
     }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        Self::POLLED.of(self.end.look(at))
+        Self::POLLED.of(self.0.look(at))
     }
     /// Wakes whoever waits once poll(2) finds something of what counts here. `None` if it never does.
-    pub(crate) fn watch<'a>(
-        &'a self,
+    pub(crate) fn watch(
+        &self,
         me: &Current<'a, S>,
         counts: PollEvents,
     ) -> Option<Watch<'a, Seen, ObjectL, S>> {
         let counts = what_counts(&Self::POLLED, counts)?;
         Some(
-            self.end
+            self.0
                 .watch(me, Awaits::new(counts, lookout::Awaits::Something)),
         )
-    }
-    pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
-        self.end.close(at)
     }
 }
 
@@ -261,6 +278,16 @@ impl<S: Sys> Writing<S> {
     pub(crate) fn id(&self) -> PipeId {
         self.id
     }
+    pub(crate) fn puts(&self) -> Puts<'_, S> {
+        Puts(&self.end)
+    }
+    pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
+        self.end.close(at)
+    }
+}
+/// What an open file does at its writing end, whether or not the pipe has a name.
+pub(crate) struct Puts<'a, S: Sys>(&'a Writer<S>);
+impl<'a, S: Sys> Puts<'a, S> {
     /// Waits until all of it is in the pipe. Up to [`PAGE`] bytes go in as one or not at all, and nobody else's come in
     /// between. With `None` from `until` it mustn't wait for a reader, and if nothing has gone in, that is EAGAIN.
     ///
@@ -277,7 +304,7 @@ impl<S: Sys> Writing<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         from: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        done: &mut usize,
+        (done, goes): (&mut usize, Goes),
         until: impl Fn(&mut At<'_, StreamL>) -> Option<Until>,
         nobody_reads: impl Fn(&mut At<'_, H>),
     ) -> Result<Option<usize>, PipeEnd> {
@@ -288,7 +315,7 @@ impl<S: Sys> Writing<S> {
         } else {
             Begins::GoesOn(signal::until_a_signal())
         };
-        let Moved { bytes, end } = self.end.write(at, me, from, begins, until);
+        let Moved { bytes, end } = self.0.write_as(at, me, from, (begins, goes), until);
         *done = done.saturating_add(bytes);
         match end {
             End::Pause => return Ok(None),
@@ -307,27 +334,71 @@ impl<S: Sys> Writing<S> {
         gone: PollEvent::ERR,
     };
     pub(crate) fn side(&self) -> Side<S> {
-        let (sees, says) = (self.end.sees(), &Self::POLLED);
+        let (sees, says) = (self.0.sees(), &Self::POLLED);
         Side { sees, says }
     }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        Self::POLLED.of(self.end.look(at))
+        Self::POLLED.of(self.0.look(at))
     }
-    /// As for a [reading end](Reading::watch).
-    pub(crate) fn watch<'a>(
-        &'a self,
+    /// As for a [reading end](Takes::watch).
+    pub(crate) fn watch(
+        &self,
         me: &Current<'a, S>,
         counts: PollEvents,
     ) -> Option<Watch<'a, Seen, ObjectL, S>> {
         let counts = what_counts(&Self::POLLED, counts)?;
         Some(
-            self.end
+            self.0
                 .watch(me, Awaits::new(counts, lookout::Awaits::Something)),
         )
     }
+}
+
+/// An open file of a pipe with a name: fifo(7). [`fifo`](crate::fifo) says when its pipe is there.
+pub(crate) struct Named<S: Sys> {
+    place: node::Place<S>,
+    opened: Opened<S>,
+    /// As long as this is here, the file keeps its record, and that keeps the pipe.
+    _file: Node<S>,
+}
+impl<S: Sys> Named<S> {
+    pub(crate) fn new(place: node::Place<S>, opened: Opened<S>, file: Node<S>) -> Self {
+        Named {
+            place,
+            opened,
+            _file: file,
+        }
+    }
+    pub(crate) fn place(&self) -> &node::Place<S> {
+        &self.place
+    }
+    /// `None` if it only writes.
+    pub(crate) fn takes(&self) -> Option<Takes<'_, S>> {
+        match self.opened.ends() {
+            Ends::Reads(end) | Ends::Both(end, _) => Some(Takes(end)),
+            Ends::Writes(_) => None,
+        }
+    }
+    /// `None` if it only reads.
+    pub(crate) fn puts(&self) -> Option<Puts<'_, S>> {
+        match self.opened.ends() {
+            Ends::Writes(end) | Ends::Both(_, end) => Some(Puts(end)),
+            Ends::Reads(_) => None,
+        }
+    }
+    /// What poll(2) finds. With both ends it's what each of them sees.
+    pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
+        let to_take = self.takes().map(|end| end.look(at));
+        let to_put = self.puts().map(|end| end.look(at));
+        match (to_take, to_put) {
+            (Some(one), Some(other)) if !wrong!(OnlyOneEndIsPolled) => one.or(other),
+            (Some(one), _) | (None, Some(one)) => one,
+            (None, None) => PollEvents::NONE,
+        }
+    }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
-        self.end.close(at)
+        self.opened.close(at)
     }
 }
 
@@ -381,6 +452,10 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
     match file.what() {
         What::Reading(reading) => Ok(reading.end.pipe()),
         What::Writing(writing) => Ok(writing.end.pipe()),
+        What::Named(named) => match named.opened.ends() {
+            Ends::Reads(end) | Ends::Both(end, _) => Ok(end.pipe()),
+            Ends::Writes(end) => Ok(end.pipe()),
+        },
         What::Device(..)
         | What::File(..)
         | What::Folder(..)
@@ -431,13 +506,10 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let flags = args.flags.read()?.flags();
-    // A pipe of packets.
-    if flags.has(OpenFlag::DIRECT) && !wrong!(PacketsAreBytes) {
-        return Err(Early::Unwritten);
-    }
     let closes = CloseOnExec(flags.has(OpenFlag::CLOEXEC));
     let both = FileFlags {
         nonblocking: flags.has(OpenFlag::NONBLOCK) && !wrong!(PipeForgetsItsFlags),
+        direct: flags.has(OpenFlag::DIRECT),
         ..FileFlags::default()
     };
     new_pipe(cx, me, args.to.read(), closes, both)
@@ -469,7 +541,11 @@ fn new_pipe<S: Sys>(
             };
             let mut end = |what, access| {
                 let forgets = wrong!(AWriterForgetsItsFlags) && matches!(access, Access::Write);
-                let both = if forgets { FileFlags::default() } else { both };
+                let mut both = if forgets { FileFlags::default() } else { both };
+                // Only who writes makes packets, and only that end says so.
+                if matches!(access, Access::Read) && !wrong!(BothEndsSayPackets) {
+                    both.direct = false
+                }
                 let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
                 file.change_flags(&mut cx.at, |flags| *flags = both);
                 Ok::<_, Early>(Descriptor { file, closes })

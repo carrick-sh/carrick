@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
     /// A write into a new page fails, and the page is in the pipe all the same.
     AFailedWriteLeavesAPage => ["carrick-ladder a_write_that_fails_leaves_an_empty_pipe" says "how a program with a failed write ended"];
+    /// A program only looks at what has come, and the next read doesn't find it.
+    ALookTakesThem => ["carrick-ladder a_look_leaves_the_bytes" says "the bytes have gone"];
     /// What a reader couldn't take is gone.
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// A writer sleeps on in the middle of its bytes although it mustn't wait by now.
@@ -102,6 +104,12 @@ carrick_wire::mistakes! {
     PagesInHandAskNobody => ["carrick-ladder piped::the_last_reader_goes_while_pages_are_filled" says "nobody reads any more"];
     /// A page of a file goes into a pipe that has bytes already. Whoever waits for news hears nothing of it.
     AFilesPageIsNoNews => ["carrick-ladder piped::a_files_page_is_news" says "the second page is news too"];
+    /// Somebody writes packets, and a read takes them for bytes.
+    PacketsAreBytes => ["carrick-ladder a_read_ends_behind_a_packet" says "nothing goes in behind a packet"];
+    /// A read takes a packet, and has room for more. It goes on with the next one.
+    AReadTakesTwoPackets => ["carrick-ladder a_read_ends_behind_a_packet" says "one read takes one packet"];
+    /// A read has no room for all of a packet, and the next one gets the rest.
+    TheRestOfAPacketStays => ["carrick-ladder a_read_ends_behind_a_packet" says "what a read has no room for is lost"];
     /// A short write goes in behind a file's bytes, into their page. On Linux that page is the file's.
     AFilesPageGrows => ["carrick-ladder a_short_write_stays_out_of_a_files_page" says "it has a page of its own"];
     /// Somebody waits in `open` for the other side, and one comes there and goes at once. The open sees only that nobody is there.

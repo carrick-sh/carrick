@@ -4996,20 +4996,40 @@ fn pipe_makes_plain_ends() {
         does(all, begins, "how a program with a plain pipe ended")
     })
 }
-/// `O_DIRECT` makes a pipe of packets, and we have none.
+/// `O_DIRECT` makes a pipe of packets. The writing end has it, and may give it away again: `pipe_packets`.
 #[test]
-fn what_a_pipe_cant_do_is_counted() {
-    const DIRECT: u64 = 0o40_000;
+fn a_pipe_of_packets() {
+    const GET_FLAGS: u64 = 3;
+    const SET_FLAGS: u64 = 4;
+    const DIRECT: u32 = 0o40_000;
     let mut all = Family::new();
     let begins = all.here();
-    all.0.push(Step::Call([PIPE2, OWN, DIRECT]));
+    all.pipes(OWN, (DIRECT | NONBLOCK).into(), [3, 4]);
+    all.asks([FCNTL, 3, GET_FLAGS], bytes(NONBLOCK as usize));
+    let writes = (1 | NONBLOCK | DIRECT) as usize;
+    all.asks([FCNTL, 4, GET_FLAGS], bytes(writes));
+    let short = |all: &mut Family| {
+        for len in [3, 4] {
+            all.moves(WRITE, [4, len], OWN, bytes(len as usize))
+        }
+    };
+    let sets = |all: &mut Family, flags| {
+        let call = [FCNTL, with_a_third(4, flags), SET_FLAGS];
+        all.asks(call, ().into())
+    };
+    short(&mut all);
+    all.moves(READ, [3, 100], FAR, bytes(3));
+    all.moves(READ, [3, 2], FAR, bytes(2));
+    all.moves(READ, [3, 100], FAR, Errno::EAGAIN.into());
+    sets(&mut all, NONBLOCK);
+    short(&mut all);
+    all.moves(READ, [3, 100], FAR, bytes(7));
+    sets(&mut all, NONBLOCK | DIRECT);
+    short(&mut all);
+    all.moves(READ, [3, 100], FAR, bytes(3));
     all.ends();
-    alone("what_a_pipe_cant_do_is_counted", || {
-        assert_eq!(
-            gaps_of(&all, begins),
-            Gaps::unwritten(1),
-            "a pipe of packets"
-        )
+    alone("a_pipe_of_packets", || {
+        does(all, begins, "how a program with a pipe of packets ended")
     })
 }
 const GET_SIZE: u64 = 1032;
@@ -5993,16 +6013,18 @@ struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// one more.
 const PLACES: u32 = 36;
 /// The first nineteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
-/// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
+/// is six there: its registers with the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
 const PLACES_OF_A_VFORK: u32 = 24;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused. So is the count of
 /// who has the child's memory: it's in the list that the picker goes through.
-const HAS_ITS_OWN: u64 = 1 << 20 | 0b11 << 30;
-/// The vector state, and the place in the container.
-const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 19 | 1 << 21;
+///
+/// They are the child's places in its container and in its process.
+const HAS_ITS_OWN: u64 = 0b11 << 30;
+/// The same two.
+const HAS_ITS_OWN_IN_A_VFORK: u64 = 0b11 << 21;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

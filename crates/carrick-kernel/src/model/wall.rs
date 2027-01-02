@@ -35,7 +35,7 @@ fn setting_beside_sleep<const SHIPS: bool>() {
             &g,
             &mut at,
             || WallVersion(v.load(SeqCst)),
-            |_| thread::yield_now(),
+            |_| thread::give_way(),
         );
     });
     let mut at = top();
@@ -86,14 +86,14 @@ fn two_settings<const SHIPS: bool>() {
         &gate,
         &mut at,
         || WallVersion(version.load(SeqCst)),
-        |_| thread::yield_now(),
+        |_| thread::give_way(),
     );
     version.store(2, SeqCst);
     WallWaiters::wake_older(
         &gate,
         &mut at,
         || WallVersion(version.load(SeqCst)),
-        |_| thread::yield_now(),
+        |_| thread::give_way(),
     );
     s1.join().unwrap();
     s2.join().unwrap();
@@ -119,7 +119,7 @@ fn kill_during_walk<const SHIPS: bool>() {
             &g,
             &mut at,
             || WallVersion(v.load(SeqCst)),
-            |_| thread::yield_now(),
+            |_| thread::give_way(),
         );
     });
     let w_kill = word.clone();
@@ -182,7 +182,7 @@ fn out_of_order_versions<const SHIPS: bool>() {
         &gate,
         &mut at,
         || WallVersion(version.load(SeqCst)),
-        |_| thread::yield_now(),
+        |_| thread::give_way(),
     );
     t0.join().unwrap();
     version.store(2, SeqCst);
@@ -190,7 +190,7 @@ fn out_of_order_versions<const SHIPS: bool>() {
         &gate,
         &mut at,
         || WallVersion(version.load(SeqCst)),
-        |_| thread::yield_now(),
+        |_| thread::give_way(),
     );
     t1.join().unwrap();
     version.store(3, SeqCst);
@@ -198,7 +198,7 @@ fn out_of_order_versions<const SHIPS: bool>() {
         &gate,
         &mut at,
         || WallVersion(version.load(SeqCst)),
-        |_| thread::yield_now(),
+        |_| thread::give_way(),
     );
     t2.join().unwrap();
 }
@@ -294,7 +294,7 @@ fn arming_two_settings<const SHIPS: bool>() {
                     &g,
                     &mut at,
                     || WallVersion(v.load(SeqCst)),
-                    |_| thread::yield_now(),
+                    |_| thread::give_way(),
                 );
             }
         });

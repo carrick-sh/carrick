@@ -789,7 +789,7 @@ Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_rea
 - `the_last_of_two_children_ends_a_pipe`: one child has written and gone, and the other still has the end.
 - `a_writer_hears_how_much_went_in`: its reader goes while it sleeps in a full pipe. It hears a count, and then EPIPE, and SIGPIPE comes with both: ignored, held back, and by default, when it never hears the count.
 - `a_sleeping_writer_hears_of_its_flag`, `a_sleeping_reader_doesnt_hear_of_its_flag`, `a_long_write_breathes` and `who_breathes_goes_behind_the_others`, on one CPU, and `a_long_write_goes_on_where_it_was`, which compares each byte of over 2 MiB.
-- `pipe_makes_plain_ends`, and `what_a_pipe_cant_do_is_counted`.
+- `pipe_makes_plain_ends`, and `a_pipe_of_packets`.
 - `a_kill_finds_who_sleeps_at_a_pipe`: a parent and two children, all asleep.
 - `a_pipe_has_the_size_that_it_is_given`, and `a_pipe_grows_and_its_writer_goes_on`. `how_much_a_pipe_can_hold`, in `carrick-linux-abi`, asks real Linux too.
 - `one_read_fills_many_buffers`: `readv` and `writev`, and ends that never wait.

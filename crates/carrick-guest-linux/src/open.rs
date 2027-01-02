@@ -6,28 +6,31 @@ use crate::{
     args::not_copied,
     arguments,
     at_file::Writes,
-    change,
     descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     devices::MemDevice,
+    fifo::{Fifo, OpenEnd, OpensTo},
     files,
     linux::{Early, LinuxThread},
     load::Steps,
     names,
-    node::{NodeEnd, Place},
+    node::{NodeEnd, NodeStays, Place},
     paths::{
         Devices, Found, Last, Path, There, To, Wanted, Wants, Who, find, find_there, may, path_of,
         place_of, walk_end, way_to, what_is,
     },
+    pipe::Named,
+    signal::{self, Cut, NotYet},
+    write_file,
 };
 use carrick_arch::Arch;
-use carrick_files::{Data, FileEnd, Kind, Made, Writable};
+use carrick_files::{ChangeEnd, Data, FileEnd, Kind, Made, NewTimes, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Errno, Fd, FileKind, How, Make, OpenFlag, OpenFlags,
-    Owner, RelativeTo, Rights,
+    Owner, Position, RelativeTo, Rights,
 };
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
-use carrick_sync::{Locked, Mutex};
+use carrick_sync::Mutex;
 use carrick_wire::{Count, must, wrong};
 
 arguments! {
@@ -108,7 +111,7 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     let how = How::of(flags).ok_or(Errno::EINVAL)?;
-    let (linux, numbers) = (me.process.linux, files::from(cx, me, Fd::STDIN));
+    let numbers = files::from(cx, me, Fd::STDIN);
     let open = &me.process.files.open;
     if wrong!(ANumberComesFirst) {
         let none = open.open_new(
@@ -131,17 +134,6 @@ where
         |cx, [fd]| {
             number = Some(fd);
             let file = finds_or_makes(cx, me, (folder, &path), how, (flags, rights))?;
-            if wrong!(ATextIsMadeAtOpen)
-                && let What::File(place, Reads::Text(state)) = file.what()
-            {
-                let call = cx.current_call();
-                crate::folders::in_turn(cx, me, state, |state, mut cx| {
-                    place
-                        .fill(&mut cx, me, call, &mut state.shown)
-                        .map_err(|why| why.into_early(Errno::EINVAL))
-                })??;
-            }
-            let file = Ref::new(&mut cx.at, &linux.files, file)?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
     );
@@ -151,7 +143,8 @@ where
     got?;
     Ok(must(number, "it has a number, or it isn't open"))
 }
-/// The file that the path leads to, or a new one.
+/// The file that the path leads to, or a new one. The walk and the making have the deepest stack of an open, so nothing of the open file is on it
+/// yet: all of that is [`opens`]'s.
 #[inline(never)]
 fn finds_or_makes<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
@@ -159,36 +152,103 @@ fn finds_or_makes<S: Sys, C: Cpu>(
     (folder, path): (RelativeTo, &Path<S>),
     how: How,
     (flags, rights): (OpenFlags<C>, Rights),
-) -> Result<OpenFile<S>, Early> {
-    let (mut file, is_new) = found_or_new(cx, me, (folder, path), how, (flags, rights))?;
-    let writes = is_written(cx, me, &file, how)?;
-    if is_new == IsNew::No {
-        empties(cx, me, &file, how)?
-    }
-    // Whoever only empties it and reads doesn't write any more.
-    if file.access().writes() {
-        file.writes_to(writes)
-    }
-    Ok(file)
+) -> Result<Ref<OpenFile<S>>, Early> {
+    let mut found = find(cx, me, folder, path, last(how))?;
+    let is_new = makes(cx, me, &mut found, how, rights)?;
+    let came = if is_new { Came::New } else { Came::WasThere };
+    opens(cx, me, (found, came), how, flags)
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IsNew {
-    Yes,
-    No,
-}
+/// What is left of an open once its file is there. Whoever empties the file and then only reads writes until it's empty, and no longer.
 #[inline(never)]
-fn found_or_new<S: Sys, C: Cpu>(
+fn opens<S: Sys, C: Cpu>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (folder, path): (RelativeTo, &Path<S>),
+    (found, made): (Found<S>, Came),
     how: How,
-    (flags, rights): (OpenFlags<C>, Rights),
-) -> Result<(OpenFile<S>, IsNew), Early> {
-    let mut found = find(cx, me, folder, path, last(how))?;
-    if makes(cx, me, &mut found, how, rights)? {
-        return Ok((new_file(found.there()?, how, flags), IsNew::Yes));
+    flags: OpenFlags<C>,
+) -> Result<Ref<OpenFile<S>>, Early> {
+    let changes = found.makes_files && made == Came::WasThere;
+    // What the walk found has left the stack by then. A pipe's other end may be long in coming.
+    let mut file = match its_file((found, made), how, flags)? {
+        AtTheEnd::Open(file) => file,
+        AtTheEnd::Pipe(place, access) => new_end(cx, me, place, (access, flags))?,
+    };
+    if changes {
+        keeps(cx, me, &mut file)?
     }
-    Ok((opened(found, how, flags)?, IsNew::No))
+    let mut writes = is_written(cx, me, &file, how)?;
+    if file.access().writes() {
+        file.writes_to(writes.take())
+    }
+    if wrong!(TheRecordComesLast) {
+        may_write(cx, me, (&file, made), how)?
+    }
+    if wrong!(ATextIsMadeAtOpen)
+        && let What::File(place, Reads::Text(state)) = file.what()
+    {
+        let call = cx.current_call();
+        crate::folders::in_turn(cx, me, state, |state, mut cx| {
+            place
+                .fill(&mut cx, me, call, &mut state.shown)
+                .map_err(|why| why.into_early(Errno::EINVAL))
+        })??;
+    }
+    let file = file.has_a_place(&mut cx.at, &me.process.linux.files)?;
+    if wrong!(WhoeverEmptiesStopsCountingFirst) {
+        writes = None
+    }
+    if !wrong!(TheRecordComesLast) {
+        may_write(cx, me, (&file, made), how)?
+    }
+    drop(writes);
+    Ok(file)
+}
+/// Whether open(2) has made the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Came {
+    New,
+    WasThere,
+}
+#[inline(never)]
+fn its_file<S: Sys, C: Cpu>(
+    (found, came): (Found<S>, Came),
+    how: How,
+    flags: OpenFlags<C>,
+) -> Result<AtTheEnd<S>, Early> {
+    match came {
+        Came::New => Ok(AtTheEnd::Open(new_file(found.there()?, how, flags))),
+        Came::WasThere => opened(found, how, flags),
+    }
+}
+/// From here on the file can't end before its descriptor does. That comes after all checks, and only once for each open: whoever has to ask the tree something else
+/// about a file that it opens asks it here.
+#[inline(never)]
+fn keeps<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &mut OpenFile<S>,
+) -> Result<(), Early> {
+    if let Some(place) = file.place_mut() {
+        *place = place.is_kept(cx, me).map_err(|why| {
+            if let NodeStays::Because(ChangeEnd::File(FileEnd::Gone)) = why {
+                // Its last name has gone since the walk.
+                return Errno::ENOENT.into();
+            }
+            why.into_early(None)
+        })?
+    }
+    Ok(())
+}
+#[inline(never)]
+fn new_end<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: Place<S>,
+    (access, flags): (Access, OpenFlags<C>),
+) -> Result<OpenFile<S>, Early> {
+    let named = named_pipe(cx, me, place, (access, flags))?;
+    let (now, kept) = remembered(flags);
+    Ok(OpenFile::opened(What::Named(named), access, now, kept))
 }
 /// Before anything in it changes, and after all else that can be wrong: nobody runs it.
 ///
@@ -270,27 +330,61 @@ fn new_file<S: Sys, C: Cpu>(there: There<S>, how: How, flags: OpenFlags<C>) -> O
     };
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let reads = Reads::InPlace(Locked::new(Next::beginning()));
+    let reads = Reads::InPlace(Mutex::new(Next::beginning()));
     let (now, kept) = remembered(flags);
     let open = OpenFile::opened(What::File(there.place, reads), access, now, kept);
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
     open
 }
-/// `O_TRUNC`, once nothing else can go wrong. A file of `/proc` takes it, and nothing happens *(asked)*.
-fn empties<S: Sys>(
+/// **Every descriptor by which a program may write to a file of a tree comes through here,** and so does `O_TRUNC`. A file of an image is copied, and that may find
+/// no room, or a kill. So it comes once nothing else can go wrong, also not for want of memory: a refused open changes nothing. What has just been made has
+/// nothing that anybody could copy or cut. A file of `/proc` takes `O_TRUNC`, and nothing happens *(asked)*.
+#[inline(never)]
+fn may_write<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    file: &OpenFile<S>,
+    (file, came): (&OpenFile<S>, Came),
     how: How,
 ) -> Result<(), Early> {
-    if let (What::File(place, _), How::File { truncate: true, .. }) = (file.what(), how)
-        && place.can().makes.files
-        && !wrong!(AnEmptyFileStaysAsOld)
-    {
-        change::is_emptied(cx, me, place)?
+    let (
+        What::File(place, _),
+        How::File {
+            access, truncate, ..
+        },
+    ) = (file.what(), how)
+    else {
+        return Ok(());
+    };
+    if came == Came::New || !place.can().makes.files {
+        return Ok(());
     }
-    Ok(())
+    let kernel = cx.kernel();
+    if truncate && !wrong!(AnEmptyFileStaysAsOld) {
+        return write_file::is_cut(cx, me, place, Position::START);
+    }
+    if !access.writes() {
+        return Ok(());
+    }
+    let changed = || NewTimes {
+        changed: Some(kernel.now().wall),
+        ..NewTimes::default()
+    };
+    let done = place.for_writing(cx, me, &changed);
+    done.map_err(|why| why.into_early(None))
+}
+/// What open(2) finds there.
+#[cfg_attr(
+    carrick_planted,
+    expect(
+        clippy::large_enum_variant,
+        reason = "whoever calls `opened` takes it apart at once, and only a planted build keeps an `Attr` in it"
+    )
+)]
+enum AtTheEnd<S: Sys> {
+    Open(OpenFile<S>),
+    /// A pipe with a name. It's open once somebody has the other end: [`named_pipe`].
+    Pipe(Place<S>, Access),
 }
 /// The file that open(2) opens, once the walk has come to its end.
 #[inline(never)]
@@ -298,7 +392,7 @@ fn opened<S: Sys, C: Cpu>(
     found: Found<S>,
     how: How,
     flags: OpenFlags<C>,
-) -> Result<OpenFile<S>, Early> {
+) -> Result<AtTheEnd<S>, Early> {
     let kind = found.kind();
     // Nobody has written yet how a program makes a file without a name.
     if found.makes_files && matches!(how, How::Nameless { .. }) {
@@ -309,32 +403,26 @@ fn opened<S: Sys, C: Cpu>(
     let there = found.there()?;
     #[cfg(carrick_planted)]
     let kept_attr = there.attr;
-    let begin = Next::beginning();
     let (what, access) = match how {
         How::Place { .. } => (What::Place(there.place), Access::Neither),
-        How::File { access, .. } => {
+        How::File {
+            access, truncate, ..
+        } => {
             // With access 3 it wants both, and gets neither: open(2), "Notes".
             let want = Wanted {
                 read: access != Access::Write,
-                write: access != Access::Read,
+                write: access != Access::Read || truncate,
                 run: false,
             };
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
-                Kind::File => {
-                    if there.place.data() == Data::AsAText {
-                        What::File(
-                            there.place,
-                            Reads::Text(Mutex::new(TextState {
-                                shown: carrick_files::Shown::new(),
-                                pos: begin,
-                            })),
-                        )
-                    } else {
-                        What::File(there.place, Reads::InPlace(Locked::new(begin)))
-                    }
+                Kind::File => what_a_file_is(there.place),
+                Kind::Folder => What::Folder(there.place, Mutex::new(Next::beginning())),
+                Kind::Special
+                    if there.attr.owner.read::<Owner>().mode.kind() == Some(FileKind::Pipe) =>
+                {
+                    return Ok(AtTheEnd::Pipe(there.place, access));
                 }
-                Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
                 Kind::Special => special(there, devices, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
             };
@@ -346,7 +434,20 @@ fn opened<S: Sys, C: Cpu>(
     let open = OpenFile::opened(what, access, now, kept);
     #[cfg(carrick_planted)]
     let open = open.with_kept_attr(kept_attr);
-    Ok(open)
+    Ok(AtTheEnd::Open(open))
+}
+#[inline(never)]
+fn what_a_file_is<S: Sys>(place: Place<S>) -> What<S> {
+    let begin = Next::beginning();
+    let reads = if place.data() == Data::AsAText {
+        Reads::Text(Mutex::new(TextState {
+            shown: carrick_files::Shown::new(),
+            pos: begin,
+        }))
+    } else {
+        Reads::InPlace(Mutex::new(begin))
+    };
+    What::File(place, reads)
 }
 /// Whether that can be opened, or which mistake comes first. The table is on #4846, and each line of it is what Linux said.
 /// The root is only *mounted* for reading, as Docker does it. If the file system itself were, access mode 3 would be EROFS too.
@@ -398,7 +499,7 @@ fn at_the_end<C: Cpu>(
         Kind::File | Kind::Folder | Kind::Special => Ok(kind),
     }
 }
-/// `/dev/null` in an image is the same as everybody's, and so are its like. Nobody has written another device yet, or a named pipe. "No such
+/// `/dev/null` in an image is the same as everybody's, and so are its like. Nobody has written another device yet. "No such
 /// device" (ENXIO) is what open(2) has for that, but Docker has a few more, so it's counted.
 fn special<S: Sys, C: Cpu>(
     There { place, attr }: There<S>,
@@ -423,6 +524,51 @@ fn special<S: Sys, C: Cpu>(
         return Err(Errno::EINVAL.into());
     }
     Ok(What::Device(device, Some(place)))
+}
+/// It's in the walk's own order: all that can be wrong comes first, and then it waits for somebody at the other end. Linux says EINVAL for `O_DIRECT` after that (docs/linux.md).
+#[inline(never)]
+fn named_pipe<S: Sys, C: Cpu>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: Place<S>,
+    (access, flags): (Access, OpenFlags<C>),
+) -> Result<Named<S>, Early> {
+    let to = match access {
+        Access::Read => OpensTo::Read,
+        Access::Write => OpensTo::Write,
+        Access::Both => OpensTo::ReadAndWrite,
+        // `open(2)` has access 3 for a device that one only sets up *(record: `pipe_by_path`)*.
+        Access::Neither => return Err(Errno::EINVAL.into()),
+    };
+    // Only `pipe2` and `F_SETFL` make a pipe of packets *(the same record)*.
+    if flags.has(OpenFlag::DIRECT) {
+        return Err(Errno::EINVAL.into());
+    }
+    let linux = me.process.linux;
+    let pipe = place.node().pipe(&mut Steps::new(cx, me), linux);
+    let pipe = pipe.map_err(|why| walk_end(cx, me, why))?;
+    // An image without a layer has no place for the pipe. It's as with a device that nobody has written yet.
+    let Some((pipe, file)) = pipe else {
+        S::count(Count::UnknownCall);
+        return Err(Errno::ENXIO.into());
+    };
+    let by = cx.process().container().tally().clone();
+    let new = linux.pipes.with_a_name(&by);
+    let may_wait = !flags.has(OpenFlag::NONBLOCK) || wrong!(AnOpenAlwaysWaits);
+    let opened = signal::waits(cx, me, Cut::Restarts, |cx| {
+        let until = may_wait.then(signal::until_a_signal);
+        Ok(Fifo::opens(&pipe, &mut cx.at, &cx.me, to, &new, until)?)
+    })?;
+    Ok(Named::new(place, opened, file))
+}
+impl From<OpenEnd> for NotYet {
+    fn from(why: OpenEnd) -> NotYet {
+        match why {
+            OpenEnd::NobodyReads => Errno::ENXIO.into(),
+            OpenEnd::Ended(why) => why.into(),
+            OpenEnd::Take(why) => Early::from(why).into(),
+        }
+    }
 }
 /// What `F_GETFL` will show, beside the access: first what `F_SETFL` can change, and then the rest. Whatever else came with the
 /// call, nobody ever hears of again.
@@ -609,6 +755,7 @@ fn itself<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Named(_)
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)

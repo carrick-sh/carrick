@@ -9,6 +9,7 @@
 //! | a listener's end beside all of them, and the port after it | `a_listener_goes.rs` |
 //! | datagrams: sends, reads and peeks beside a connect, a bind and a close (`DATAGRAMS.md`, section 1) | `inbox_sketch.rs`, before the code |
 //! | a socket that stops listening, and listens again or connects (section 6, 11) | `a_listener_begins_again.rs` |
+//! | files on their way through a pair of Unix sockets: sends, reads, ends that go, and rings (section 13) | `files_sketch.rs` |
 //!
 //! **It runs the library's own code:** `face.rs`, `listener.rs`, `ports.rs` and `way.rs` are compiled in here by their paths. A file called `_sketch` comes before its code, and has
 //! only the protocol.
@@ -27,7 +28,7 @@ mod instead {
 }
 use face::{
     Already, Change, CountsFrom, Direction, Face, Faces, OneLife, Phase, Question, QueueSays,
-    Shows, Waits,
+    Shows, Unheard, Waits,
 };
 use instead::wrong;
 use ports::{Claim, Lets, Network};
@@ -38,6 +39,7 @@ mod a_listener_goes;
 mod a_queue_and_a_door;
 #[path = "../../src/face.rs"]
 mod face;
+mod files_sketch;
 mod inbox_sketch;
 #[path = "../../src/listener.rs"]
 #[expect(dead_code, reason = "no scenario needs all of it")]
