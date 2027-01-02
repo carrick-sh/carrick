@@ -38,6 +38,11 @@ carrick_wire::mistakes! {
     /// A thread reads as its connection breaks, and another one connects the socket anew. That breaks too, and the read from before tells it. So nobody
     /// hears of it who should.
     ACallHearsTheNextConnectsError => ["carrick-guest-linux calls::a_read_from_before_hears_no_later_error" says "that error is for others"];
+    /// A thread sleeps in a connect, which another thread calls off, and connects anew. The first one asks only then which connect is its own. So it takes what
+    /// comes of the next one, and who asks for that hears nothing.
+    AConnectAsksTooLateWhoseItIs => ["carrick-guest-linux calls::a_connect_from_before_hears_nothing_of_the_next_one" says "its own connect was called off"];
+    /// `recv` with `MSG_PEEK` and `MSG_TRUNC` asks how much there is, and by that it's gone.
+    ACountTakesThem => ["carrick-guest-linux calls::a_count_leaves_the_bytes" says "asked twice"];
     /// `recv` with `MSG_WAITALL` comes back with the first bytes that are there.
     SomeOfItIsAll => ["carrick-guest-linux calls::a_read_that_wants_all_waits_for_the_rest" says "three are there, and five come later"];
     /// A program writes where nobody reads any more, and doesn't get SIGPIPE. A pipeline never ends.

@@ -157,7 +157,10 @@ impl Shows {
                     || self.phase.is_over()
                     || is_sent_away && !wrong!(AClosedNumberLeavesItsWriters)
             }
-            Waits::AnAnswer => self.phase != Phase::Connecting,
+            Waits::AnAnswer(since) => {
+                let is_another = self.began != since && !wrong!(AConnectWaitsForTheNextOne);
+                is_another || self.phase != Phase::Connecting
+            }
             Waits::SomebodySince(change) => {
                 let has_an_answer = self.bytes == There::Something || self.phase != Phase::Listens;
                 // It may be another listener by now. Nobody would tell a call of the first one otherwise.
@@ -178,10 +181,7 @@ impl Shows {
             Wish::ToRead(since) => (self.has(Waits::ToRead(since)), self.came),
             Wish::ToWrite(since) => (self.has(Waits::ToWrite(since)), self.room_came),
             Wish::SomebodySince(change) => (self.has(Waits::SomebodySince(change)), self.came),
-            Wish::AnAnswer(connect) => {
-                let is_another = self.began != connect && !wrong!(AConnectWaitsForTheNextOne);
-                (is_another || self.has(Waits::AnAnswer), self.room_came)
-            }
+            Wish::AnAnswer(since) => (self.has(Waits::AnAnswer(since)), self.room_came),
         };
         let there = is_there.into();
         Sight { there, news }
@@ -293,8 +293,8 @@ pub enum Waits {
     ToRead(Change),
     /// Room, or that nobody wants any more, in that life.
     ToWrite(Change),
-    /// The socket isn't connecting any more.
-    AnAnswer,
+    /// The socket doesn't connect any more, or this connect isn't its newest.
+    AnAnswer(Change),
     /// There is somebody to accept, or never will be, and that is newer than this.
     SomebodySince(Change),
     /// One of the two kinds of news came more often than so.
@@ -433,14 +433,10 @@ impl<S: Sys> Face<S> {
     ) -> Watch<'a, Shows, ObjectL, S> {
         self.0.watch(me, waits)
     }
-    /// Sleeps until the socket isn't connecting any more. Whatever else ends the wait, the connect goes on.
-    pub fn waits_for_an_answer<H: MayWaitForever>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
-        until: Until,
-    ) -> Result<Shows, Ended> {
-        self.0.sleeps(at, me, Waits::AnAnswer, until)
+    /// What the socket is now. Whoever asks about a connect takes this in the turn in which it finds that.
+    pub fn now<H: Level>(&self, at: &mut At<'_, H>) -> OneLife<S> {
+        let now = self.looks(at).began;
+        self.since(now)
     }
     /// What it is since that change.
     pub(crate) fn since(&self, since: Change) -> OneLife<S> {
@@ -498,8 +494,7 @@ impl<S: Sys> Face<S> {
     }
     /// What has gone wrong, if nobody has heard it yet. From then on somebody has: two who ask at once don't both get it.
     pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
-        let now = self.looks(at).began;
-        self.since(now).hears_what_went_wrong(at)
+        self.now(at).hears_what_went_wrong(at)
     }
     /// Somebody has heard that nobody listened, or that the connection had broken before anybody heard of it. So it's as good as new. Whoever has the
     /// socket says this, before it connects anew.
@@ -554,6 +549,21 @@ impl<S: Sys> OneLife<S> {
         } else {
             Shows::OF_AN_EARLIER_LIFE
         }
+    }
+    /// The socket is something else by now, and whatever came of this has been told.
+    pub fn is_over<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.face.looks(at).began != self.since
+    }
+    /// Sleeps until the socket isn't connecting any more. Whatever else ends the wait, the connect goes on. `None` if it connects anew already.
+    pub fn waits_for_an_answer<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Option<Shows>, Ended> {
+        let waits = Waits::AnAnswer(self.since);
+        let shows = self.face.sleeps(at, me, waits, until)?;
+        Ok(Some(shows).filter(|shows| shows.began == self.since))
     }
     /// Until there is something for this side, or this life is over.
     pub(crate) fn waits(&self, of: Of) -> Waits {

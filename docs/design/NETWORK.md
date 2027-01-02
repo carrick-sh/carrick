@@ -104,7 +104,7 @@ pub struct Shows {
 |---|---|
 | `PositionL`, sleeps | the line of readers, of writers, of those who accept |
 | `NameL`, sleeps | "what this socket becomes": one `bind`, `listen` or `connect` at a time. Its holder waits only for memory |
-| `SizeL`, sleeps | the turn of one half. Its holder copies, and waits only for memory |
+| `StreamL`, sleeps | the turn of one half. Its holder copies, and waits only for memory |
 | `ObjectL`, short | a face, a listener, a socket's claim, the table of ports |
 
 **No new level is needed.** Whoever has one of the short locks takes no other. That is already the rule for `ObjectL`, and the compiler holds it. So everything that touches two of them happens in two holds, and section 6 says in which order and why that is enough.
@@ -142,6 +142,7 @@ pub struct Shows {
 12. **Whoever speaks at a face does so for one of its lives:** for what the socket has become since one change, such as one connect. A socket whose connect was refused may connect anew, and an end of the first try may still be somewhere, about to say "nobody is here any more" or that it breaks. So an end keeps the change that began its connect, and each word of it is compared with that in the same hold that says it. If the socket has gone on to something else, nothing is said. Looking first and speaking in a later hold isn't enough: the next connect fits in between.
 
 13. **Whoever finds a listener in the table of ports makes it listen.** The table alone decides whether a socket listens. The first client may come while the `listen` is still on its way, and whoever watched the socket before hears of that one, once. So the client opens the queue in the hold in which it lines up, and an accept hears "it doesn't listen" only while nobody has ever come. If only the `listen` opened it, a watcher could be told of a client and then be refused, and the client would stay there until another one comes.
+14. **A call from before, and a socket that connects anew.** Its connection has broken, and another thread has heard that. So each question at a face says for which life it asks, and the hold that looks at everything else, and puts the sleeper into the line, compares that first. A life that is over counts as a broken connection, and its error has been told. Whoever waits is woken by the break, and by the next `begins` too: a break wakes in portions, and its last ones may come after that.
 
 **What stays in a half after a break** goes with the next turn there, or with the way. It counts until then.
 

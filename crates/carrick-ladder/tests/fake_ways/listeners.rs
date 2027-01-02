@@ -123,7 +123,10 @@ impl Program<'_, '_> {
         let stands = self.tries_to_reach(net, &face, nr, IfFull::ToTheDoor);
         let stands = stands.expect("somebody listens");
         let shows = stands.waits(self.at, self.me, FOREVER);
-        assert_eq!(shows.expect("nobody is killed").phase, Phase::Connected);
+        assert_eq!(
+            shows.expect("nobody is killed").map(|shows| shows.phase),
+            Some(Phase::Connected)
+        );
         stands.end()
     }
     fn accepts(&mut self, server: &Server) -> Accepted<Fake> {
@@ -365,8 +368,10 @@ fn the_ends_of_an_older_connect_are_silent() {
         };
         program.writes(&its, b"old");
         silent(program, "bytes");
-        program.writes(&client, b"old");
-        silent(program, "room");
+        // Its own connection is over, and the socket has another one. So nothing goes there any more.
+        let Moved { bytes, why } = program.sends(&client, 3, Waits::Forever);
+        assert!(bytes == 0 && matches!(why, Why::Broken), "{bytes}: {why:?}");
+        silent(program, "a write");
         client.ends_reading(program.at);
         silent(program, "its own reading ends");
         client.ends_waits(&mut program.at.lend());

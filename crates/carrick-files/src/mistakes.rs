@@ -122,6 +122,34 @@ carrick_wire::mistakes! {
     ACutSeesNoMapping => ["carrick-ladder bytes::a_look_says_whether_it_is_mapped" says "what a look at a cut sees"];
     /// The host brings what lies behind a file in its image, and nobody has asked for it.
     AReadWantsTheNextFileToo => ["carrick-ladder objects::soon::a_read_wants_no_more_than_the_file" says "only the file's own"];
+    /// Somebody copies from a file's end on. Nothing comes, and the other file has a new time.
+    ACopyOfNothingSetsTheTimes => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "the time after a copy of nothing"];
+    /// A copy takes the same bytes of the other file for each page.
+    ACopyReadsOnePlace => ["carrick-ladder bytes::a_file_gets_another_ones_bytes" says "up to the end"];
+    /// The file that is copied can't be read, and whoever copies it hears that it's empty.
+    ADamagedFileIsAnEmptyOne => ["carrick-ladder shelf::a_copy_hears_of_damage" says "nothing of it can be read"];
+    /// The same for what has no bytes at all.
+    AFolderIsCopiedAsAnEmptyFile => ["carrick-ladder bytes::a_copy_says_which_file_is_at_fault" says "a folder has no bytes"];
+    /// Somebody copies a file of an image, and the host hears of no page before it's touched.
+    ACopyTellsTheHostNothing => ["carrick-ladder objects::soon::a_copy_says_what_it_will_read" says "the stretches of a copy"];
+    /// Pages come from a file, and another writer fills the pipe first. They still count as gone, and the next call goes on behind them.
+    WhatWasReadCounts => ["carrick-ladder piped::somebody_is_faster_than_a_files_pages" says "nothing went"];
+    /// A tree is full in the middle of a pipe's bytes. What had no room is in neither of the two.
+    WhatTheFileDoesntTakeIsLost => ["carrick-ladder piped::a_pipe_goes_into_a_file" says "the tree is full"];
+    /// Whoever puts a pipe's bytes into a file takes the file's turn before it has seen that there are any. So it waits for somebody's long write, although it mustn't wait.
+    ASpliceAsksTheFileFirst => ["carrick-ladder piped::an_empty_pipe_is_seen_without_the_file" says "it waits for somebody's write to the file"];
+    /// Somebody has seen bytes in a pipe, and a reader takes them before it has the file's turn. It says 0, and a program takes that for the end of the pipe.
+    WhoeverComesTooLateHearsOfAnEnd => ["carrick-ladder piped::a_reader_is_faster_than_the_files_turn" says "nothing went"];
+    /// There was room for two pages of a file, and only one goes in. The call waits for a reader with the other one.
+    ItWaitsWithItsSecondPage => ["carrick-ladder piped::one_page_of_two_goes_in" says "it waits, and a page has gone in"];
+    /// The same, and the call says that it has to wait, as if nothing had gone.
+    PartOfAFileIsNothing => ["carrick-ladder piped::one_page_of_two_goes_in" says "4096 bytes"];
+    /// A file's second page can't be read, and so nobody gets the first one either.
+    ABadPageTakesTheOthersAlong => ["carrick-ladder piped::a_bad_page_comes_after_a_good_one" says "4096 bytes"];
+    /// Whoever sleeps at an empty pipe for a file hears no signal there.
+    ASleepAtAPipeHearsNoSignal => ["carrick-ladder piped::a_signal_ends_a_sleep_at_a_pipe" says "it sleeps, and a signal is there"];
+    /// One call puts a whole file into a pipe, however long that is.
+    ALongFileNeverPauses => ["carrick-ladder piped::a_call_takes_no_more_than_the_largest_pipe" says "1048576 bytes"];
     /// A look sees every file empty.
     ALookSeesNoSize => ["carrick-ladder bytes::bytes_stay_with_the_file" says "how long it is"];
     /// A link in a tree in memory says that it's empty.

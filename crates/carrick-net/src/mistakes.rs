@@ -239,12 +239,22 @@ carrick_wire::mistakes! {
     AnOldCallLooksAtTheNextLife => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "an old end looks at the next connect",
         "carrick-net ways::ships::a_writer_beside_the_next_connect" says "an old end looks at the next connect"];
-    /// The same, and it has looked before. It goes to sleep only now, and until something comes of the next connect nobody wakes it.
+    /// A connect is called off, and its socket connects anew. A thread that waited for the first one goes to sleep only now, and waits for the next one.
+    AConnectWaitsForTheNextOne => [
+        "carrick-net a_queue_and_a_door::many::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::a_sleeper_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net operations::many::refused_and_connected_anew" says "a thread sleeps for ever",
+        "carrick-net operations::ships::refused_and_connected_anew" says "a thread sleeps for ever"];
+    /// Somebody reads, and its connection breaks. It has looked before its socket connects anew. It goes to sleep only now, and until something comes of the next connect nobody wakes it.
     AnOldCallSleepsInTheNextLife => [
         "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
         "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever",
         "carrick-net operations::many::a_receive_beside_the_next_connect" says "a thread sleeps for ever",
         "carrick-net operations::ships::a_receive_beside_the_next_connect" says "a thread sleeps for ever"];
+    /// The same, and who goes to sleep asks the face whose connection this is, instead of saying for which one it came.
+    ASleepAsksForWhateverLifeIsThere => [
+        "carrick-net ways::many::a_reader_beside_the_next_connect" says "a thread sleeps for ever",
+        "carrick-net ways::ships::a_writer_beside_the_next_connect" says "a thread sleeps for ever"];
     /// A connect comes to nothing, and its socket connects anew. The end of the first try goes only now, and says that nobody has the socket any more. So the
     /// new connection breaks at its first byte.
     AnOldEndSpeaksInTheNextLife => [
@@ -296,11 +306,7 @@ carrick_wire::mistakes! {
     /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
     AListenerEndsInOneGo => [
         "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];
-    /// A connect is refused, and its socket connects anew. The first one waits for the answer of the second.
-    AConnectWaitsForTheNextOne => [
-        "carrick-net operations::many::refused_and_connected_anew" says "a thread sleeps for ever",
-        "carrick-net operations::ships::refused_and_connected_anew" says "a thread sleeps for ever"];
-    /// The same, and the first one takes what the face says of the second for its own.
+    /// A connect is refused, and its socket connects anew. The first one takes what the face says of the second for its own.
     AnOldConnectGetsTheNextAnswer => [
         "carrick-net operations::many::refused_and_then_in" says "how it ended",
         "carrick-net operations::ships::refused_and_then_in" says "how it ended"];

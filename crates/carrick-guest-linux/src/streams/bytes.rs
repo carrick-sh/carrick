@@ -61,6 +61,7 @@ impl<S: Sys> Moves<'_, S> {
             (false, false) => Takes::Them,
             (true, false) => Takes::ALook,
             (false, true) => Takes::ThemAway,
+            (true, true) if wrong!(ACountTakesThem) => Takes::ThemAway,
             (true, true) => Takes::ACount,
         }
     }
@@ -123,7 +124,9 @@ impl<S: Sys> Socket<S> {
                 Finds::Nobody => return Ok(None),
                 Finds::Connects => signal::waits(cx, me, signal::Cut::Restarts, |cx| {
                     let until = call.until(&mut cx.at).ok_or(Errno::EAGAIN)?;
-                    self.face.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
+                    // Whatever has come of it, the next turn looks what the socket is by then.
+                    let its = self.face.now(&mut cx.at);
+                    its.waits_for_an_answer(&mut cx.at, &cx.me, until)?;
                     Ok(())
                 })?,
             }
@@ -285,8 +288,8 @@ impl<S: Sys> Socket<S> {
                 // Somebody has just taken it from the door, and tells it in a moment what has become of it.
                 Some(Finds::Connects) => signal::wait_until_fatal(cx, me, |cx, fatal| {
                     let until = fatal.until();
-                    self.face
-                        .waits_for_an_answer(&mut cx.at, &cx.me, until)
+                    let its = self.face.now(&mut cx.at);
+                    its.waits_for_an_answer(&mut cx.at, &cx.me, until)
                         .map(|_| ())
                 })?,
             }
