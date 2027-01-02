@@ -59,7 +59,7 @@ pub(crate) fn longest<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> u64 {
 /// reaches is only EFBIG.
 ///
 /// Bare: a file's length in bytes.
-fn too_long<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, longest: u64) -> Early {
+pub(crate) fn too_long<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, longest: u64) -> Early {
     if longest <= Position::LAST && !wrong!(NobodyHearsOfAFileTooLong) {
         signal::Writer::new(cx, me).hears(&mut cx.at, Signal::SIGXFSZ)
     }
