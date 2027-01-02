@@ -1,9 +1,9 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Gives, IfThere, Keeps, Lasts, Link, Look,
-    LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless, NewTimes,
-    OwnerBytes, SaysTimes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose, WriteEnd,
-    WriteTo, Written,
+    Asker, Asks, BadImage, Can, ChangeEnd, Custody, Frozen, Gives, IfThere, Keeps, Lasts, Link,
+    Look, LookAtChange, LookAtCut, LookAtMove, Made, MayWrite, Move, Name, New, NewNameless,
+    NewTimes, OwnerBytes, SaysTimes, Stamps, SyncLevel, Takes, Tree, WallTime, What, Which, Whose,
+    WriteEnd, WriteTo, Written,
     image::{self, Damaged, Image},
 };
 use carrick_mem::{
@@ -150,6 +150,8 @@ impl Mark {
     pub const FIRST: Mark = Mark(0);
     /// Nothing comes behind it, in any folder.
     pub const LAST: Mark = Mark((1 << 62) - 1);
+    /// For a tree over another one: its own begin here, and those of the tree below are all less.
+    pub const SECOND_HALF: Mark = Mark(1 << 61);
     /// What a program gives back. `None` if nobody can have got that.
     ///
     /// Bare: a number that programs keep, and give back.
@@ -268,6 +270,10 @@ impl<S: Sys> Node<S> {
             In::Image(image, nr) => ask(image, &image::key(*nr)),
             In::Tree(tree, which) => ask(&**tree, which),
         }
+    }
+    /// The same tree for who lies over it, and may ask it in a hold. `None` if it may change or wait.
+    pub fn frozen(&self) -> Option<&dyn Frozen<S>> {
+        self.its_tree().0.frozen()
     }
     /// For a tree that lies over this one, and asks it all the time.
     pub(crate) fn its_tree(&self) -> (&dyn Tree<S>, Which) {
