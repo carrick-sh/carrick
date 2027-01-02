@@ -12,6 +12,8 @@ mistakes! {
     NobodyFollowsAPointer => ["carrick-frames ways::tests::a_pointer_leads_to_each_tree_and_to_what_somebody_above_made" says "through a pointer"];
     /// Whoever lets go of an object may reach each closure that somebody above has made, so two ways that never meet are in one sum.
     ALastRefGoesAnywhere => ["carrick-frames ways::tests::a_last_ref_leads_to_no_closure" says "it only buries"];
+    /// On arm64 a table lies at the beginning of a page, and everybody who wants something else in that page seems to lend it. Then ways go where no code does.
+    EveryPageIsATable => ["carrick-frames pointers::tests::a_register_is_followed_to_its_call" says "only its page"];
     /// A function in a struct passes for a closure, so a hold of a spinlock leads to whatever somebody above has lent.
     AStructIsALoan => ["carrick-frames pointers::tests::what_is_done_with_a_part_is_no_closure" says "a part of what it has"];
     /// What a call gives back passes for what was in the register before, so a closure that it gives back is in no sum.
