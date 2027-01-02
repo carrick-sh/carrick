@@ -107,7 +107,7 @@ fn an_accept_takes_two_flags() {
 fn a_family_and_a_type_that_we_have() {
     for (raw, family) in [
         (2, SocketFamily::Ipv4),
-        (1, SocketFamily::Another),
+        (1, SocketFamily::Unix),
         (10, SocketFamily::Another),
     ] {
         assert_eq!(SocketFamily::from_arg(raw), Some(family), "family {raw}");
