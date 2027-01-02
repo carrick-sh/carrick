@@ -145,7 +145,7 @@ fn a_client_gives_up<const SHIPS: bool>() {
             let stood = here.gives_up(second);
             let client = looks(&way);
             if stood == Stood::AtTheDoor {
-                assert_eq!(client.phase, Phase::New, "it is as good as new")
+                assert_eq!(client.phase, Phase::Stopped, "it is as good as new")
             }
         });
         here.goes(server, Close::LetsThemWait);

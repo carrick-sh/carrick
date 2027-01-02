@@ -6,13 +6,14 @@
 //!
 //! **Whoever speaks at a face does that for one of its lives:** what the socket has become since one change. An end has a [`OneLife`] and no face, and each
 //! word of it is compared with that in the very hold that says it. So an end whose connect is over says nothing to the next one, however late it speaks.
+//! The same goes for a call that looks or sleeps there. The socket begins another life only once this one has broken, so that is what the call finds.
 //!
 //! **A queue has a lock of its own, and its words may come here in the wrong order.** So it counts its changes, and a face drops what is older than what
 //! it has. The next queue goes on counting from there.
 use super::wrong;
 use carrick_kernel::{
     Board,
-    half::Left,
+    half::{Left, Of},
     lookout::{There, Times},
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError};
@@ -21,7 +22,7 @@ use carrick_sync::{
     Round, Rounds, State, Until, Watch,
 };
 use carrick_wire::check;
-use core::ops::Deref;
+use core::{mem::replace, ops::Deref};
 
 /// What one end has heard of a direction. The first thing stays: a break that comes after an end changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,12 +33,24 @@ pub enum Direction {
     /// Something is lost, or an end has broken the connection off. What had come before can still be read.
     Broken,
 }
+/// What has gone wrong, as long as nobody has been told. For a system that tells each error to one call. That it's broken stays in [`Direction`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unheard {
+    Nothing,
+    /// The connection broke while the other end could still have sent something.
+    Broke,
+    /// The other end had sent all, and then nobody wanted what comes from here.
+    BrokeAfterItsEnd,
+    NobodyListened,
+    /// This end wanted no connection any more, and somebody may wait for it.
+    CalledOff,
+}
 /// What a socket is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     New,
     Listens,
-    /// It has listened, and is as good as new.
+    /// It has listened, or wanted to connect, and is as good as new.
     Stopped,
     /// It stands at a listener's door, or nobody has said yet that it is in.
     Connecting,
@@ -82,6 +95,8 @@ pub struct Shows {
     pub goes: Direction,
     /// This end has ended its own reading. What is there or still comes can be read, but nobody waits for it.
     pub reads_no_more: bool,
+    /// Whoever wants it [takes it](Face::hears_what_went_wrong).
+    pub unheard: Unheard,
     /// How often there was news for whoever wants to read or to accept. An end is some, too.
     pub came: Times,
     /// The same for whoever wants to send.
@@ -105,6 +120,7 @@ impl Shows {
         comes: Direction::Open,
         goes: Direction::Open,
         reads_no_more: false,
+        unheard: Unheard::Nothing,
         came: Times::NEVER,
         room_came: Times::NEVER,
         as_of: Change(0),
@@ -113,24 +129,38 @@ impl Shows {
         has_gone: false,
         breaks_off: false,
     };
+    /// What a connection shows whose socket is something else by now. It was broken before that, and whoever heard of it has taken the error.
+    const OF_AN_EARLIER_LIFE: Shows = Shows {
+        phase: Phase::Connected,
+        comes: Direction::Broken,
+        goes: Direction::Broken,
+        ..Shows::AT_FIRST
+    };
     /// Whoever wants this needn't wait.
     fn has(&self, what: Waits) -> bool {
         let is_sent_away = self.ends_waits && !wrong!(AClosedNumberLeavesItsSleepers);
+        // Nobody would tell a call of an earlier life otherwise.
+        let isnt = |since| self.began != since && !wrong!(AnOldCallSleepsInTheNextLife);
         match what {
-            Waits::ToRead => {
-                self.bytes == There::Something
+            Waits::ToRead(since) => {
+                isnt(since)
+                    || self.bytes == There::Something
                     || self.comes != Direction::Open
                     || self.reads_no_more && !wrong!(AnEndedReadingLeavesItsSleepers)
                     || self.phase.is_over()
                     || is_sent_away
             }
-            Waits::ToWrite => {
-                self.room == There::Something
+            Waits::ToWrite(since) => {
+                isnt(since)
+                    || self.room == There::Something
                     || self.goes != Direction::Open
                     || self.phase.is_over()
                     || is_sent_away && !wrong!(AClosedNumberLeavesItsWriters)
             }
-            Waits::AnAnswer => self.phase != Phase::Connecting,
+            Waits::AnAnswer(since) => {
+                let is_another = self.began != since && !wrong!(AConnectWaitsForTheNextOne);
+                is_another || self.phase != Phase::Connecting
+            }
             Waits::SomebodySince(change) => {
                 let has_an_answer = self.bytes == There::Something || self.phase != Phase::Listens;
                 // It may be another listener by now. Nobody would tell a call of the first one otherwise.
@@ -154,8 +184,11 @@ impl Shows {
     }
     /// What there is without anybody asking for it: one direction is broken, both are over, or nobody has listened.
     pub fn is_over(&self) -> bool {
-        let is_broken = self.comes == Direction::Broken || self.goes == Direction::Broken;
-        is_broken || self.reads_to_an_end() && self.sends_no_more() || self.phase.is_over()
+        self.is_broken() || self.reads_to_an_end() && self.sends_no_more() || self.phase.is_over()
+    }
+    /// What was still open is lost.
+    pub fn is_broken(&self) -> bool {
+        self.comes == Direction::Broken || self.goes == Direction::Broken
     }
     pub(crate) fn hears_of_what_comes(&mut self, what: Direction) {
         if self.comes == Direction::Open || wrong!(ABreakTakesThePlaceOfAnEnd) {
@@ -177,6 +210,12 @@ impl Shows {
     }
     /// Everything that isn't over is broken.
     pub(crate) fn breaks(&mut self) {
+        // What is over already can't break, so nobody hears of that.
+        match (self.comes, self.goes) {
+            (Direction::Open, _) => self.unheard = Unheard::Broke,
+            (Direction::Ended, Direction::Open) => self.unheard = Unheard::BrokeAfterItsEnd,
+            (Direction::Ended | Direction::Broken, _) => {}
+        }
         self.hears_of_what_comes(Direction::Broken);
         if !wrong!(ABreakReachesOneDirection) {
             self.hears_of_what_goes(Direction::Broken)
@@ -224,8 +263,9 @@ impl Shows {
         self.bytes = somebody
     }
     /// It doesn't connect any more, and may try again.
-    pub(crate) fn isnt_in(&mut self, phase: Phase) {
+    pub(crate) fn isnt_in(&mut self, phase: Phase, unheard: Unheard) {
         self.phase = phase;
+        self.unheard = unheard;
         if !wrong!(ARefusalIsNoNews) {
             self.is_news()
         }
@@ -237,12 +277,12 @@ impl Shows {
 /// What somebody waits for.
 #[derive(Clone, Copy, Debug)]
 pub enum Waits {
-    /// Bytes, or that none can come any more.
-    ToRead,
-    /// Room, or that nobody wants any more.
-    ToWrite,
-    /// The socket isn't connecting any more.
-    AnAnswer,
+    /// Bytes, or that none can come any more, in the [life](OneLife) that began with this change.
+    ToRead(Change),
+    /// Room, or that nobody wants any more, in that life.
+    ToWrite(Change),
+    /// The socket doesn't connect any more, or this connect isn't its newest.
+    AnAnswer(Change),
     /// There is somebody to accept, or never will be, and that is newer than this.
     SomebodySince(Change),
     /// One of the two kinds of news came more often than so.
@@ -367,14 +407,10 @@ impl<S: Sys> Face<S> {
     ) -> Watch<'a, Shows, ObjectL, S> {
         self.0.watch(me, waits)
     }
-    /// Sleeps until the socket isn't connecting any more. Whatever else ends the wait, the connect goes on.
-    pub fn waits_for_an_answer<H: MayWaitForever>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, S>,
-        until: Until,
-    ) -> Result<Shows, Ended> {
-        self.0.sleeps(at, me, Waits::AnAnswer, until)
+    /// What the socket is now. Whoever asks about a connect takes this in the turn in which it finds that.
+    pub fn now<H: Level>(&self, at: &mut At<'_, H>) -> OneLife<S> {
+        let now = self.looks(at).began;
+        self.since(now)
     }
     /// What it is since that change.
     pub(crate) fn since(&self, since: Change) -> OneLife<S> {
@@ -401,8 +437,18 @@ impl<S: Sys> Face<S> {
             }
             // All else is as in a new one. Nothing of an older connect or listener stays but the counts.
             let now = face.as_of.next();
+            let unheard = match phase {
+                // What came of an older connect can still be heard.
+                Phase::Listens => face.unheard,
+                Phase::New
+                | Phase::Stopped
+                | Phase::Connecting
+                | Phase::Connected
+                | Phase::Refused => Unheard::Nothing,
+            };
             *face = Shows {
                 phase,
+                unheard,
                 came: face.came,
                 room_came: face.room_came,
                 as_of: now,
@@ -420,17 +466,24 @@ impl<S: Sys> Face<S> {
         });
         began
     }
-    /// Somebody has heard that nobody listened. So it's as good as new. Whoever has the socket says this, before it connects anew.
+    /// What has gone wrong, if nobody has heard it yet. From then on somebody has: two who ask at once don't both get it.
+    pub fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
+        self.now(at).hears_what_went_wrong(at)
+    }
+    /// Somebody has heard that nobody listened, or that the connection had broken before anybody heard of it. So it's as good as new. Whoever has the
+    /// socket says this, before it connects anew.
     pub fn is_new_again<H: MayAllocate>(&self, at: &mut At<'_, H>) {
         self.0.changes(at, |face| {
-            if face.phase == Phase::Refused {
-                face.phase = Phase::New
+            if face.phase == Phase::Refused || face.phase == Phase::Connected && face.is_broken() {
+                face.phase = Phase::New;
+                face.unheard = Unheard::Nothing
             }
         })
     }
     /// Its `listen` has come to nothing, and it may try again.
     pub(crate) fn listens_nowhere<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.0.changes(at, |face| face.isnt_in(Phase::New))
+        self.0
+            .changes(at, |face| face.isnt_in(Phase::New, Unheard::Nothing))
     }
     pub(crate) fn hears_of_a_queue<H: MayAllocate>(&self, at: &mut At<'_, H>, says: QueueSays) {
         self.0.changes(at, |face| face.hears_of_a_queue(says))
@@ -458,9 +511,54 @@ impl<S: Sys> Clone for OneLife<S> {
     }
 }
 impl<S: Sys> OneLife<S> {
-    /// For whoever watches or waits. What it shows may be from a later life.
+    /// For whoever watches the socket. What it shows may be from a later life.
     pub(crate) fn face(&self) -> &Face<S> {
         &self.face
+    }
+    /// What can be seen of this life. Once it's over, that is a broken connection.
+    pub(crate) fn looks<H: Level>(&self, at: &mut At<'_, H>) -> Shows {
+        let shows = self.face.looks(at);
+        if shows.began == self.since || wrong!(AnOldCallLooksAtTheNextLife) {
+            shows
+        } else {
+            Shows::OF_AN_EARLIER_LIFE
+        }
+    }
+    /// The socket is something else by now, and whatever came of this has been told.
+    pub fn is_over<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.face.looks(at).began != self.since
+    }
+    /// Sleeps until the socket isn't connecting any more. Whatever else ends the wait, the connect goes on. `None` if it connects anew already.
+    pub fn waits_for_an_answer<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Option<Shows>, Ended> {
+        let waits = Waits::AnAnswer(self.since);
+        let shows = self.face.sleeps(at, me, waits, until)?;
+        Ok(Some(shows).filter(|shows| shows.began == self.since))
+    }
+    /// Until there is something for this side, or this life is over.
+    pub(crate) fn waits(&self, of: Of) -> Waits {
+        match of {
+            Of::Readers => Waits::ToRead(self.since),
+            Of::Writers => Waits::ToWrite(self.since),
+        }
+    }
+    /// As [`Face::hears_what_went_wrong`], and nothing of a later life.
+    pub(crate) fn hears_what_went_wrong<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Unheard {
+        let mut heard = self.looks(at).unheard;
+        if heard != Unheard::Nothing {
+            let mut now = Unheard::Nothing;
+            self.says(at, |face| {
+                now = replace(&mut face.unheard, Unheard::Nothing)
+            });
+            if !wrong!(TwoHearOfOneError) {
+                heard = now
+            }
+        }
+        heard
     }
     /// Both in one hold: is it this life still, and the word.
     fn word(&self, says: impl FnOnce(&mut Shows)) -> impl FnOnce(&mut Shows) {
