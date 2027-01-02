@@ -1,6 +1,6 @@
 //! How much memory a container uses: its programs' memories, and what it holds beside them. Those are frames that no program has mapped, such
 //! as a pipe's pages and its threads' stacks in the kernel.
-use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
+use crate::{Nr, Pooled, Ref, Space, Sys, TakeError, TreeRoom};
 use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
 pub use carrick_wire::MostThreads;
@@ -270,6 +270,15 @@ pub struct Purse<S: Sys> {
     many: S::U64,
     /// So many bytes have all together.
     bytes: S::U64,
+    of: Of,
+}
+/// Whose things are in a purse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// A program's, say. Only their container counts them.
+    Anybody,
+    /// The names and records of a tree in memory. They take room among [all files in memory](TreeRoom), as its pages do.
+    Files,
 }
 /// One of them. It counts until it goes.
 pub struct Share<S: Sys> {
@@ -289,8 +298,34 @@ impl<S: Sys> Pooled for Purse<S> {
 impl<S: Sys> Purse<S> {
     /// It counts for `by`.
     pub fn new(by: Ref<Tally<S>>) -> Purse<S> {
+        Purse::with(by, Of::Anybody)
+    }
+    /// The same for what a tree in memory keeps beside its pages.
+    pub fn of_files(by: Ref<Tally<S>>) -> Purse<S> {
+        let of = if wrong!(NamesTakeNoRoom) {
+            Of::Anybody
+        } else {
+            Of::Files
+        };
+        Purse::with(by, of)
+    }
+    fn with(by: Ref<Tally<S>>, of: Of) -> Purse<S> {
         let [many, bytes] = [0, 0].map(S::U64::new);
-        Purse { by, many, bytes }
+        Purse {
+            by,
+            many,
+            bytes,
+            of,
+        }
+    }
+    /// Whether all files in memory have more than they may. Something has come into this purse then, and it had no room.
+    ///
+    /// Each thing counts first, and only then does somebody ask. So two at the last place may both hear it, but together they never get more than there is.
+    pub fn is_over(&self) -> bool {
+        match self.of {
+            Of::Anybody => false,
+            Of::Files => TreeRoom::<S>::taken_of_all() > TreeRoom::<S>::of_all(),
+        }
     }
     /// One more of those that have a limit. `None` if there are `most` already. Two CPUs never get the last one both.
     ///
@@ -335,17 +370,27 @@ impl<S: Sys> Purse<S> {
     fn more(&self, bytes: usize) {
         let before = self.bytes.add(bytes as u64, Relaxed);
         let after = before.wrapping_add(bytes as u64);
-        self.by
-            .held
-            .add(frames(after).wrapping_sub(frames(before)), Relaxed);
+        let new = frames(after).wrapping_sub(frames(before));
+        self.by.held.add(new, Relaxed);
+        match self.of {
+            Of::Anybody => {}
+            Of::Files => {
+                S::memory().in_files.add(new, Relaxed);
+            }
+        }
     }
     /// Bare: a count of bytes.
     fn fewer(&self, bytes: usize) {
         let before = self.bytes.sub(bytes as u64, Relaxed);
         let after = before.wrapping_sub(bytes as u64);
-        self.by
-            .held
-            .sub(frames(before).wrapping_sub(frames(after)), Relaxed);
+        let gone = frames(before).wrapping_sub(frames(after));
+        self.by.held.sub(gone, Relaxed);
+        match self.of {
+            Of::Anybody => {}
+            Of::Files => {
+                S::memory().in_files.sub(gone, Relaxed);
+            }
+        }
     }
 }
 /// Bare: a count of bytes, and one of frames as a [`Tally`] keeps it.

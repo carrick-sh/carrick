@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     APageKeepsItsRoom => ["carrick-ladder rows::a_full_tree_says_how_much_is_in" says "room again after"];
     /// Each tree of files may have seven eighths of the machine's memory, and not all of them together.
     EachTreeHasAllForItself => ["carrick-ladder rows::all_files_leave_some_memory" says "two trees without a limit take"];
+    /// The names and records of trees in memory take memory, and no limit for all files knows of them.
+    NamesTakeNoRoom => ["carrick-ladder memory::names_take_room_as_pages_do" says "200 files take room"];
     /// A file in memory takes frames, and its container doesn't hear of them.
     AFilesPageIsntCounted => ["carrick-ladder rows::a_file_does_what_bytes_do" says "what its container holds"];
     /// A file gets shorter and then longer, and the old bytes are there again.
