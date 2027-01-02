@@ -2,7 +2,7 @@
 use carrick_linux_abi::{
     AcceptFlags, AddressLen, AnotherFamily, Backlog, CloseOnExec, EndIpv4, FromAnyArg, FromArg,
     Linger, MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption,
+    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption,
 };
 use carrick_wire::{Cursor, Record, Writer, bytes_of};
 use core::{net::Ipv4Addr, num::NonZeroU16};
@@ -262,7 +262,8 @@ fn an_option_has_a_level_and_a_number() {
         (1, OptionLevel::Socket),
         (1 << 32 | 1, OptionLevel::Socket),
         (0, OptionLevel::Another),
-        (6, OptionLevel::Another),
+        (6, OptionLevel::Stream),
+        (7, OptionLevel::Another),
         (u64::MAX, OptionLevel::Another),
     ] {
         assert_eq!(OptionLevel::from_any_arg(raw), level, "level {raw:#x}");
@@ -271,6 +272,7 @@ fn an_option_has_a_level_and_a_number() {
         (2, Some(SocketOption::ReuseAddress)),
         (3, Some(SocketOption::Kind)),
         (4, Some(SocketOption::Error)),
+        (9, Some(SocketOption::KeepAlive)),
         (13, Some(SocketOption::Linger)),
         (30, Some(SocketOption::Listens)),
         (38, Some(SocketOption::Protocol)),
@@ -362,6 +364,7 @@ fn the_numbers_are_those_of_the_headers() {
     assert!(flag(libc::MSG_NOSIGNAL).has_no_signal());
     for (raw, option) in [
         (libc::SO_REUSEADDR, SocketOption::ReuseAddress),
+        (libc::SO_KEEPALIVE, SocketOption::KeepAlive),
         (libc::SO_TYPE, SocketOption::Kind),
         (libc::SO_ERROR, SocketOption::Error),
         (libc::SO_LINGER, SocketOption::Linger),
@@ -373,6 +376,11 @@ fn the_numbers_are_those_of_the_headers() {
     }
     let level = OptionLevel::from_any_arg(arg(libc::SOL_SOCKET));
     assert_eq!(level, OptionLevel::Socket);
+    let level = OptionLevel::from_any_arg(arg(libc::IPPROTO_TCP));
+    assert_eq!(level, OptionLevel::Stream);
+    let option = StreamOption::from_arg(arg(libc::TCP_NODELAY));
+    assert_eq!(option, Some(StreamOption::NoDelay));
+    assert_eq!(StreamOption::from_arg(arg(libc::TCP_MAXSEG)), None);
     let family = SocketFamily::from_arg(arg(libc::AF_INET));
     assert_eq!(family, Some(SocketFamily::Ipv4));
     let kind = libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC;

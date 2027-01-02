@@ -1,7 +1,7 @@
 //! What a program asks of a socket, and the records that go with it: an address, its length, the options, and the flags of a message.
 //!
 //! What Linux takes here is from `tcp_arguments`, where the man pages say nothing. Only IPv4 is here so far.
-use crate::{CloseOnExec, FromAnyArg, FromArg, call::only_here::OnlyHere};
+use crate::{CloseOnExec, Errno, FromAnyArg, FromArg, call::only_here::OnlyHere};
 use carrick_wire::{laid_out, low_half, record, wrong};
 use core::{
     mem::offset_of,
@@ -263,6 +263,8 @@ record! {
 impl RoomFor {
     /// Of an address of IPv4. An address says its whole length, also if only some of it fitted: accept(2).
     pub const AN_ADDRESS: RoomFor = RoomFor(16);
+    /// Nobody's address came: a stream has said who is there long ago.
+    pub const NO_ADDRESS: RoomFor = RoomFor(0);
     /// A value of an option says how much of it has come: getsockopt(2).
     ///
     /// Bare: a count of bytes.
@@ -399,24 +401,39 @@ impl FromAnyArg for MessageFlags {
 pub enum OptionLevel {
     /// `SOL_SOCKET`.
     Socket,
+    /// `IPPROTO_TCP`.
+    Stream,
     /// Nobody here knows it. Setting one there is ENOPROTOOPT, and asking for one EOPNOTSUPP *(record of `tcp_arguments`)*.
     Another,
 }
 impl OnlyHere for OptionLevel {}
 impl FromAnyArg for OptionLevel {
     fn from_any_arg(raw: u64) -> OptionLevel {
-        const SOCKET: u32 = 1;
-        if low_half(raw) == SOCKET {
-            OptionLevel::Socket
-        } else {
-            OptionLevel::Another
+        match low_half(raw) {
+            1 => OptionLevel::Socket,
+            6 => OptionLevel::Stream,
+            _ => OptionLevel::Another,
         }
+    }
+}
+/// The options of `IPPROTO_TCP` that we have: tcp(7). Any other number is ENOPROTOOPT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamOption {
+    /// `TCP_NODELAY`. No byte ever waits for others here.
+    NoDelay,
+}
+impl OnlyHere for StreamOption {}
+impl FromArg for StreamOption {
+    fn from_arg(raw: u64) -> Option<StreamOption> {
+        (low_half(raw) == 1).then_some(StreamOption::NoDelay)
     }
 }
 /// The options of `SOL_SOCKET` that we have: socket(7). Any other number is ENOPROTOOPT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketOption {
     ReuseAddress,
+    /// `SO_KEEPALIVE`. Nobody gets lost between two programs of one machine, so nobody asks.
+    KeepAlive,
     Linger,
     /// These can only be asked for.
     Error,
@@ -432,6 +449,7 @@ impl FromArg for SocketOption {
             2 => SocketOption::ReuseAddress,
             3 => SocketOption::Kind,
             4 => SocketOption::Error,
+            9 => SocketOption::KeepAlive,
             13 => SocketOption::Linger,
             30 => SocketOption::Listens,
             38 => SocketOption::Protocol,
@@ -474,6 +492,12 @@ impl OptionNumber {
     /// Any number but 0 switches an option on.
     pub fn is_on(self) -> bool {
         self.0 != 0
+    }
+}
+/// For `SO_ERROR`. 0 is none.
+impl From<Option<Errno>> for OptionNumber {
+    fn from(why: Option<Errno>) -> OptionNumber {
+        OptionNumber(why.map_or(0, |why| why.code().into()))
     }
 }
 impl From<bool> for OptionNumber {
