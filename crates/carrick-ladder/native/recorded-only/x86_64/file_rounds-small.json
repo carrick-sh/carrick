@@ -1,0 +1,35 @@
+{
+  "program": "file_rounds",
+  "arch": "x86_64",
+  "program_sha256": "b496f7caf04bfae0b22e0a2cd7f4cb55beb53c684db66a9d1b0303110bd9d64d",
+  "args": [
+    "5 small"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 39,
+  "stdout_sha256": "7cdb3c5ac59fb9b52966b15567e10394720e77ba02b1533b0ab99f90bd112b18",
+  "stdout": "rounds: 5\nwhat it has found again: 510\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ef76169955b1d16eb55c689313051944784aa4ee23734696e9e171d6ea2921c9",
+    "noticed": [
+      1,
+      3,
+      217,
+      257,
+      258,
+      263
+    ],
+    "unnoticed": []
+  }
+}

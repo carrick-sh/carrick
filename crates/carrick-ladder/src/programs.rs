@@ -1307,8 +1307,9 @@ pub const TIMED_EIGHT: &[Timed] = &[
 ];
 /// Where the programs of [`TIMED_FILES`] work.
 const THE_TREE: Mounted = Mounted::new("/tmp", Mib(128));
-/// What slice 6 closes with: programs that work with files in memory, each under four times Docker's time. **Docker's side has a tmpfs of the host's
-/// Linux there,** with the same limit as ours.
+/// What slice 6 is compared with Docker by: programs that work with files in memory. Twice Docker's time is the goal. One that takes more than four
+/// times as long gets an issue with its number, and keeps no slice open (CHARTER.md, point 12). **Docker's side has a tmpfs of the host's Linux
+/// there,** with the same limit as ours.
 pub const TIMED_FILES: &[Timed] = &[
     Timed::with_files("files-small", FileWork::Small, Rounds(3_000)),
     Timed::with_files("files-large", FileWork::Large, Rounds(60)),

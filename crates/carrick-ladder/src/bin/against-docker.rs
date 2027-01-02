@@ -19,7 +19,8 @@
 //! each start has a machine of its own.
 //!
 //! **`files-small`, `files-large` and `debian-unpack`** work with files in a tree in memory: `programs::TIMED_FILES`. Both sides have it at the same
-//! place, with the same limit. Docker's is a tmpfs of the host's Linux. Slice 6 may close with at most four times Docker's time.
+//! place, with the same limit. Docker's is a tmpfs of the host's Linux. One that takes more than
+//! four times Docker's time gets an issue with its number, and keeps no slice open.
 //!
 //! If a program has 64 MiB in use or more, Docker's Linux has to give huge pages to everybody: a fork takes many times as long
 //! without them, and carrick would look good beside it. `/sys/kernel/mm/transparent_hugepage/enabled` has to say `[always]` there. If
