@@ -1,7 +1,7 @@
 {
   "program": "two_names",
   "arch": "aarch64",
-  "program_sha256": "4a166035ec32cf9df256e40525da26e74c92f367bb2a679db18c52cc42385fca",
+  "program_sha256": "bec54ee56a410dfdf08994deab2ff022f24335c6fc15cd8ccf764bb80aa153d7",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -11,14 +11,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 620,
-  "stdout_sha256": "4cd1c7343dfa4f89eb53b7de6d252f1e744cff2f8c427af78fcbb84d724b708f",
-  "stdout": "two names of one file:\n  in one folder 0\n    names of one 3\n    names of two 3\n    names of the third 3\n  in two folders 0\n    names of one 3\n    names of two 3\n    names of the third 3\n  a name and itself 0\n  if the new one is free -17\n  a name and itself, if that is free -17\n  each gets the other's place 0\n    names of one 3\n    names of two 3\n    names of the third 3\nfolders:\n  a folder and itself 0\n  by another way 0\n  by a stroke behind it 0\na link to the file, and the file:\n  the file gets the link's name 0\n    names of one 3\n    names of two 0\n    names of the third 3\n  what has that name is of the kind 8\n",
+  "stdout_bytes": 525,
+  "stdout_sha256": "d915470301d84397da1421cbd038dbd9251ec3b413124520e3240fa8176b13b1",
+  "stdout": "two names of one file:\n  in one folder 0\n    names of one 3\n    names of two 3\n    names of the third 3\n  in two folders 0\n    names of one 3\n    names of two 3\n    names of the third 3\n  a name and itself 0\n  if the new one is free -17\n  a name and itself, if that is free -17\nfolders:\n  a folder and itself 0\n  by another way 0\n  by a stroke behind it 0\na link to the file, and the file:\n  the file gets the link's name 0\n    names of one 3\n    names of two 0\n    names of the third 3\n  what has that name is of the kind 8\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "5ff3dbe4ccffa0c6b07efc0c84a629f68645b08e257f7225dd235ec4710166ce",
+    "by_sha256": "1e8abb2c6a5e535fcf24c662ceaa362d6b3c85dadc863b6f0c9d35fd1bacf136",
     "noticed": [
       34,
       35,
