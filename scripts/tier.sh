@@ -4,11 +4,12 @@
 # BRANCH is the pull request's, and DRAFT is `true` or `false`, as GitHub says it. FILES has what the change touches, a line for each file.
 # A renamed one has both names, with a tab between them.
 #
-# It prints four lines for the workflow:
+# It prints five lines for the workflow:
 #   code=false     text alone. Only the job `documents` runs.
 #   full=true      everything runs. If not, then only what takes about ten minutes: the quick set.
 #   later=true     this run is quick, and the change needs the full set before it joins a batch.
 #   records=true   the change touches `crates/carrick-ladder/` (or its file list is empty) and is no batch: check records first.
+#   batch=true     this is a `batch/*` branch with code changes: run batch-only jobs (such as `official-images`).
 #
 # A batch always gets the full set, because `main` moves only from there. So does a change of anything that `scripts/quick.list` doesn't
 # name, and that is no text, as soon as its pull request is no draft any more. A draft gets the quick set at each push (owner, 2026-12-27).
@@ -86,10 +87,10 @@ true | false) ;;
 *) wrong "awk answered unknown ladder flag \"$has_ladder\"" ;;
 esac
 
-code=true full=false later=false records=false
+code=true full=false later=false records=false batch=false
 case $kind:$branch:$draft in
 text:*) code=false ;;
-*:batch/*) full=true ;;
+*:batch/*) full=true batch=true ;;
 sensitive:*:false) full=true ;;
 sensitive:*:true) later=true ;;
 esac
@@ -99,4 +100,4 @@ if [ "$code" = true ] && [ "$has_ladder" = true ]; then
     *) records=true ;;
     esac
 fi
-printf '%s\n' "code=$code" "full=$full" "later=$later" "records=$records"
+printf '%s\n' "code=$code" "full=$full" "later=$later" "records=$records" "batch=$batch"
