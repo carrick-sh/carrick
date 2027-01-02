@@ -1,10 +1,10 @@
 //! madvise(2): a program says what it does with its memory, or what a child is to have of it. The program `advice` asks real Linux.
-use super::Kept;
+use super::{Kept, populate};
 use crate::{
     CpuOf, LinuxRegs, arguments,
     linux::{Early, LinuxThread},
 };
-use carrick_arch::{Arch, VaRange};
+use carrick_arch::{Access, Arch, VaRange};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Advice, Cpu, Errno, Length, MarkedVa, Stretch};
 use carrick_mem::{Allowed, MapError, Mappings, Part, Shows, Sys};
@@ -49,6 +49,19 @@ where
     let (Stretch::Whole(range) | Stretch::CutOff(range)) = stretch else {
         return Err(Errno::ENOMEM.into());
     };
+    // Nothing can be behind the end of a program's addresses.
+    let goes_past_the_end = matches!(stretch, Stretch::CutOff(_)) && !wrong!(NobodyHearsOfTheEnd);
+    if matches!(advice, Advice::PopulateRead | Advice::PopulateWrite) {
+        let access = match advice == Advice::PopulateWrite {
+            true => Access::Write,
+            false => Access::Read,
+        };
+        populate::as_advised(cx, range, access)?;
+        return match goes_past_the_end {
+            true => Err(Errno::ENOMEM.into()),
+            false => Ok(()),
+        };
+    }
     let me = &cx.me;
     cx.space.change(&mut cx.at, me, |all, at| {
         let came = goes_over(all, at, me, range, advice)?;
@@ -56,7 +69,14 @@ where
             Advice::DontNeed => Some(range),
             // Up to the first that isn't private zeros.
             Advice::Free => came.upto,
-            Advice::Hint | Advice::DontFork | Advice::DoFork | Advice::Unwritten => None,
+            Advice::Hint
+            | Advice::DontFork
+            | Advice::DoFork
+            | Advice::WipeOnFork
+            | Advice::KeepOnFork
+            | Advice::PopulateRead
+            | Advice::PopulateWrite
+            | Advice::Unwritten => None,
         };
         if let Some(goes) = goes {
             all.forget(at, me, goes).map_err(refused)?
@@ -64,9 +84,6 @@ where
         if came.is_refused && !wrong!(ARefusalIsAHole) {
             return Err(Errno::EINVAL.into());
         }
-        // Nothing can be behind the end of a program's addresses.
-        let goes_past_the_end =
-            matches!(stretch, Stretch::CutOff(_)) && !wrong!(NobodyHearsOfTheEnd);
         let has_a_hole = came.has_a_hole || goes_past_the_end;
         if has_a_hole && !wrong!(AHoleTakesAdvice) {
             return Err(Errno::ENOMEM.into());
@@ -111,7 +128,7 @@ fn goes_over<S: Sys>(
             came.upto = before(range, part);
             return Ok(ControlFlow::Break(()));
         }
-        if is_there && matches!(advice, Advice::DontFork | Advice::DoFork) {
+        if is_there {
             says_for_a_child(all, at, me, part, advice)?
         }
         next = part.range.end();
@@ -126,11 +143,14 @@ fn before(range: VaRange, part: &Part) -> Option<VaRange> {
     let end = part.range.start.get();
     (end > range.start.get()).then(|| VaRange::up_to(range.start, end))
 }
-/// Private pages of a file can't be let go for later, not even those that the program has written to *(asked on Linux 6.12)*.
+/// Private pages of a file can't be let go for later, not even those that the program has written to *(asked on Linux 6.12)*. And only
+/// where there are zeros below can a child begin with them: madvise(2).
 fn takes(part: &Part, advice: Advice) -> bool {
-    advice != Advice::Free || part.shows == Shows::Zeros || wrong!(AnythingMayBeFreed)
+    let is_picky = advice == Advice::Free && !wrong!(AnythingMayBeFreed)
+        || advice == Advice::WipeOnFork && !wrong!(AnythingMayBeWiped);
+    !is_picky || part.shows == Shows::Zeros
 }
-/// `MADV_DONTFORK` or `MADV_DOFORK` for one mapping. The rights stay as they are, so no page table changes.
+/// What a child is to have of one mapping: the four pieces of advice about `fork`. The rights stay as they are, so no page table changes.
 fn says_for_a_child<S: Sys>(
     all: &mut Mappings<'_, S>,
     at: &mut At<'_, ChangeL>,
@@ -139,14 +159,26 @@ fn says_for_a_child<S: Sys>(
     advice: Advice,
 ) -> Result<(), MapError> {
     let kept = Kept::of(part);
-    let stays_here = advice == Advice::DontFork;
-    if kept.stays_here == stays_here {
+    let mut new = kept;
+    match advice {
+        Advice::DontFork => new.stays_here = true,
+        Advice::DoFork => new.stays_here = false,
+        Advice::WipeOnFork => new.is_wiped = true,
+        Advice::KeepOnFork => new.is_wiped = wrong!(AWipeIsForEver) && kept.is_wiped,
+        Advice::Hint
+        | Advice::DontNeed
+        | Advice::Free
+        | Advice::PopulateRead
+        | Advice::PopulateWrite
+        | Advice::Unwritten => {}
+    }
+    if new == kept {
         return Ok(());
     }
     let says = |part: &Part| {
         Some(Allowed {
             rights: part.rights,
-            mark: Kept { stays_here, ..kept }.mark(),
+            mark: new.mark(),
         })
     };
     all.protect(at, me, part.range, says)

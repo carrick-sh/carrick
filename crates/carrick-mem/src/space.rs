@@ -561,6 +561,8 @@ fn gives_way<S: Sys>(at: &mut At<'_, ChangeL>, me: &Current<'_, S>) {
 const IN_ONE_LOOK: usize = 256;
 /// What a new space gets from the one that it's a copy of. It has page tables of its own already, and they are empty.
 struct Theirs<S: Sys> {
+    /// From the first mapping that goes [without its pages](Goes::WithoutPages) to the end of the last.
+    without_pages: Option<VaRange>,
     mappings: AllMapped<S>,
     front: Front<S>,
     /// A mapping of the parent [does](Mapped::has_copies).
@@ -2971,7 +2973,8 @@ impl<S: Sys> Space<S> {
     /// sees what was there at one moment, as on Linux: whoever writes meanwhile either still may, and then the child sees that too, or
     /// waits until the fork is over. So it never sees a write without those that came before.
     ///
-    /// `goes` hears of each mapping once.
+    /// `goes` hears of each mapping once. If one goes [without its pages](Goes::WithoutPages), it's asked about mappings of the copy too, and
+    /// has to say the same of them.
     pub fn duplicate(
         &self,
         at: &mut At<'_, Top>,
@@ -2988,20 +2991,49 @@ impl<S: Sys> Space<S> {
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
-        goes: impl FnMut(&Part) -> Goes,
+        mut goes: impl FnMut(&Part) -> Goes,
         beside: impl FnOnce(&mut At<'_, Drain>),
     ) -> Result<Ref<Space<S>>, NoFork> {
         if wrong!(ForksGoTogether) {
-            let space = self.copy(&mut at.lend(), me, None, goes)?;
+            let (space, _) = self.copy(&mut at.lend(), me, None, goes)?;
             S::after_copy();
             beside(&mut at.lend());
             return Ok(space);
         }
-        self.change(at, me, |ours, at| {
-            let space = self.copy(at, me, *ours.notes, goes)?;
+        let (space, without_pages) = self.change(at, me, |ours, at| {
+            let done = self.copy(at, me, *ours.notes, &mut goes)?;
             S::after_copy();
             beside(&mut at.lend());
-            Ok(space)
+            Ok::<_, NoFork>(done)
+        })?;
+        if let Some(range) = without_pages {
+            space.lets_pages_go(at, me, range, goes)?
+        }
+        Ok(space)
+    }
+    /// A copy that nobody else has yet lets go of all pages that it has [too much](Goes::WithoutPages). Its parent goes on meanwhile.
+    ///
+    /// The copy has had them for a moment, because pages are shared by the block, and others of the same block may stay.
+    #[inline(never)]
+    fn lets_pages_go(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        range: VaRange,
+        mut goes: impl FnMut(&Part) -> Goes,
+    ) -> Result<(), NoFork> {
+        let done = self.change(at, me, |all, at| {
+            all.each_in(at, me, range, |all, at, part| {
+                if goes(part) == Goes::WithoutPages && !wrong!(ACopyKeepsAllPages) {
+                    all.forget(at, me, part.range)?
+                }
+                Ok(ControlFlow::Continue(()))
+            })
+        });
+        done.map_err(|why| match why {
+            MapError::NoMemory => NoFork::NoMemory,
+            MapError::Killed(why) => NoFork::Killed(why),
+            MapError::Refused => stop("these mappings are there"),
         })
     }
     fn copy(
@@ -3010,7 +3042,7 @@ impl<S: Sys> Space<S> {
         me: &Current<'_, S>,
         notes: Notes,
         goes: impl FnMut(&Part) -> Goes,
-    ) -> Result<Ref<Space<S>>, NoFork> {
+    ) -> Result<(Ref<Space<S>>, Option<VaRange>), NoFork> {
         let notes = notes.filter(|_| !wrong!(ACopyHasNoNotes));
         let new = Space::with_notes(at, notes, self.by.clone())?;
         #[cfg(carrick_planted)]
@@ -3019,6 +3051,7 @@ impl<S: Sys> Space<S> {
         }
         let theirs = self.share_all(at, me, goes)?;
         let Theirs {
+            without_pages,
             mappings,
             front,
             has_copies,
@@ -3032,7 +3065,7 @@ impl<S: Sys> Space<S> {
         if has_copies && !wrong!(AChildAsksNoFile) {
             new.asks_its_files(at, me)
         }
-        Ok(new)
+        Ok((new, without_pages))
     }
     /// The mappings for a new space, which has all our pages too.
     fn share_all(
@@ -3044,6 +3077,7 @@ impl<S: Sys> Space<S> {
         let mut old = Shootdown::new(self);
         let mut half = Half {
             theirs: Theirs {
+                without_pages: None,
                 mappings: Map::new(),
                 front: Front::new(),
                 has_copies: false,
@@ -3183,6 +3217,12 @@ impl<S: Sys> Space<S> {
                                 Goes::NoMemory => return Err(Stops::Ends(NoFork::NoMemory)),
                                 Goes::Too => true,
                                 Goes::StaysHere => wrong!(ACopyHasEveryMapping),
+                                Goes::WithoutPages => {
+                                    let end = end_of(start, mapping.pages);
+                                    let first = theirs.without_pages.map_or(start, |all| all.start);
+                                    theirs.without_pages = Some(VaRange::up_to(first, end));
+                                    true
+                                }
                             };
                             let counts = goes || !wrong!(AForkPassesOverItsOwn);
                             theirs.has_copies |= counts && mapping.what.has_copies();
@@ -3358,6 +3398,37 @@ impl<S: Sys> Space<S> {
             S::memory().wanted_soon(at, from.start())
         }
         done.map(|()| refusal)
+    }
+    /// Brings this page before anybody touches it, as [`resolve`](Space::resolve) does after a touch. But the program goes on without
+    /// it too: if there is no memory, that's the answer, and nobody ends for it. And the page comes alone, so it's one that the
+    /// program has asked for, and never goes back as one that nobody has used (`space/unused.rs`).
+    pub fn brings(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        va: UserVa,
+        access: Access,
+    ) -> Result<(), TouchError> {
+        #[cfg(carrick_planted)]
+        let _page = OnePage::<S>::begins();
+        let need = match wrong!(AnEarlyPageCantDoWithout) {
+            true => self.need(OnKill::End),
+            false => Need::CanDoWithout,
+        };
+        let mut has = Supplies::none(need);
+        has.is_alone = true;
+        let want = PageWant {
+            va,
+            access,
+            on_kill: OnKill::End,
+        };
+        let done = self.with_page_and(at, me, want, |_| {}, &mut has);
+        let from = has.from.take();
+        has.give_back(at);
+        if let Some(from) = from {
+            S::memory().wanted_soon(at, from.start())
+        }
+        done
     }
     /// As [`resolve`](Space::resolve), but stays in any wait on `Space::change` even if this
     /// thread is killed. Requires a [`Staying`] proof from the kernel's leaving/`Sole` helpers.
@@ -3710,7 +3781,7 @@ impl<S: Sys> Space<S> {
                     && (!rights.write || b.is_open)
             });
         if !can_shared {
-            if let Some(needs) = Self::shared_needs_exclusive(
+            let needs = Self::shared_needs_exclusive(
                 layout,
                 start,
                 mapping,
@@ -3718,8 +3789,11 @@ impl<S: Sys> Space<S> {
                 access,
                 found,
                 missing_tables,
-            ) && !has.enough(&needs)
+            );
+            if let Some(mut needs) = needs
+                && !has.enough(&needs)
             {
+                needs.pages = has.at_once(needs.pages);
                 return Err(Shared::Lacks {
                     needs,
                     exclusive: true,
@@ -3729,7 +3803,7 @@ impl<S: Sys> Space<S> {
         }
         let block = must(layout.front.blocks.get(&nr), NO_SLOT);
         let nearby = layout.nearby(start, mapping, page);
-        let new_pages = layout.new_pages(mapping, nearby, page);
+        let new_pages = has.at_once(layout.new_pages(mapping, nearby, page));
         if new_pages != Pages(1) {
             let needs = Needs {
                 pages: new_pages,
@@ -3935,7 +4009,7 @@ impl<S: Sys> Space<S> {
             }
         };
         needs.pages = match does {
-            Does::Fill(None) => layout.new_pages(mapping, nearby, page),
+            Does::Fill(None) => has.at_once(layout.new_pages(mapping, nearby, page)),
             Does::Fill(Some(_)) => Pages(1),
             Does::Keep | Does::Show(_) | Does::Enter(..) => Pages(0),
         };
@@ -4474,6 +4548,8 @@ struct Supplies<S: Sys> {
     need: Need,
     /// The entry allowed the access already, so there was nothing to repair.
     was_right: bool,
+    /// The touch is for each page by itself, so none [comes with it](Layout::new_pages).
+    is_alone: bool,
     /// Whether this touch has already waited for its object's page (3.12).
     #[cfg(carrick_planted)]
     object_page: bool,
@@ -4515,6 +4591,7 @@ impl<S: Sys> Supplies<S> {
             from: None,
             need,
             was_right: false,
+            is_alone: false,
             #[cfg(carrick_planted)]
             object_page: false,
             #[cfg(carrick_planted)]
@@ -4544,6 +4621,11 @@ impl<S: Sys> Supplies<S> {
         let pages = self.pages.all_but(needs);
         Self::are_unused(pages.left().0);
         S::memory().frames.give_back(at, pages)
+    }
+    /// So many of these pages come with one touch.
+    fn at_once(&self, pages: Pages) -> Pages {
+        let is_alone = self.is_alone && !wrong!(APopulatedPageMayGoBack);
+        if is_alone { pages.min(Pages(1)) } else { pages }
     }
     fn for_everybody(&mut self) -> Brings<'_, S> {
         Brings {
@@ -4633,7 +4715,9 @@ impl<S: Sys> Supplies<S> {
         if needs.object_page && !self.object_page {
             self.give_back(at);
             if !wrong!(APageWaitKeepsSupplies) {
+                let is_alone = self.is_alone;
                 *self = Supplies::none(self.need);
+                self.is_alone = is_alone
             }
             S::wait_until_fatal(at, me, |at, me, until| {
                 let until = if wrong!(APageWaitIsDeafToSignals) {
@@ -4855,6 +4939,8 @@ pub enum Goes {
     Too,
     /// Nothing is there in the copy.
     StaysHere,
+    /// Yes, but each of its pages is what the mapping begins with.
+    WithoutPages,
     /// It should, but there may not be memory for all of it once more. So there is no copy.
     NoMemory,
 }

@@ -220,6 +220,12 @@ carrick_wire::mistakes! {
     /// A page fault asks for its page as an `mmap` asks for memory. So its own program ends, however small it is.
     APageCanDoWithout => ["carrick-ladder ends::a_small_one_asks_and_a_large_one_ends"
         says "a child without memory is killed, and the first one hears so"];
+    /// A program would like to have a page early, and there is no memory for it. It ends for that, though it has never touched the page.
+    AnEarlyPageCantDoWithout => ["carrick-ladder a_mapping_gets_what_there_is"
+        says "how a program ended that wants more pages than there are"];
+    /// A page that a program asks for early brings others along, and they count as nobody's. So the next fork gives them back.
+    APopulatedPageMayGoBack => ["carrick-ladder unused::a_page_brought_early_stays"
+        says "what is there once page 1 came early"];
     /// A killed thread still has something to say to its memory, and has no page for it. It doesn't wait for one.
     AStayingThreadGetsNoMemory => ["carrick-ladder in_line::a_last_word_waits_for_memory"
         says "who is held, and where"];
@@ -919,6 +925,9 @@ carrick_wire::mistakes! {
     /// A mapping isn't for the copy of a space, and is there all the same.
     ACopyHasEveryMapping => ["carrick-ladder forgets::a_copy_has_what_goes_along"
         says "what a copy has of a mapping that stays"];
+    /// A mapping goes without its pages, and the copy of the space has them all the same.
+    ACopyKeepsAllPages => ["carrick-ladder forgets::a_copy_has_no_pages_of_some"
+        says "what is there in a copy without pages: 0"];
     /// It isn't there, but the copy has a hand on its pages. So they stay in use after its owner has let go of them.
     ACopyHasEveryBlock => ["carrick-ladder forgets::a_copy_has_what_goes_along" says "frames that a copy holds on to"];
     /// There was no memory for that, so its pages stayed in the list. Whoever maps something there doesn't look for them.

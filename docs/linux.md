@@ -283,7 +283,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`brk`:** All of it.
 
-- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`.
+- **`mmap`:** Memory of the program's own, memory that it shares with its children (`MAP_SHARED` with `MAP_ANONYMOUS`), and the files of an image, private or shared, at any place or a fixed one. ENOSYS with `MAP_DROPPABLE`, with `MAP_GROWSDOWN` for memory of the program's own, and with `MAP_32BIT`. `MAP_SYNC` with `MAP_SHARED_VALIDATE` is EOPNOTSUPP, and other kinds of mappings ignore it, as mmap(2) says. A file in a mount from which no program may run is EPERM with `PROT_EXEC`, and `mprotect` doesn't give that right later (EACCES) *(record: `never_runs`)*. On Linux some file systems, such as ext4, refuse it for those too. There are no large pages, so `MAP_HUGETLB` answers ENOMEM, and ENOSYS with `MAP_NORESERVE`. With `MAP_POPULATE` or `MAP_LOCKED` the pages come in the call itself, up to the first that can't, such as one behind the end of a file *(record: `populate`)*.
 
 - **`munmap`:** All of it.
 
@@ -291,7 +291,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`mremap`:** All of it.
 
-- **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, and `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
+- **`madvise`:** `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED` and `MADV_FREE` let pages go, `MADV_DONTFORK` and `MADV_DOFORK` say what a child gets, and `MADV_WIPEONFORK` and `MADV_KEEPONFORK` whether it finds zeros there. `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE` bring the pages at once *(record: `populate`)*. Other advice that changes nothing for a program answers 0, as on Linux. ENOSYS for `MADV_REMOVE` and `MADV_COLLAPSE`. EINVAL for the guard pages of Linux 6.13.
 
 - **`mincore`:** All of it, and it brings no page. A page of shared memory is there as soon as anybody has touched it. A page of an image always is, because all of an image is in memory. On Linux it's there once somebody has read it. The same goes for a page behind the end of an image's file: here it's there, and on Linux 6.12 whoever could write the file hears that it isn't.
 
@@ -1073,6 +1073,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **How much a program may lock.**
   `mmap` with `MAP_LOCKED` answers EAGAIN if one call wants more than `RLIMIT_MEMLOCK`. Linux adds up all calls. No page is ever taken away here, locked or not.
+
+- **More pages at once than there is memory.**
+  A program asks for a long mapping with `MAP_POPULATE`, and there is no memory for all of it. It gets as many pages as there are, and goes on. Nobody ends for pages that nobody has touched. `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE` answer ENOMEM then. We haven't asked Linux, because that would take a machine's whole memory.
 
 - **`mremap` over several mappings.**
   With `MREMAP_FIXED` and the same length it answers EFAULT, as Linux 6.12 does. Linux 7.0 moves them all.

@@ -230,7 +230,10 @@ fn what_the_flags_of_mremap_say() {
 /// madvise(2) has the names, and the `libc` crate the numbers. They stand here by themselves, because that crate has them only on
 /// Linux, and `libc_has_the_same_advice` compares them there. The record of `advice` says which are EINVAL.
 const ADVICE: [(&str, u64, Advice); 23] = {
-    use Advice::{DoFork, DontFork, DontNeed, Free, Hint, Unwritten};
+    use Advice::{
+        DoFork, DontFork, DontNeed, Free, Hint, KeepOnFork, PopulateRead, PopulateWrite, Unwritten,
+        WipeOnFork,
+    };
     [
         ("NORMAL", 0, Hint),
         ("RANDOM", 1, Hint),
@@ -247,12 +250,12 @@ const ADVICE: [(&str, u64, Advice); 23] = {
         ("NOHUGEPAGE", 15, Hint),
         ("DONTDUMP", 16, Hint),
         ("DODUMP", 17, Hint),
-        ("WIPEONFORK", 18, Unwritten),
-        ("KEEPONFORK", 19, Hint),
+        ("WIPEONFORK", 18, WipeOnFork),
+        ("KEEPONFORK", 19, KeepOnFork),
         ("COLD", 20, Hint),
         ("PAGEOUT", 21, Hint),
-        ("POPULATE_READ", 22, Unwritten),
-        ("POPULATE_WRITE", 23, Unwritten),
+        ("POPULATE_READ", 22, PopulateRead),
+        ("POPULATE_WRITE", 23, PopulateWrite),
         ("DONTNEED_LOCKED", 24, DontNeed),
         ("COLLAPSE", 25, Unwritten),
     ]
@@ -350,6 +353,17 @@ fn what_the_flags_of_mmap_say() {
         for (raw, locked) in [(0x22, false), (0x2022, true)] {
             assert_eq!(flags(raw).is_locked(), locked, "whether {raw:#x} is locked");
         }
+        for (raw, brings) in [
+            (0x22, false),
+            (0x8022, true),
+            (0x1_0022, false),
+            (0x1_8022, false),
+            (0x2022, true),
+            (0x1_2022, true),
+        ] {
+            let does = flags(raw).brings_pages();
+            assert_eq!(does, brings, "whether {raw:#x} brings its pages");
+        }
         // Without a size it's the usual one, on both CPUs. The size counts only for a large page.
         let large = |pages| PageSize::Large(Pages(pages));
         for (raw, size) in [
@@ -366,7 +380,7 @@ fn what_the_flags_of_mmap_say() {
                 "how large a page of {raw:#x} is"
             );
         }
-        // And what changes nothing: a page that stays, one that comes at once, and one for a stack.
+        // And what changes nothing: a page that stays, and one for a stack.
         assert!(flags(0x122).grows_down() && !flags(0x2_a022).grows_down());
         assert!(!flags(0x2_a022).has_to_be_low());
     }

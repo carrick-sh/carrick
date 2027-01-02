@@ -224,6 +224,8 @@ const FIXED: u32 = 0x10;
 const ANONYMOUS: u32 = 0x20;
 const GROWSDOWN: u32 = 0x100;
 const LOCKED: u32 = 0x2000;
+const POPULATE: u32 = 0x8000;
+const NONBLOCK: u32 = 0x1_0000;
 /// What `MAP_SHARED_VALIDATE` lets pass on both CPUs: [`KINDS`], what is above, the flags that mean nothing any more, and the size of
 /// a large page *(records of `mapflags-file`, one by one)*.
 const VALID: u32 = 0x7c07_f93f;
@@ -232,8 +234,7 @@ const HUGETLB: u32 = 0x4_0000;
 const FIXED_NOREPLACE: u32 = 0x10_0000;
 /// `MAP_HUGE_SHIFT`. From this bit on there is the size of a large page, as a power of two. Without one it's the usual.
 const HUGE_SHIFT: u32 = 26;
-/// The flags of mmap(2). It doesn't mind those that it doesn't know. `MAP_POPULATE` changes nothing here, because it only says
-/// what the program will do next.
+/// The flags of mmap(2). It doesn't mind those that it doesn't know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapFlags<C: Cpu>(u32, PhantomData<C>);
 impl<C: Cpu> MapFlags<C> {
@@ -282,6 +283,12 @@ impl<C: Cpu> MapFlags<C> {
     /// `MAP_LOCKED`: no page is ever taken away, which we never do. But a program may have only so many of them.
     pub const fn is_locked(self) -> bool {
         self.has(LOCKED)
+    }
+    /// `MAP_POPULATE`: all pages come in the call itself. `MAP_NONBLOCK` takes that back, but not for `MAP_LOCKED`, which wants them
+    /// too *(record of `populate`)*.
+    pub fn brings_pages(self) -> bool {
+        let is_taken_back = self.has(NONBLOCK) && !wrong!(NonblockIsForgotten);
+        self.has(POPULATE) && !is_taken_back || self.is_locked() && !wrong!(LockedPagesComeLater)
     }
     /// `MAP_HUGETLB`, and `MAP_HUGE_2MB` or another size.
     pub fn page_size(self) -> PageSize {
@@ -357,7 +364,7 @@ impl InMemory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Advice {
     /// How a program is going to use its memory, or what somebody outside may see of it. No program can tell whether Linux has done
-    /// anything, so nothing is a right answer. Also `MADV_KEEPONFORK`, which takes back what nobody has written yet.
+    /// anything, so nothing is a right answer.
     Hint,
     /// `MADV_DONTNEED`: the pages go at once. And `MADV_DONTNEED_LOCKED`, which takes those too that `mlock` keeps. We have none.
     DontNeed,
@@ -367,8 +374,15 @@ pub enum Advice {
     DontFork,
     /// `MADV_DOFORK`: a child gets it again.
     DoFork,
-    /// Linux does this, and a program can tell: `MADV_WIPEONFORK`, `MADV_REMOVE`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE` and
-    /// `MADV_COLLAPSE`. Nobody has written them yet.
+    /// `MADV_WIPEONFORK`: a child gets it with zeros in all its pages.
+    WipeOnFork,
+    /// `MADV_KEEPONFORK`: a child gets what is in the pages again.
+    KeepOnFork,
+    /// `MADV_POPULATE_READ`: the pages come as if the program read each of them.
+    PopulateRead,
+    /// `MADV_POPULATE_WRITE`: and as if it wrote there. What they hold stays.
+    PopulateWrite,
+    /// Linux does this, and a program can tell: `MADV_REMOVE` and `MADV_COLLAPSE`. Nobody has written them yet.
     Unwritten,
 }
 impl OnlyHere for Advice {}
@@ -387,9 +401,13 @@ impl FromArg for Advice {
             11 => Some(Advice::DoFork),
             // `MERGEABLE`, `UNMERGEABLE`, `HUGEPAGE`, `NOHUGEPAGE`, `DONTDUMP`, `DODUMP`.
             12..=17 => Some(Advice::Hint),
-            // `KEEPONFORK`, `COLD`, `PAGEOUT`.
-            19..=21 => Some(Advice::Hint),
-            9 | 18 | 22 | 23 | 25 => Some(Advice::Unwritten),
+            18 => Some(Advice::WipeOnFork),
+            19 => Some(Advice::KeepOnFork),
+            // `COLD`, `PAGEOUT`.
+            20 | 21 => Some(Advice::Hint),
+            22 => Some(Advice::PopulateRead),
+            23 => Some(Advice::PopulateWrite),
+            9 | 25 => Some(Advice::Unwritten),
             // 100 and 101 break a page on purpose, and only a Linux that was built for that knows them. 102 and 103 are guard pages,
             // which came with Linux 6.13.
             _ if wrong!(AnyAdviceWillDo) => Some(Advice::Hint),

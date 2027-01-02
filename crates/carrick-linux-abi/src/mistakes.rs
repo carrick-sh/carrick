@@ -243,6 +243,10 @@ carrick_wire::mistakes! {
         "carrick-ladder programs_from_the_manuals" says "mapflags: not as on Linux"];
     /// A program that waives the promise of memory gets the limit all the same.
     NoreserveIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x4022 wants a promise"];
+    /// `MAP_NONBLOCK` takes back what `MAP_POPULATE` says, and nobody looks at it.
+    NonblockIsForgotten => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x18022 brings its pages"];
+    /// `MAP_LOCKED` wants all pages in memory, and each comes only at its first touch.
+    LockedPagesComeLater => ["carrick-linux-abi what_the_flags_of_mmap_say" says "whether 0x2022 brings its pages"];
     /// `mremap` takes `MREMAP_FIXED` for the program's leave to move a mapping. That is `MREMAP_MAYMOVE`.
     APlaceIsLeaveToMove => ["carrick-linux-abi what_the_flags_of_mremap_say" says "0x2"];
     /// `madvise` looks at all of its advice. Linux looks at the low half.

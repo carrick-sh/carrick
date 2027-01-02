@@ -80,6 +80,18 @@ carrick_wire::mistakes! {
     ALookAtPagesNeverBreathes => ["carrick-ladder a_long_change_gives_way" says "a long change gives way: Looks"];
     /// A child gets what `MADV_DONTFORK` keeps from it.
     AChildGetsWhatStays => ["carrick-ladder programs_from_the_manuals" says "advice-stays: not as on Linux"];
+    /// A child gets what is in the pages that `MADV_WIPEONFORK` empties for it.
+    AChildGetsWhatIsWiped => ["carrick-ladder programs_from_the_manuals" says "advice-children: not as on Linux"];
+    /// `MADV_KEEPONFORK` doesn't take `MADV_WIPEONFORK` back.
+    AWipeIsForEver => ["carrick-ladder programs_from_the_manuals" says "advice-children: not as on Linux"];
+    /// `MADV_WIPEONFORK` takes shared memory too. On Linux only private pages without a file begin anew in a child.
+    AnythingMayBeWiped => ["carrick-ladder programs_from_the_manuals" says "advice-children: not as on Linux"];
+    /// `MAP_POPULATE` brings no page.
+    PopulateDoesNothing => ["carrick-ladder programs_from_the_manuals" says "populate: not as on Linux"];
+    /// It brings a file's page to a private mapping as if the program had only read there. So the program still sees what others write.
+    APopulatedPageIsOnlyRead => ["carrick-ladder programs_from_the_manuals" says "populate: not as on Linux"];
+    /// `MADV_POPULATE_READ` comes to the end of a file, and says that nothing is mapped there.
+    ThePastOfAFileIsAHole => ["carrick-ladder programs_from_the_manuals" says "populate-advice: not as on Linux"];
     /// A mapping that no child gets is longer than all memory, and its program can't fork.
     WhatStaysIsPromisedToo => ["carrick-ladder a_promise_is_for_one_mapping"
         says "how a program that asks for much memory ended"];

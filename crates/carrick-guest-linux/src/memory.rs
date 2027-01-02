@@ -13,7 +13,7 @@ use crate::{
     node::NodeEnd,
     paths,
 };
-use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
+use carrick_arch::{Access, Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_files::FileEnd;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -44,6 +44,8 @@ pub(crate) struct Kept {
     pub is_shared: bool,
     /// `MADV_DONTFORK`: a child doesn't get it.
     pub stays_here: bool,
+    /// `MADV_WIPEONFORK`: a child gets zeros in its place.
+    pub is_wiped: bool,
 }
 /// Whether there has to be memory for all of a mapping at once: `overcommit_memory` 0 in proc_sys_vm(5). Linux looks at each
 /// mapping by itself, so together they may want more than there is, and then a program can find none at a touch.
@@ -61,6 +63,7 @@ impl Kept {
     const OVER_A_FILE: u8 = 8;
     const IS_SHARED: u8 = 16;
     const STAYS_HERE: u8 = 32;
+    const IS_WIPED: u8 = 64;
     /// The bits that say what was promised.
     const PROMISES: u8 = 3;
     pub(crate) const fn mark(self) -> Mark {
@@ -77,7 +80,8 @@ impl Kept {
         };
         let shared = if self.is_shared { Kept::IS_SHARED } else { 0 };
         let stays = if self.stays_here { Kept::STAYS_HERE } else { 0 };
-        Mark(promise | grows | over | shared | stays)
+        let wiped = if self.is_wiped { Kept::IS_WIPED } else { 0 };
+        Mark(promise | grows | over | shared | stays | wiped)
     }
     fn of(part: &Part) -> Kept {
         part.mark.into()
@@ -96,6 +100,7 @@ impl From<Mark> for Kept {
             grows_down: bits & Kept::GROWS_DOWN != 0,
             is_shared: bits & Kept::IS_SHARED != 0,
             stays_here: bits & Kept::STAYS_HERE != 0,
+            is_wiped: bits & Kept::IS_WIPED != 0,
         }
     }
 }
@@ -107,6 +112,7 @@ impl From<Promise> for Kept {
             grows_down: false,
             is_shared: false,
             stays_here: false,
+            is_wiped: false,
         }
     }
 }
@@ -156,6 +162,8 @@ pub(crate) fn goes_to_a_child<S: Sys>(part: &Part) -> Goes {
         Goes::NoMemory
     } else if kept.stays_here && !wrong!(AChildGetsWhatStays) {
         Goes::StaysHere
+    } else if kept.is_wiped && !wrong!(AChildGetsWhatIsWiped) {
+        Goes::WithoutPages
     } else {
         Goes::Too
     }
@@ -965,10 +973,25 @@ where
         me.signals().repost_if_any(&mut cx.at, thread);
         return Err(Errno::EINTR.into());
     }
-    done.map_err(|why| match why {
+    let start = done.map_err(|why| match why {
         Denied::Early(why) => why,
         // It's a file, so it can't be of another kind.
         Denied::File(why) => paths::early(cx, me, why, Errno::ENODEV),
+    })?;
+    if flags.brings_pages()
+        && let Some(access) = comes_as(rights, flags.kind()?)
+        && !wrong!(PopulateDoesNothing)
+    {
+        populate::of_a_mapping(cx, VaRange { start, pages }, access)?
+    }
+    Ok(start)
+}
+/// How the program would touch a page of its new mapping to have it. `None` if it can't.
+fn comes_as(rights: Option<Rights>, kind: MapKind) -> Option<Access> {
+    let is_own = kind == MapKind::Private && !wrong!(APopulatedPageIsOnlyRead);
+    rights.map(|rights| match rights.write && is_own {
+        true => Access::Write,
+        false => Access::Read,
     })
 }
 fn mmap_put<S: Sys>(
@@ -1535,6 +1558,7 @@ where
 
 pub(crate) mod advice;
 pub(crate) mod mincore;
+mod populate;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -1565,9 +1589,10 @@ mod what_is_data {
                     grows_down,
                     is_shared,
                     stays_here: true,
+                    is_wiped: false,
                 };
                 assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
-                kept.stays_here = false;
+                (kept.stays_here, kept.is_wiped) = (false, true);
                 assert!(Kept::from(kept.mark()) == kept, "a mark loses something");
                 let counts = !grows_down && !is_shared;
                 assert_eq!(is_data(may(true), kept), counts, "whether this is data");

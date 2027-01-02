@@ -1,5 +1,5 @@
-//! Pages that a program throws away, though it keeps the mapping, and mappings that the copy of a space doesn't get. The first is
-//! `MADV_DONTNEED`, and the second `MADV_DONTFORK`.
+//! Pages that a program throws away, though it keeps the mapping, and mappings that the copy of a space doesn't get, or gets without
+//! their pages. The first is `MADV_DONTNEED`, the second `MADV_DONTFORK`, and the third `MADV_WIPEONFORK`.
 use super::*;
 use crate::space_tests::forget;
 
@@ -283,6 +283,110 @@ fn a_copy_has_what_goes_along() {
             drop((parent, copy));
             hoard.leave(&mut cx.at, None);
             assert_eq!(hoard.others(), none, "something stayed behind")
+        })
+    })
+}
+
+/// A mapping goes without its pages, and the copy finds zeros there. What lies beside it in the same block goes along, and the first space
+/// keeps all that it has. If any frame is missing on the way, there is no copy, and nothing of it is left.
+#[test]
+fn a_copy_has_no_pages_of_some() {
+    const EMPTY: Mark = Mark(1);
+    alone("forgets::a_copy_has_no_pages_of_some", || {
+        once(16 << 20, |cx| {
+            let parent = Active::own(cx).leave();
+            // The first block has both kinds, and the second only one without pages.
+            let all = [
+                (0, 10, true),
+                (10, 10, false),
+                (20, 10, true),
+                (512, 512, true),
+            ];
+            let goes: fn(&carrick_mem::Part) -> Goes = |part| match part.mark {
+                EMPTY => Goes::WithoutPages,
+                _ => Goes::Too,
+            };
+            Active::with(cx, &parent, |cx, space| {
+                for (first, len, is_empty) in all {
+                    let new = NewMapping {
+                        rights: Some(WRITE),
+                        mark: if is_empty { EMPTY } else { Mark::default() },
+                        what: Mapped::Private(None),
+                    };
+                    map_at(cx, space, Some(pages(first, 1).start), len, new).expect("room");
+                    for page in first..first + len as u64 {
+                        write(cx, space, pages(page, 1).start, 5).expect("it may be written");
+                    }
+                }
+            });
+            let keeps = |cx: &mut Cx, what: &str| {
+                Active::with(cx, &parent, |cx, space| {
+                    for page in [0, 9, 10, 19, 20, 512, 1023] {
+                        let has = byte(cx, space, page);
+                        assert_eq!(has, Some(5), "what the first one has {what}: {page}")
+                    }
+                })
+            };
+            let out = || {
+                let counts = Fake::counts();
+                counts[Count::FrameOut as usize] - counts[Count::FrameBack as usize]
+            };
+            cx.drain();
+            // The first copy that comes, and how many frames it has to find.
+            let first_copy = |cx: &mut Cx, goes: fn(&carrick_mem::Part) -> Goes| {
+                for refused in 0.. {
+                    let before = out();
+                    let (done, no) = Active::with(cx, &parent, |cx, space| {
+                        Refuse::From(refused).during(|| space.duplicate(&mut cx.at, &cx.me, goes))
+                    });
+                    match done {
+                        Ok(copy) if !no => return (copy, refused),
+                        Ok(_) => {}
+                        Err(why) => {
+                            let is_memory = matches!(why, NoFork::NoMemory);
+                            assert!(is_memory, "a copy without frame {refused}: {why:?}");
+                            cx.drain();
+                            assert_eq!(out(), before, "a copy without frame {refused}");
+                            keeps(cx, "after a copy without memory")
+                        }
+                    }
+                }
+                unreachable!("there is a copy in the end")
+            };
+            let (whole, for_all) = first_copy(cx, |_| Goes::Too);
+            drop(whole);
+            cx.drain();
+            let (copy, for_some) = first_copy(cx, goes);
+            assert!(
+                for_some > for_all,
+                "a copy without some pages needs a list of its own: {for_some} frames, and {for_all} with all"
+            );
+            Active::with(cx, &copy, |cx, space| {
+                for (first, len, is_empty) in all {
+                    for page in [first, first + len as u64 - 1] {
+                        let one = pages(page, 1);
+                        let there = space.change(&mut cx.at, &cx.me, |all, at| {
+                            Ok::<_, carrick_sync::Killed>(
+                                all.which_are_there(at, &cx.me, one).each() == [true],
+                            )
+                        });
+                        let there = there.expect("nobody kills it");
+                        assert_eq!(
+                            there, !is_empty,
+                            "what is there in a copy without pages: {page}"
+                        );
+                        let has = byte(cx, space, page);
+                        assert_eq!(
+                            has,
+                            Some(if is_empty { 0 } else { 5 }),
+                            "what a copy without pages has: {page}"
+                        );
+                        write(cx, space, pages(page, 1).start, 6).expect("it may be written");
+                    }
+                }
+            });
+            keeps(cx, "beside its copy");
+            drop((copy, parent));
         })
     })
 }

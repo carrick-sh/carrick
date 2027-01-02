@@ -596,7 +596,6 @@ fn with_page<H: MayWaitForever, R>(&self, at: &mut At<'_, H>, me: &Current<'_, S
 | A fixed map that is refused for its promise, over a part of a mapping | The mapping is in two pieces afterwards | Nothing has changed | The same two places show it |
 | `PROT_EXEC` alone | Can't be read on a CPU with protection keys, and can on others | Can be read | As on a CPU without them |
 | `MAP_FIXED_NOREPLACE` right below the stack | Works | EEXIST | The free pages are a mapping |
-| `MAP_LOCKED`, `MAP_POPULATE` | The pages are there at once | They come when they are touched | Nothing is ever swapped out, so a program sees only the time |
 | A stack that grows past `RLIMIT_AS` | SIGSEGV | It grows, up to 8 MiB | It's one mapping from the start, and no touch counts all that the process has |
 | A heap that is too long only together with the data in the program's file | `brk` does nothing | It can still shrink | Giving memory back does no harm |
 | More than `RLIMIT_MEMLOCK` in all | EAGAIN | EAGAIN only for a call that wants more by itself | Nobody has less memory for it, and a child doesn't inherit what is locked |

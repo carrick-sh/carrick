@@ -142,6 +142,41 @@ fn a_fork_leaves_no_unused_page() {
         })
     })
 }
+/// A program asks for its pages before it touches them. Each of them is one that it has asked for, and none came along with another. So a
+/// fork doesn't give them back, though they are still zeros. And if there is no memory for one, the program hears so and goes on.
+#[test]
+fn a_page_brought_early_stays() {
+    alone("unused::a_page_brought_early_stays", || {
+        once(SMALL, |cx| {
+            let space = Active::own(cx);
+            map(cx, &space, Some(pages(0, 1).start), 64, WRITE).expect("room");
+            let brings = |cx: &mut Cx, page: u64| {
+                let at = pages(page, 1).start;
+                space.brings(&mut cx.at, &cx.me, at, Access::Write)
+            };
+            let (done, was_asked) = Refuse::From(0).during(|| brings(cx, 0));
+            assert!(was_asked, "the first page needs memory");
+            assert!(
+                matches!(done, Err(TouchError::NoMemory)),
+                "a page that can't come early: {done:?}"
+            );
+            for page in 0..32 {
+                brings(cx, page).expect("there is memory");
+                assert!(
+                    has(0..64).eq(0..=page),
+                    "what is there once page {page} came early"
+                )
+            }
+            let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+            let child = child.map_err(|_| "refused").expect("there is memory");
+            let there: Vec<_> = has(0..64).collect();
+            let wants: Vec<_> = (0..32).collect();
+            assert_eq!(there, wants, "pages that came early, after a fork");
+            drop((child, space));
+            nothing_is_out(cx, "a program with early pages")
+        })
+    })
+}
 /// A child doesn't get every mapping. What came along in the others stays where it is: the program is still the only one who has it, and
 /// whoever needs memory gets it later.
 #[test]

@@ -4650,6 +4650,8 @@ enum Changes {
     Advises,
     /// `mincore`: it only looks at each page.
     Looks,
+    /// `MADV_POPULATE_WRITE`.
+    Brings,
     /// The kernel goes over all mappings, to count what the program has: `RLIMIT_AS`.
     CountsAll,
 }
@@ -4663,6 +4665,7 @@ impl Changes {
             | Changes::Closes
             | Changes::Moves
             | Changes::Looks
+            | Changes::Brings
             | Changes::Empties => return Much::Pages.comes(all),
         }
         const LIMIT: u32 = OWN as u32 + 16;
@@ -4677,6 +4680,7 @@ impl Changes {
         const TO: u32 = 2;
         const DONT_NEED: u32 = 4;
         const DONT_FORK: u32 = 10;
+        const POPULATE_WRITE: u32 = 23;
         let place = [MANY_PAGES, 10 * BLOCK];
         match self {
             Changes::Moves => {
@@ -4684,6 +4688,7 @@ impl Changes {
                 all.moves_it([place, [to, place[1]]], MAY_MOVE | TO, Ok(to))
             }
             Changes::Empties => all.advises(place, DONT_NEED),
+            Changes::Brings => all.advises(place, POPULATE_WRITE),
             // What it hears goes into the first of these pages.
             Changes::Looks => {
                 let at = with_a_third(place[0], place[0]);
@@ -4761,7 +4766,7 @@ fn a_long_fork_gives_way() {
 fn a_long_change_gives_way() {
     use Changes::*;
     let each = long_changes(&[
-        Unmaps, MapsOver, Closes, Moves, Empties, Advises, Looks, CountsAll,
+        Unmaps, MapsOver, Closes, Moves, Empties, Advises, Looks, CountsAll, Brings,
     ]);
     alone("a_long_change_gives_way", || {
         let mut host = linux_then(1);
@@ -4797,6 +4802,68 @@ fn a_kill_ends_a_long_change() {
                     "a change goes on after a kill: {after} flushes"
                 )
             },
+        );
+        stop(host)
+    })
+}
+/// The same as somebody brings all pages of its memory before it touches them. It has 5,120 to go, and after the kill none comes any more.
+#[test]
+fn a_kill_ends_what_brings_pages() {
+    /// What the kill and the end of a program may take themselves.
+    const MOST_AFTER: u64 = 8;
+    alone("a_kill_ends_what_brings_pages", || {
+        let mut host = linux_then(1);
+        let frames = |host: &Host| host.counts()[Count::FrameOut as usize];
+        long_calls(
+            &mut host,
+            long_changes(&[Changes::Brings]),
+            &[FIRST, SECOND],
+            KILLED,
+            |host, slow, job| {
+                only_one_is_at(host, SECOND);
+                kill(host, job);
+                let before = frames(host);
+                host.let_go(SECOND);
+                slow.serve(host, |_, _| ());
+                let after = frames(host) - before;
+                assert!(
+                    after <= MOST_AFTER,
+                    "pages still come after a kill: {after} frames"
+                )
+            },
+        );
+        stop(host)
+    })
+}
+/// A program wants all pages of a mapping at once, and it's longer than all memory. It gets as many as there are, and goes on:
+/// `MAP_POPULATE` in mmap(2). If it asks for them with `madvise`, it hears that there is no memory. Nobody ends for either.
+#[test]
+fn a_mapping_gets_what_there_is() {
+    const WRITE: u32 = 3;
+    const NORESERVE: u32 = 0x4000;
+    const POPULATE: u32 = 0x8000;
+    const POPULATE_WRITE: u32 = 23;
+    const ALL: [u32; 2] = [1 << 28, 2 * RAM as u32];
+    let mut all = Family::new();
+    let begins = all.here();
+    let gives_all_back =
+        |all: &mut Family| all.asks([MUNMAP, ALL[0].into(), ALL[1].into()], ().into());
+    all.maps(ALL, WRITE, NORESERVE | POPULATE, true);
+    gives_all_back(&mut all);
+    all.maps(ALL, WRITE, NORESERVE, true);
+    let all_of_it = [MADVISE, with_a_third(ALL[0], POPULATE_WRITE), ALL[1].into()];
+    all.asks(all_of_it, Errno::ENOMEM.into());
+    gives_all_back(&mut all);
+    all.ends();
+    alone("a_mapping_gets_what_there_is", || {
+        let mut host = linux_then(1);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        let mut slow = Slow::new(PAGE);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(
+            slow.news,
+            [(1, News::Loaded), (1, EXITED)],
+            "how a program ended that wants more pages than there are"
         );
         stop(host)
     })
