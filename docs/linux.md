@@ -1270,12 +1270,12 @@ Nobody has chosen these for good. Don't rely on them.
   - The last field says only `ro` or `rw`. Linux adds options such as `size=65536k`.
   - `/proc` is `rw` and nothing else, as `statfs` has it. No program runs from there all the same. In Docker it is `nosuid,nodev,noexec,relatime` too, and a part of it is mounted once more, read-only.
   - A mount inside a tree in memory keeps the path that it had at the container's start, also if a folder on the way has another name now.
-
-- **`/proc/filesystems`.**
-  Lists the file system kinds that this kernel has (`carrick`, `pipefs`, `proc`, `tmpfs`, each once with `nodev\t`), with mode `0o100444` *(record: `filesystems`)*. The list is shorter than Linux's because carrick implements only these file systems and has no SELinux or block-device file systems.
   - A process that has ended and that nobody has waited for still has both lists. On Linux opening one is then EINVAL *(Linux 6.12)*.
 
   `poll` says nothing of a change, because none can happen yet: there is no `mount`.
+
+- **`/proc/filesystems`.**
+  Lists the file system kinds that this kernel has (`carrick`, `pipefs`, `proc`, `tmpfs`, each once with `nodev\t`), with mode `0o100444` *(record: `filesystems`)*. The list names `carrick` because a program sees that name in `/proc/self/mounts` too, and is shorter than Linux's because carrick implements only these file systems and has no SELinux or block-device file systems.
 
 - **`/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.**
   Reports mode `0o100444` and size `0`, emitting only the lines currently read by tests and probes: `Name` (escaping `\n` as `\n` and `\` as `\\`, leaving all other bytes verbatim as on Linux), `State` (`R (running)`, `S (sleeping)`, `D (disk sleep)`, `T (stopped)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Threads`, `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`. Every other line of `proc_pid_status(5)` (`Uid`/`Gid`, `Vm*`, `Cap*`, `Cpus_allowed`, `Seccomp`, etc.) is omitted until its subsystem exists. A zombie process or exited leader keeps `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`, while `SigPnd` is `0` (matching Linux 7.0; Linux 6.12 keeps `SigPnd`, recorded in `proc_status-linux-6.12.json`). While a thread sleeps in `rt_sigtimedwait(2)`, `SigBlk` leaves out the signals that it waits for, as on Linux *(record: `proc_status-sigtimedwait`)*.

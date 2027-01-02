@@ -1,0 +1,32 @@
+{
+  "program": "filesystems",
+  "arch": "aarch64",
+  "program_sha256": "1f8e15db8249eef88c0f229733ae1caf8bbc83e29cfa2fd93ce123ee32e38fc8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 203,
+  "stdout_sha256": "7ac96ac04284091399c669e9d12b3c0834669d8435935ea9d3df1cb2ce447c58",
+  "stdout": "mode 33060\nsize 0\nlseek 0 0\nnon-empty 1\nends with newline 1\nsecond read same 1\nfresh open same 1\nhas kinds 1\nbad lines 0\nduplicate kinds 0\nmounts checked 1\nmount kinds missing 0\nopen O_WRONLY 1\nwrite -5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6e2a3d4179fcc3f96c523bc5292e4a0eb0d4b864db24e94e3ef520d3a3b35c2c",
+    "noticed": [
+      56,
+      57,
+      62,
+      63,
+      64,
+      79
+    ],
+    "unnoticed": []
+  }
+}
