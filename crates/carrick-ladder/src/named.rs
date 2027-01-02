@@ -17,7 +17,7 @@ use crate::{
 };
 use carrick_linux_abi::{aarch64, x86_64};
 use carrick_wire::{Planted, Witness, wrong};
-use std::{env, fmt};
+use std::{collections::BTreeMap, env, fmt};
 
 /// So the runner tells it to the test.
 pub const CASE: &str = "CARRICK_CASE";
@@ -530,9 +530,45 @@ fn case() -> Option<String> {
 fn is_alone() -> bool {
     env::var_os(ALONE).is_some()
 }
-fn plants_one() -> bool {
+/// How many failing cases are named with their first words before the rest are counted.
+pub const MOST_WRONG: usize = 10;
+
+/// Whether this run has a planted mistake in its environment.
+pub fn plants_one() -> bool {
     let mistake = env::var_os("CARRICK_PLANTED").filter(|name| !name.is_empty());
     cfg!(carrick_planted) && mistake.is_some()
+}
+
+/// Summarizes failing cases, keeping the first failure for each case name (in sorted order),
+/// showing up to [`MOST_WRONG`] cases with their first words and counting the rest.
+pub fn wrong_cases<N: AsRef<str>, W: AsRef<str>>(wrong: &[(N, W)]) -> Option<String> {
+    let mut by_case: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, why) in wrong {
+        let name = name.as_ref();
+        by_case
+            .entry(name)
+            .or_insert_with(|| why.as_ref().lines().next().unwrap_or("").trim());
+    }
+    if by_case.is_empty() {
+        return None;
+    }
+    let total = by_case.len();
+    let mut lines: Vec<String> = by_case
+        .into_iter()
+        .take(MOST_WRONG)
+        .map(|(name, first)| {
+            if first.starts_with(name) {
+                first.to_owned()
+            } else {
+                format!("{name}: {first}")
+            }
+        })
+        .collect();
+    if total > MOST_WRONG {
+        lines.push(format!("... and {} more", total - MOST_WRONG));
+    }
+    let noun = if total == 1 { "case" } else { "cases" };
+    Some(format!("{total} {noun} failed:\n{}", lines.join("\n")))
 }
 fn chosen(
     all: Vec<&'static Case>,
@@ -1056,5 +1092,31 @@ mod tests {
         let error = "a::Mistake: nobody does `Fork` on arm64, so `carrick-ladder memory_may_run_out_anywhere` would find no such place there";
         assert_eq!(said(FORK), [error], "a call that this CPU hasn't got");
         assert_eq!(said(GONE).len(), 4, "{:?}", said(GONE))
+    }
+
+    #[test]
+    fn wrong_cases_names_all_up_to_ten() {
+        let none: [(&str, &str); 0] = [];
+        assert_eq!(wrong_cases(&none), None);
+
+        let two = [
+            ("second", "second on 1 CPUs: first line\nsecond line"),
+            ("first", "not as on Linux: status\ndetails"),
+            ("first", "ignored duplicate"),
+        ];
+        assert_eq!(
+            wrong_cases(&two).as_deref(),
+            Some("2 cases failed:\nfirst: not as on Linux: status\nsecond on 1 CPUs: first line")
+        );
+
+        let twelve: Vec<(String, String)> = (0..12)
+            .map(|i| (format!("case_{i:02}"), format!("reason {i}\nmore")))
+            .collect();
+        let summary = wrong_cases(&twelve).expect("twelve failures");
+        assert!(summary.starts_with("12 cases failed:\n"), "{summary}");
+        assert!(summary.contains("case_00: reason 0"), "{summary}");
+        assert!(summary.contains("case_09: reason 9"), "{summary}");
+        assert!(!summary.contains("case_10"), "{summary}");
+        assert!(summary.ends_with("... and 2 more"), "{summary}");
     }
 }

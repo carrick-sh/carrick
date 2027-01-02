@@ -103,9 +103,19 @@ fn as_on_linux(cpus: u32, case: &Case) -> Counts {
     as_on_linux_with(cpus, 64 << 20, case)
 }
 fn as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Counts {
+    try_as_on_linux_with(cpus, memory, case).unwrap_or_else(|why| panic!("{why}"))
+}
+fn try_as_on_linux_with(cpus: u32, memory: u64, case: &Case) -> Result<Counts, String> {
     let machine = machine(cpus, memory);
-    does_as_on_linux(&machine, case, &[], || ());
-    stop(machine)
+    match try_does_as(&record(case), &machine, case, &[], || ()) {
+        Ok(()) => Ok(stop(machine)),
+        Err((why, gave_up)) => {
+            if !gave_up {
+                let _ = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
+            }
+            Err(why)
+        }
+    }
 }
 /// It does on this machine what it does on Linux. Until it has ended, this calls `meanwhile` some thousand times a second. If it
 /// never ends, this says what everybody did last. Nothing here is random, so there is no seed to say.
@@ -119,8 +129,19 @@ fn does_as(
     machine: &Machine,
     case: &Case,
     places: &[Place],
-    mut meanwhile: impl FnMut(),
+    meanwhile: impl FnMut(),
 ) {
+    try_does_as(linux, machine, case, places, meanwhile).unwrap_or_else(|(why, _)| panic!("{why}"))
+}
+
+/// Returns `Err((why, gave_up))`, where `gave_up` is true when `machine.give_up` was already called.
+fn try_does_as(
+    linux: &NativeRecord,
+    machine: &Machine,
+    case: &Case,
+    places: &[Place],
+    mut meanwhile: impl FnMut(),
+) -> Result<(), (String, bool)> {
     let running = machine.run(launch_case(case)).expect("a launch");
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
@@ -134,7 +155,10 @@ fn does_as(
                 latest.look(machine);
                 let (last, limit) = (latest.last_words(places), HANGS.time());
                 let (name, cpus) = (case.name, machine.give_up(ANSWERS.time()));
-                panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
+                return Err((
+                    format!("{name} hasn't ended after {limit:?}\n{last}{cpus}"),
+                    true,
+                ));
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
         }
@@ -143,13 +167,17 @@ fn does_as(
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let here = RunDigest::of(status(output.end), out, err);
     if let Err(why) = compare_run(linux, &linux.kernel, &here) {
-        panic!(
-            "{}: not as on Linux: {why:?}\n{}{}",
-            case.name,
-            String::from_utf8_lossy(out),
-            String::from_utf8_lossy(err)
-        )
+        return Err((
+            format!(
+                "{}: not as on Linux: {why:?}\n{}{}",
+                case.name,
+                String::from_utf8_lossy(out),
+                String::from_utf8_lossy(err)
+            ),
+            false,
+        ));
     }
+    Ok(())
 }
 
 /// What Linux says to it.
@@ -391,10 +419,27 @@ fn the_first_child() {
 #[test]
 fn programs_that_only_need_children() {
     alone(|| {
-        for case in named::asked(named::only_need_children(host())) {
+        let stops_at_first = named::plants_one();
+        let until = Instant::now() + LIMIT.time().saturating_sub(HANGS.time());
+        let mut wrong: Vec<(&'static str, String)> = Vec::new();
+        'cases: for case in named::asked(named::only_need_children(host())) {
             for cpus in [1, 2] {
-                as_on_linux(cpus, case);
+                if let Err(why) = try_as_on_linux_with(cpus, 64 << 20, case) {
+                    println!("{why}");
+                    wrong.push((case.name, why));
+                    if stops_at_first || Instant::now() >= until {
+                        break 'cases;
+                    }
+                    break;
+                }
             }
+        }
+        if stops_at_first {
+            if let Some((_, why)) = wrong.first() {
+                panic!("{why}");
+            }
+        } else if let Some(summary) = named::wrong_cases(&wrong) {
+            panic!("{summary}");
         }
     })
 }
@@ -893,7 +938,10 @@ fn storm() {
 #[test]
 fn programs_from_the_manuals() {
     alone(|| {
-        for case in named::asked(named::from_the_manuals(host())) {
+        let stops_at_first = named::plants_one();
+        let until = Instant::now() + LIMIT.time().saturating_sub(HANGS.time());
+        let mut wrong: Vec<(&'static str, String)> = Vec::new();
+        'cases: for case in named::asked(named::from_the_manuals(host())) {
             let cpus_of = carrick_ladder::facts::cases()
                 .find(|its| its.case.name == case.name)
                 .map_or(carrick_ladder::facts::Cpus::Any, |its| its.cpus);
@@ -903,10 +951,33 @@ fn programs_from_the_manuals() {
                 carrick_ladder::facts::Cpus::Two(_) => &[2],
             };
             for &cpus in counts_of_cpus {
-                let counts = as_on_linux_with(cpus, 128 << 20, case);
-                let (name, without) = (case.name, programs::does_without(case, host()));
-                assert_eq!(gaps(&counts), without, "what {name} does without")
+                let res = try_as_on_linux_with(cpus, 128 << 20, case).and_then(|counts| {
+                    let (name, without) = (case.name, programs::does_without(case, host()));
+                    let got = gaps(&counts);
+                    if got == without {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "what {name} does without: got {got:?}, want {without:?}"
+                        ))
+                    }
+                });
+                if let Err(why) = res {
+                    println!("{why}");
+                    wrong.push((case.name, why));
+                    if stops_at_first || Instant::now() >= until {
+                        break 'cases;
+                    }
+                    break;
+                }
             }
+        }
+        if stops_at_first {
+            if let Some((_, why)) = wrong.first() {
+                panic!("{why}");
+            }
+        } else if let Some(summary) = named::wrong_cases(&wrong) {
+            panic!("{summary}");
         }
     })
 }

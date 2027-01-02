@@ -37,4 +37,6 @@ carrick_wire::mistakes! {
     TheFirstSpeaksForAll => ["carrick-ladder the_first_program_does_not_speak_for_all" says "only the first one missed any"];
     /// The threads of a program that runs alone come in a rare order just when somebody asks for its places. Then it counts as wrong.
     OneAloneIsLikeAll => ["carrick-ladder a_program_alone_may_miss_many_places" says "its threads came in a rare order"];
+    /// Without a planted mistake, a test over many programs stops at the first one that fails instead of naming all of them.
+    ItStopsAtTheFirst => ["carrick-ladder a_failing_program_does_not_stop_the_others" says "after one program fails, the others still run"];
 }

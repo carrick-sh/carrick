@@ -1042,8 +1042,12 @@ struct Together {
     goes: Goes,
     /// Which places this run takes.
     part: Part,
-    /// Some program has gone wrong.
+    /// Some program has gone wrong, and the others should stop.
     is_wrong: Arc<AtomicBool>,
+    /// Some program has gone wrong, even when the others keep running.
+    any_wrong: AtomicBool,
+    /// Stop as soon as one program fails (used when a mistake is planted).
+    stops_at_first: bool,
     /// Once this is over, nobody begins another run that is a must: [`Trial::goes_to_each_kind`].
     until: Option<Instant>,
     /// How many programs came to no single place, of how many.
@@ -1167,6 +1171,21 @@ impl Together {
     /// Is there time for one more run that is a must?
     fn has_time(&self) -> bool {
         self.until.is_none_or(|until| Instant::now() < until) || wrong!(ARunAloneIgnoresItsTime)
+    }
+    /// Whether this test should stop starting more programs or places.
+    fn stops(&self) -> bool {
+        if self.is_wrong.load(Relaxed) {
+            return true;
+        }
+        if self.any_wrong.load(Relaxed) {
+            if wrong!(ItStopsAtTheFirst) {
+                return true;
+            }
+            if self.only.is_none() && !self.has_time() {
+                return true;
+            }
+        }
+        false
     }
 }
 /// So many places nobody has tried, of so many.
@@ -1390,8 +1409,8 @@ impl<'a> Trial<'a> {
         }
     }
     fn stumbles(&mut self, its: &Places, place: Spots) -> ControlFlow<()> {
-        // Once one program has gone wrong, the others needn't go on.
-        if self.wrong.is_empty() && self.together.is_wrong.load(Relaxed) {
+        // When a mistake is planted (or time is running out after a failure), the others needn't go on.
+        if self.wrong.is_empty() && self.together.stops() {
             return ControlFlow::Break(());
         }
         let test = (self.test).get_or_insert_with(|| self.together.machine(self.cpus));
@@ -1446,7 +1465,10 @@ impl<'a> Trial<'a> {
         // At once, in case the rest takes too long.
         println!("{what}");
         self.wrong.push(what);
-        self.together.is_wrong.store(true, Relaxed)
+        self.together.any_wrong.store(true, Relaxed);
+        if self.together.stops_at_first {
+            self.together.is_wrong.store(true, Relaxed)
+        }
     }
 }
 /// Says what is wrong with this program, for each place.
@@ -1607,6 +1629,7 @@ fn each_stumbles(
             only,
             goes,
             part: asked_part(),
+            stops_at_first: named::plants_one(),
             until: Some(Instant::now() + limit * 3 / 4),
             ..Together::default()
         };
@@ -1619,14 +1642,13 @@ fn each_stumbles(
             together.only
         );
         let wrong = side_by_side(&all, |i, &(who, cpus)| {
-            // Once one program has gone wrong, nobody needs to hear of the others.
-            if !together.runs(who.name()) || together.is_wrong.load(Relaxed) {
-                return Vec::new();
+            if !together.runs(who.name()) || together.stops() {
+                return (who.name(), Vec::new());
             }
             // So the seed says it all, whoever comes first.
             let chance = Chance(seed.wrapping_add(i as u64));
             let budget = Budget::of_one_in(programs);
-            who.with(|program| {
+            let its = who.with(|program| {
                 stumbles(
                     program,
                     what,
@@ -1636,7 +1658,8 @@ fn each_stumbles(
                     &together,
                     spot.as_ref(),
                 )
-            })
+            });
+            (who.name(), its)
         });
         for (cpus, Went { tried, missed }) in &*together.went.lock().expect("nobody panics with it")
         {
@@ -1653,12 +1676,25 @@ fn each_stumbles(
         }
         let (deepest, who) = &*together.deepest.lock().expect("nobody panics with it");
         println!("the deepest stack: {deepest} bytes, in {who}");
-        let mut wrong = wrong.concat();
-        // If somebody has gone wrong, the others have stopped, and then these aren't all.
-        if wrong.is_empty() {
-            wrong.extend(together.says_of_all().err())
+        if together.stops_at_first {
+            let mut wrong: Vec<_> = wrong.into_iter().flat_map(|(_, its)| its).collect();
+            // If somebody has gone wrong, the others have stopped, and then these aren't all.
+            if wrong.is_empty() {
+                wrong.extend(together.says_of_all().err())
+            }
+            assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
+        } else {
+            let failed: Vec<_> = wrong
+                .into_iter()
+                .flat_map(|(name, its)| its.into_iter().map(move |why| (name, why)))
+                .collect();
+            if let Some(summary) = named::wrong_cases(&failed) {
+                panic!("{summary}");
+            }
+            if let Err(why) = together.says_of_all() {
+                panic!("{why}");
+            }
         }
-        assert!(wrong.is_empty(), "{} places: {wrong:#?}", wrong.len());
         let part = together.only.as_deref();
         if let Some(words) = part.and_then(|case| only_a_part(together.part, case)) {
             writeln!(io::stderr(), "\n{words}").expect("our own stderr")
@@ -2481,6 +2517,48 @@ fn the_first_program_does_not_speak_for_all() {
     assert_eq!(says(FIRST - 1, most + 1 - FIRST), Ok(()));
     says(FIRST - 1, most + 2 - FIRST).expect_err("the names are no good");
     says(FIRST, 0).expect_err("nobody has got to any place by now");
+}
+/// Without a planted mistake, one failing program doesn't stop the rest of the test from running,
+/// unless the test's time budget is already over (so a hanging kernel doesn't blow the limit).
+#[test]
+fn a_failing_program_does_not_stop_the_others() {
+    let together = Together {
+        stops_at_first: false,
+        until: Some(Instant::now() + Duration::from_secs(60)),
+        ..Together::default()
+    };
+    together.any_wrong.store(true, Relaxed);
+    assert!(
+        !together.stops(),
+        "after one program fails, the others still run"
+    );
+
+    // With a planted mistake, `is_wrong` is set and the test stops immediately.
+    let planted = Together {
+        stops_at_first: true,
+        until: Some(Instant::now() + Duration::from_secs(60)),
+        ..Together::default()
+    };
+    planted.any_wrong.store(true, Relaxed);
+    planted.is_wrong.store(true, Relaxed);
+    assert!(planted.stops(), "a planted run stops at the first failure");
+
+    // Once time is over after a failure, no more programs start.
+    let past = Instant::now().checked_sub(Duration::from_secs(1));
+    let late = Together {
+        stops_at_first: false,
+        until: past,
+        ..Together::default()
+    };
+    assert!(
+        !late.stops(),
+        "a green run never skips programs just because time is tight"
+    );
+    late.any_wrong.store(true, Relaxed);
+    assert!(
+        late.stops(),
+        "after a failure, an expired budget stops starting more programs"
+    );
 }
 /// Each time a thread queues for what is there, and goes on only once others have run. No program can tell.
 #[test]

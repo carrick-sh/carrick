@@ -128,9 +128,11 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
         let arch = TargetArch::host().expect("one of our two CPUs");
-        let mut wrong = Vec::new();
+        let stops_at_first = named::plants_one();
+        let until = Instant::now() + LIMIT.time().saturating_sub(HANGS);
+        let mut wrong: Vec<(&'static str, String)> = Vec::new();
         let ours = which(arch);
-        for early in SLICES.iter() {
+        'slices: for early in SLICES.iter() {
             let is_ours = |case: &&Case| ours.iter().any(|one| one.name == case.name);
             let its: Vec<_> = early.run(arch).filter(is_ours).collect();
             if its.is_empty() {
@@ -150,12 +152,23 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
                 };
                 for cpus in cpus {
                     if let Err(why) = looks_at(*cpus, &image, case, &linux, clock) {
-                        wrong.push(format!("{}: {why}", case.name))
+                        println!("{}: {why}", case.name);
+                        wrong.push((case.name, why));
+                        if stops_at_first || Instant::now() >= until {
+                            break 'slices;
+                        }
+                        break;
                     }
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"))
+        if stops_at_first {
+            if let Some((name, why)) = wrong.first() {
+                panic!("{name}: {why}");
+            }
+        } else if let Some(summary) = named::wrong_cases(&wrong) {
+            panic!("{summary}");
+        }
     })
 }
 
