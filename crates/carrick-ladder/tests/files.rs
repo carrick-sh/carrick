@@ -1341,16 +1341,8 @@ fn every_file_op_waits_and_hears_a_kill() {
                         Ok(())
                     }
                     Op::Finds => {
-                        // All of it is bytes, and the only hole is its end.
-                        for (from, sought, next) in [
-                            (3, Sought::Bytes, Some(3)),
-                            (3, Sought::AHole, Some(11)),
-                            (11, Sought::Bytes, None),
-                            (11, Sought::AHole, None),
-                        ] {
-                            let found = file.finds(at, &asker, from, sought, Until::default())?;
-                            assert_eq!(found, next, "{sought:?} from {from} on");
-                        }
+                        let found = file.finds(at, &asker, 3, Sought::AHole, Until::default())?;
+                        assert_eq!(found, Some(11), "its only hole is its end");
                         Ok(())
                     }
                     Op::Object => {
@@ -1407,6 +1399,20 @@ fn every_file_op_waits_and_hears_a_kill() {
                         .unwrap_or_else(|why| panic!("{op:?} failed when open: {why:?}"));
                     let after = later::seen::<Fake, _>(cx.at, op);
                     assert_eq!(after, before + 1, "{op:?} waits at the gate");
+                }
+                // All of it is bytes. Each operation above asks once, so these questions are here.
+                let asker = carrick_files::Asker::nobody(cx.me);
+                for (from, sought, next) in [
+                    (3, Sought::Bytes, Some(3)),
+                    (11, Sought::Bytes, None),
+                    (11, Sought::AHole, None),
+                ] {
+                    let found = file.finds(cx.at, &asker, from, sought, Until::default());
+                    assert_eq!(
+                        found.expect("the gate is open"),
+                        next,
+                        "{sought:?} from {from} on"
+                    );
                 }
             }
             barrier.wait();
