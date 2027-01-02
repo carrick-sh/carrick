@@ -77,6 +77,8 @@ impl AttributeSpace {
 record! {
     /// `struct vfs_cap_data` of linux/capability.h, as capabilities(7) describes it: the second version, which has sets of 64 bits. In the third one
     /// a user's number follows, the one that is root in the namespace for which the file has them.
+    ///
+    /// Bare: `version` has a flag in its lowest bits, and `sets` has a bit for each capability.
     pub struct FileCapabilities { version: u32, sets: [u32; 4] }
 }
 impl FileCapabilities {

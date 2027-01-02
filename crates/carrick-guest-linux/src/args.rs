@@ -265,8 +265,6 @@ pub struct RoomForAttributes {
 }
 impl RoomForAttributes {
     /// Linux gives no more than this at once, however much room there is: xattr(7).
-    ///
-    /// Bare: a count of bytes.
     pub const MOST: usize = 1 << 16;
     /// Where a value of so many bytes goes. ERANGE if there isn't room for all of it.
     ///

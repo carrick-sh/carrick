@@ -39,6 +39,7 @@ const IN_ONE_STRETCH: usize = if cfg!(test) { 16 } else { 256 };
 struct ItsName {
     /// Bare: it ends at its zero.
     bytes: [u8; AttributeName::LONGEST + 1],
+    /// Bare: a count of bytes, without the zero.
     len: usize,
 }
 impl ItsName {

@@ -155,13 +155,29 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`utimensat`:** All of it, in a tree in memory. In the image it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
 
-- **`setxattr`, `lsetxattr`, `fsetxattr`:** All of them, in a tree in memory, for files and folders with names that begin with `user.`, and with `security.capability` for everything that has a name. In the image it's EROFS. Every other name says what it says to root in a container of Docker: EPERM for `trusted.` and the rest of `security.`, and EOPNOTSUPP for a space that nobody knows *(records: `file_attributes`, `file_attributes-capability`)*. See "Different for now" for lists of rights and for capabilities.
+- **`setxattr`:** All of it, in a tree in memory, for files and folders with names that begin with `user.`, and with `security.capability` for everything that has a name. In the image it's EROFS. Every other name says what it says to root in a container of Docker: EPERM for `trusted.` and the rest of `security.`, and EOPNOTSUPP for a space that nobody knows *(records: `file_attributes`, `file_attributes-capability`)*. See "Different for now" for lists of rights and for capabilities.
 
-- **`getxattr`, `lgetxattr`, `fgetxattr`:** All of them. Of a file from the image there is none yet: see "Different for now".
+- **`lsetxattr`:** The same, for a link itself.
 
-- **`listxattr`, `llistxattr`, `flistxattr`:** All of them. The names come as on a tmpfs of Linux, by their bytes and the last one first.
+- **`fsetxattr`:** The same. A descriptor that only says where a file is (`O_PATH`) is EBADF.
 
-- **`removexattr`, `lremovexattr`, `fremovexattr`:** All of them.
+- **`getxattr`:** All of it. Of a file from the image there is none yet: see "Different for now".
+
+- **`lgetxattr`:** The same, for a link itself.
+
+- **`fgetxattr`:** The same, and a descriptor as for `fsetxattr`.
+
+- **`listxattr`:** All of it. The names come as on a tmpfs of Linux, by their bytes and the last one first.
+
+- **`llistxattr`:** The same, for a link itself.
+
+- **`flistxattr`:** The same, and a descriptor as for `fsetxattr`.
+
+- **`removexattr`:** All of it.
+
+- **`lremovexattr`:** The same, for a link itself.
+
+- **`fremovexattr`:** The same, and a descriptor as for `fsetxattr`.
 
 - **`sync`:** Nothing waits to be written anywhere, so there is nothing to do.
 
