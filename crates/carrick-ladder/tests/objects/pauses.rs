@@ -254,6 +254,7 @@ fn an_object_page_waits_without_the_layout() {
                             object: damaged_obj.clone(),
                             first: PageNr(1),
                             most: ALL,
+                            keeps: None,
                         };
                         let new = NewMapping {
                             rights: Some(READ),
@@ -510,6 +511,7 @@ fn an_object_page_wait_keeps_no_supplies() {
                             object: obj,
                             first: PageNr(0),
                             most: ALL,
+                            keeps: None,
                         })),
                     };
                     map_at(cx, &space, Some(target.start), 1, new).expect("remap");

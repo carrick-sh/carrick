@@ -102,6 +102,7 @@ fn running_peer_cannot_use_stale_addend_after_retirement_completes() {
     let table = StdArc::new(Mutex::new(table_with_extent()));
     let mut vcpu = table.lock().unwrap().register_vcpu(SoftTlb::new()).unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
+    let (serve_tx, serve_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
 
     let peer = thread::spawn(move || {
@@ -114,6 +115,8 @@ fn running_peer_cannot_use_stale_addend_after_retirement_completes() {
         wait_for(|| run.exit_requested(), "the kick");
         // Still the old translation: no flush happens inside a block.
         assert!(cached(run.tlb()).is_some());
+        // It is still running, and serves only once the other thread has heard that it hasn't.
+        serve_rx.recv_timeout(WAIT).unwrap();
         assert!(run.block_entry().unwrap(), "block entry serves the debt");
         assert!(!run.exit_requested(), "serving consumes the exit flag");
         result_tx.send(cached(run.tlb())).unwrap();
@@ -127,6 +130,7 @@ fn running_peer_cannot_use_stale_addend_after_retirement_completes() {
     let pending = pending
         .try_complete()
         .expect_err("a running peer that has not served blocks completion");
+    serve_tx.send(()).unwrap();
     let completion = host_wait(pending);
     assert_eq!(result_rx.recv_timeout(WAIT).unwrap(), None);
     assert_eq!(table.lock().unwrap().reclaim(&completion), released(1));
