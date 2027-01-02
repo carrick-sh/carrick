@@ -1,6 +1,6 @@
 # Datagrams
 
-**A plan; nothing here is built.** It goes on from `NETWORK.md`, with its words and marks. *(asked once)*: by hand, in Docker without a network, Linux 6.12, x86-64. Those of Unix sockets come with slice 7.
+**Of this D1 is built** (section 6): `places.rs` and `datagram.rs` in `carrick-net`. The rest is a plan. It goes on from `NETWORK.md`, with its words and marks. *(asked once)*: by hand, in Docker without a network, Linux 6.12, x86-64. Those of Unix sockets come with slice 7.
 
 1. **A message is one thing:** bytes and sender. It goes into a queue and out of it whole, in one hold each. So there is no turn, and nobody sees half of one.
 2. **Nobody waits for a reader.** Without room the message is lost, and its sender hears that it went. So does Linux on loopback: of 20,000 empty ones all went, and 238 arrived *(asked once)*.
@@ -10,7 +10,7 @@
 
 | Thing | What it owns | Who has it |
 |---|---|---|
-| **Table of ports** | who may have which port, and who gets what comes there. One for TCP and one for UDP in one `Network`, and both may have the same number *(asked once)* | as in `NETWORK.md` |
+| **Table of ports** | who may have which port, and who gets what comes there. One for TCP and one for UDP, and a process has both. Both may have the same number *(asked once)* | as in `NETWORK.md` |
 | **`Inbox`** | the messages, whom it takes them from (all, or one peer), whether it's over, and an error that nobody has heard. One short lock, so one hold decides what a reader hears | its socket, and a send that is in it |
 | **`Message`** | sender, bytes, its share of the limit. It never changes | the queue, or whoever took it or peeks |
 | **`Face`** | a copy of what the inbox has (something to read, an error), and room | the socket, and whoever watches |
@@ -18,7 +18,8 @@
 - **The table has two things for each socket.** Its **claim** says who else may bind there. Its **place** says who gets a message: by the address, or once it's connected by the address and its peer. Several may have the same one, and the newest is in front.
 - **A `connect` changes the place and never the claim,** in one hold. So no message in between finds nobody, and whoever couldn't bind beside the socket still can't.
 - **A send takes the first of** the address with this peer, the address, all addresses. Linux chose the same *(asked once)*. A hold takes the same steps with one socket and with ten thousand, also when the newest goes. The memory for a place comes before, as a `Room`.
-- **The rule for a shared address is a type** and no flag: one listener for streams, the newest of several here. The rest of `ports.rs` serves both.
+- **The rule for a shared address is a type** and no flag: `OneListener` for streams, `TheNewest` of several here. The rest of `ports.rs` serves both.
+- **A `Mailbox` is the socket:** its inbox and its claim. A bind or a connect takes the claim out and puts it back. If the socket ends meanwhile, that call closes it, as a `listen` does.
 - **One waker, the face.** It hears after the hold of the queue, as a listener's does. Readers stand in one line, as those who accept do, and `poll`, `epoll` and ports of completions watch. No new lock level.
 - **As an operation** a receive is like an accept: what it gets goes along with it, here the sender and the full length. A send in the machine is done at once. `operations.rs` learns no rule.
 
@@ -35,7 +36,7 @@
 |---|---|---|
 | A message | 65,507 bytes over IPv4 | EMSGSIZE *(asked once)* |
 | A socket | 212,992 bytes, and each message counts 896 more than it has: one more goes in as long as what is there **before** it isn't over the limit. That makes 238 empty ones, as on Linux. `SO_RCVBUF` changes it, up to 425,984 *(asked once)* | the newest is lost |
-| **A container** | 16 MiB, counted the same way, for all that its programs have sent and nobody has read. A guess. One `Purse`, and its memory is in the `Tally`. **The sender's container counts, as for a stream, and that is meant** | the newest is lost |
+| **A container** | 16 MiB, counted the same way, for all that its programs have sent and nobody has read. A guess. A `Purse` of its own, so that nothing else uses its limit up, and its memory is in the `Tally`. It's asked before anybody takes memory: a `Stamp`. **The sender's container counts, as for a stream, and that is meant** | the newest is lost |
 | No memory | The sender waits for it, as every request does. The bytes lie in single pages | If that is refused: ENOBUFS |
 
 **The core says "went", "lost" or "nobody is there".** Linux's side makes one answer of the first two. For the third, a connected sender hears ECONNREFUSED at its next call, whatever that is: once, before any message, and also after another `connect`. A reader that sleeps wakes for it. An unconnected one hears nothing *(asked once)*, but with `IP_RECVERR`. On Windows it hears 10054, until `SIO_UDP_CONNRESET` is off. So each socket says whether it wants to hear, and the error goes into its inbox. There is no queue of errors at first: `MSG_ERRQUEUE` says EAGAIN, a difference for `docs/linux.md`.

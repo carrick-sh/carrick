@@ -302,4 +302,64 @@ carrick_wire::mistakes! {
     /// A listener with thousands of clients ends. Its CPU does nothing else until all of them have heard of it.
     AListenerEndsInOneGo => [
         "carrick-ladder listeners::a_listener_with_many_clients_ends_in_portions" says "what it does at once, with few and with many"];
+    /// Several have one address, and the one that came first gets all messages. A program that took the address over waits for ever.
+    TheOldestGetsIt => ["carrick-ladder datagrams::the_newest_gets_it" says "the newest gets it"];
+    /// A server at one address gets no messages, because another one is there for all addresses.
+    AllAddressesGetItFirst => ["carrick-ladder datagrams::the_very_address_gets_it_first" says "who gets a message to"];
+    /// A connect leaves its old place and takes the new one a moment later. A message in between finds nobody, and its sender hears that.
+    AConnectIsTwoHolds => [
+        "carrick-net a_message_comes::many::a_send_beside_a_connect" says "somebody was there all the time",
+        "carrick-net a_message_comes::ships::a_send_beside_a_connect" says "somebody was there all the time"];
+    /// A connect says first whose messages it wants. Until the table knows that too, others' messages are lost, and another socket was there for them.
+    AConnectTellsItsInboxFirst => [
+        "carrick-net a_message_comes::many::a_stranger_beside_a_connect" says "another socket was there for it",
+        "carrick-net a_message_comes::ships::a_stranger_beside_a_connect" says "another socket was there for it"];
+    /// A program has connected, and after that gets a message from somebody else, who had looked in the table before.
+    AStrangersMessageGetsIn => [
+        "carrick-net a_message_comes::many::a_stranger_beside_a_connect" says "a stranger's message after the connect",
+        "carrick-net a_message_comes::ships::a_stranger_beside_a_connect" says "a stranger's message after the connect"];
+    /// A socket closes while a message is on its way to it, and another one is there for that address. The message is lost.
+    ASendLooksOnce => [
+        "carrick-net a_message_comes::many::a_stranger_beside_a_connect" says "another socket was there for it",
+        "carrick-net a_message_comes::ships::a_stranger_beside_a_connect" says "another socket was there for it"];
+    /// The sockets at an address change twice under a send. Its program hears that nobody is there, and somebody was there all the time.
+    AnInboxSaysThatNobodyIsThere => [
+        "carrick-net a_message_comes::many::a_stranger_beside_two_connects" says "somebody was there all the time",
+        "carrick-net a_message_comes::ships::a_stranger_beside_two_connects" says "somebody was there all the time"];
+    /// A full inbox takes one more, and so a program gets one that Linux has lost.
+    OneTooManyFitsIn => ["carrick-ladder datagrams::a_full_inbox_loses_the_newest" says "how many fit in"];
+    /// A program sends and nobody reads. Its container seems to use no memory for that, and no limit ever stops it.
+    AMessageCountsForNobody => ["carrick-ladder datagrams::a_message_counts_until_nobody_has_it" says "a message counts"];
+    /// A socket closes just before a message goes in. The message stays there, and nobody ever gets it.
+    AnInboxTakesOneMoreAfterItsEnd => [
+        "carrick-net a_message_comes::many::a_send_beside_a_close" says "a message lies in an inbox that is over",
+        "carrick-net a_message_comes::ships::a_send_beside_a_close" says "a message lies in an inbox that is over"];
+    /// A socket is over before it has left the table. A message finds it twice and is lost, where nobody was there.
+    AnInboxIsOverBeforeItLeaves => [
+        "carrick-net a_message_comes::many::a_send_beside_a_close_and_a_bind" says "only one has left, and a message is lost",
+        "carrick-net a_message_comes::ships::a_send_beside_a_close_and_a_bind" says "only one has left, and a message is lost"];
+    /// A thread sleeps in a read, and a message comes. Nobody tells it.
+    AMessageIsNoNews => [
+        "carrick-net somebody_reads::many::two_messages_and_two_readers" says "a thread sleeps for ever",
+        "carrick-net somebody_reads::ships::two_messages_and_two_readers" says "a thread sleeps for ever"];
+    /// Two messages come at once, and the word of the first one comes last. The face says for ever what isn't so any more.
+    AnOlderInboxIsShown => [
+        "carrick-net somebody_reads::many::two_messages_and_two_readers" says "a face says something else than its inbox",
+        "carrick-net somebody_reads::ships::two_messages_and_two_readers" says "a face says something else than its inbox"];
+    /// A thread sleeps in a read, and another one sends by the same socket to nobody. The first one never hears of it.
+    AnErrorWakesNoReader => [
+        "carrick-net somebody_reads::many::an_error_beside_a_message" says "a thread sleeps for ever",
+        "carrick-net somebody_reads::ships::an_error_beside_a_message" says "a thread sleeps for ever"];
+    /// Nobody was there for one message, and a program hears that twice. Node closes its socket for the second one.
+    AnErrorOfMailIsToldTwice => ["carrick-ladder datagrams::nobody_is_there_is_told_once" says "it has been told"];
+    /// A thread sleeps in a read, and another one ends the reading. The first one never hears of it.
+    AShutInboxLeavesItsReaders => [
+        "carrick-net somebody_reads::many::a_reader_beside_the_end_of_reading" says "a thread sleeps for ever",
+        "carrick-net somebody_reads::ships::a_reader_beside_the_end_of_reading" says "a thread sleeps for ever"];
+    /// A socket closes in the middle of its bind. Nobody gives the port back.
+    ABindForgetsAnEarlyEnd => [
+        "carrick-net somebody_reads::many::a_bind_beside_the_end" says "the port isn't free after the end",
+        "carrick-net somebody_reads::ships::a_bind_beside_the_end" says "the port isn't free after the end"];
+    /// A socket with many messages ends. Its CPU does nothing else until all of them have gone.
+    AnInboxEndsInOneGo => ["carrick-ladder datagrams::a_full_inbox_ends_in_portions" says "what it does at once, with few and with many"];
 }

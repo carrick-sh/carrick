@@ -13,11 +13,15 @@
 //!
 //! **All memory comes before the hold,** as a [`Room`], and what a hold takes out is dropped after it.
 //!
+//! **Who gets what comes to an address is a type,** the table's [`Rule`]: [`OneListener`] for streams, and [`TheNewest`](super::TheNewest) of several for
+//! datagrams. The rest here serves both. So nobody can ask a table for the other kind, and no claim has to say which one it is.
+//!
 //! The model in `tests/model` runs this file.
 use super::{End, Family, Host, Ours, Port, PortRange, wrong};
 use carrick_mem::{Map, Pooled, Purse, Ref, Row, Share, Sys, TakeError, Vacant};
 use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, ObjectL};
 use carrick_wire::{check, must};
+use core::marker::PhantomData;
 
 /// How two claims at one port can meet. If none of these is so, they have nothing to do with each other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,38 +240,79 @@ impl Kinds {
     }
 }
 
-/// Whoever listens. The table only gives out more references to it.
-pub trait Listens: Clone + Send + Sync + 'static {}
-impl<T: Send + Sync + 'static> Listens for Ref<T> {}
+/// Whoever gets what comes to an address. The table only gives out more references to it.
+pub trait Gets: Clone + Send + Sync + 'static {}
+impl<T: Send + Sync + 'static> Gets for Ref<T> {}
 
-/// What is at one address of a port.
-struct AtHost<L> {
-    both: Both,
-    listens: Option<L>,
+/// How claims share an address: who of them gets what comes there.
+pub trait Rule<S: Sys>: Sized + 'static {
+    /// What the rule keeps at one address of a port.
+    type AtHost: Default + Send + 'static;
+    /// What it keeps at a port for all its addresses.
+    type AtPort: Default + Send + 'static;
+    /// What a claim knows about itself by this rule.
+    type Is;
+    /// What a claim needs by this rule, beside its port and its address.
+    type Room;
+    /// Bare: a count of bytes, in such a room.
+    const ROOM: usize;
+    fn room<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self::Room, TakeError>;
+}
+/// For streams: at most one of those who have an address listens there, and gets each connection.
+pub struct OneListener<L>(PhantomData<fn() -> L>);
+/// Who listens at one address.
+pub struct Listens<L> {
+    its: Option<L>,
     /// Somebody has looked at the listener.
     #[cfg(carrick_planted)]
     looked_at: bool,
 }
-impl<L> AtHost<L> {
-    fn new() -> Self {
-        AtHost {
-            both: Both::default(),
-            listens: None,
+impl<L> Default for Listens<L> {
+    fn default() -> Self {
+        Listens {
+            its: None,
             #[cfg(carrick_planted)]
             looked_at: false,
         }
     }
 }
-/// A port that somebody has.
-struct AtPort<L, S: Sys> {
-    kinds: Kinds,
-    hosts: Map<Host, AtHost<L>, S>,
+impl<L: Gets, S: Sys> Rule<S> for OneListener<L> {
+    type AtHost = Listens<L>;
+    type AtPort = ();
+    /// What it lets pass while it listens.
+    type Is = Option<Lets>;
+    type Room = ();
+    const ROOM: usize = 0;
+    fn room<H: MayAllocate>(_: &mut At<'_, H>) -> Result<(), TakeError> {
+        Ok(())
+    }
 }
-impl<L, S: Sys> AtPort<L, S> {
+
+/// What is at one address of a port.
+struct AtHost<A> {
+    both: Both,
+    rule: A,
+}
+impl<A: Default> AtHost<A> {
+    fn new() -> Self {
+        AtHost {
+            both: Both::default(),
+            rule: A::default(),
+        }
+    }
+}
+/// A port that somebody has.
+struct AtPort<R: Rule<S>, S: Sys> {
+    kinds: Kinds,
+    hosts: Map<Host, AtHost<R::AtHost>, S>,
+    rule: R::AtPort,
+}
+impl<R: Rule<S>, S: Sys> AtPort<R, S> {
     fn new() -> Self {
         AtPort {
             kinds: Kinds::default(),
             hosts: Map::new(),
+            rule: R::AtPort::default(),
         }
     }
     /// The one place where two claims meet.
@@ -305,26 +350,27 @@ impl<L, S: Sys> AtPort<L, S> {
         its.both.of_mut(asks).counts(lets, change)
     }
 }
-type PortRoom<L, S> = Vacant<Port, AtPort<L, S>, S, Row<Port>>;
-type HostRoom<L, S> = Vacant<Host, AtHost<L>, S>;
+type PortRoom<R, S> = Vacant<Port, AtPort<R, S>, S, Row<Port>>;
+type HostRoom<R, S> = Vacant<Host, AtHost<<R as Rule<S>>::AtHost>, S>;
 /// What one claim may need in the table, and what counts for it. It comes before the hold.
-pub struct Room<L: Listens, S: Sys> {
-    port: Option<PortRoom<L, S>>,
-    host: Option<HostRoom<L, S>>,
+pub struct RoomIn<R: Rule<S>, S: Sys> {
+    port: Option<PortRoom<R, S>>,
+    host: Option<HostRoom<R, S>>,
+    rule: Option<R::Room>,
     share: Share<S>,
 }
-impl<L: Listens, S: Sys> Room<L, S> {
+impl<R: Rule<S>, S: Sys> RoomIn<R, S> {
     /// Bare: a count of bytes. Each claim counts for so many, also if another one has brought the room that it uses. Whichever of the two goes first,
     /// the other one counts for that room.
-    pub const LEN: usize = PortRoom::<L, S>::LEN.saturating_add(HostRoom::<L, S>::LEN);
+    pub const LEN: usize = PortRoom::<R, S>::LEN
+        .saturating_add(HostRoom::<R, S>::LEN)
+        .saturating_add(R::ROOM);
     /// It counts for the container with this purse, from now until the claim goes.
-    pub fn new<H: MayAllocate>(
-        at: &mut At<'_, H>,
-        by: &Ref<Purse<S>>,
-    ) -> Result<Room<L, S>, TakeError> {
-        Ok(Room {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, by: &Ref<Purse<S>>) -> Result<Self, TakeError> {
+        Ok(RoomIn {
             port: Some(Vacant::new(at)?),
             host: Some(Vacant::new(at)?),
+            rule: Some(R::room(at)?),
             share: Purse::also(
                 by,
                 if wrong!(AClaimCountsForNobody) {
@@ -337,32 +383,25 @@ impl<L: Listens, S: Sys> Room<L, S> {
     }
 }
 
-struct Table<L, S: Sys> {
+pub(crate) struct Table<R: Rule<S>, S: Sys> {
     /// It knows its rows of taken ports, so a search is one way down.
-    ports: Map<Port, AtPort<L, S>, S, Row<Port>>,
+    ports: Map<Port, AtPort<R, S>, S, Row<Port>>,
     /// Where the next search begins, if that is in its range. It is behind the port that the last one has found. So a port that was closed just now
     /// isn't given out at once, and whoever still connects there finds nobody, and no stranger.
     next: Option<Port>,
 }
-impl<L, S: Sys> Law for Table<L, S> {
+impl<R: Rule<S>, S: Sys> Law for Table<R, S> {
     fn settle<K: Level>(&mut self, _: &mut At<'_, K>) {}
 }
 /// What has left the table. Whoever took it out drops it after the hold.
-struct Gone<L: Listens, S: Sys> {
-    listens: Option<L>,
-    _host: Option<(HostRoom<L, S>, AtHost<L>)>,
-    _port: Option<(PortRoom<L, S>, AtPort<L, S>)>,
+pub(crate) struct Gone<R: Rule<S>, S: Sys> {
+    _host: Option<HostOut<R, S>>,
+    _port: Option<PortOut<R, S>>,
 }
-impl<L: Listens, S: Sys> Default for Gone<L, S> {
-    fn default() -> Self {
-        Gone {
-            listens: None,
-            _host: None,
-            _port: None,
-        }
-    }
-}
-impl<L: Listens, S: Sys> Table<L, S> {
+/// An entry's memory, and what was in it.
+type HostOut<R, S> = (HostRoom<R, S>, AtHost<<R as Rule<S>>::AtHost>);
+type PortOut<R, S> = (PortRoom<R, S>, AtPort<R, S>);
+impl<R: Rule<S>, S: Sys> Table<R, S> {
     /// From where the last search has ended to the end of the range, and then from its beginning.
     fn next_free(&self, range: PortRange) -> Option<Port> {
         let free = |from| {
@@ -375,8 +414,19 @@ impl<L: Listens, S: Sys> Table<L, S> {
         }
         free(range.first())
     }
-    /// One more claim, and nobody is asked.
-    fn adds(&mut self, (host, port): (Host, Port), lets: &Lets, room: &mut Room<L, S>) {
+    fn searches(&mut self, range: PortRange) -> Option<Port> {
+        let port = self.next_free(range)?;
+        self.next = Some(range.after(port));
+        Some(port)
+    }
+    /// One more claim, and nobody is asked. In the same hold `enters` does what the rule needs for it, so nobody finds the one without the other.
+    fn adds(
+        &mut self,
+        (host, port): (Host, Port),
+        lets: &Lets,
+        room: &mut RoomIn<R, S>,
+        enters: impl FnOnce(&mut R::AtPort, Host, R::Room) -> R::Is,
+    ) -> R::Is {
         const ROOM: &str = "each claim brings its room";
         if self.ports.get(&port).is_none() {
             let new = must(room.port.take(), ROOM);
@@ -387,28 +437,32 @@ impl<L: Listens, S: Sys> Table<L, S> {
             let new = must(room.host.take(), ROOM);
             its.hosts.insert(new, host, AtHost::new());
         }
-        its.counts(host, Asks::Everybody, lets, Change::OneMore)
+        its.counts(host, Asks::Everybody, lets, Change::OneMore);
+        enters(&mut its.rule, host, must(room.rule.take(), ROOM))
     }
-    fn of(&mut self, port: Port) -> &mut AtPort<L, S> {
+    fn of(&mut self, port: Port) -> &mut AtPort<R, S> {
         must(
             self.ports.get_mut(&port),
             "whoever has a claim has its port in the table",
         )
     }
-    /// A claim goes, and with the last one its address and its port.
-    fn removes(&mut self, (host, port): (Host, Port), lets: &Lets, was: Was) -> Gone<L, S> {
+    /// What the rule keeps there, for a port with a claim.
+    pub(crate) fn rule_at(&mut self, port: Port) -> &mut R::AtPort {
+        &mut self.of(port).rule
+    }
+    /// The same, if anybody has that port.
+    pub(crate) fn rule_if(&self, port: Port) -> Option<&R::AtPort> {
+        self.ports.get(&port).map(|its| &its.rule)
+    }
+    /// A claim goes, and with the last one its address and its port. What the rule has had for it is out already.
+    pub(crate) fn removes(&mut self, (host, port): (Host, Port), lets: &Lets) -> Gone<R, S> {
         let its = self.of(port);
-        #[cfg(carrick_planted)]
-        if wrong!(TheLastLookKeepsThePort) && its.hosts.get(&host).is_some_and(|it| it.looked_at) {
-            return Gone::default();
-        }
         its.counts(host, Asks::Everybody, lets, Change::OneLess);
-        let mut gone = Gone::default();
-        if was == Was::Listening {
-            its.counts(host, Asks::WhoeverListens, lets, Change::OneLess);
-            gone.listens = its.hosts.get_mut(&host).and_then(|it| it.listens.take())
-        }
-        let is_there = |it: &AtHost<L>| it.both.all.claims > 0;
+        let mut gone = Gone {
+            _host: None,
+            _port: None,
+        };
+        let is_there = |it: &AtHost<R::AtHost>| it.both.all.claims > 0;
         if !its.hosts.get(&host).is_some_and(is_there) {
             gone._host = its.hosts.take(&host)
         }
@@ -418,17 +472,19 @@ impl<L: Listens, S: Sys> Table<L, S> {
         gone
     }
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Was {
-    Bound,
-    Listening,
-}
 
-/// One network: each process in it has a reference, and each claim. So it goes after the last of them, and then nobody has a port.
-pub struct Network<L: Listens, S: Sys> {
-    table: Locked<Table<L, S>, ObjectL, S>,
+/// The ports of one network for one kind of traffic: each process in it has a reference, and each claim. So it goes after the last of them, and then nobody
+/// has a port.
+pub struct Ports<R: Rule<S>, S: Sys> {
+    pub(crate) table: Locked<Table<R, S>, ObjectL, S>,
 }
-impl<L: Listens, S: Sys> Pooled for Network<L, S> {
+/// The ports of a network's streams.
+pub type Network<L, S> = Ports<OneListener<L>, S>;
+/// What a stream's claim may need.
+pub type Room<L, S> = RoomIn<OneListener<L>, S>;
+/// Somebody has this port for streams.
+pub type Claim<L, S> = ClaimIn<OneListener<L>, S>;
+impl<R: Rule<S>, S: Sys> Pooled for Ports<R, S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
         let is_empty = (self.table).with(at, |table, _| table.ports.first().is_none());
         check(
@@ -437,41 +493,41 @@ impl<L: Listens, S: Sys> Pooled for Network<L, S> {
         )
     }
 }
-impl<L: Listens, S: Sys> Default for Network<L, S> {
+impl<R: Rule<S>, S: Sys> Default for Ports<R, S> {
     /// Nobody has a port.
     fn default() -> Self {
         let table = Table {
             ports: Map::new(),
             next: None,
         };
-        Network {
+        Ports {
             table: Locked::new(table),
         }
     }
 }
-impl<L: Listens, S: Sys> Network<L, S> {
-    /// What a `bind` does, and a connect that has no port yet.
-    pub fn claims<H: Level>(
+impl<R: Rule<S>, S: Sys> Ports<R, S> {
+    /// As [`claims`](Ports::claims), for any rule.
+    pub(crate) fn claims_by<H: Level>(
         this: &Ref<Self>,
         at: &mut At<'_, H>,
         wants: Wants,
-        mut room: Room<L, S>,
-    ) -> Result<Claim<L, S>, NoPort> {
+        mut room: RoomIn<R, S>,
+        enters: impl FnOnce(&mut R::AtPort, Host, R::Room) -> R::Is,
+    ) -> Result<ClaimIn<R, S>, NoPort> {
         let Wants { host, which, lets } = wants;
-        let port = match which {
+        let (port, is) = match which {
             Which::This(port) => {
-                this.table.with(at, |table, _| {
+                let is = this.table.with(at, |table, _| {
                     if let Some(its) = table.ports.get(&port) {
                         its.lets_in(host, &lets, Asks::Everybody)?
                     }
-                    table.adds((host, port), &lets, &mut room);
-                    Ok::<_, Taken>(())
+                    Ok::<_, Taken>(table.adds((host, port), &lets, &mut room, enters))
                 })?;
-                port
+                (port, is)
             }
-            Which::AnyOf(range) => this.finds(at, (host, range), &lets, &mut room)?,
+            Which::AnyOf(range) => this.finds(at, (host, range), &lets, &mut room, enters)?,
         };
-        Ok(Claim::new(this, (host, port), lets, room.share))
+        Ok(ClaimIn::new(this, (host, port), lets, is, room.share))
     }
     /// The next port that nobody has, from where the last search has ended. Whoever finds one has it in the same hold.
     fn finds<H: Level>(
@@ -479,21 +535,31 @@ impl<L: Listens, S: Sys> Network<L, S> {
         at: &mut At<'_, H>,
         (host, range): (Host, PortRange),
         lets: &Lets,
-        room: &mut Room<L, S>,
-    ) -> Result<Port, NoPort> {
-        let found = self.table.with(at, |table, _| {
-            let port = table.next_free(range)?;
-            table.next = Some(range.after(port));
-            if !wrong!(WhatASearchFindsIsTakenLater) {
-                table.adds((host, port), lets, room)
-            }
-            Some(port)
-        });
-        let port = found.ok_or(NoPort::NoneLeft)?;
+        room: &mut RoomIn<R, S>,
+        enters: impl FnOnce(&mut R::AtPort, Host, R::Room) -> R::Is,
+    ) -> Result<(Port, R::Is), NoPort> {
         if wrong!(WhatASearchFindsIsTakenLater) {
-            (self.table).with(at, |table, _| table.adds((host, port), lets, room))
+            let port = (self.table).with(at, |table, _| table.searches(range));
+            let port = port.ok_or(NoPort::NoneLeft)?;
+            let adds = |table: &mut Table<R, S>| table.adds((host, port), lets, room, enters);
+            return Ok((port, self.table.with(at, |table, _| adds(table))));
         }
-        Ok(port)
+        let found = self.table.with(at, |table, _| {
+            let port = table.searches(range)?;
+            Some((port, table.adds((host, port), lets, room, enters)))
+        });
+        found.ok_or(NoPort::NoneLeft)
+    }
+}
+impl<L: Gets, S: Sys> Network<L, S> {
+    /// What a `bind` does, and a connect that has no port yet.
+    pub fn claims<H: Level>(
+        this: &Ref<Self>,
+        at: &mut At<'_, H>,
+        wants: Wants,
+        room: Room<L, S>,
+    ) -> Result<Claim<L, S>, NoPort> {
+        Self::claims_by(this, at, wants, room, |(), _, ()| None)
     }
     /// For a connection that an accept has just taken. Nobody is asked, because whoever listens there has let it in.
     pub fn accepted<H: Level>(
@@ -505,9 +571,11 @@ impl<L: Listens, S: Sys> Network<L, S> {
     ) -> Claim<L, S> {
         let place = (Host::One(ours), port);
         if !wrong!(AnAcceptedOneIsForgotten) {
-            (this.table).with(at, |table, _| table.adds(place, &lets, &mut room))
+            (this.table).with(at, |table, _| {
+                table.adds(place, &lets, &mut room, |(), _, ()| None)
+            });
         }
-        Claim::new(this, place, lets, room.share)
+        ClaimIn::new(this, place, lets, None, room.share)
     }
     /// To whom a connection to this address goes: whoever listens at the very address, or else at the one for all addresses of its family, or else
     /// at the one for both families.
@@ -526,10 +594,10 @@ impl<L: Listens, S: Sys> Network<L, S> {
             let its = table.ports.get_mut(&port)?;
             order.iter().find_map(|host| {
                 let it = its.hosts.get_mut(host)?;
-                let listens = it.listens.clone();
+                let listens = it.rule.its.clone();
                 #[cfg(carrick_planted)]
                 {
-                    it.looked_at |= listens.is_some()
+                    it.rule.looked_at |= listens.is_some()
                 }
                 listens
             })
@@ -539,21 +607,26 @@ impl<L: Listens, S: Sys> Network<L, S> {
 
 /// Somebody has this port at this address. **Whoever has it closes it,** or nobody gets the port again, and the kernel stops when the network goes.
 #[must_use = "a port stays taken until its claim closes"]
-pub struct Claim<L: Listens, S: Sys> {
-    of: Ref<Network<L, S>>,
-    place: (Host, Port),
-    lets: Lets,
-    /// What it lets pass while it listens.
-    listens: Option<Lets>,
+pub struct ClaimIn<R: Rule<S>, S: Sys> {
+    pub(crate) of: Ref<Ports<R, S>>,
+    pub(crate) place: (Host, Port),
+    pub(crate) lets: Lets,
+    pub(crate) is: R::Is,
     _share: Share<S>,
 }
-impl<L: Listens, S: Sys> Claim<L, S> {
-    fn new(of: &Ref<Network<L, S>>, place: (Host, Port), lets: Lets, share: Share<S>) -> Self {
-        Claim {
+impl<R: Rule<S>, S: Sys> ClaimIn<R, S> {
+    fn new(
+        of: &Ref<Ports<R, S>>,
+        place: (Host, Port),
+        lets: Lets,
+        is: R::Is,
+        share: Share<S>,
+    ) -> Self {
+        ClaimIn {
             of: of.clone(),
             place,
             lets,
-            listens: None,
+            is,
             _share: share,
         }
     }
@@ -567,19 +640,27 @@ impl<L: Listens, S: Sys> Claim<L, S> {
             port,
         }
     }
-    /// What it lets pass from now on. While it listens, that is what its `listen` has said, and this counts once it stops. Whoever has a claim beside this
-    /// one has been let in already, and stays.
-    pub fn has_rules<H: Level>(&mut self, at: &mut At<'_, H>, lets: Lets) {
-        let (host, port) = self.place;
-        if self.listens.is_none() && !wrong!(NewRulesCountForTheNextClaim) {
+    /// What it lets pass is new, for whoever comes from now on.
+    pub(crate) fn lets_now<H: Level>(&mut self, at: &mut At<'_, H>, lets: Lets) {
+        if !wrong!(NewRulesCountForTheNextClaim) {
+            let (host, port) = self.place;
             self.of.table.with(at, |table, _| {
                 let its = table.of(port);
                 its.counts(host, Asks::Everybody, &self.lets, Change::OneLess);
                 its.counts(host, Asks::Everybody, &lets, Change::OneMore);
-            })
-        }
-        if self.listens.is_some() || !wrong!(NewRulesCountForTheNextClaim) {
+            });
             self.lets = lets
+        }
+    }
+}
+impl<L: Gets, S: Sys> Claim<L, S> {
+    /// What it lets pass from now on. While it listens, that is what its `listen` has said, and this counts once it stops. Whoever has a claim beside this
+    /// one has been let in already, and stays.
+    pub fn has_rules<H: Level>(&mut self, at: &mut At<'_, H>, lets: Lets) {
+        if self.is.is_some() {
+            self.lets = lets
+        } else {
+            self.lets_now(at, lets)
         }
     }
     /// From now on connections go to `listener`. Only the others that listen are asked again. Whoever has a claim beside this one and doesn't
@@ -594,7 +675,7 @@ impl<L: Listens, S: Sys> Claim<L, S> {
     ) -> Result<(), Taken> {
         let (host, port) = self.place;
         check(
-            self.listens.is_none(),
+            self.is.is_none(),
             "whoever listens says to the listener itself what is new",
         );
         let lets = if wrong!(AListenerKeepsItsOldRules) {
@@ -613,33 +694,43 @@ impl<L: Listens, S: Sys> Claim<L, S> {
             its.counts(host, Asks::Everybody, &lets, Change::OneMore);
             its.counts(host, Asks::WhoeverListens, &lets, Change::OneMore);
             if let Some(it) = its.hosts.get_mut(&host) {
-                it.listens = listener.take()
+                it.rule.its = listener.take()
             }
             Ok(())
         })?;
-        self.listens = Some(lets);
+        self.is = Some(lets);
         Ok(())
     }
     /// No connection goes there any more, and the claim stays. Returns whoever has listened.
     pub fn stops<H: Level>(&mut self, at: &mut At<'_, H>) -> Option<L> {
         let (host, port) = self.place;
-        let lets = self.listens.take()?;
+        let lets = self.is.take()?;
         self.of.table.with(at, |table, _| {
             let its = table.of(port);
             its.counts(host, Asks::WhoeverListens, &lets, Change::OneLess);
             its.counts(host, Asks::Everybody, &lets, Change::OneLess);
             its.counts(host, Asks::Everybody, &self.lets, Change::OneMore);
-            its.hosts.get_mut(&host).and_then(|it| it.listens.take())
+            its.hosts.get_mut(&host).and_then(|it| it.rule.its.take())
         })
     }
     /// The port is free when this returns, if nobody else has it. Returns whoever has listened: what waits there is for the caller to end.
     pub fn closes<H: Level>(self, at: &mut At<'_, H>) -> Option<L> {
-        let (lets, was) = match &self.listens {
-            Some(lets) => (lets, Was::Listening),
-            None => (&self.lets, Was::Bound),
-        };
-        let table = &self.of.table;
-        let gone = table.with(at, |table, _| table.removes(self.place, lets, was));
-        gone.listens
+        let (host, port) = self.place;
+        let (listens, _gone) = self.of.table.with(at, |table, _| {
+            let its = table.of(port);
+            let it = must(its.hosts.get_mut(&host), "whoever has a claim is there");
+            #[cfg(carrick_planted)]
+            if wrong!(TheLastLookKeepsThePort) && it.rule.looked_at {
+                return (None, None);
+            }
+            let Some(lets) = &self.is else {
+                // Another one may listen there.
+                return (None, Some(table.removes(self.place, &self.lets)));
+            };
+            let listens = it.rule.its.take();
+            its.counts(host, Asks::WhoeverListens, lets, Change::OneLess);
+            (listens, Some(table.removes(self.place, lets)))
+        });
+        listens
     }
 }
