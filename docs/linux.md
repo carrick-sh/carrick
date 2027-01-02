@@ -1114,6 +1114,7 @@ Nobody has chosen these for good. Don't rely on them.
   Linux lets a stream `bind` to an address of a group, such as 224.0.0.1, and to 255.255.255.255, and then `listen` there, although no client can ever come *(record: `tcp_to_many`)*. Here it's EADDRNOTAVAIL.
 
 - **A time limit of a socket** comes back from `getsockopt` as it was set. Linux counts it in its own ticks and rounds up, and how long those are depends on how it was built: with 250 in a second, 50 milliseconds come back as 52. A limit of 292 years or more is none here, and nobody has asked Linux from where on that is so there.
+
 - **The time limit of a socket counts from the beginning of the call** here, with all that the call does. On Linux only the time counts in which the call waits. A `send` with a limit of half a second was held for 0.9 seconds in the middle of its copying, and after that it still waited its whole half second for room (Linux 6.12). Here it comes back at once then, with what it had sent. A program only sees that if copying takes as long as its limit, as on a very slow CPU, and it has to expect a part of its bytes anyway.
 
 - **A linger of less than no seconds** comes back from `getsockopt` as it was set. Linux gives another number then, which depends on how it was built.
