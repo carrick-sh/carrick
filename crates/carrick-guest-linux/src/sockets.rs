@@ -63,7 +63,7 @@ fn file_of<S: Sys>(
     flags: AcceptFlags,
 ) -> Result<Descriptor<S>, Early> {
     let file = OpenFile::new(What::Socket(socket), Access::Both);
-    let file = Ref::new(&mut cx.at, &me.process.linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &me.process.linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| {
         *now = FileFlags {
             nonblocking: flags.never_waits() && !wrong!(ASocketForgetsItsFlag),

@@ -72,7 +72,7 @@ where
     }
     let listed = Listed::of(by, &mounts)?;
     proc.lists(&mut by.cx.at, listed);
-    let mounts = Ref::new(&mut by.cx.at, &me.process.linux.mounts, mounts)?;
+    let mounts = Ref::new(&mut by.cx.at, &me.process.linux.pools.mounts, mounts)?;
     me.process.paths.sees(&mut by.cx.at, mounts);
     Ok(())
 }
@@ -89,7 +89,7 @@ where
         me.process.family.member.family(),
         <S::A as Arch>::Regs::STOPPED_IN_A_CALL,
     );
-    let tree = Ref::new(&mut by.cx.at, &me.process.linux.procs, AsTree(proc))?;
+    let tree = Ref::new(&mut by.cx.at, &me.process.linux.pools.procs, AsTree(proc))?;
     let proc = tree.clone();
     let tree = Node::from_raw(Proc::root_node(tree));
     let name = must(Name::new(b"proc").ok(), "a name");

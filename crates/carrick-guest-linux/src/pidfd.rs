@@ -88,7 +88,7 @@ fn file_of<S: Sys>(
 ) -> Result<Descriptor<S>, TakeError> {
     let what = What::Somebody(Somebody { its });
     let file = OpenFile::new(what, Access::Both);
-    let file = Ref::new(&mut cx.at, &me.process.linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &me.process.linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| *now = flags);
     let closes = CloseOnExec(!wrong!(APidfdStaysAtAnExec));
     Ok(Descriptor { file, closes })

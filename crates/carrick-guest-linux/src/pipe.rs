@@ -545,7 +545,7 @@ fn new_pipe<S: Sys>(
             let mut end = |what, access| {
                 let forgets = wrong!(AWriterForgetsItsFlags) && matches!(access, Access::Write);
                 let both = if forgets { FileFlags::default() } else { both };
-                let file = Ref::new(&mut cx.at, &linux.files, OpenFile::new(what, access))?;
+                let file = Ref::new(&mut cx.at, &linux.pools.files, OpenFile::new(what, access))?;
                 file.change_flags(&mut cx.at, |flags| *flags = both);
                 Ok::<_, Early>(Descriptor { file, closes })
             };

@@ -108,7 +108,7 @@ impl<S: Sys> OfThread<S> {
                 return Err(why);
             }
         };
-        let tables = &me.process.linux.tables;
+        let tables = &me.process.linux.pools.tables;
         Ok(Self::with(&mut cx.at, tables, open)?)
     }
     /// Only for a mistake.

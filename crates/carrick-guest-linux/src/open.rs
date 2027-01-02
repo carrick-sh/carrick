@@ -185,7 +185,7 @@ fn opens<S: Sys, C: Cpu>(
                 .map_err(|why| why.into_early(Errno::EINVAL))
         })??;
     }
-    let file = file.has_a_place(&mut cx.at, &me.process.linux.files)?;
+    let file = file.has_a_place(&mut cx.at, &me.process.linux.pools.files)?;
     if wrong!(WhoeverEmptiesStopsCountingFirst) {
         writes = None
     }

@@ -309,7 +309,7 @@ fn new<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, closes: CloseOnExec) -> 
     let by = cx.process().container().tally().clone();
     let set = Set(Lookout::new(&mut cx.at, &linux.sets, by)?);
     let file = OpenFile::new(What::Set(set), Access::Both);
-    let file = Ref::new(&mut cx.at, &linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &linux.pools.files, file)?;
     let numbers = files::from(cx, me, Fd::STDIN);
     let open = &me.files.table.open;
     Ok(open.open(&mut cx.at, file, numbers, closes)?)

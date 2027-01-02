@@ -61,7 +61,7 @@ fn new<S: Sys>(
     let counter = What::Counter(counter);
     let file = Ref::new(
         &mut cx.at,
-        &linux.files,
+        &linux.pools.files,
         OpenFile::new(counter, Access::Both),
     )?;
     file.change_flags(&mut cx.at, |now| {

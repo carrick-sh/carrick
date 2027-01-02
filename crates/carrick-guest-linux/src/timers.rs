@@ -168,7 +168,7 @@ pub(crate) fn timerfd_create<S: Sys>(
     let linux = me.process.linux;
     let bell = Ref::new(&mut cx.at, &linux.bells, Bell::new())?;
     let file = OpenFile::new(What::Timer(bell), Access::Both);
-    let file = Ref::new(&mut cx.at, &linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| {
         *now = FileFlags {
             nonblocking: flags.never_waits(),

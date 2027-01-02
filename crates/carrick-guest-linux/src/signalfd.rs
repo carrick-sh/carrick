@@ -105,7 +105,7 @@ fn new<S: Sys>(
 ) -> Result<Fd, Early> {
     let linux = me.process.linux;
     let file = OpenFile::new(What::Signals(Watches::new(set)), Access::Both);
-    let file = Ref::new(&mut cx.at, &linux.files, file)?;
+    let file = Ref::new(&mut cx.at, &linux.pools.files, file)?;
     file.change_flags(&mut cx.at, |now| {
         *now = FileFlags {
             nonblocking: flags.never_waits(),
@@ -124,7 +124,7 @@ pub(crate) fn news<S: Sys>(
     if let Some(news) = me.signals().news(&mut cx.at) {
         return Ok(news);
     }
-    let new = Ref::new(&mut cx.at, &me.process.linux.news, News::new())?;
+    let new = Ref::new(&mut cx.at, &me.process.linux.pools.news, News::new())?;
     Ok(me.signals().has_news(&mut cx.at, new))
 }
 /// What poll(2) finds now at a signalfd: signals for this thread, or for its process.
