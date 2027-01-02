@@ -1,0 +1,41 @@
+{
+  "program": "fd_links",
+  "arch": "x86_64",
+  "program_sha256": "79c1cc9f3696de692d8fafd310e3336630d73163ab21b25161959b86e1ebd2f3",
+  "args": [
+    "through"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1007,
+  "stdout_sha256": "29de237f85603f942ec6680ea84f1f24927e16f66ad5177a8de0e6ff990058b2",
+  "stdout": "the link itself, by how its file is open:\n  to read 320\n    its kind 10\n    its size 64\n    its names 1\n  to write 192\n    its kind 10\n    its size 64\n    its names 1\n  both 448\n    its kind 10\n    its size 64\n    its names 1\n  O_PATH 0\n    its kind 10\n    its size 64\n    its names 1\nthrough the link of a file that is open to read:\n  it's the same file 1\n  open to read and to write\n  it begins at 0\n  a write there 4\n  O_NOFOLLOW -40\n  O_CREAT 1\n  O_CREAT and O_EXCL -17\n  O_DIRECTORY -20\n  O_PATH 1\n  O_TMPFILE -20\n  O_PATH and O_NOFOLLOW give something of the kind 10\n  once its name has gone 1\n  and O_TRUNC 1\n  its size then 0\n  a slash behind it -20\n  once the number is closed -2\n  and what it says -2\nthrough the link of what lies in a tree that is only for reading:\n  to read 1\n  to write -26\nthrough the link of a folder:\n  a file in it 1\n  what lies beside it 1\n  what isn't there -2\n  somebody goes there, and is in /a/folder\n  a link that is open itself /a/folder/link\n  to open that one -40\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "43923073c917e54e39e92184a87d338186edeacce60ea69615141b9fc23fa6ee",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      8,
+      80,
+      257,
+      258,
+      262,
+      263,
+      266,
+      267
+    ],
+    "unnoticed": []
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "program": "fd_links",
+  "arch": "aarch64",
+  "program_sha256": "6b283c66a72c55635b9b96912780960c0ebe397a7b717ede454630c01651899f",
+  "args": [
+    "kinds"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 682,
+  "stdout_sha256": "ce599915145cd82aca3cc94225db6180d7bb0cac6a4bae6f3f1e4e36ae40d13e",
+  "stdout": "what is no file of a folder is called:\n  the reading end of a pipe pipe:[]\n  the writing end pipe:[]\n  a socket socket:[]\n  an eventfd anon_inode:[eventfd]\n  a timerfd anon_inode:[timerfd]\n  an epoll set anon_inode:[eventpoll]\n  a signalfd anon_inode:[signalfd]\n  a pidfd anon_inode:[pidfd]\n  a memfd /memfd:its name (deleted)\n  a memfd without a name /memfd: (deleted)\n  /dev/null /dev/null\nto open it again by its link:\n  a pipe's writing end, to read 1\n  a socket -6\n  an eventfd -6\n  a timerfd -6\n  an epoll set -6\n  a signalfd -6\n  a pidfd 1\n  a memfd 1\n  a memfd without a name 1\n  /dev/null 1\nthe kind that stat says through the link:\n  a pipe 1\n  a socket 12\n  an eventfd 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1140ffab4b223659df7255dedd5ac7b3c41220cbefda2585c1b3fa8fc55237a2",
+    "noticed": [
+      19,
+      20,
+      56,
+      57,
+      59,
+      64,
+      74,
+      78,
+      79,
+      85,
+      172,
+      199,
+      279,
+      434
+    ],
+    "unnoticed": []
+  }
+}

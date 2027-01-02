@@ -1,0 +1,46 @@
+{
+  "program": "fd_links",
+  "arch": "x86_64",
+  "program_sha256": "79c1cc9f3696de692d8fafd310e3336630d73163ab21b25161959b86e1ebd2f3",
+  "args": [
+    "folder"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 839,
+  "stdout_sha256": "b6fb748c0ae2cdba865fc972116a90a6cde081c1a93795c102ab777acf924d8b",
+  "stdout": "the folder itself:\n  who may do what 320\n  its names 2\n  its size 3\n  so many numbers, with that of the list 1\n    beside two dots 1\n    the smallest first 1\n  with two more 3\n    beside two dots 1\n    the smallest first 1\n  its size then 5\n  a thread's 3\n    beside two dots 1\n    the smallest first 1\nnumbers that are written in another way:\n  with a zero before it -2\n  with a sign -2\n  below zero -2\n  a word -2\n  too large -2\n  one that is closed -2\nwho wants to change something there:\n  a new file -2\n  a new folder -2\n  away with one -1\n  another name for one -2\n  a second name for the link -18\n  and for what it leads to 0\n  that in another tree -18\nof a child:\n  a number that only it has /a/file\n  open to read and to write 2\n  which is called here /a/file\n  when it's over -2\n  the folder then 1\n  when somebody has waited -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ec5c5a56b7588b35fec6627ce9b3eca0a9d3139f9f64c249e9c9b17eeef90fdd",
+    "noticed": [
+      0,
+      1,
+      3,
+      56,
+      61,
+      72,
+      186,
+      217,
+      247,
+      257,
+      258,
+      262,
+      263,
+      265,
+      267,
+      293,
+      316
+    ],
+    "unnoticed": []
+  }
+}

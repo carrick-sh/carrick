@@ -1,0 +1,36 @@
+{
+  "program": "fd_links",
+  "arch": "x86_64",
+  "program_sha256": "79c1cc9f3696de692d8fafd310e3336630d73163ab21b25161959b86e1ebd2f3",
+  "args": [
+    "long"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 713,
+  "stdout_sha256": "0a1a3832f7e46d27e6bbce460d13488d81538f2593bfddf1b1866c9788a59a7a",
+  "stdout": "how long the path may be that a link says:\n  the folder's path has so many letters 4018\n  a file's has 4084\n    the link says so many 4084\n    it opens 1\n    without a name 4094\n    it opens 1\n  a file's has 4085\n    the link says so many 4085\n    it opens 1\n    without a name 4095\n    it opens 1\n  a file's has 4086\n    the link says so many 4086\n    it opens 1\n    without a name -36\n    it opens 1\n  a file's has 4094\n    the link says so many 4094\n    it opens 1\n    without a name -36\n    it opens 1\n  a file's has 4095\n    the link says so many 4095\n    it opens 1\n    without a name -36\n    it opens 1\n  a file's has 4096\n    the link says so many -36\n    it opens 1\n    without a name -36\n    it opens 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d3d783dfcd403a32a46358d42e9a39ad61f375fad4b20c9c3875d1db541c91b5",
+    "noticed": [
+      1,
+      3,
+      80,
+      257,
+      258,
+      263,
+      267
+    ],
+    "unnoticed": []
+  }
+}

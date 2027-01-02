@@ -1,0 +1,34 @@
+{
+  "program": "fd_links",
+  "arch": "aarch64",
+  "program_sha256": "6b283c66a72c55635b9b96912780960c0ebe397a7b717ede454630c01651899f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1243,
+  "stdout_sha256": "69e3d8474e45c99d2758c772c2f6bae2a4bb5d7c322a43faff348a3a46e92f2e",
+  "stdout": "a file in memory is called:\n  at first /a/one\n  with another name /a/other\n  in another folder /a/folder/it\n  which has another name now /a/moved/it\n  with a second name /a/moved/it\n  opened by that one /a/second\n  the first name has gone /a/moved/it (deleted)\n  and the other one sees /a/second\n  the second name changes /a/third\n  and the first one sees /a/moved/it (deleted)\n  the last name has gone /a/third (deleted)\n  another file has taken its name /a/over (deleted)\n  and that one is called /a/over\n  a new one has its name /a/over (deleted)\n  with an odd name /a/odd (deleted)\na folder is called:\n  at first /a/moved\n  with another name /a/gone\n  without one /a/gone (deleted)\n  a file that was in there /a/gone/inside (deleted)\n  the root /\n  where a tree is mounted /b\n  by a longer way /b\n  /proc/self /proc//task\na file whose name has gone first, and then its folder changes:\n  that has another name /a/later/it (deleted)\n  and a new one has the old name /a/later/it (deleted)\n  the first one has gone too /a/later/it (deleted)\na file that never had a name is called:\n  at first /a/# (deleted)\n  with its first name /a/# (deleted)\n  with another one /a/# (deleted)\n  opened by its name /a/later\n  without one again /a/# (deleted)\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ddc966f4b6ebc43ee8f13a91cb369cae5bfef8c79b5188a847041e23fa25126c",
+    "noticed": [
+      34,
+      35,
+      37,
+      56,
+      57,
+      64,
+      78,
+      276
+    ],
+    "unnoticed": []
+  }
+}

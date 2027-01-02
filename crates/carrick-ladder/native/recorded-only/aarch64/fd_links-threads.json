@@ -1,0 +1,42 @@
+{
+  "program": "fd_links",
+  "arch": "aarch64",
+  "program_sha256": "6b283c66a72c55635b9b96912780960c0ebe397a7b717ede454630c01651899f",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2364,
+  "stdout_sha256": "0cfbbb7640f37280b40cf228e0b8446b64a948a24e9043c77317113b2b0c9449",
+  "stdout": "two threads with the same table:\n  the other thread asks while the first one is there\n  the process, the first one's /a/first\n  the process, the other's /a/other\n  the first thread, its own /a/first\n  the first thread, the other's /a/other\n  the other thread, the first one's /a/first\n  the other thread, its own /a/other\n  the process's folder 1\n    it has 3\n    beside two dots 1\n    the smallest first 1\n  the first thread's folder 1\n    it has 3\n    beside two dots 1\n    the smallest first 1\n  the other thread's folder 1\n    it has 3\n    beside two dots 1\n    the smallest first 1\n  /proc/self, the first one's /a/first\n  /proc/self, its own /a/other\n  and once the first one has gone\n  the process, the first one's -2\n  the process, the other's -2\n  the first thread, its own -2\n  the first thread, the other's -2\n  the other thread, the first one's /a/first\n  the other thread, its own /a/other\n  the process's folder 1\n    it has 0\n    beside two dots 1\n    the smallest first 1\n  the first thread's folder 1\n    it has 0\n    beside two dots 1\n    the smallest first 1\n  the other thread's folder 1\n    it has 3\n    beside two dots 1\n    the smallest first 1\n  /proc/self, its own -2\nthe other thread has a table of its own:\n  the other thread asks while the first one is there\n  the process, the first one's /a/first\n  the process, the other's -2\n  the first thread, its own /a/first\n  the first thread, the other's -2\n  the other thread, the first one's -2\n  the other thread, its own /a/other\n  the process's folder 1\n    it has 1\n    beside two dots 1\n    the smallest first 1\n  the first thread's folder 1\n    it has 1\n    beside two dots 1\n    the smallest first 1\n  the other thread's folder 1\n    it has 2\n    beside two dots 1\n    the smallest first 1\n  /proc/self, the first one's /a/first\n  /proc/self, its own -2\n  and once the first one has gone\n  the process, the first one's -2\n  the process, the other's -2\n  the first thread, its own -2\n  the first thread, the other's -2\n  the other thread, the first one's -2\n  the other thread, its own /a/other\n  the process's folder 1\n    it has 0\n    beside two dots 1\n    the smallest first 1\n  the first thread's folder 1\n    it has 0\n    beside two dots 1\n    the smallest first 1\n  the other thread's folder 1\n    it has 2\n    beside two dots 1\n    the smallest first 1\n  /proc/self, its own -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cd6fa485af89747432bd8c84a289f82c172ea14066789cb0c64dcd09bceb092e",
+    "noticed": [
+      25,
+      56,
+      57,
+      61,
+      63,
+      64,
+      78,
+      124,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
