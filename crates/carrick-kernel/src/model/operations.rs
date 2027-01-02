@@ -48,11 +48,13 @@ crate::scenarios! {
     the_last_handle_beside_the_try = the_last_handle_beside_the_try::<SHIPS>, Some(2);
     the_last_handle_beside_the_try_once = the_last_handle_beside_the_try::<SHIPS>, Some(1);
     a_call_behind_the_last_handle = a_call_behind_the_last_handle::<SHIPS>, Some(2);
+    a_call_behind_the_last_handle_once = a_call_behind_the_last_handle::<SHIPS>, Some(1);
     two_wait_as_the_last_handle_goes = two_wait_as_the_last_handle_goes::<SHIPS>, Some(1);
     one_side_in_two_programs = one_side_in_two_programs::<SHIPS>, Some(1);
     the_program_ends_beside_the_copy = the_program_ends_beside_the_copy::<SHIPS>, Some(2);
     the_program_ends_as_a_page_is_awaited = the_program_ends_as_a_page_is_awaited::<SHIPS>, Some(2);
     the_place_goes_first = the_place_goes_first::<SHIPS>, Some(2);
+    the_place_goes_first_once = the_place_goes_first::<SHIPS>, Some(1);
     two_first_ones_at_once = two_first_ones_at_once::<SHIPS>, Some(1);
     a_blocked_writer_and_a_second_pipe = a_blocked_writer_and_a_second_pipe::<SHIPS>, Some(1);
     a_long_write_and_another_one = a_long_write_and_another_one::<SHIPS>, Some(1);
