@@ -180,32 +180,38 @@ where
         path: &CStr,
         given: &mut Given,
     ) -> Result<Loaded<S>, NotRun> {
-        let (ran, program) = self.up_to_a_program(by, from, ran, path, given)?;
-        let interpreter = loads(by, from, &ran.file, &program)?;
-        Ok(Loaded {
-            its: ran.its,
-            program,
-            interpreter,
-        })
+        let Ran { mut file, its } = ran;
+        // It's large, and stays where the caller wants it: a `?` would have a copy of its own here (#6012).
+        let mut loaded = self.up_to_a_program(by, from, &mut file, its, path, given);
+        if let Ok(it) = &mut loaded {
+            finds_its_loader(by, from, &file, it)?
+        }
+        loaded
     }
-    /// The first file on the way that is no script.
+    /// The first file on the way that is no script. Nobody has asked yet who loads it. `file` is that one in the end.
+    #[inline(never)]
     fn up_to_a_program(
         &mut self,
         by: &mut impl Loader<S>,
         from: &WalkFrom<'_, S>,
-        mut ran: Ran<S>,
+        file: &mut Node<S>,
+        mut its: ItsProgram<S>,
         path: &CStr,
         given: &mut Given,
-    ) -> Result<(Ran<S>, Opened<S>), NotRun> {
+    ) -> Result<Loaded<S>, NotRun> {
         let mut scripts = 0usize;
         loop {
             let most = MOST_SCRIPTS.saturating_add(usize::from(wrong!(SixScripts)));
             if scripts > most {
                 return Err(Errno::ELOOP.into());
             }
-            let opened = Opened::read_node(by, &ran.file)?;
+            let opened = Opened::read_node(by, file)?;
             let Some(script) = Script::read(opened.head())? else {
-                return Ok((ran, opened));
+                return Ok(Loaded {
+                    its,
+                    program: opened,
+                    interpreter: None,
+                });
             };
             if scripts == 0 {
                 // Without any argument there is an empty one, and that counts.
@@ -218,7 +224,8 @@ where
             if wrong!(NobodyLooksBehindTheSixth) && scripts == MOST_SCRIPTS {
                 return Err(Errno::ELOOP.into());
             }
-            ran = interpreter_at(by, from, script.interpreter)?;
+            let ran = interpreter_at(by, from, script.interpreter)?;
+            (*file, its) = (ran.file, ran.its);
             scripts = scripts.saturating_add(1);
         }
     }
@@ -362,6 +369,20 @@ where
     let program = chain.program()?;
     let stack = first_stack(by.cx, told, path, &program)?;
     chain.enter(space, by, &stack, rest)
+}
+/// On a stack frame of its own, beside the one that looks for the program itself.
+#[inline(never)]
+fn finds_its_loader<S: Sys>(
+    by: &mut impl Loader<S>,
+    from: &WalkFrom<'_, S>,
+    file: &Node<S>,
+    its: &mut Loaded<S>,
+) -> Result<(), NotRun>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    its.interpreter = loads(by, from, file, &its.program)?;
+    Ok(())
 }
 /// Another program that has to load this one, if it says so.
 fn loads<S: Sys>(

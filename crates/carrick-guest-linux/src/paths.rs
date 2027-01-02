@@ -349,13 +349,15 @@ pub(crate) fn walk_way<S: Sys>(
 ) -> Result<Found<S>, WalkEnd> {
     let root = from.root.clone();
     let mut step = None;
-    let found = walk_inner(by, mounts, from, path.names(), last, Some(&mut step))?;
-    if found.kind().is_some()
+    // It's large, and stays where the caller wants it: a `?` would have a copy of its own here.
+    let found = walk_inner(by, mounts, from, path.names(), last, Some(&mut step));
+    if let Ok(it) = &found
+        && it.kind().is_some()
         && let Some(step) = step
     {
         *exe = Some(build_way(by, mounts, root, step)?);
     }
-    Ok(found)
+    found
 }
 
 #[inline(never)]
@@ -489,7 +491,9 @@ fn walk_inner<S: Sys>(
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    Walk::begins(by, (mounts, from), path, last, step)?.ends(by)
+    let mut walk = Walk::begins(by, (mounts, from), path, last, step)?;
+    let end = walk.goes_on(by)?;
+    walk.ends(by, end)
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -541,10 +545,11 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             step,
         })
     }
-    /// Goes all of it.
+    /// What it has found, once it has gone all of its way.
+    ///
+    /// On a stack frame of its own: what it says is large, and the walk waits from deep enough without room for that (#6012).
     #[inline(never)]
-    fn ends(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
-        let end = self.goes_on(by)?;
+    fn ends(self, by: &mut impl Loader<S>, end: End<S>) -> Result<Found<S>, WalkEnd> {
         if matches!(end, End::Here) {
             (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
         }
@@ -571,14 +576,6 @@ impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
             makes_files,
             wants: self.wants,
         })
-    }
-    /// Only for a mistake: the root of all, out of the process's own.
-    #[inline(never)]
-    fn outside(&self, by: &mut impl Loader<S>, mut root: Place<S>) -> Result<Place<S>, FileEnd> {
-        while let Some(its) = self.mounts.called_by(by, &root)? {
-            root = its.above
-        }
-        Ok(root)
     }
 }
 /// What is left of a text.
@@ -637,7 +634,8 @@ impl<'p, S: Sys> Left<'p, S> {
 /// What a walk has come to. Where that is, it knows itself: [`Walk::here`] is large, and each copy would lie on a small stack.
 enum One<S: Sys> {
     Name,
-    Link,
+    /// The way goes on where this link leads.
+    Link(Place<S>),
     End(End<S>),
 }
 enum End<S: Sys> {
@@ -662,12 +660,18 @@ fn goes_by<'p, S: Sys>(
 }
 impl<'p, S: Sys> Walk<'p, '_, S> {
     /// Until no name is left, or a last one that isn't there.
+    ///
+    /// A name and a link have a stack frame each, one after the other. Either may wait, and would have the other's room below it (#6012).
+    #[inline(never)]
     fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End<S>, WalkEnd> {
         loop {
             let cost = match self.one_name(by)? {
                 One::End(end) => return Ok(end),
                 One::Name => 1,
-                One::Link => A_LINK_COSTS,
+                One::Link(link) => {
+                    self.follows(by, &link)?;
+                    A_LINK_COSTS
+                }
             };
             if wrong!(AWalkNeverBreathes) {
                 continue;
@@ -678,6 +682,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         }
     }
     /// One name, or the end if none is left.
+    #[inline(never)]
     fn one_name(&mut self, by: &mut impl Loader<S>) -> Result<One<S>, WalkEnd> {
         let Some(text) = self.texts.last() else {
             return Ok(One::End(End::Here));
@@ -736,7 +741,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         let attr = place.attr_by(by)?;
         let goes_on = !self.texts.is_empty() || self.wants == Wants::AFolder;
         if attr.kind == Kind::Link && (goes_on || self.last.follows()) {
-            return self.follows(by, &place);
+            return Ok(One::Link(place));
         }
         self.here = There { place, attr };
         Ok(One::Name)
@@ -758,7 +763,8 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         }
     }
     /// A link's own folder is where its way begins, unless that begins with a slash.
-    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<One<S>, WalkEnd> {
+    #[inline(never)]
+    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<(), WalkEnd> {
         self.links = self.links.saturating_add(1);
         let one_more = u32::from(wrong!(FortyOneLinks));
         if self.links > MOST_LINKS.saturating_add(one_more) {
@@ -768,7 +774,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             && let Some((b"..", behind)) = self.texts.last().map(Left::name)
         {
             self.passes(behind);
-            return Ok(One::Link);
+            return Ok(());
         }
         if wrong!(ALinksSlashIsForgotten) {
             self.wants = Wants::Anything
@@ -789,13 +795,12 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
-                root = self.outside(by, root)?
+                root = self.mounts.root()
             }
             self.here.attr = root.attr_by(by)?;
             self.here.place = root
         }
-        by.with(|at, _| goes_by(&mut self.texts, at, Words::Link(way)))?;
-        Ok(One::Link)
+        by.with(|at, _| goes_by(&mut self.texts, at, Words::Link(way)))
     }
 }
 /// A path has no zeros, and neither has a link's way. So a part of it can only be too long.
