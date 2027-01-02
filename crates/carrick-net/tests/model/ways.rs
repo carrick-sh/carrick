@@ -3,13 +3,13 @@
 //!
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
 use super::{
-    Direction, Question, Shows, Waits,
+    Direction, Question, Shows, Unheard, Waits,
     way::{BeforeABreak, By, Connected, Moved, Ways, Why},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
     drain_here, finishes,
-    half::Begins,
+    half::{Begins, Takes},
     model::{
         machine::{beside, have_pages, join_all, nothing_is_left, runs, start_with},
         platform::{Loom, World, top, whole},
@@ -39,6 +39,7 @@ carrick_kernel::scenarios! {
     a_close_beside_a_reader = || a_close_beside_a_reader::<SHIPS>(Close::Alone), Some(3), Some(3);
     a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaitsInSilence), None, None;
     a_byte_beside_a_close_that_ends_the_waits = || a_close_beside_a_reader::<SHIPS>(Close::EndsWaits), Some(3), Some(3);
+    two_ask_what_went_wrong = two_ask_what_went_wrong::<SHIPS>, None, None;
     a_writer_sleeps_beside_a_close = a_writer_sleeps_beside_a_close::<SHIPS>, Some(2), Some(2);
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -92,7 +93,7 @@ impl<const SHIPS: bool> Program<SHIPS> {
     }
     fn reads(&self, end: &End<SHIPS>) -> Moved {
         let to = &mut self.memory(0, PAGE);
-        let how = (Begins::New, BeforeABreak::CanBeRead);
+        let how = (Begins::New, BeforeABreak::CanBeRead, Takes::Them);
         end.reads(&mut top(), &self.me, to, how, forever)
     }
     /// All of it, with as many pauses as it takes. Or why not.
@@ -228,7 +229,7 @@ fn a_reader_beside_the_last_byte<const SHIPS: bool>() {
             goes_back::<SHIPS>((second, other))
         });
         let to = &mut first.memory(0, PAGE);
-        let how = (Begins::New, BeforeABreak::CanBeRead);
+        let how = (Begins::New, BeforeABreak::CanBeRead, Takes::Them);
         let Moved { bytes, why } = one.reads(&mut top(), &first.me, to, how, |_| None);
         match (bytes, why) {
             (1, Why::Done) | (0, Why::WouldWait) => {}
@@ -299,7 +300,7 @@ fn a_close_that_ends_a_full_write<const SHIPS: bool>() {
             assert!(matches!(why, Why::Closed), "{why:?}");
             goes_back::<SHIPS>((second, its))
         });
-        one.ends_waits(&mut top());
+        one.ends_waits(&mut top().lend());
         goes_back::<SHIPS>(one);
         join_all::<SHIPS>();
         let comes = looks(&other).comes;
@@ -346,7 +347,7 @@ fn watches_for_one<const SHIPS: bool>(sign: Sign) {
                 let done = one.ends_sending(&mut top(), &first.me);
                 done.expect("nobody is killed")
             }
-            Sign::None => one.breaks_off_when_it_goes(&mut top()),
+            Sign::None => one.breaks_off_when_it_goes(&mut top().lend()),
         }
         goes_back::<SHIPS>((first, third, one));
         join_all::<SHIPS>()
@@ -366,7 +367,7 @@ fn a_break_beside_an_end<const SHIPS: bool>() {
                 assert_eq!(came.expect("nobody is killed"), 0)
             }
             assert_eq!(looks(&other).comes, Direction::Ended);
-            other.breaks_off_when_it_goes(&mut top());
+            other.breaks_off_when_it_goes(&mut top().lend());
             goes_back::<SHIPS>((second, other))
         });
         let done = one.ends_sending(&mut top(), &first.me);
@@ -414,7 +415,7 @@ fn reads<const SHIPS: bool>(
         goes_back::<SHIPS>((second, its))
     });
     if close != Close::Alone {
-        one.ends_waits(&mut top())
+        one.ends_waits(&mut top().lend())
     }
     goes_back::<SHIPS>(one);
     if close != Close::EndsWaitsInSilence {
@@ -438,6 +439,30 @@ fn reads<const SHIPS: bool>(
         Direction::Ended => panic!("nobody has ended that"),
     }
     goes_back::<SHIPS>((first, third, other))
+}
+/// The connection breaks, and two threads ask why. One of them hears it.
+fn two_ask_what_went_wrong<const SHIPS: bool>() {
+    with::<SHIPS>(|world, [first, second, third], [one, other]| {
+        other.breaks_off_when_it_goes(&mut top().lend());
+        goes_back::<SHIPS>(other);
+        let (its, heard) = (one.clone(), Arc::new(Mutex::new(Unheard::Nothing)));
+        let theirs = heard.clone();
+        beside::<SHIPS>(move || {
+            runs(world.me(1));
+            *theirs.lock().unwrap() = its.face().hears_what_went_wrong(&mut top());
+            goes_back::<SHIPS>((second, its))
+        });
+        let here = one.face().hears_what_went_wrong(&mut top());
+        join_all::<SHIPS>();
+        let both = [here, *heard.lock().unwrap()];
+        let one_has_it = matches!(
+            both,
+            [Unheard::Broke, Unheard::Nothing] | [Unheard::Nothing, Unheard::Broke]
+        );
+        assert!(one_has_it, "one error, and two ask: {both:?}");
+        goes_back::<SHIPS>((first, third, one))
+    });
+    nothing_is_left::<SHIPS>()
 }
 /// The connection is full, and somebody writes more, as the other end closes. What was there is unread, so it's broken.
 fn a_writer_sleeps_beside_a_close<const SHIPS: bool>() {

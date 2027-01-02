@@ -103,7 +103,7 @@ impl<const SHIPS: bool> Server<SHIPS> {
     pub fn accepts_at_once(&self) -> Result<Option<Its<SHIPS>>, No> {
         let it = self.listening.accepts_at_once(&mut top());
         goes_back::<SHIPS>(());
-        it
+        it.map(Result::ok)
     }
     /// When nobody tells it anything any more, its face says what its queue has.
     pub fn says_what_is_there(&self) {
@@ -441,7 +441,7 @@ impl<const SHIPS: bool> Here<SHIPS> {
     pub fn goes(&self, server: Server<SHIPS>, close: Close) {
         match close {
             Close::LetsThemWait => {}
-            Close::EndsTheWaits => server.listening.ends_waits(&mut top()),
+            Close::EndsTheWaits => server.listening.ends_waits(&mut top().lend()),
             Close::Shutdown => {
                 if let Some(claim) = server.stops() {
                     self.gives_back(Ok(claim))

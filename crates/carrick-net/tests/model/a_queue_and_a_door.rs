@@ -1,6 +1,6 @@
 //! Clients that come to a listener, and who accepts them.
 use super::{
-    Direction, Phase,
+    Direction, Phase, Question, Unheard, Waits,
     listener::{CantListen, IfFull, No, Stood},
     server::{Here, Server, all, closes, goes_back, is, looks, most, sends, this},
 };
@@ -26,6 +26,8 @@ carrick_kernel::scenarios! {
     a_shorter_queue = a_shorter_queue::<SHIPS>, None, None;
     two_tell_of_one_queue = two_tell_of_one_queue::<SHIPS>, None, None;
     a_client_gives_up_beside_an_accept = a_client_gives_up::<SHIPS>, Some(3), Some(3);
+    a_connect_is_called_off_beside_a_sleeper = || a_connect_is_called_off::<SHIPS>(Waits::AnAnswer), None, None;
+    a_connect_is_called_off_beside_a_watcher = || a_connect_is_called_off::<SHIPS>(Waits::For(WENT_WRONG)), None, None;
     a_client_is_killed_at_the_door = a_client_is_killed::<SHIPS>, Some(3), Some(3);
     a_signal_at_the_door = a_signal_at_the_door::<SHIPS>, Some(3), Some(3);
     a_watcher_from_before = a_watcher_from_before::<SHIPS>, Some(1), Some(2);
@@ -35,6 +37,8 @@ carrick_kernel::scenarios! {
 }
 
 const SIGNAL: Alert = Alert::new(1);
+/// As `poll` asks that looks only for errors.
+const WENT_WRONG: Question = Question::new(0, |shows, _| shows.unheard != Unheard::Nothing);
 
 /// There is room for one, and two connect and sleep until they are in. Whoever is accepted gets bytes at once. Both are connected, once each.
 fn two_connects_and_an_accept<const SHIPS: bool>() {
@@ -270,6 +274,29 @@ fn a_client_gives_up<const SHIPS: bool>() {
                 closes(next)
             }
         }
+        drop((first, way));
+        here.stops(server)
+    })
+}
+/// A thread waits for a connect, and another one calls it off. The first one hears of it, and who asks later doesn't hear it again.
+fn a_connect_is_called_off<const SHIPS: bool>(waits: Waits) {
+    Here::<SHIPS>::with(|here| {
+        let server = here.listens(most(1));
+        let [first, second] = [(); 2].map(|()| here.client());
+        let way = second.face.clone();
+        let first = here.connects(first, IfFull::SaysSo);
+        let second = here.connects(second, IfFull::ToTheDoor);
+        let second = second.expect("somebody listens");
+        let its = way.clone();
+        here.beside(move |here| {
+            let shows = its.sleeps(&mut top(), &here.world.me(1), waits, Until::default());
+            assert_eq!(shows.expect("nobody is killed").phase, Phase::Stopped);
+            let heard = its.hears_what_went_wrong(&mut top());
+            assert_eq!(heard, Unheard::CalledOff);
+        });
+        assert_eq!(here.gives_up(second), Stood::AtTheDoor);
+        join_all::<SHIPS>();
+        assert_eq!(way.hears_what_went_wrong(&mut top()), Unheard::Nothing);
         drop((first, way));
         here.stops(server)
     })

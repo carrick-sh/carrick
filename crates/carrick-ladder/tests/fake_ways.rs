@@ -2,7 +2,11 @@
 //! what each side hears of each way to end, what counts for whom, and memory that runs out. Where two CPUs meet, `tests/model` of that crate tries the
 //! orders.
 use carrick_arch::{PAGE, Pages};
-use carrick_kernel::{finishes, half::Begins, lookout::There};
+use carrick_kernel::{
+    finishes,
+    half::{Begins, Takes},
+    lookout::There,
+};
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
@@ -10,7 +14,7 @@ use carrick_ladder::{
     one_each::{Place, own_errands},
 };
 use carrick_mem::{Pool, Purse, Ref, Space, TakeError, Tally, Transfer, UserRange};
-use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Ways, Why};
+use carrick_net::{BeforeABreak, By, Connected, Moved, Shows, Unheard, Ways, Why};
 use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
 use carrick_wire::{Count, Racy};
 use std::{
@@ -123,7 +127,7 @@ impl<'a> Program<'a, '_> {
     }
     fn takes(&mut self, from: &End, most: usize, before: BeforeABreak, waits: Waits) -> Moved {
         let mut its = self.memory(most);
-        let how = (Begins::New, before);
+        let how = (Begins::New, before, Takes::Them);
         from.reads(self.at, self.me, &mut its, how, waits.until())
     }
     /// What it reads, or why nothing.
@@ -409,7 +413,7 @@ fn each_way_to_end_says_the_right_word() {
         let [one, other] = program.connects(4);
         program.ends_sending(&one);
         program.ends_sending(&other);
-        one.breaks_off_when_it_goes(program.at);
+        one.breaks_off_when_it_goes(&mut program.at.lend());
         program.lets_go(one);
         assert_eq!(
             program.hears(&other),
@@ -421,7 +425,7 @@ fn each_way_to_end_says_the_right_word() {
         // It breaks off, whoever is the last one that has it, and with everything read.
         let [one, other] = program.connects(4);
         let a_call = one.clone();
-        one.breaks_off_when_it_goes(program.at);
+        one.breaks_off_when_it_goes(&mut program.at.lend());
         program.lets_go(one);
         assert_eq!(
             program.hears(&other),
@@ -452,7 +456,7 @@ fn each_way_to_end_says_the_right_word() {
         // A close that ends the waits. What is there can still be read by a call that is in there.
         let [one, other] = program.connects(4);
         program.writes(&other, b"a");
-        one.ends_waits(program.at);
+        one.ends_waits(&mut program.at.lend());
         assert_eq!(program.hears(&one), [Goes, Goes], "it needn't wait");
         assert_eq!(program.hears(&one), [WouldWait, Goes], "it mustn't wait");
         let Moved { bytes, why } = program.takes(&one, 1, BeforeABreak::CanBeRead, Waits::Forever);
@@ -470,13 +474,87 @@ fn each_way_to_end_says_the_right_word() {
 
         // The same close, and nobody waits.
         let [one, other] = program.connects(4);
-        one.ends_waits(program.at);
+        one.ends_waits(&mut program.at.lend());
         program.lets_go(one);
         assert_eq!(
             program.hears(&other),
             [Ended, Goes],
             "nobody waited as it closed"
         );
+        program.lets_go(other)
+    })
+}
+
+/// What went wrong is heard once, and it stays broken. An end that isn't a break is no error.
+#[test]
+fn what_went_wrong_is_heard_once() {
+    on("what_went_wrong_is_heard_once", 1, |program| {
+        let hears = |program: &mut Program, end: &End| {
+            let [first, second] = [(); 2].map(|()| end.face().hears_what_went_wrong(program.at));
+            assert_eq!(second, Unheard::Nothing, "it has been heard");
+            first
+        };
+        // It breaks off while it could still have sent something.
+        let [one, other] = program.connects(4);
+        one.breaks_off_when_it_goes(&mut program.at.lend());
+        program.lets_go(one);
+        assert_eq!(hears(program, &other), Unheard::Broke);
+        program.lets_go(other);
+        // The same for one that has ended its own sending.
+        let [one, other] = program.connects(4);
+        program.ends_sending(&other);
+        one.breaks_off_when_it_goes(&mut program.at.lend());
+        program.lets_go(one);
+        assert_eq!(hears(program, &other), Unheard::Broke, "after its own end");
+        program.lets_go(other);
+        // A clean close is no error. What is written after it makes one.
+        let [one, other] = program.connects(4);
+        program.lets_go(one);
+        assert_eq!(hears(program, &other), Unheard::Nothing, "a clean close");
+        program.writes(&other, b"a");
+        assert_eq!(hears(program, &other), Unheard::BrokeAfterItsEnd);
+        program.lets_go(other);
+        // Nothing is open any more that could break.
+        let [one, other] = program.connects(4);
+        program.ends_sending(&one);
+        program.ends_sending(&other);
+        one.breaks_off_when_it_goes(&mut program.at.lend());
+        program.lets_go(one);
+        assert_eq!(hears(program, &other), Unheard::Nothing, "both had ended");
+        program.lets_go(other)
+    })
+}
+/// Who only looks at bytes or counts them leaves them there, in all pages, and whoever throws some away writes nothing.
+#[test]
+fn a_look_leaves_the_bytes() {
+    on("a_look_leaves_the_bytes", 1, |program| {
+        const SOME: usize = 2 * PAGE + 100;
+        let bytes = |from: usize| (from..SOME).map(|nr| (nr / 7) as u8).collect::<Vec<_>>();
+        let [one, other] = program.connects(8);
+        program.writes(&one, &bytes(0));
+        let takes = |program: &mut Program, len: usize, takes: Takes| {
+            program.has(vec![0; SOME]);
+            let mut its = program.memory(len);
+            let how = (Begins::New, BeforeABreak::CanBeRead, takes);
+            let Moved { bytes, why } = other.reads(program.at, program.me, &mut its, how, |_| None);
+            assert!(matches!(why, Why::Done), "{why:?}");
+            let mut own = vec![0; SOME];
+            let got = program
+                .memory(SOME)
+                .get(program.at, program.me, &Racy::of(&mut own));
+            got.expect("its own");
+            (bytes, own)
+        };
+        for _ in 0..2 {
+            let all = takes(program, SOME, Takes::ALook);
+            assert_eq!(all, (SOME, bytes(0)), "it has looked at all of them");
+        }
+        assert_eq!(takes(program, SOME, Takes::ACount), (SOME, vec![0; SOME]));
+        const AWAY: usize = PAGE + 10;
+        assert_eq!(takes(program, AWAY, Takes::ThemAway), (AWAY, vec![0; SOME]));
+        let (got, own) = takes(program, SOME, Takes::Them);
+        assert_eq!((got, &own[..got]), (SOME - AWAY, &bytes(AWAY)[..]));
+        program.lets_go(one);
         program.lets_go(other)
     })
 }

@@ -49,6 +49,14 @@ carrick_wire::mistakes! {
     TheEndHidesTheBytes => ["carrick-ladder each_way_to_end_says_the_right_word" says "before the break",
         "carrick-net ways::many::a_reader_beside_the_last_byte" says "the end came before the last byte",
         "carrick-net ways::ships::a_reader_beside_the_last_byte" says "the end came before the last byte"];
+    /// A connection breaks, and two threads ask why. Both are told, and a program closes the same connection twice.
+    TwoHearOfOneError => [
+        "carrick-net ways::many::two_ask_what_went_wrong" says "one error, and two ask",
+        "carrick-net ways::ships::two_ask_what_went_wrong" says "one error, and two ask"];
+    /// A thread waits in poll(2) for a connect, and another one calls it off. The first one sleeps on.
+    WhoeverWatchesACalledOffConnectSleepsOn => [
+        "carrick-net a_queue_and_a_door::many::a_connect_is_called_off_beside_a_watcher" says "a thread sleeps for ever",
+        "carrick-net a_queue_and_a_door::ships::a_connect_is_called_off_beside_a_watcher" says "a thread sleeps for ever"];
     /// Bytes come, and more watch than one hold looks at. The others never hear of them.
     OnlyTheFirstReadersHear => ["carrick-net ways::many::two_watch_for_bytes" says "a thread sleeps for ever",
         "carrick-net ways::ships::two_watch_for_bytes" says "a thread sleeps for ever"];

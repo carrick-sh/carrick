@@ -24,7 +24,7 @@ use super::{Direction, Face, Faces, OneLife, Phase, Shows, Waits, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
-    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Turn, WouldWait},
+    half::{self, Begins, Half, ItsList, Left, Of, Pieces, Ring, Stops, Takes, Turn, WouldWait},
     lookout::There,
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Share, Sys, TakeError, Tally, Transfer, UserRange};
@@ -382,11 +382,6 @@ impl<S: Sys> Connected<S> {
         let server = self.way.faces.of(Nth::Second);
         server.says_at_a_drain(at, |face| face.phase = Phase::Refused)
     }
-    /// It was in, and nobody will ever accept it.
-    pub(crate) fn breaks_off_at_a_drain(&self, at: &mut At<'_, Drain>) {
-        self.own()
-            .says_at_a_drain(at, |face| face.breaks_off = true)
-    }
     /// Waits for bytes, and takes all that there are, if there's room for them. Once it finds nothing it asks how long it may wait. With `None` it
     /// mustn't.
     pub fn reads<H: MayWaitForever>(
@@ -394,7 +389,7 @@ impl<S: Sys> Connected<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
-        (begins, before): (Begins, BeforeABreak),
+        (begins, before, takes): (Begins, BeforeABreak, Takes),
         until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
     ) -> Moved {
         let (mut bytes, mut asked) = (0, None);
@@ -414,7 +409,7 @@ impl<S: Sys> Connected<S> {
             let is_lost = face.comes == Direction::Broken && before == BeforeABreak::AreLost;
             let is_hidden = face.comes != Direction::Open && wrong!(TheEndHidesTheBytes);
             if !is_lost && !is_hidden {
-                ring.read(at, me, to, &mut bytes)?
+                ring.read(at, me, to, takes, &mut bytes)?
             }
             if bytes > 0 {
                 return Ok(Turn::Over(Why::Done));
@@ -487,7 +482,7 @@ impl<S: Sys> Connected<S> {
     /// Bare: a count of bytes.
     fn leaves<H: MayAllocate>(&self, at: &mut At<'_, H>, bytes: usize, why: Why) -> Moved {
         if matches!(why, Why::Closed) && !wrong!(WhoeverIsSentAwayLeavesInSilence) {
-            self.breaks_off_when_it_goes(at)
+            self.breaks_off_when_it_goes(&mut at.lend())
         }
         Moved { bytes, why }
     }
@@ -517,12 +512,32 @@ impl<S: Sys> Connected<S> {
     /// Each call that waits here comes back, as [`Closed`](Why::Closed), and so does each that would have to wait from now on. If there is
     /// one, the connection breaks off. For a system where that
     /// comes with a close, and only with the one of the last number: nobody takes it back.
-    pub fn ends_waits<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.own().says(at, |face| face.ends_waits = true)
+    pub fn ends_waits(&self, at: &mut At<'_, Drain>) {
+        self.own()
+            .says_at_a_drain(at, |face| face.ends_waits = true)
     }
     /// Once nobody has this end any more, the connection is broken, also if everything was read, and whoever is the last one.
-    pub fn breaks_off_when_it_goes<H: MayAllocate>(&self, at: &mut At<'_, H>) {
-        self.own().says(at, |face| face.breaks_off = true)
+    pub fn breaks_off_when_it_goes(&self, at: &mut At<'_, Drain>) {
+        self.own()
+            .says_at_a_drain(at, |face| face.breaks_off = true)
+    }
+    /// How many bytes can be read here. It takes a turn, because only whoever has one may look.
+    ///
+    /// Bare: a count of bytes.
+    pub fn ready<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+    ) -> Result<usize, Ended> {
+        let writer = self.nth.other();
+        let sends = Sends {
+            way: &self.way,
+            writer,
+            also: Also::Nothing,
+        };
+        let count = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Ok(ring.bytes());
+        let half = self.way.halves.of(writer);
+        half.turn(at, me, &sends, count)
     }
     /// For a test: as many pages as are on their way from here. The kernel that ships hasn't got this.
     #[cfg(not(target_os = "none"))]
