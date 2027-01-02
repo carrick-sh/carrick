@@ -64,7 +64,9 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         refused=1
         continue
     fi
-    if [ "$kind" != "all" ]; then
+    if [ "$kind" = "fast" ]; then
+        echo "pre-push: $local_sha passed fast checks (format + source/list tests; run 'sh scripts/before-push.sh deep' for local clippy and planted mistakes)" >&2
+    elif [ "$kind" != "all" ]; then
         echo "pre-push: $local_sha passed with $kind (--near mistakes over cap; GitHub will run them)" >&2
     fi
     if [ -n "$base" ] && [ "$base" != "origin/main" ]; then
