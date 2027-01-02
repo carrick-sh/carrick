@@ -3,14 +3,14 @@
 //! Each declaration has its call's arguments in the order of its man page. Which mistake comes first is from `tcp_arguments`, where no other record is
 //! named.
 use crate::{
-    Arg, ReadOrWriteBuffer,
-    args::{AddressForNobody, NamedAddress, RoomLeft, RoomThatIsSaid, ValueOfAnOption},
+    Arg, Place, ReadOrWriteBuffer,
+    args::{AddressForNobody, IsNamed, NamedAddress, RoomLeft, RoomThatIsSaid, ValueOfAnOption},
     arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
     files,
     linux::{Early, LinuxThread},
     streams::{
-        IfItTakesLong, LimitOf, Socket,
+        Family, IfItTakesLong, LimitOf, Socket,
         bytes::{By, Moves},
     },
     write::split,
@@ -18,8 +18,8 @@ use crate::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     AcceptFlags, Access, AddressOption, AnOption, AnotherFamily, Backlog, ByteCount, Errno, Fd,
-    Feature, FromArg, MessageFlags, OptionLevel, OptionNumber, Peer, Protocol, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit,
+    FdWord, Feature, FromArg, MessageFlags, OptionLevel, OptionNumber, Peer, Protocol, Shutdown,
+    SockaddrIn, SockaddrUnnamed, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_wire::{Count, wrong};
@@ -48,7 +48,10 @@ pub(crate) fn socket<S: Sys>(
     match family {
         SocketFamily::Ipv4
             if me.process.features.has(Feature::Internet) || wrong!(TheInternetStaysReachable) => {}
-        SocketFamily::Ipv4 | SocketFamily::Another => return Err(Errno::EAFNOSUPPORT.into()),
+        // Only as a pair: `socketpair`.
+        SocketFamily::Ipv4 | SocketFamily::Unix | SocketFamily::Another => {
+            return Err(Errno::EAFNOSUPPORT.into());
+        }
     }
     let protocol: Protocol = args.protocol.read()?;
     if !kind.is_a_stream() {
@@ -62,6 +65,57 @@ pub(crate) fn socket<S: Sys>(
     let Descriptor { file, closes } = file_of(cx, me, socket, kind.flags())?;
     let open = &me.process.files.open;
     Ok(open.open(&mut cx.at, file, numbers, closes)?)
+}
+arguments! {
+    pub(crate) struct SocketpairArgs {
+        family: SocketFamily | EAFNOSUPPORT,
+        kind: SocketKind | EINVAL,
+        protocol: Protocol | EINVAL,
+        to: Place<[FdWord; 2]>,
+    }
+}
+/// socketpair(2). Linux's order *(record: `unix_pair_told`)*: an unknown flag (EINVAL), the place for the numbers (EFAULT), and only then what socket(2)
+/// says of the rest. Nobody has more than streams of Unix yet: any other type is ESOCKTNOSUPPORT (`docs/linux.md`).
+pub(crate) fn socketpair<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SocketpairArgs,
+) -> Result<(), Early> {
+    let kind: SocketKind = args.kind.read()?;
+    let numbers = files::from(cx, me, Fd::STDIN);
+    me.process.files.open.open_new(
+        cx,
+        |cx| &mut cx.at,
+        numbers,
+        |cx, fds| {
+            let put = args.to.read().put(cx, fds.map(FdWord::from));
+            if !wrong!(NobodyHearsThatAPairHasNoPlace) {
+                put?
+            }
+            if !kind.is_one() {
+                return Err(Errno::EINVAL.into());
+            }
+            match args.family.read()? {
+                SocketFamily::Unix => {}
+                // No other family has pairs.
+                SocketFamily::Ipv4 => return Err(Errno::EOPNOTSUPP.into()),
+                SocketFamily::Another => return Err(Errno::EAFNOSUPPORT.into()),
+            }
+            let protocol: Protocol = args.protocol.read()?;
+            if !protocol.is_for_a_pair() {
+                return Err(Errno::EPROTONOSUPPORT.into());
+            }
+            if !kind.is_a_stream() {
+                return Err(Errno::ESOCKTNOSUPPORT.into());
+            }
+            let [one, other] = Socket::pair(cx, me)?;
+            let both = [
+                file_of(cx, me, one, kind.flags())?,
+                file_of(cx, me, other, kind.flags())?,
+            ];
+            Ok::<_, Early>(both)
+        },
+    )
 }
 fn file_of<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -139,7 +193,11 @@ pub(crate) fn bind<S: Sys>(
 ) -> Result<(), Early> {
     let file = open_at(cx, me, args.fd.read())?;
     let socket = socket_of(&file)?;
-    let to = args.to.read()?.get(cx)?.to_bind()?;
+    let to = args.to.read()?.get(cx)?;
+    if socket.family() == Family::Unix {
+        return Err(Errno::EINVAL.into());
+    }
+    let to = to.to_bind()?;
     socket.binds(cx, me, to)
 }
 arguments! {
@@ -228,6 +286,9 @@ pub(crate) fn connect<S: Sys>(
     let file = open_at(cx, me, args.fd.read())?;
     let to = args.to.read()?.get(cx)?;
     let socket = socket_of(&file)?;
+    if socket.family() == Family::Unix {
+        return Err(Errno::EINVAL.into());
+    }
     let to = match to.to_connect()? {
         Peer::At(to) => to,
         Peer::Nobody => return Err(Errno::EAFNOSUPPORT.into()),
@@ -269,6 +330,10 @@ fn tells<S: Sys>(
 ) -> Result<(), Early> {
     let file = open_at(cx, me, fd)?;
     let socket = socket_of(&file)?;
+    if socket.family() == Family::Unix {
+        // Neither of a pair has a name.
+        return to.looks(cx)?.puts_address(cx, SockaddrUnnamed::IT);
+    }
     let end = match whose {
         Whose::ItsOwn => socket.name(cx, me)?,
         Whose::ThePeers => socket.peer(cx, me)?,
@@ -306,6 +371,7 @@ pub(crate) fn setsockopt<S: Sys>(
     if level == OptionLevel::Another {
         return Err(Errno::ENOPROTOOPT.into());
     }
+    knows(socket, level)?;
     let value = args.from.read()?;
     let number = value.number(cx)?;
     let option = args.option.read();
@@ -343,6 +409,7 @@ pub(crate) fn getsockopt<S: Sys>(
     if level == OptionLevel::Another {
         return Err(Errno::EOPNOTSUPP.into());
     }
+    knows(socket, level)?;
     let to = args.to.read().looks(cx)?;
     let option = args.option.read();
     if level == OptionLevel::Stream {
@@ -362,10 +429,23 @@ pub(crate) fn getsockopt<S: Sys>(
         SocketOption::Error => socket.error(&mut cx.at),
         SocketOption::Listens => socket.is_listening(&mut cx.at).into(),
         SocketOption::Kind => OptionNumber::A_STREAM,
-        SocketOption::Protocol => OptionNumber::TCP,
-        SocketOption::Family => OptionNumber::IPV4,
+        SocketOption::Protocol => match socket.family() {
+            Family::Ipv4 => OptionNumber::TCP,
+            Family::Unix => OptionNumber::NO_PROTOCOL,
+        },
+        SocketOption::Family => match socket.family() {
+            Family::Ipv4 => OptionNumber::IPV4,
+            Family::Unix => OptionNumber::UNIX,
+        },
     };
     to.puts_option(cx, is_on)
+}
+/// A Unix socket has no level but the one that all sockets have *(record: `unix_pair_told`)*.
+fn knows<S: Sys>(socket: &Socket<S>, level: OptionLevel) -> Result<(), Errno> {
+    if socket.family() == Family::Unix && level == OptionLevel::Stream {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    Ok(())
 }
 fn limit_of(option: SocketOption) -> Option<LimitOf> {
     match option {
@@ -424,7 +504,9 @@ pub(crate) fn sendto<S: Sys>(
     let file = &*open_at(cx, me, args.fd.read())?;
     let socket = socket_of(file)?;
     let (all, _) = split(args.data.read()?, ByteCount::MAX);
-    args.to.read().has_to_be_there(cx)?;
+    if args.to.read().has_to_be_there(cx)? == IsNamed::Yes && socket.family() == Family::Unix {
+        return Err(Errno::EISCONN.into());
+    }
     let by = By::Message(args.flags.read());
     socket.sends(cx, me, Moves { file, by }, all.len(), iter::once(all))
 }

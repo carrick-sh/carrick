@@ -6,7 +6,7 @@
 //! **No call holds `NameL` while it moves bytes or waits for the turn of somebody who does.** It takes its own reference to the connection, and lets go of
 //! the lock first. Otherwise a `getsockname` would wait for a writer, and that one for memory.
 use super::{
-    Had, Is, LimitOf, Place, Socket,
+    Family, Had, Is, LimitOf, Place, Socket,
     time::{self, ItsTime},
 };
 use crate::{
@@ -18,6 +18,7 @@ use crate::{
 use carrick_kernel::{
     Cx, StreamEnd,
     half::{Begins, Takes},
+    lookout::There,
 };
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, MessageFlags, OptionNumber, Shutdown};
 use carrick_mem::{Ref, Sys, Transfer, UserRange};
@@ -60,9 +61,15 @@ impl<S: Sys> Moves<'_, S> {
         }
         Some(time.of(self.file.waits(at)?))
     }
-    fn takes(&self) -> Takes {
+    fn takes(&self, family: Family) -> Takes {
         let flags = self.flags();
-        match (flags.only_looks(), flags.throws_away()) {
+        // `MSG_TRUNC` is a word of TCP: a pair gives the bytes all the same *(record: `unix_pair_told`)*.
+        let away = flags.throws_away()
+            && match family {
+                Family::Ipv4 => true,
+                Family::Unix => wrong!(APairThrowsBytesAway),
+            };
+        match (flags.only_looks(), away) {
             (false, false) => Takes::Them,
             (true, false) => Takes::ALook,
             (false, true) => Takes::ThemAway,
@@ -116,7 +123,7 @@ impl<S: Sys> Socket<S> {
     ) -> Result<Option<Ref<Connected<S>>>, Early> {
         loop {
             let finds = self.in_turn(cx, me, |is, at| match is {
-                Is::Connected { end, .. } => Finds::End(end.clone()),
+                Is::Connected { end, .. } | Is::Pair(end) => Finds::End(end.clone()),
                 Is::Connects { stands, .. } => match self.face.looks(at).phase {
                     Phase::Connected => Finds::End(stands.its_end().clone()),
                     Phase::Connecting => Finds::Connects(self.face.now(at)),
@@ -178,6 +185,9 @@ impl<S: Sys> Socket<S> {
                 | Phase::Connected => Err(Errno::ENOTCONN.into()),
             };
         };
+        if len == 0 && self.family == Family::Unix && !wrong!(ATakeOfNothingNeverWaits) {
+            return until_it_can_read(cx, me, (call, time), &end);
+        }
         if len == 0 {
             return Ok(ByteCount::capped(0));
         }
@@ -187,7 +197,11 @@ impl<S: Sys> Socket<S> {
             loop {
                 let rest = behind(buffers.clone(), done);
                 let mut to = Transfer::of_pieces(&cx.space, rest, len.saturating_sub(done));
-                let how = (Begins::New, BeforeABreak::CanBeRead, call.takes());
+                let how = (
+                    Begins::New,
+                    BeforeABreak::CanBeRead,
+                    call.takes(self.family),
+                );
                 let Moved { bytes, why } =
                     end.reads(&mut cx.at, &cx.me, &mut to, how, |at| call.until(at, time));
                 done = done.saturating_add(bytes);
@@ -248,7 +262,7 @@ impl<S: Sys> Socket<S> {
             return Err(goes_nowhere(cx, me, call, why).into());
         };
         if end.looks(&mut cx.at).sends_no_more() {
-            let why = error_of_an_end(&mut cx.at, &end);
+            let why = self.error_of_a_write(&mut cx.at, &end);
             return Err(goes_nowhere(cx, me, call, why).into());
         }
         if len == 0 {
@@ -274,7 +288,7 @@ impl<S: Sys> Socket<S> {
                     // Whoever asks for the rest hears why.
                     Why::Ended | Why::Broken if done > 0 => return Ok(ByteCount::capped(done)),
                     Why::Ended | Why::Broken => {
-                        let why = error_of_an_end(&mut cx.at, &end);
+                        let why = self.error_of_a_write(&mut cx.at, &end);
                         goes_nowhere(cx, me, call, why).into()
                     }
                     Why::WouldWait => Errno::EAGAIN.into(),
@@ -285,6 +299,14 @@ impl<S: Sys> Socket<S> {
                 return so_far(done, why);
             }
         })
+    }
+
+    /// On TCP a write tells the error that nobody has heard yet. In a pair it's always EPIPE, and the error is left for a read *(record: `unix_pair_told`)*.
+    fn error_of_a_write(&self, at: &mut At<'_, Top>, end: &Connected<S>) -> Option<Errno> {
+        if self.family == Family::Unix && !wrong!(AWriteToAPairTellsTheError) {
+            return None;
+        }
+        error_of_an_end(at, end)
     }
 
     // ---- shutdown(2) ----
@@ -310,7 +332,9 @@ impl<S: Sys> Socket<S> {
                 })?,
             }
         };
-        if is_over(&end.looks(&mut cx.at)) {
+        // In a pair that is no mistake *(record: `unix_pair_told`)*.
+        let may_be_over = self.family == Family::Unix && !wrong!(APairEndsOnlyOnce);
+        if !may_be_over && is_over(&end.looks(&mut cx.at)) {
             return Err(Errno::ENOTCONN.into());
         }
         if which.ends_writing() {
@@ -327,7 +351,7 @@ impl<S: Sys> Socket<S> {
     /// What the turn can do of it. `None` is all.
     fn stops(&self, at: &mut At<'_, NameL>, is: &mut Is<S>, which: Shutdown) -> Option<Finds<S>> {
         match is {
-            Is::Connected { end, .. } => Some(Finds::End(end.clone())),
+            Is::Connected { end, .. } | Is::Pair(end) => Some(Finds::End(end.clone())),
             Is::Free(_) | Is::Refused(_) => Some(Finds::Nobody),
             Is::Listens { .. } => {
                 if which.ends_reading() || wrong!(AListenerStopsWhenItSendsNoMore) {
@@ -360,7 +384,7 @@ impl<S: Sys> Socket<S> {
         me: &LinuxThread<S>,
     ) -> Result<ControlNumber, Early> {
         let end = self.in_turn(cx, me, |is, at| match is {
-            Is::Connected { end, .. } => Ok(Some(end.clone())),
+            Is::Connected { end, .. } | Is::Pair(end) => Ok(Some(end.clone())),
             Is::Connects { stands, .. } if self.face.looks(at).phase == Phase::Connected => {
                 Ok(Some(stands.its_end().clone()))
             }
@@ -376,6 +400,22 @@ impl<S: Sys> Socket<S> {
         };
         Ok(ControlNumber::new(bytes.cast_signed() as i64))
     }
+}
+/// Somebody who wants no bytes of a pair waits all the same until there are some, or the end is there *(record: `unix_pair_told`)*.
+fn until_it_can_read<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (call, time): (Moves<'_, S>, ItsTime),
+    end: &Connected<S>,
+) -> Result<ByteCount, Early> {
+    time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
+        let shows = end.looks(&mut cx.at);
+        if shows.bytes != There::Something && !shows.reads_to_an_end() {
+            let until = call.until(&mut cx.at, time).ok_or(Errno::EAGAIN)?;
+            end.waits_to_read(&mut cx.at, &cx.me, until)?
+        }
+        Ok(ByteCount::capped(0))
+    })
 }
 /// Nobody gets what it sends. If that's all there is to say, it's EPIPE, and the thread gets SIGPIPE *(record: `tcp_told`)*.
 fn goes_nowhere<S: Sys>(

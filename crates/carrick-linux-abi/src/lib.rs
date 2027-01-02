@@ -132,8 +132,8 @@ pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{
     AcceptFlags, AddressLen, AddressOption, AnOption, AnotherFamily, Backlog, EndIpv4, Linger,
     MessageFlags, OptionLen, OptionLevel, OptionNumber, Peer, Protocol, RoomFor, Shutdown,
-    SockaddrIn, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit, WireIpv4,
-    WirePort,
+    SockaddrIn, SockaddrUnnamed, SocketFamily, SocketKind, SocketOption, StreamOption, WaitLimit,
+    WireIpv4, WirePort,
 };
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

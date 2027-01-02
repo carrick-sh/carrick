@@ -1,4 +1,4 @@
-//! Streams of IPv4, which go from one program of a container to another one: ip(7) and tcp(7).
+//! Streams of IPv4, which go from one program of a container to another one: ip(7) and tcp(7). And pairs of Unix sockets: unix(7).
 //!
 //! **[`carrick_net`] has the network, the listeners and the connections.** Here is what Linux makes of that: what a socket has become, who may share a
 //! port, which error that is, and what poll(2) says.
@@ -27,10 +27,10 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Pool, Pooled, Purse, Ref, Sys, TakeError, Tally};
 use carrick_net::{
-    Accepted, Began, By, CantListen, Connected, End, Face, Faces, Host, IfFull, Its, ItsClaim,
-    Lets, Listeners, Listening, Most, Net, Network, No, NoPort, Ours, Phase, Port, PortRange,
-    Question, ROOM, Ready, Room, Shows, Stands, Stood, Takes, Unheard, Waits, Wants, Ways, Which,
-    Who, connects,
+    AClose, Accepted, Began, By, CantListen, Connected, End, Face, Faces, Host, IfFull, Its,
+    ItsClaim, Lets, Listeners, Listening, Most, Net, Network, No, NoPort, Ours, Phase, Port,
+    PortRange, Question, ROOM, Ready, Room, Shows, Stands, Stood, Takes, Unheard, Waits, Wants,
+    Ways, Which, Who, connects,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, Mutex, NameL, ObjectL, Top, Watched};
 use carrick_wire::{must, stop, wrong};
@@ -284,10 +284,20 @@ enum Is<S: Sys> {
         there: End,
         claim: ItsClaim<S>,
     },
+    /// One of a pair, from its birth to its end. It has no address, and is never anything else.
+    Pair(Ref<Connected<S>>),
+}
+/// Of which family it is. That never changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    Ipv4,
+    /// Only pairs, so far.
+    Unix,
 }
 /// A socket of a stream.
 pub(crate) struct Socket<S: Sys> {
     face: Face<S>,
+    family: Family,
     belongs: Belongs<S>,
     is: Mutex<Is<S>, NameL, S>,
     options: Locked<Options, ObjectL, S>,
@@ -303,6 +313,11 @@ impl<S: Sys> Pooled for Socket<S> {
             self.options_now(at).linger.breaks_off() && !wrong!(ALingerOfNoTimeIsForgotten);
         let claim = match was {
             Is::Free(place) | Is::Refused(place) => return place.closes(at),
+            // What a linger says counts only for TCP *(record: `unix_pair_told`)*.
+            Is::Pair(end) => {
+                drop(end);
+                None
+            }
             // Its own end closes the port.
             Is::Listens { its, .. } => {
                 drop(its);
@@ -365,6 +380,21 @@ impl<S: Sys> Socket<S> {
         let options = Options::AT_FIRST;
         Self::with(&mut cx.at, belongs, face, options, Is::Free(Place::Nowhere))
     }
+    /// socketpair(2): both ends of a stream, and nobody else ever gets in.
+    pub(crate) fn pair(
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+    ) -> Result<[Ref<Self>; 2], TakeError> {
+        let from = me.process.linux.streams;
+        let belongs = me.process.streams.belongs(cx, from)?;
+        let both = [belongs.by(), belongs.by()];
+        let ends = from.ways.pair(&mut cx.at, ROOM, both, AClose::EndsBoth)?;
+        let [one, other] = ends.map(|end| {
+            let (belongs, face) = (belongs.clone(), end.face().clone());
+            Self::with(&mut cx.at, belongs, face, Options::AT_FIRST, Is::Pair(end))
+        });
+        Ok([one?, other?])
+    }
     fn with(
         at: &mut At<'_, Top>,
         belongs: Belongs<S>,
@@ -373,13 +403,25 @@ impl<S: Sys> Socket<S> {
         is: Is<S>,
     ) -> Result<Ref<Self>, TakeError> {
         let from = belongs.from;
+        let family = match is {
+            Is::Pair(_) => Family::Unix,
+            Is::Free(_)
+            | Is::Listens { .. }
+            | Is::Connects { .. }
+            | Is::Refused(_)
+            | Is::Connected { .. } => Family::Ipv4,
+        };
         let socket = Socket {
             face,
+            family,
             belongs,
             is: Mutex::new(is),
             options: Locked::new(options),
         };
         Ref::new(at, &from.sockets, socket)
+    }
+    pub(crate) fn family(&self) -> Family {
+        self.family
     }
     fn options_now<H: Level>(&self, at: &mut At<'_, H>) -> Options {
         self.options.with(at, |options, _| *options)
@@ -424,7 +466,7 @@ impl<S: Sys> Socket<S> {
             let place = match is {
                 // One that was refused gets a new port, also before it has heard of that.
                 Is::Free(place) | Is::Refused(place) => place,
-                Is::Listens { .. } | Is::Connects { .. } | Is::Connected { .. } => {
+                Is::Listens { .. } | Is::Connects { .. } | Is::Connected { .. } | Is::Pair(_) => {
                     return Err(Errno::EINVAL.into());
                 }
             };
@@ -444,7 +486,7 @@ impl<S: Sys> Socket<S> {
     /// getsockname(2)
     pub(crate) fn name(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<EndIpv4, Early> {
         let end = self.in_turn(cx, me, |is, _| match is {
-            Is::Free(Place::Nowhere) | Is::Refused(Place::Nowhere) => None,
+            Is::Free(Place::Nowhere) | Is::Refused(Place::Nowhere) | Is::Pair(_) => None,
             Is::Free(Place::Has(claim, _)) | Is::Refused(Place::Has(claim, _)) => Some(claim.end()),
             Is::Free(Place::Had(Had { bound: ip, from })) => Some(End {
                 ip: *ip,
@@ -467,7 +509,11 @@ impl<S: Sys> Socket<S> {
             match is {
                 Is::Connects { who, .. } if shows.phase == Phase::Connected => Some(who.to),
                 Is::Connected { there, .. } => Some(*there),
-                Is::Free(_) | Is::Listens { .. } | Is::Connects { .. } | Is::Refused(_) => None,
+                Is::Free(_)
+                | Is::Listens { .. }
+                | Is::Connects { .. }
+                | Is::Refused(_)
+                | Is::Pair(_) => None,
             }
         })?;
         Ok(ipv4(end.ok_or(Errno::ENOTCONN)?))
@@ -499,7 +545,7 @@ impl<S: Sys> Socket<S> {
                 }
                 Ok(())
             }
-            Is::Connects { .. } | Is::Refused(_) | Is::Connected { .. } => {
+            Is::Connects { .. } | Is::Refused(_) | Is::Connected { .. } | Is::Pair(_) => {
                 Err(Errno::EINVAL.into())
             }
         })?
@@ -564,9 +610,11 @@ impl<S: Sys> Socket<S> {
         let time = self.its_time(cx, LimitOf::Reads);
         let listening = self.in_turn(cx, me, |is, _| match is {
             Is::Listens { its, .. } => Ok(its.clone()),
-            Is::Free(_) | Is::Connects { .. } | Is::Refused(_) | Is::Connected { .. } => {
-                Err(Errno::EINVAL)
-            }
+            Is::Free(_)
+            | Is::Connects { .. }
+            | Is::Refused(_)
+            | Is::Connected { .. }
+            | Is::Pair(_) => Err(Errno::EINVAL),
         })??;
         let room = Room::new(&mut cx.at, &self.belongs.itself)?;
         let accepted = time::waits(cx, me, (time, Errno::EAGAIN), |cx| {
@@ -711,7 +759,7 @@ impl<S: Sys> Socket<S> {
         let phase = shows.phase;
         match is {
             Is::Connects { .. } | Is::Refused(_) => {}
-            Is::Free(_) | Is::Listens { .. } | Is::Connected { .. } => return None,
+            Is::Free(_) | Is::Listens { .. } | Is::Connected { .. } | Is::Pair(_) => return None,
         }
         if phase == Phase::Connecting {
             return None;
@@ -757,7 +805,9 @@ impl<S: Sys> Socket<S> {
                 self.face.is_new_again(at);
                 Is::Free(place)
             }
-            Is::Free(_) | Is::Listens { .. } | Is::Connected { .. } => stop("it was one of two"),
+            Is::Free(_) | Is::Listens { .. } | Is::Connected { .. } | Is::Pair(_) => {
+                stop("it was one of two")
+            }
         };
         Some(heard)
     }
@@ -807,6 +857,8 @@ impl<S: Sys> Socket<S> {
             }
             Is::Connects { .. } => Ok(Step::GoesOn),
             Is::Listens { .. } | Is::Connected { .. } => Err(Errno::EISCONN.into()),
+            // A pair goes nowhere else *(record: `unix_pair_told`)*.
+            Is::Pair(_) => Err(Errno::EINVAL.into()),
             Is::Refused(_) => stop("it has just been heard"),
         }
     }
@@ -912,7 +964,7 @@ impl<S: Sys> Socket<S> {
                     Is::Free(place) | Is::Refused(place) => place.claim(),
                     Is::Connects { claim, .. } | Is::Connected { claim, .. } => Some(claim),
                     // Nobody gets its address, whatever its option says.
-                    Is::Listens { .. } => None,
+                    Is::Listens { .. } | Is::Pair(_) => None,
                 };
                 if let Some(claim) = claim
                     && !wrong!(TheOptionCountsOnlyBeforeTheBind)
@@ -964,7 +1016,7 @@ impl<S: Sys> Socket<S> {
     // ---- what poll(2) says ----
 
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        says(self.face.looks(at))
+        says_of(self.family, self.face.looks(at))
     }
     /// Wakes whoever waits once [`look`](Self::look) finds something of what counts.
     pub(crate) fn watch<'a>(
@@ -972,10 +1024,10 @@ impl<S: Sys> Socket<S> {
         me: &Current<'a, S>,
         counts: PollEvents,
     ) -> impl Watched<S> + use<'a, S> {
-        // Both ends look with `says`.
-        let finds = |shows: &Shows, counts: u32| {
-            let counts = PollEvents::kept(counts);
-            says(*shows).only(counts) != PollEvents::NONE
+        // Both ends look with `says_of`.
+        let finds = match self.family {
+            Family::Ipv4 => finds_of_ipv4,
+            Family::Unix => finds_of_unix,
         };
         let counts = if wrong!(ASleeperIsntToldWhatItAsksFor) {
             PollEvents::NONE
@@ -1024,6 +1076,30 @@ fn not_accepted(why: No) -> NotYet {
         No::Ended(why) => why.into(),
         No::OutOfMemory(why) => why.into(),
         No::Already(_) | No::NobodyListens | No::Full => stop("only a connect hears that"),
+    }
+}
+/// A question is no more than a function and a number, so each family has its own.
+///
+/// Bare: what [`Question`] keeps of the signs that somebody asks for.
+fn finds_of_ipv4(shows: &Shows, counts: u32) -> bool {
+    finds(Family::Ipv4, shows, counts)
+}
+/// Bare: as above.
+fn finds_of_unix(shows: &Shows, counts: u32) -> bool {
+    finds(Family::Unix, shows, counts)
+}
+fn finds(family: Family, shows: &Shows, counts: u32) -> bool {
+    let counts = PollEvents::kept(counts);
+    says_of(family, *shows).only(counts) != PollEvents::NONE
+}
+/// A Unix socket says with two signs that it has room *(record: `unix_pair_told`)*.
+fn says_of(family: Family, shows: Shows) -> PollEvents {
+    let all = says(shows);
+    let has_room = all.only(PollEvents::NONE.with(PollEvent::WRNORM)) != PollEvents::NONE;
+    if family == Family::Unix && has_room && !wrong!(APairSaysOnlyOneSign) {
+        all.with(PollEvent::WRBAND)
+    } else {
+        all
     }
 }
 /// Each sign of a socket, by the records `tcp_signs` and `tcp_connects`.

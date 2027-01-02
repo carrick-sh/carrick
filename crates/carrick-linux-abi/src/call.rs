@@ -262,6 +262,7 @@ calls! {
     Sendto,
     Recvfrom,
     Shutdown,
+    Socketpair,
 }
 
 /// One CPU's numbers. Whatever isn't here is unknown on it.
@@ -328,6 +329,7 @@ pub mod x86_64 {
         SYS_SENDTO = 44 => Sendto,
         SYS_RECVFROM = 45 => Recvfrom,
         SYS_SHUTDOWN = 48 => Shutdown,
+        SYS_SOCKETPAIR = 53 => Socketpair,
         SYS_BIND = 49 => Bind,
         SYS_LISTEN = 50 => Listen,
         SYS_GETSOCKNAME = 51 => Getsockname,
@@ -608,6 +610,7 @@ pub mod aarch64 {
         SYS_SETSOCKOPT = 208 => Setsockopt,
         SYS_GETSOCKOPT = 209 => Getsockopt,
         SYS_SHUTDOWN = 210 => Shutdown,
+        SYS_SOCKETPAIR = 199 => Socketpair,
         SYS_ACCEPT4 = 242 => Accept4,
         SYS_BRK = 214 => Brk,
         SYS_MUNMAP = 215 => Munmap,

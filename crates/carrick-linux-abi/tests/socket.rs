@@ -446,3 +446,14 @@ fn the_numbers_are_those_of_the_headers() {
         assert_eq!(Shutdown::from_arg(arg(raw)), Some(how));
     }
 }
+/// Each family has its own protocols, and 0 is what a type has of itself.
+#[test]
+fn a_protocol_is_for_one_family() {
+    let protocol = |raw| Protocol::from_arg(arg(raw)).expect("there is such a one");
+    for raw in [0, libc::AF_UNIX] {
+        assert!(protocol(raw).is_for_a_pair(), "{raw}")
+    }
+    let tcp = protocol(libc::IPPROTO_TCP);
+    assert!(!tcp.is_for_a_pair(), "TCP is none of a pair's");
+    assert!(!protocol(libc::AF_UNIX).is_for_a_stream())
+}

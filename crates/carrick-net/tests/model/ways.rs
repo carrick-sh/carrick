@@ -4,7 +4,7 @@
 //! There is room for one page, a write pauses after each turn, and a hold looks at one who waits.
 use super::{
     Direction, Phase, Question, Shows, Unheard, Waits,
-    way::{BeforeABreak, By, Connected, Moved, Ways, Why},
+    way::{AClose, BeforeABreak, By, Connected, Moved, Ways, Why},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
@@ -34,6 +34,7 @@ carrick_kernel::scenarios! {
     two_watch_for_bytes = || two_watch::<SHIPS>(Of::Readers), Some(2), Some(2);
     two_watch_for_room = || two_watch::<SHIPS>(Of::Writers), Some(2), Some(2);
     an_ended_reading_beside_a_reader = an_ended_reading::<SHIPS>, None, None;
+    an_ended_reading_beside_a_full_write = an_ended_reading_beside_a_full_write::<SHIPS>, Some(3), Some(3);
     a_close_that_ends_a_full_write = a_close_that_ends_a_full_write::<SHIPS>, Some(3), Some(3);
     a_break_beside_an_end = a_break_beside_an_end::<SHIPS>, None, None;
     a_close_beside_a_reader = || a_close_beside_a_reader::<SHIPS>(Close::Alone), Some(3), Some(3);
@@ -135,6 +136,12 @@ fn looks<const SHIPS: bool>(end: &End<SHIPS>) -> Shows {
 fn with<const SHIPS: bool>(
     does: impl FnOnce(&'static World<SHIPS>, [Program<SHIPS>; 3], [End<SHIPS>; 2]),
 ) {
+    with_a_pair(AClose::EndsWhatItSends, does)
+}
+fn with_a_pair<const SHIPS: bool>(
+    closes: AClose,
+    does: impl FnOnce(&'static World<SHIPS>, [Program<SHIPS>; 3], [End<SHIPS>; 2]),
+) {
     start_with::<SHIPS>(1024, |_, _| Ok(()));
     have_pages();
     let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
@@ -145,7 +152,8 @@ fn with<const SHIPS: bool>(
     let at = &mut top();
     let bytes = &Tally::new(at).expect("there is memory");
     let itself = &Ref::new(at, purses, Purse::new(bytes.clone())).expect("there is memory");
-    let ends = ways.pair(at, Pages(1), [(); 2].map(|()| By { bytes, itself }));
+    let by = [(); 2].map(|()| By { bytes, itself });
+    let ends = ways.pair(at, Pages(1), by, closes);
     goes_back::<SHIPS>(());
     does(world, programs, ends.expect("there is memory"));
     join_all::<SHIPS>();
@@ -288,6 +296,38 @@ fn an_ended_reading<const SHIPS: bool>() {
         join_all::<SHIPS>();
         goes_back::<SHIPS>((first, third, one, other))
     });
+    nothing_is_left::<SHIPS>()
+}
+/// A pair is full, and a thread writes more there. The other end says that it reads no more. Nobody will ever make room, so the write is over, and nothing
+/// is broken: whatever has gone in can still be read.
+fn an_ended_reading_beside_a_full_write<const SHIPS: bool>() {
+    with_a_pair::<SHIPS>(
+        AClose::EndsBoth,
+        |world, [first, second, third], [one, other]| {
+            let why = first.writes(&one, PAGE);
+            assert!(matches!(why, Why::Done), "{why:?}");
+            let its = other.clone();
+            beside::<SHIPS>(move || {
+                runs(world.me(1));
+                its.ends_reading(&mut top());
+                goes_back::<SHIPS>((second, its))
+            });
+            let why = first.writes(&one, 1);
+            assert!(matches!(why, Why::Ended), "{why:?}");
+            let Moved { bytes, why } = third.reads(&other);
+            assert!(
+                bytes == PAGE && matches!(why, Why::Done),
+                "{bytes}, {why:?}"
+            );
+            let shows = looks(&one);
+            assert_eq!(
+                [shows.comes, shows.goes],
+                [Direction::Open, Direction::Ended]
+            );
+            join_all::<SHIPS>();
+            goes_back::<SHIPS>((first, third, one, other))
+        },
+    );
     nothing_is_left::<SHIPS>()
 }
 /// The connection is full, and a thread writes more there. Its number closes, and that ends the waits.

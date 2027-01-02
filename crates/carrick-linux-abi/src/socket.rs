@@ -19,6 +19,8 @@ const NONBLOCKING: u32 = 0o4_000;
 /// A number that a family of sockets can have on Linux: address_families(7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketFamily {
+    /// `AF_UNIX`. There are only pairs of them so far.
+    Unix,
     /// `AF_INET`.
     Ipv4,
     /// Nobody has written this one.
@@ -26,6 +28,7 @@ pub enum SocketFamily {
 }
 impl SocketFamily {
     const UNSPEC: u16 = 0;
+    const UNIX: u16 = 1;
     const INET: u16 = 2;
 }
 impl OnlyHere for SocketFamily {}
@@ -39,6 +42,8 @@ impl FromArg for SocketFamily {
         }
         Some(if raw == u32::from(Self::INET) {
             SocketFamily::Ipv4
+        } else if raw == u32::from(Self::UNIX) {
+            SocketFamily::Unix
         } else {
             SocketFamily::Another
         })
@@ -105,11 +110,16 @@ impl FromArg for AcceptFlags {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Protocol(u32);
 impl Protocol {
+    const ITS_OWN: u32 = 0;
     /// Any other is EPROTONOSUPPORT for a stream. 0 asks for the one that a type has of itself.
     pub fn is_for_a_stream(self) -> bool {
-        const ITS_OWN: u32 = 0;
         const TCP: u32 = 6;
-        matches!(self.0, ITS_OWN | TCP)
+        matches!(self.0, Self::ITS_OWN | TCP)
+    }
+    /// The same for a pair of Unix sockets: it can also be called by its family's number *(record: `unix_pair`)*.
+    pub fn is_for_a_pair(self) -> bool {
+        const UNIX: u32 = 1;
+        matches!(self.0, Self::ITS_OWN | UNIX) || wrong!(APairTakesAnyProtocol)
     }
 }
 impl OnlyHere for Protocol {}
@@ -174,6 +184,19 @@ const _: () = {
     laid_out(offset_of!(SockaddrIn, port) == 2);
     laid_out(offset_of!(SockaddrIn, ip) == 4);
 };
+record! {
+    /// The address of a Unix socket that has no name: its family, and nothing else. unix(7).
+    ///
+    /// Bare: `family` is the number of the page.
+    pub struct SockaddrUnnamed {
+        family: u16,
+    }
+}
+impl SockaddrUnnamed {
+    pub const IT: SockaddrUnnamed = SockaddrUnnamed {
+        family: SocketFamily::UNIX,
+    };
+}
 /// One end of a stream as a program names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EndIpv4 {
@@ -523,8 +546,11 @@ impl OptionNumber {
     pub const A_STREAM: OptionNumber = OptionNumber(1);
     /// `IPPROTO_TCP`, for `SO_PROTOCOL`.
     pub const TCP: OptionNumber = OptionNumber(6);
-    /// `AF_INET`, for `SO_DOMAIN`.
+    /// Of a pair of Unix sockets, for `SO_PROTOCOL`.
+    pub const NO_PROTOCOL: OptionNumber = OptionNumber(0);
+    /// `AF_INET` and `AF_UNIX`, for `SO_DOMAIN`.
     pub const IPV4: OptionNumber = OptionNumber(SocketFamily::INET as u32);
+    pub const UNIX: OptionNumber = OptionNumber(SocketFamily::UNIX as u32);
     /// Any number but 0 switches an option on.
     pub fn is_on(self) -> bool {
         self.0 != 0

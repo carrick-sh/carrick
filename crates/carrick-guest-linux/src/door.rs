@@ -250,7 +250,8 @@ where
         | Call::Getsockopt
         | Call::Sendto
         | Call::Recvfrom
-        | Call::Shutdown => to_a_socket(cx, me, call, passed),
+        | Call::Shutdown
+        | Call::Socketpair => to_a_socket(cx, me, call, passed),
 
         Call::ClockGettime
         | Call::ClockGetres
@@ -552,6 +553,7 @@ fn to_a_socket<S: Sys>(
         Call::Sendto => passed.to(|args| sockets::sendto(cx, me, args)),
         Call::Recvfrom => passed.to(|args| sockets::recvfrom(cx, me, args)),
         Call::Shutdown => passed.to(|args| sockets::shutdown(cx, me, args)),
+        Call::Socketpair => passed.to(|args| sockets::socketpair(cx, me, args)),
         _ => Err(Early::Unwritten),
     }
 }

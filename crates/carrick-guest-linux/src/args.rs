@@ -395,17 +395,24 @@ pub(crate) struct AddressForNobody {
     at: Arg,
     len: Arg,
 }
+/// Whether a call has an address at all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IsNamed {
+    Yes,
+    No,
+}
 impl AddressForNobody {
-    pub(crate) fn has_to_be_there<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+    pub(crate) fn has_to_be_there<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<IsNamed, Early> {
         if self.at.0 == 0 || wrong!(NobodyLooksWhetherAnAddressIsThere) {
-            return Ok(());
+            return Ok(IsNamed::No);
         }
         let len: AddressLen = self.len.read(Errno::EINVAL)?;
         let mut all = [0u8; AddressLen::MOST];
         let to = must(all.get_mut(..len.bytes()), "no address is longer");
         let from = self.at.range(to.len() as u64)?;
         let copied = Transfer::new(&cx.space, from).get(&mut cx.at, &cx.me, &Racy::of(to));
-        Ok(copied.map_err(|why| not_copied(cx, why))?)
+        copied.map_err(|why| not_copied(cx, why))?;
+        Ok(IsNamed::Yes)
     }
 }
 impl Argument<2> for AddressForNobody {
@@ -478,7 +485,7 @@ impl RoomLeft {
     pub(crate) fn puts_address<S: Sys>(
         self,
         cx: &mut Cx<'_, S>,
-        address: SockaddrIn,
+        address: impl Record,
     ) -> Result<(), Early> {
         let says = |n| {
             if wrong!(AnAddressSaysOnlyWhatCame) {

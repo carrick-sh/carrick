@@ -73,4 +73,14 @@ carrick_wire::mistakes! {
     ASleeperIsntToldWhatItAsksFor => [
         "carrick-guest-linux calls::a_process_sleeps_in_poll_until_a_client_comes" says "it waits, after",
         "carrick-guest-linux calls::a_process_sleeps_in_poll_until_it_is_connected" says "it waits, after"];
+    /// A Unix socket has room, and says so with one sign. Linux has two.
+    APairSaysOnlyOneSign => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// `recv` wants no bytes of a pair. There are none, and it goes on without waiting for one.
+    ATakeOfNothingNeverWaits => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// `MSG_TRUNC` throws the bytes of a pair away, as on TCP. The program gets a count, and no bytes.
+    APairThrowsBytesAway => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// The other end of a pair closes with something unread. A write hears of it, and the next read doesn't.
+    AWriteToAPairTellsTheError => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
+    /// The second `shutdown` of a pair is ENOTCONN, as on TCP.
+    APairEndsOnlyOnce => ["carrick-ladder cases_that_run_already_t_z" says "unix_pair_told: not as on Linux"];
 }
