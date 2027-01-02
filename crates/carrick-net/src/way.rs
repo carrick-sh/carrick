@@ -20,7 +20,7 @@
 //! because each has the face for one connect only ([`OneLife`]).
 //!
 //! The model in `tests/model` runs this file, and `way_sketch.rs` there tries far more orders and programs.
-use super::{Direction, Face, Faces, OneLife, Phase, Shows, Unheard, wrong};
+use super::{BrokenBy, Direction, Face, Faces, Gone, OneLife, Phase, Shows, Unheard, wrong};
 use carrick_arch::Pages;
 use carrick_kernel::{
     Board, StreamEnd,
@@ -205,36 +205,40 @@ impl<S: Sys> Sends<'_, S> {
 }
 impl<S: Sys> half::Shows<S> for Sends<'_, S> {
     fn shows(&self, at: &mut At<'_, StreamL>, left: Left) -> [Round; 2] {
-        let readers = |at: &mut At<'_, StreamL>, is_lost: &mut bool| {
+        let readers = |at: &mut At<'_, StreamL>, lost: &mut Option<BrokenBy>| {
             self.face(Of::Readers).says_now(at, |face| {
                 face.has_bytes(left);
                 if self.also == Also::TheEnd {
                     face.hears_of_what_comes(Direction::Ended)
                 }
-                *is_lost = face.has_gone && left.bytes == There::Something
+                if left.bytes == There::Something {
+                    *lost = face.has_gone.breaks_with_bytes(left)
+                }
             })
         };
-        let writers = |at: &mut At<'_, StreamL>, is_lost: bool| {
+        let writers = |at: &mut At<'_, StreamL>, lost: Option<BrokenBy>| {
             self.face(Of::Writers).says_now(at, |face| {
                 face.has_room(left);
                 if self.also == Also::TheEnd {
                     face.hears_of_what_goes(Direction::Ended)
                 }
-                if is_lost && !wrong!(AWriterDoesntSeeThatTheReaderHasGone) {
+                if let Some(by) = lost
+                    && !wrong!(AWriterDoesntSeeThatTheReaderHasGone)
+                {
                     // Both directions, and now: a read mustn't hear "nothing yet" after a write has heard of this.
-                    face.breaks()
+                    face.breaks(by)
                 }
             })
         };
-        let mut is_lost = false;
+        let mut lost = None;
         // Nobody can read or write here before this turn is over, but anybody can look, or wait for a change.
         if self.also == Also::TheEnd && !wrong!(TheOtherEndHearsFirst) {
             // Whoever hears of the end may close, and break whatever is open. By then this direction isn't. Nothing has gone in, so nothing is lost.
-            let to_writers = writers(at, false);
-            return [readers(at, &mut is_lost), to_writers];
+            let to_writers = writers(at, None);
+            return [readers(at, &mut lost), to_writers];
         }
-        let to_readers = readers(at, &mut is_lost);
-        let to_writers = writers(at, is_lost);
+        let to_readers = readers(at, &mut lost);
+        let to_writers = writers(at, lost);
         [to_readers, to_writers]
     }
     fn tells_the_rest<H: MayAllocate>(&self, at: &mut At<'_, H>, rounds: [Round; 2]) {
@@ -330,11 +334,15 @@ impl<S: Sys> Pooled for Connected<S> {
         let mut breaks = false;
         let mut was_never = false;
         self.own().says_at_a_drain(at, |face| {
-            face.has_gone = true;
             // Only the server's end can say this, and whoever has said it there had this end.
             was_never = face.phase == Phase::Refused && self.nth == Nth::Second;
             let is_unread = face.bytes == There::Something && !wrong!(ACloseDoesntLook);
-            breaks = is_unread || face.breaks_off
+            breaks = is_unread || face.breaks_off;
+            face.has_gone = if breaks {
+                Gone::WithABreak
+            } else {
+                Gone::Cleanly
+            }
         });
         if was_never && !wrong!(TheServersEndSpeaksAtTheDoor) {
             return;
@@ -348,7 +356,7 @@ impl<S: Sys> Pooled for Connected<S> {
                     face.is_in()
                 }
                 if breaks {
-                    face.breaks()
+                    face.breaks(BrokenBy::TheOtherEnd)
                 } else {
                     face.hears_of_what_comes(Direction::Ended)
                 }

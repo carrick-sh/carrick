@@ -83,7 +83,8 @@ pub struct Shows {
     comes: Direction,      // Open, Ended, Broken: what the other side did
     goes: Direction,       // the same for what we send
     unheard: Unheard,      // what went wrong, as long as nobody has been told
-    has_gone: bool,        // nobody has this socket any more, by a number or in a call
+    broken_by: BrokenBy,   // the other end, or a send of ours to nobody
+    has_gone: Gone,        // nobody has this socket any more, by a number or in a call: cleanly, or with a break
     ends_waits: bool,      // whoever waits here goes (Windows)
     breaks_off: bool,      // its end is a break, whoever is the last one (`SO_LINGER` with 0 seconds)
     bytes_came: Times, room_came: Times,  // news, for whoever waits for the next one
@@ -94,6 +95,7 @@ pub struct Shows {
 - **Bytes that had come before a break stay there.** Linux gives them out first and then says ECONNRESET *(`tcp_breaks`)*. On Windows they are lost *(Windows)*. So whoever reads says which of the two it wants, and the core does both.
 - **Whoever ends its own reading** hears the end as soon as nothing is there. Bytes may still come, and can be read *(`tcp_halves`)*. So "no byte after the end" holds for a sender's end, not for this one.
 - **"Broken" is a state, and never used up. What went wrong is told once** *(`unheard`)*. On Linux a read says ECONNRESET, and the next one says the end *(`tcp_breaks`)*. That is in the face too, set in the hold that breaks it and taken out in the hold that tells it. So two threads that ask at once don't both get it. It says more than the state does: whether the other end had ended before, that nobody has listened, or that this end has called its connect off. A system that tells errors by the state alone never takes it out.
+- **A break says what made it** *(`broken_by`)*. After an end, a close of the other side with unread bytes looks like a send of ours that nobody is there to read. On Windows a program still reads what had come before the first one, and not before the second one *(Windows)*. Linux says the same after both, and never asks for it *(`tcp_ends`, `tcp_breaks`)*. Which of the two it is, the hold decides in which the other end goes, by whether bytes were unread there. So a write beside that close says the same as the close, whichever of them comes first.
 - **Whoever looks and whoever waits ask the same function.** `poll` gives the face what was asked and its own look, and the wait goes by that. When the two were apart, a look found something in a new socket and the wait didn't, and a thread slept for ever beside a refused connect.
 - **Room shows once a third is free,** as on Linux, where `poll` was silent until 0.9 of 2.6 MB had been read *(asked once)*. Whoever writes and doesn't sleep uses any free page. Nobody can sleep for ever by this: a reader that has taken all has freed all.
 - **What is news** *(`tcp_signs`)*: each piece that comes, also if nobody has read the one before, and each connection that gets into the queue. Who watches for both directions then hears of the room as well, because an edge tells all that is so. It's no news that the other side has read something, unless there was no room before. An end or a break is news once, and telling the error makes none.

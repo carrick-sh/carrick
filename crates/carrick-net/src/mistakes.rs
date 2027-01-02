@@ -39,6 +39,16 @@ carrick_wire::mistakes! {
         "carrick-ladder each_way_to_end_says_the_right_word" says "nobody can read it",
         "carrick-net ways::many::a_close_beside_a_write" says "a byte that nobody can read",
         "carrick-net ways::ships::a_close_beside_a_write" says "a byte that nobody can read"];
+    /// A program sends to one that has gone, and that looks like a break of the other end. On Windows it then reads bytes that are lost there.
+    ALostSendIsLikeAnyBreak => ["carrick-ladder a_lost_send_isnt_any_break" says "a lost send"];
+    /// The other end closes with unread bytes, and a write finds that before the close has said it. The program is told that a send of its own was lost.
+    UnreadBytesAreALostSend => [
+        "carrick-net ways::many::an_empty_write_beside_a_close" says "the close broke it, and no write",
+        "carrick-net ways::ships::an_empty_write_beside_a_close" says "the close broke it, and no write"];
+    /// The same, but only if that write has sent a byte too. The first one was there before the other end closed.
+    AByteMoreIsALostSend => [
+        "carrick-net ways::many::a_byte_beside_a_close_with_a_byte" says "the close broke it, and no write",
+        "carrick-net ways::ships::a_byte_beside_a_close_with_a_byte" says "the close broke it, and no write"];
     /// A connection breaks. Whoever reads hears of it, and whoever writes doesn't.
     ABreakReachesOneDirection => ["carrick-ladder each_way_to_end_says_the_right_word" says "nobody can read it",
         "carrick-net ways::many::a_writer_sleeps_beside_a_close" says "a thread sleeps for ever",
