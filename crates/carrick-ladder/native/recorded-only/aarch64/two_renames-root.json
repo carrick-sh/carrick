@@ -1,0 +1,46 @@
+{
+  "program": "two_renames",
+  "arch": "aarch64",
+  "program_sha256": "7aba1dbda1fce9d4257613b9256cf15da5bff2e7518302dced3132103b79b6b7",
+  "args": [
+    "root"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 129,
+  "stdout_sha256": "fbf7fd16729d45500a1a3daa7281286fc203cf99a69f6545eb9a4f1dc2cd33f6",
+  "stdout": "two threads rename with RENAME_NOREPLACE to one name:\n  so often nobody won 0\n  so often both won 0\n  so often a file was lost 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "90a519281485d154ba51132f5afb9932a11995790391b8db370b65b89c9a5420",
+    "noticed": [
+      34,
+      49,
+      56,
+      57,
+      63,
+      64,
+      98,
+      113,
+      122,
+      123,
+      124,
+      168,
+      220,
+      222,
+      276
+    ],
+    "unnoticed": [
+      35
+    ]
+  }
+}
