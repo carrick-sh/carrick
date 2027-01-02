@@ -203,9 +203,8 @@ impl Takes {
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
             | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
-            | "PlaceOfCloneRecord" | "NamedAddress" | "RoomThatIsSaid" | "ValueOfAnOption" => {
-                &[Record, Length]
-            }
+            | "PlaceOfCloneRecord" | "NamedAddress" | "RoomThatIsSaid" | "ValueOfAnOption"
+            | "RoomForAttributes" | "ValueOfAnAttribute" => &[Record, Length],
             "MaskBytes" => &[Length, Record],
             "Dup3Fds" | "FdRange" => &[Descriptor, Descriptor],
             "WaitsFor" => &[Choice, Whom],
@@ -221,7 +220,7 @@ impl Takes {
             | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
             | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" | "Rights"
             | "Removes" | "KindAndRights" | "NewDevice" | "ChangeFlags" | "LinkFlags"
-            | "MayReplace" | "NewUser" | "NewGroup" => &[Choice],
+            | "MayReplace" | "NewUser" | "NewGroup" | "PutAttribute" => &[Choice],
             _ => return None,
         })
     }
