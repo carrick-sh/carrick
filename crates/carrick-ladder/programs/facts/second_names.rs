@@ -30,6 +30,18 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
+            due: Due::AlreadyIn(Slice(6)),
+            container: Some(Container::WithARootToWrite(
+                "it gives files of its image more names",
+            )),
+            after: AFTER,
+            ..Facts::of(Case {
+                name: "second_names-image",
+                args: &["image"],
+                ..Case::plain("second_names")
+            })
+        },
+        Facts {
             due: Due::With(Slice(7)),
             container: MOUNTS,
             after: AFTER,

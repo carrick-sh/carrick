@@ -19,7 +19,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Gid, Mode, Packer, TreePath, Uid, WallTime};
 use carrick_linux_abi::{
-    AuxKey, Errno, Features, First, LINUX, MountList, Signal, ThreadName, x86_64::*,
+    AuxKey, Errno, Features, First, LINUX, MountList, RootIs, Signal, ThreadName, x86_64::*,
 };
 use carrick_wire::{Cursor, End, How, News, StartError, bytes_of};
 use std::{
@@ -178,6 +178,7 @@ fn both_ways(path: &str, args: &[&str], env: &[&str]) -> [LinuxLaunch; 2] {
         path: &path_text,
         folder: c"/",
         features: Features::default(),
+        root: RootIs::ReadOnly,
         mounts: MountList::default(),
     };
     [
@@ -524,6 +525,7 @@ fn a_relative_interpreter_is_where_the_caller_is() {
                         path,
                         folder,
                         features,
+                        root: RootIs::ReadOnly,
                         mounts: MountList::default(),
                     };
                     let launch = linux_first(&first, &[c"zero"], &[], &[]);
@@ -786,6 +788,7 @@ fn a_container_begins_where_it_says() {
             path,
             folder,
             features: Features::default(),
+            root: RootIs::ReadOnly,
             mounts: MountList::default(),
         };
         linux_first(&first, &[c"zero", c"one"], env, &[])

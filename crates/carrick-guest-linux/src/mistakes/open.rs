@@ -34,6 +34,10 @@ carrick_wire::mistakes! {
     ADeviceTakesODirect => ["carrick-guest-linux devices::tests::what_doesnt_open" says "O_DIRECT"];
     /// open(2) empties the file, and then there is no memory for its record. The program hears ENOMEM, and what was in the file has gone.
     TheRecordComesLast => ["carrick-guest-linux open::tests::a_refused_open_empties_nothing" says "a refused open changes nothing"];
+    /// A program opens a file of its image for writing, and it stays the image's. Nobody can write to that.
+    AnOpenAsksForNoBytes => ["carrick-guest-linux mounting::tests::root::an_open_for_writing_changes_a_file" says "when it has changed"];
+    /// An open for writing counts as a write, so `make` builds again what nobody has touched.
+    AnOpenSetsTheTimeOfWriting => ["carrick-guest-linux mounting::tests::root::an_open_for_writing_changes_a_file" says "when it was written"];
     /// A program empties a file and only reads it. It counts as a writer until it begins to cut, and then somebody can start the file and has it emptied.
     WhoeverEmptiesStopsCountingFirst => ["carrick-guest-linux write_file::tests::whoever_empties_a_file_counts_until_its_empty"
         says "somebody is about to empty it"];

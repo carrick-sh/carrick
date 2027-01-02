@@ -16,7 +16,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{
     ByteCount, Call, CpuCan, Ends, Fd, Features, First, FirstStack, MountList, Parsed, Part,
-    Payload, Program, Told, Word,
+    Payload, Program, RootIs, Told, Word,
 };
 use carrick_mem::{Array, Counted, ImageBytes, MemObject, Ref, Sys, Transfer};
 use carrick_sync::{At, Current, Killed, Top, Until};
@@ -170,6 +170,7 @@ fn start(
         path: PATH,
         folder: c"/",
         features: Features::default(),
+        root: RootIs::ReadOnly,
         mounts: MountList::default(),
     };
     let len = Payload::write(&first, args, env, &mut *buffer).expect("room");

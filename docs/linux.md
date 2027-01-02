@@ -97,7 +97,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pipe2`:** All of it. With `O_DIRECT` it's a pipe of packets, and only the writing end says so. A packet that goes in behind plain bytes, into their page, is part of them *(record: `pipe_packets`)*.
 
-- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. Nothing in it can be written, so that is EROFS, and so is a new file. In a tree in memory `O_CREAT`, `O_TRUNC` and `O_TMPFILE` work. A file of `O_TMPFILE` gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. A file there that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in an image. In a tree in memory a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
+- **`open`, only on x86-64:** Everything that a program's image has, if it comes with one. `O_CREAT` and `O_TRUNC` work in the container's root and in a tree in memory. `O_TMPFILE` works in a tree in memory, and such a file gets its first name by `linkat` with `AT_EMPTY_PATH`, and by its path in `/proc/self/fd` only once that is there. In the container's root `O_TMPFILE` is EOPNOTSUPP, as open(2) has it for a file system without such files: Docker's has them *(record: `second_names-root`)*. In a root that can only be read (`Container::read_only`, as with Docker's `--read-only`) a file can't be opened for writing, nor made: EROFS. A file that a program runs is ETXTBSY for whoever wants to write to it or empty it. The devices in `/dev` work, and so do those of an image that are one of them. Any other device is ENXIO, and is counted like a call without code, and so is a named pipe in a root that can only be read. Everywhere else a named pipe opens, and waits for its other end as in fifo(7). With `O_DIRECT` that is EINVAL at once, where Linux first waits for the other end or says ENXIO. What goes through it doesn't change the file's times, and on Linux each `write` does. Without an image every path is ENOENT.
 
 - **`openat`:** The same.
 
@@ -105,33 +105,33 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`mkdir`, only on x86-64:** The same as `mkdirat`, from the current folder.
 
-- **`mkdirat`:** All of it, in a tree in memory. The image is only for reading: EROFS, and EEXIST for what is there *(record: `makes_names`)*.
+- **`mkdirat`:** All of it. In a root that can only be read it's EROFS, and EEXIST for what is there *(record: `makes_names`)*.
 
 - **`mknod`, only on x86-64:** The same as `mknodat`, from the current folder.
 
-- **`mknodat`:** Pipes with a name, devices, sockets' names and files, in a tree in memory *(record: `makes_special`)*. As in Docker, no device opens in a tree in memory but in `/dev`: EACCES. In `/dev` and in an image those open that are one of the five in `/dev`, and any other is ENXIO.
+- **`mknodat`:** Pipes with a name, devices, sockets' names and files, in the root and in a tree in memory *(record: `makes_special`)*. As in Docker, no device opens in a tree in memory but in `/dev`: EACCES. In `/dev` and in the root those open that are one of the five in `/dev`, and any other is ENXIO.
 
 - **`rmdir`, only on x86-64:** The same as `unlinkat` with `AT_REMOVEDIR`. A folder on which something is mounted keeps its name: EBUSY.
 
 - **`unlink`, only on x86-64:** The same as `unlinkat` without a flag.
 
-- **`unlinkat`:** All of it, in a tree in memory, for the name of a file and with `AT_REMOVEDIR` for a folder. In the image it's EROFS *(record: `makes_names`)*. A file that somebody has open stays until they close it.
+- **`unlinkat`:** All of it, for the name of a file and with `AT_REMOVEDIR` for a folder. In a root that can only be read it's EROFS *(record: `makes_names`)*. A file that somebody has open stays until they close it.
 
 - **`symlink`, only on x86-64:** The same as `symlinkat`, from the current folder.
 
-- **`symlinkat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `makes_links`)*.
+- **`symlinkat`:** All of it. In a root that can only be read it's EROFS *(record: `makes_links`)*.
 
 - **`link`, only on x86-64:** The same as `linkat` without a flag.
 
-- **`linkat`:** All of it, in a tree in memory. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
+- **`linkat`:** All of it. In a root that can only be read it's EROFS. Each name counts as one of the tree's files, as on Linux *(record: `makes_links`)*.
 
 - **`rename`, only on x86-64:** The same as `renameat`, from the current folder.
 
-- **`renameat`:** All of it, in a tree in memory. In the image it's EROFS *(record: `moves_names`)*.
+- **`renameat`:** All of it, in a tree in memory. In a container's root it's EROFS for now, also where that can be written *(record: `moves_names`)*.
 
 - **`renameat2`:** With `RENAME_NOREPLACE`. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` are EINVAL. Linux's tmpfs can do both, and a tree in memory can't yet (#5826).
 
-- **`chmod`, only on x86-64:** All of it, in a tree in memory. In the image it's EROFS.
+- **`chmod`, only on x86-64:** All of it. In a root that can only be read it's EROFS.
 
 - **`fchmod`:** The same. Of a pipe, an input or an output it's ENOSYS, and that is counted. On Linux it works.
 
@@ -139,7 +139,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fchmodat2`:** The same, and of a pipe as `fchmod`.
 
-- **`chown`, only on x86-64:** All of it, in a tree in memory. Every program is root, so it may give a file to anybody. A file no longer runs as its owner then, also if nothing else changes *(record: `changes_files`)*.
+- **`chown`, only on x86-64:** All of it. In a root that can only be read it's EROFS. Every program is root, so it may give a file to anybody. A file no longer runs as its owner then, also if nothing else changes *(record: `changes_files`)*.
 
 - **`lchown`, only on x86-64:** The same, for a link itself.
 
@@ -153,7 +153,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`futimesat`, only on x86-64:** The same, in microseconds, and from a folder.
 
-- **`utimensat`:** All of it, in a tree in memory. In the image it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
+- **`utimensat`:** All of it. In a root that can only be read it's EROFS, and of a pipe as `fchmod`. Years that are far away are under "Different for now".
 
 - **`listxattr`:** There are no extended attributes, so the list is empty. The other calls for them are ENOSYS.
 
@@ -167,9 +167,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`pread64`:** All of it.
 
-- **`pwrite64`:** A file in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
+- **`pwrite64`:** A file in the container's root or in a tree in memory, also with `O_APPEND`, which sends it to the end *(record: `writes_files`)*. For a timerfd, a set, a pidfd and a file of `/proc` it's ENOSYS, and that is counted.
 
-- **`truncate`:** All of it, in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In the image it's EROFS *(record: `writes_files`)*.
+- **`truncate`:** All of it, in the container's root and in a tree in memory. A program that runs is ETXTBSY, before its length is looked at. Where nobody can make a file, such as in `/proc`, it's ENOSYS, and that is counted. In a root that can only be read it's EROFS *(record: `writes_files`)*.
 
 - **`ftruncate`:** The same. For a file of `/proc` it's ENOSYS, and that is counted.
 
@@ -215,7 +215,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`statx`:** What `stat` says, whatever a program asks for. It never says when a file was made, which attributes it has, or on which mount it is, and its mask says so.
 
-- **`access`, only on x86-64:** All of it. A file in a mount from which no program may run is EACCES for `X_OK`, whatever its mode says *(record: `never_runs`)*. No file or folder in an image can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0.
+- **`access`, only on x86-64:** All of it. A file in a mount from which no program may run is EACCES for `X_OK`, whatever its mode says *(record: `never_runs`)*. In a root that can only be read no file or folder can be written, so that is EROFS. A device and a named pipe can, as on Linux. In Docker, a device that the container may not use is EPERM for `R_OK` and `W_OK`, and here it is 0.
 
 - **`faccessat`:** The same.
 
@@ -525,8 +525,7 @@ then. "–" means that nobody has asked this way.
 
 The same decides what a program hears that gives a folder of its image another name, in a container
 whose root can be written: on those machines it gets one, and elsewhere `rename` says EXDEV, as Linux
-6.12 on Debian does. Whoever moves files has to expect both, and `copyup` in the ladder accepts both. On
-carrick nothing in an image can be written yet.
+6.12 on Debian does. Whoever moves files has to expect both, and `copyup` in the ladder accepts both.
 
 A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`. `.wh..wh..opq` is a
 mark for all that the older layers have in a folder.
@@ -942,7 +941,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* It's the same on every host.
 
 - **What `statfs` says of an image.**
-  Its kind is a number of our own, `0x63617272`. Its size is that of the packed image, it counts all files, folders and links, and nothing in it is free. Its flags say that nobody can write there and that no reading changes a time. In Docker an image is an overlayfs, `0x794c7630`, as large as the host's disk, and `/dev` is a tmpfs of its own.
+  Its kind is a number of our own, `0x63617272`. Its size is that of the packed image, and it counts all files, folders and links. In a container's root what its programs have written counts too, and what they could still write is free. If the root can only be read, nothing is free, and the flags say that nobody can write there. They always say that no reading changes a time. In Docker an image is an overlayfs, `0x794c7630`, as large as the host's disk, and `/dev` is a tmpfs of its own.
   *Why:* No kind of Linux's is like this one, and a program that goes by the kind could rely on something that isn't there. A number that it doesn't know tells it to rely on nothing. `tail -f` of Debian treats it as it treats overlayfs, and looks again and again *(Linux 6.12)*. `stat -f` prints the number.
 
 - **How large a tree in memory without a limit is.**
@@ -1031,6 +1030,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **With `EPOLLET` for a set in a set, only something new in line is news.** *(A set in a set isn't there yet: [#5693](https://github.com/carrick-sh/carrick/issues/5693).)*
   An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
   *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
+
+- **Writing to a program that runs, in a root that can only be read.**
+  Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written *(record: `readonly-running`)*.
+  *Why:* Such a root is the image alone, without a layer of its container. So there is no place for a note that somebody runs the file. Nothing is written either way, and only the error differs.
 
 ## Different for now
 
@@ -1212,10 +1215,10 @@ Nobody has chosen these for good. Don't rely on them.
   `mmap` of `/dev/zero` is ENODEV. Linux has pages of zeros for it. `/dev/random` can't be put into an `epoll` set, which is ENOSYS, and all its own commands for `ioctl` are EINVAL, such as the one that says how good its numbers are. What a program writes there is read and dropped. Linux mixes it into its random numbers.
 
 - **Almost all files are on one file system.**
-  Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root image's device and cannot be written. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
+  Only `/proc`, `/dev`, `/dev/shm`, and what an embedder mounts, are devices of their own; everything else has the root's device. In Docker `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device too, and a program may write in some of them also if the root is read-only.
 
 - **Trees in memory over an image.**
-  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there and write to them. The folder has to be in the image, or in another such tree. Docker makes one that isn't there, and in such a tree carrick does too. The new one has the rights 1777, as in Docker, and any other mount those of the folder that it covers.
+  An embedder can mount them (`Container::mount`), as `docker run --tmpfs` does, and `stat`, `statfs`, `getdents64` and each walk find them. Programs make files and folders there, and write to them. A folder that isn't there is made, as in Docker. In a root that can only be read it has to be in the image, or in another such tree. The new one has the rights 1777, as in Docker, and any other mount those of the folder that it covers.
 
 - **When something was last read.**
   `utimensat` and its kin set that time, and nothing else moves it. On Linux a read, a listing and a walk through a link move it, by the usual mount option only if it isn't newer than the last write or change, or is older than a day (#5913).
@@ -1240,9 +1243,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **Links in a folder like `/tmp`.**
   Every link is followed. Many distributions set `fs.protected_symlinks`: if a folder is sticky and everybody may write there, Linux then follows a link in it only if it belongs to the caller or to the folder's owner. That is from proc_sys_fs(5), and nobody has asked Linux.
-
-- **Writing to a program that runs.**
-  Opening it for that is EROFS. Linux says ETXTBSY, also if nothing on that root can be written.
 
 - **A new file that somebody runs at once.**
   If that happens right after `open` with `O_CREAT` has made it and before `open` is over, its maker hears ETXTBSY, and the file stays there, empty. Nobody has asked Linux what it does then.
@@ -1284,17 +1284,18 @@ Nobody has chosen these for good. Don't rely on them.
 
 ## Missing, and often wanted
 
-- **Files of an image that can be written.** A program can write only in a tree in memory, such as `/dev/shm` or one that an embedder
-  mounts, and a few files of its own process in `/proc`. All else of its root is read-only (#5916).
+- **More of files.** A program can make files and folders in its root, write them, cut them, remove them, and change their rights,
+  owners and times. Of `/proc` it can only write `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` of its own process.
+  In a container's root nothing gets another name by `rename` yet, and `O_TMPFILE` is EOPNOTSUPP there.
   Only `/proc/self`, `/proc/mounts`, `/proc/<pid>/mounts`, `/proc/<pid>/mountinfo`, both again below
   `/proc/<pid>/task/<tid>`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
   `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
   `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`
   exist
-  under `/proc`, and nothing can be put into `/tmp`, if nobody has mounted a tree there.
+  under `/proc`.
 
-- **Shared memory with a name.** `shm_open` makes a file in `/dev/shm`, `memfd_create` makes one without a name, and `ftruncate` gives either its length. But
-  a file can't be mapped yet so that two write to it, so a program shares memory that it writes to only with its children. There is no System V shared memory.
+- **System V shared memory** (`shmget` and its kin). Memory with a name of the other kind works: `shm_open` makes a file in `/dev/shm`, `memfd_create` makes
+  one without a name, `ftruncate` gives either its length, and programs share what they write in a mapping of it *(record: `memfdsharedcoherence`)*.
 
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.

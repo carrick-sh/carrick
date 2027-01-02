@@ -2,8 +2,10 @@
 use super::{
     layers::{FileNr, Image, Kind, Made, No, Use, What},
     machine::{Root, on_another_cpu},
+    over,
     real::{Real, finishes},
 };
+use carrick_files::Change;
 use carrick_kernel::model::platform::{drain, top, whole};
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
@@ -12,7 +14,9 @@ carrick_kernel::scenarios! {
     a_last_user_beside_the_next_one = a_last_user_beside_the_next_one::<SHIPS>, Some(3), Some(3);
     a_refused_one_beside_a_last_user = a_refused_one_beside_a_last_user::<SHIPS>, Some(3), Some(3);
     it_runs_or_it_is_written = it_runs_or_it_is_written::<SHIPS>, Some(3), Some(3);
+    an_open_or_make_beside_a_remove = an_open_or_make_beside_a_remove::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_remove = a_look_up_beside_a_remove::<SHIPS>, Some(2), Some(2);
+    one_more_name_beside_the_last_remove = one_more_name::<SHIPS>, Some(3), Some(3);
     a_name_goes_and_comes_again = a_name_goes_and_comes_again::<SHIPS>, Some(3), Some(3);
     a_look_up_beside_a_write_and_a_remove = a_look_up_beside_a_write::<SHIPS>, Some(3), Some(3);
     a_write_beside_a_last_user = a_write_beside_a_last_user::<SHIPS>, Some(3), Some(3);
@@ -129,13 +133,24 @@ fn somebody_waits_and<const SHIPS: bool>(does: fn(&Root<SHIPS>), then: (FileNr, 
     })
 }
 fn somebody_waits_and_it_changes<const SHIPS: bool>() {
-    somebody_waits_and::<SHIPS>(
-        |root| {
-            let it = root.keeps(What::Name(F), Use::Reads).expect("it's there");
-            assert_eq!(root.layer.changes(&mut top(), &it), Ok(()));
-        },
-        F,
-    )
+    Real::<SHIPS>::with(ONE_FILE, |files| {
+        let other = on_another_cpu(files, |files| {
+            let it = files.keeps(What::Name(F), Use::Reads).expect("it's there");
+            let change = Change {
+                runnable: Some(true),
+                ..Change::default()
+            };
+            assert_eq!(files.changes(FileNr(2), change), Ok(()));
+            drop(it);
+            files.keeps(What::Name(F), Use::Reads).expect("it's there")
+        });
+        let waits = files.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let comes = other.hears();
+        assert!(
+            core::ptr::addr_eq(&raw const *waits.note, &raw const *comes.note),
+            "who waits and who comes have two records"
+        )
+    })
 }
 fn somebody_waits_and_it_moves<const SHIPS: bool>() {
     somebody_waits_and::<SHIPS>(|root| assert_eq!(root.renames(1, F, G), Ok(())), G)
@@ -273,6 +288,41 @@ fn a_look_up_beside_a_remove<const SHIPS: bool>() {
         assert!(is_right, "it has gone, and somebody finds it: {found:?}")
     })
 }
+/// A file of the image gets one more name, and somebody removes its only one. Either it had two meanwhile, or it has gone and gets none. Its new name can go
+/// too, though the image knows nothing of it.
+fn one_more_name<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let has = layer.keeps(What::Name(F), Use::Reads).expect("it's there");
+        let nr = has.nr();
+        let other = on_another_cpu(layer, move |layer| {
+            assert_eq!(layer.removes(F), Ok(()));
+            layer.attr(nr, over::Has::ItsNumber).map(|attr| attr.links)
+        });
+        let linked = layer.links(nr, G);
+        let between = other.hears();
+        let links = layer.attr(nr, over::Has::TheFile).map(|attr| attr.links);
+        let found = layer.finds(G);
+        let is_right = match linked {
+            // It may have got its second name only after they looked.
+            Ok(()) => between == Ok(1) && (links, found) == (Ok(1), Ok(nr)),
+            Err(No::NotThere) => between.is_err() && (links, found) == (Ok(0), Err(No::NotThere)),
+            Err(_) => false,
+        };
+        assert!(
+            is_right,
+            "a file without a name gets one: {linked:?}, {between:?} and then {links:?}, {found:?}"
+        );
+        drop(has);
+        finishes::<SHIPS>();
+        layer.is_right();
+        if linked.is_ok() {
+            assert_eq!(layer.removes(G), Ok(()), "its last name goes")
+        }
+        assert_eq!(layer.finds(G), Err(No::NotThere));
+        let found = layer.keeps(What::Looked(nr), Use::Reads);
+        assert_eq!(found.map(|it| it.nr()).err(), Some(No::NotThere))
+    })
+}
 /// The name of `f` goes while somebody has it open, and a new file gets that. Whoever had it goes on with the old one, and nobody comes to them any more. When
 /// they go, `f` is still gone.
 fn a_name_goes_and_comes_again<const SHIPS: bool>() {
@@ -295,5 +345,28 @@ fn a_name_goes_and_comes_again<const SHIPS: bool>() {
             Some(No::NotThere),
             "it has gone, and somebody finds it"
         )
+    })
+}
+/// Two programs open `f` with `O_CREAT`, and one of them removes it after that. Both have a file each time: the one that they have found, or a new one. Nobody hears
+/// that there is none, because that is never so for somebody who would make it.
+fn an_open_or_make_beside_a_remove<const SHIPS: bool>() {
+    Real::<SHIPS>::with(ONE_FILE, |layer| {
+        let opens_or_makes = |layer: &Real<SHIPS>| {
+            let opened = layer.finds_and_opens(F);
+            assert!(
+                opened.is_ok(),
+                "a name was found, and its file can't be opened: {opened:?}"
+            );
+            if let Ok(None) = opened {
+                let made = layer.makes(F, carrick_files::Kind::File);
+                assert!(made.is_ok(), "{made:?}")
+            }
+        };
+        let other = on_another_cpu(layer, move |layer| {
+            opens_or_makes(layer);
+            layer.removes(F)
+        });
+        opens_or_makes(layer);
+        assert_eq!(other.hears(), Ok(()))
     })
 }
